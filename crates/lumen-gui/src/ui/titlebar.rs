@@ -247,6 +247,7 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
             (t("人物与设定…", "People & places…"), crate::shortcuts::hint("view.mentions"), None, MenuAction::ShowMentions),
             (t("写作统计…", "Writing stats…"), crate::shortcuts::hint("view.stats"), None, MenuAction::ShowStats),
             (t("卡片与大纲…", "Corkboard & Outliner…"), crate::shortcuts::hint("view.board"), None, MenuAction::ShowBoard),
+        (t("工程体检 / 备份…", "Project health & backup…"), crate::shortcuts::hint("view.health"), None, MenuAction::ShowHealth),
             (if app.fullscreen { t("退出全屏", "Exit full screen") } else { t("全屏", "Full screen") }, "F11", None, MenuAction::ToggleFullscreen),
             (
                 if app.typewriter { t("关闭打字机模式", "Typewriter off") } else { t("打字机模式", "Typewriter mode") },
@@ -299,6 +300,8 @@ pub enum MenuAction {
     ShowStats,
     /// F-23：卡片与大纲（卡片墙 + 大纲表；浮层版，P3 归位中栏）
     ShowBoard,
+    /// F-28：工程体检 / 备份 / 导入（L3 浮层：扫描报告、安全修复、备份 zip、导入工程）
+    ShowHealth,
     /// 打开首选项
     ShowPrefs,
     /// 打开导入降级报告
@@ -474,6 +477,7 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
             MenuAction::ShowMentions => app.mentions_open_panel(),
             MenuAction::ShowBoard => app.board_open_panel(),
     MenuAction::ShowStats => app.stats_open_panel(),
+            MenuAction::ShowHealth => app.health_open_panel(ctx),
             MenuAction::InsertImage => app.pending_dialog = Some(crate::dialog::Kind::InsertImage),
             MenuAction::ToggleTheme => {
                 let m = crate::theme::mode().toggled();

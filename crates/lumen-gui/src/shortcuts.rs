@@ -56,6 +56,7 @@ pub const ALL: &[Shortcut] = &[
     Shortcut { id: "view.history", keys: "Ctrl+Shift+H", zh: "版本历史（快照）", en: "Version history (snapshots)", group: Group::View },
     Shortcut { id: "view.collection", keys: "Ctrl+Shift+P", zh: "合集连续预览（只读）", en: "Continuous preview (read-only)", group: Group::View },
     Shortcut { id: "view.inspector", keys: "Ctrl+Shift+I", zh: "检查器（摘要 / 状态 / 标签 / 关键词）", en: "Inspector (synopsis, status, label, keywords)", group: Group::View },
+    Shortcut { id: "view.health", keys: "Ctrl+Shift+E", zh: "工程体检 / 备份", en: "Project health & backup", group: Group::View },
     Shortcut { id: "view.mentions", keys: "Ctrl+Shift+M", zh: "人物与设定（提及表）", en: "People & places (mentions)", group: Group::View },
     Shortcut { id: "view.board", keys: "Ctrl+Shift+O", zh: "卡片与大纲（卡片墙 / 大纲表）", en: "Corkboard & Outliner (cards / outline)", group: Group::View },
     Shortcut { id: "edit.dup_line", keys: "Ctrl+D", zh: "复制当前行/选中行", en: "Duplicate line(s)", group: Group::Edit },

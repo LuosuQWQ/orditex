@@ -1193,6 +1193,8 @@ pub enum ModalLayer {
     Replace,
     /// 写作统计
     Stats,
+    /// F-28：工程体检 / 备份 / 导入（L3 浮层）
+    Health,
     /// 工程内跨文件查找
     ProjectSearch,
     /// 命令面板
@@ -1207,7 +1209,7 @@ pub enum ModalLayer {
 
 impl ModalLayer {
     /// 从低到高的全部层（与声明顺序一致；诊断与回归用）。
-    pub const ORDER: [ModalLayer; 20] = [
+    pub const ORDER: [ModalLayer; 21] = [
         ModalLayer::About,
         ModalLayer::SidebarRename,
         ModalLayer::Findbar,
@@ -1223,6 +1225,7 @@ impl ModalLayer {
         ModalLayer::Mentions,
         ModalLayer::Replace,
         ModalLayer::Stats,
+        ModalLayer::Health,
         ModalLayer::ProjectSearch,
         ModalLayer::Palette,
         ModalLayer::ConflictConfirm,
@@ -1323,6 +1326,10 @@ pub struct LumenApp {
     pub stats_ui: crate::ui::stats::StatsUiState,
     /// F-25：统计的运行时状态（`.lumen/stats.json` 的 StatsStore、节流、注入日期、键盘暂存）
     pub stats_rt: crate::ui::stats::StatsRuntime,
+    /// F-28：工程体检 / 备份 / 导入浮层开着没（视图菜单 / 命令面板 / Ctrl+Shift+E / 用例都走它）
+    pub health_open: bool,
+    /// F-28：工程体检 / 备份 / 导入面板的全部状态（报告 / 修复回执 / 备份与导入结果 / 热区，见 ui::health）
+    pub health_ui: crate::ui::health::HealthUiState,
     /// 提示条（错误必须让人看见——之前 last_error 只赋值不渲染）
     pub toasts: Vec<crate::ui::toast::Toast>,
     /// 底栏这一帧的热区与悬停状态（UI-36/37）：用例与截图脚本都读它
@@ -2103,6 +2110,9 @@ impl LumenApp {
             stats_ui: crate::ui::stats::StatsUiState::default(),
             stats_rt: crate::ui::stats::StatsRuntime::default(),
             saved_rt: crate::ui::saved::SavedRuntime::default(),
+            // F-28：工程体检 / 备份默认关闭；状态全在 health_ui 里
+            health_open: false,
+            health_ui: crate::ui::health::HealthUiState::default(),
             config,
             prefs_open: false,
             shortcuts_open: false,
@@ -2519,6 +2529,9 @@ impl LumenApp {
             stats_ui: crate::ui::stats::StatsUiState::default(),
             stats_rt: crate::ui::stats::StatsRuntime::default(),
             saved_rt: crate::ui::saved::SavedRuntime::default(),
+            // F-28：工程体检 / 备份默认关闭；状态全在 health_ui 里
+            health_open: false,
+            health_ui: crate::ui::health::HealthUiState::default(),
             config: crate::config::Config::default(),
             prefs_open: false,
             shortcuts_open: false,
@@ -5151,6 +5164,7 @@ pub fn default_save_name(doc: &Document) -> String {
         add(self.mentions_open, ModalLayer::Mentions);
         add(self.replace_open, ModalLayer::Replace);
         add(self.stats_open, ModalLayer::Stats);
+        add(self.health_open, ModalLayer::Health);
         add(self.project_open, ModalLayer::ProjectSearch);
         add(self.palette_open, ModalLayer::Palette);
         add(
@@ -5275,6 +5289,12 @@ pub fn default_save_name(doc: &Document) -> String {
             ModalLayer::Corkboard => {
                 self.board_handle_keys(ctx);
             }
+            // F-28：体检面板开着时 Ctrl+Shift+E 再按一次收起（Esc 与按钮由面板 draw 自己结算）。
+            ModalLayer::Health => {
+                if ctx.input_mut(|i| i.consume_key(cmd_shift, egui::Key::E)) {
+                    self.health_close_panel(ctx);
+                }
+            }
             ModalLayer::Prefs => {
                 if ctx.input_mut(|i| i.consume_key(cmd, egui::Key::Comma)) {
                     self.prefs_open = false;
@@ -5390,6 +5410,14 @@ pub fn default_save_name(doc: &Document) -> String {
         });
         if mentions_key && !self.palette_open {
             self.mentions_open_panel();
+        }
+        // F-28：Ctrl+Shift+E 工程体检 / 备份（浮层关着时打开；开着时由 Health 层自己收起）。
+        // 不与其他全局组合冲突（E 未被任何既有快捷键/菜单占用）。
+        let health_key = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::E)
+        });
+        if health_key && !self.palette_open {
+            self.health_toggle(ctx);
         }
         // F-20：Ctrl+Shift+H 版本历史。必须排在 Ctrl+H（替换）之前消费：
         // egui 的 consume_key 对 shift 是宽松匹配，先让它看到 Ctrl+Shift+H 会把替换也打开。
@@ -5713,6 +5741,8 @@ impl LumenApp {
             crate::ui::replace::draw(ctx, self);
             // F-25：写作统计浮层（今日 / 本次 / 章节目标 + 逐章字数表 + 目标设置）
             crate::ui::stats::draw(ctx, self);
+            // F-28：工程体检 / 备份 / 导入浮层（扫描报告 / 安全修复 / 备份 zip / 导入工程）
+            crate::ui::health::draw(ctx, self);
             let now = ctx.input(|i| i.time);
             let lang = self.lang;
             crate::ui::toast::draw(ctx, &mut self.toasts, now, lang);

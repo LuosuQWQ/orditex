@@ -48,6 +48,8 @@ enum Action {
     ShowStats,
     /// F-23 卡片与大纲（卡片墙 + 大纲表）
     ShowBoard,
+    /// F-28 工程体检 / 备份 / 导入
+    ShowHealth,
 }
 
 struct Item {
@@ -113,6 +115,7 @@ fn items() -> Vec<Item> {
         Item { id: "view.mentions", zh: "人物与设定", en: "People & places", action: Action::ShowMentions },
         Item { id: "view.stats", zh: "写作统计", en: "Writing stats", action: Action::ShowStats },
         Item { id: "view.board", zh: "卡片 / 大纲", en: "Corkboard / Outliner", action: Action::ShowBoard },
+        Item { id: "view.health", zh: "工程体检 / 备份（体检、修复、备份 zip、导入）", en: "Project health & backup (check, fix, backup zip, import)", action: Action::ShowHealth },
     ];
     v.retain(|i| !i.id.is_empty());
     v
@@ -333,6 +336,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
             Action::ShowMentions => app.mentions_open_panel(),
             Action::ShowStats => app.stats_open_panel(),
             Action::ShowBoard => app.board_open_panel(),
+            Action::ShowHealth => app.health_open_panel(ctx),
             Action::DetachTab => {
                 let i = app.active;
                 app.detach_tab(i);

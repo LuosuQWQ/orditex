@@ -6,6 +6,7 @@ pub mod editor;
 pub mod findbar;
 pub mod history;
 pub mod glass;
+pub mod health;
 pub mod imageblock;
 pub mod inspector;
 pub mod kit;

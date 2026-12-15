@@ -55,7 +55,7 @@ pub fn set_owner_hwnd(hwnd: isize) {
 }
 
 /// 拼一个带 owner 的 `FileDialog`。owner 还没记下时按标题现认一次（窗口已经在了）。
-fn file_dialog() -> rfd::FileDialog {
+pub(crate) fn file_dialog() -> rfd::FileDialog {
     let d = rfd::FileDialog::new();
     let mut hwnd = OWNER.load(Ordering::Relaxed);
     if hwnd == 0 {
