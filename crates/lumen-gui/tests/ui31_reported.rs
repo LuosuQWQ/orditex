@@ -586,3 +586,45 @@ fn demo_scenarios_produce_the_pixels_we_screenshot() {
     app.demo_setup("dirty");
     assert!(app.doc().dirty);
 }
+
+// ============================================================ 2026-12-15 实机反馈：列表按钮再点一次 = 取消列表
+
+#[test]
+fn list_buttons_toggle_off_when_already_the_same_list() {
+    for (src, cmd, want) in [
+        ("- alpha", CommandId::FmtListBullet, "alpha"),
+        ("1. alpha", CommandId::FmtListOrdered, "alpha"),
+        ("> alpha", CommandId::FmtQuote, "alpha"),
+        ("# alpha", CommandId::FmtHeading, "alpha"),
+    ] {
+        let mut app = app_with(src);
+        app.doc_mut().cursor = src.len();
+        app.run_command(cmd);
+        assert_eq!(text_of(&app), want, "`{src}` 已有同种标记，再按一次应取消");
+        assert_eq!(app.doc().cursor, want.len(), "取消后光标留在原正文位置，不应跳回行首");
+        assert!(app.doc().dirty);
+    }
+}
+
+#[test]
+fn list_toggle_off_multiline_keeps_text_and_endings() {
+    let mut app = app_with("- one\r\n- two\r\n");
+    select_all(&mut app);
+    app.run_command(CommandId::FmtListBullet);
+    assert_eq!(text_of(&app), "one\r\ntwo\r\n", "多行同种列表再点一次应整体取消，行尾不动");
+}
+
+#[test]
+fn list_toggle_mixed_selection_still_applies_the_mark() {
+    let mut app = app_with("- one\ntwo");
+    select_all(&mut app);
+    app.run_command(CommandId::FmtListBullet);
+    assert_eq!(text_of(&app), "- one\n- two", "混合选区不是取消，而是统一成列表");
+    // 已全部是列表再按同类命令 → 取消；再按异类命令 → 直接换成另一种列表
+    select_all(&mut app);
+    app.run_command(CommandId::FmtListOrdered);
+    assert_eq!(text_of(&app), "1. one\n2. two");
+    select_all(&mut app);
+    app.run_command(CommandId::FmtListOrdered);
+    assert_eq!(text_of(&app), "one\ntwo");
+}

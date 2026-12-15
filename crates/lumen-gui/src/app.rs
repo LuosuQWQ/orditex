@@ -5086,6 +5086,7 @@ pub fn default_save_name(doc: &Document) -> String {
         let memo = self.sel_memo;
         let doc = self.doc_mut();
         let len = doc.buffer.len_bytes();
+        let old_cursor = doc.cursor.min(len);
         let sel = doc.selection().or(memo).map(|(x, y)| (x.min(y).min(len), y.max(x).min(len)));
         let single = sel.is_none();
         let (a, b) = sel.unwrap_or((doc.cursor.min(len), doc.cursor.min(len)));
@@ -5117,6 +5118,17 @@ pub fn default_save_name(doc: &Document) -> String {
         if lines.is_empty() {
             return;
         }
+        // 行级标记也支持「再点一次取消」：受影响的行全部已经是这个标记时才拆掉；混合选区仍统一加标记。
+        let same_mark = |b: &crate::mdmark::Block| match (mark, b) {
+            (LineMark::Quote, crate::mdmark::Block::Quote)
+            | (LineMark::Bullet, crate::mdmark::Block::Bullet)
+            | (LineMark::Ordered, crate::mdmark::Block::Ordered(_)) => true,
+            (LineMark::Heading(lv), crate::mdmark::Block::Heading(n)) => lv.clamp(1, 6) == *n,
+            _ => false,
+        };
+        let all_same = lines
+            .iter()
+            .all(|(content, _)| same_mark(&crate::mdmark::scan_prefix(content).block));
         // 有序列表的起始编号：第一行原来就有编号就接着数（UI-32 的「尊重已有编号」）
         let start_no = match (mark, crate::mdmark::scan_prefix(&lines[0].0).block) {
             (LineMark::Ordered, crate::mdmark::Block::Ordered(n)) => n.max(1),
@@ -5124,18 +5136,24 @@ pub fn default_save_name(doc: &Document) -> String {
         };
         let mut new_block = String::new();
         let mut first_content = block_start;
+        let mut first_existing_prefix = 0usize;
         let mut last_content_end = block_start;
         for (i, (content, term)) in lines.iter().enumerate() {
             let pre = crate::mdmark::scan_prefix(content);
             let indent = &content[..pre.indent.min(content.len())];
             let body = &content[pre.len.min(content.len())..];
-            let marker = match mark {
-                LineMark::Quote => "> ".to_string(),
-                LineMark::Bullet => "- ".to_string(),
-                LineMark::Ordered => format!("{}. ", start_no + i as u32),
-                LineMark::Heading(lv) => format!("{} ", "#".repeat(lv.clamp(1, 6) as usize)),
+            let marker = if all_same {
+                String::new()
+            } else {
+                match mark {
+                    LineMark::Quote => "> ".to_string(),
+                    LineMark::Bullet => "- ".to_string(),
+                    LineMark::Ordered => format!("{}. ", start_no + i as u32),
+                    LineMark::Heading(lv) => format!("{} ", "#".repeat(lv.clamp(1, 6) as usize)),
+                }
             };
             if i == 0 {
+                first_existing_prefix = content.len().saturating_sub(body.len());
                 first_content = block_start + indent.len() + marker.len();
             }
             new_block.push_str(indent);
@@ -5161,7 +5179,14 @@ pub fn default_save_name(doc: &Document) -> String {
         }
         doc.dirty = true;
         if single {
-            doc.cursor = first_content;
+            if all_same {
+                // 取消行首标记时把光标留在它原来的正文位置上（"- x" 末尾 → "x" 末尾），
+                // 而不是丢回行首；行尾符不进入正文范围。
+                let content_end = block_start + new_block.len().saturating_sub(lines[0].1.len());
+                doc.cursor = old_cursor.saturating_sub(first_existing_prefix).clamp(block_start, content_end);
+            } else {
+                doc.cursor = first_content;
+            }
             doc.anchor = None;
         } else {
             // 选区留在整块内容上：可以接着点下一个标记（连续操作的手感）
