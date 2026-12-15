@@ -3003,6 +3003,8 @@ pub fn default_save_name(doc: &Document) -> String {
             StartupMode::Welcome | StartupMode::Unknown => {}
             StartupMode::File => {
                 use lumen_core::TextBuffer;
+                // 文件模式起页默认收起侧栏，像纯文本编辑器一样先给正文。
+                self.sidebar_open = false;
                 if self.doc().show_welcome && self.doc().buffer.len_bytes() == 0 {
                     self.clear_ime();
                     let d = self.doc_mut();
@@ -3047,6 +3049,8 @@ pub fn default_save_name(doc: &Document) -> String {
     /// （最近工程启动时可能还挂着 project），只保留一张新的未命名临时稿，不再落进工程。
     pub fn welcome_begin_file_mode(&mut self) {
         self.project = None;
+        // 文件模式默认收起侧栏（标签栏最左的 › 按钮、Ctrl+B 或菜单仍可展开）。
+        self.sidebar_open = false;
         self.clear_ime();
         self.docs = vec![Document::untitled(self.lang)];
         self.active = 0;

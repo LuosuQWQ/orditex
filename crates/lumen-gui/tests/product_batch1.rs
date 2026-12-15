@@ -264,6 +264,8 @@ fn startup_modes_apply_to_real_app_state_welcome_file_project_recent_and_dialog_
     assert_eq!(f.doc_text(), "" , "直接空白文档");
     assert!(f.app.doc().path.is_none() && !f.app.doc().readonly && !f.app.doc().locked);
     assert!(f.app.project.is_none() && f.app.docs.len() == 1, "文件模式无工程、复用同一空白稿");
+    assert!(!f.app.sidebar_open, "文件模式起页默认收起侧栏");
+    assert_eq!(f.app.main_view(), lumen_gui::ui::corkboard::MainView::Editor);
     assert!(f.app.welcome.new_text_hit == Rect::NOTHING);
     assert_eq!(f.app.key_owner(), KeyOwner::Editor);
     f.type_text("文件模式直接写");
@@ -382,6 +384,7 @@ fn welcome_new_text_and_typing_enter_file_mode_even_if_project_context_lingered(
     let _ = painted(&out);
     let _ = h.click_at(r.center());
     assert!(h.app.project.is_none(), "点新建文本后必须是文件模式，不能保留工程");
+    assert!(!h.app.sidebar_open, "文件模式默认收起侧栏，不显示工程 Binder");
     assert_eq!(h.app.sidebar.mode(), lumen_gui::sidebar::Mode::Files);
     assert_eq!(h.app.docs.len(), 1);
     let d = h.app.doc();
@@ -401,6 +404,7 @@ fn welcome_new_text_and_typing_enter_file_mode_even_if_project_context_lingered(
     let _ = k.frame(vec![Event::Text("直接写".into())]);
     let _ = k.settle(2);
     assert!(k.app.project.is_none(), "欢迎页直接键入也要切到文件模式");
+    assert!(!k.app.sidebar_open, "直接键入进入文件模式同样收起侧栏");
     assert!(k.app.doc().path.is_none() && !k.app.doc().show_welcome);
     assert!(k.doc_text().contains("直接写"));
     let _ = std::fs::remove_dir_all(&base);
