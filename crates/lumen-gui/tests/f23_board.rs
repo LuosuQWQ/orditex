@@ -464,10 +464,10 @@ fn board_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert!(item.3 == MenuAction::ShowBoard, "菜单项应派发 ShowBoard");
     // 插入没挤掉邻居
     assert!(!view.iter().any(|(l, _, _, _)| l.contains("检查器")), "批 A：检查器已迁到侧栏右键，不再在工程菜单");
-    for keep in ["版本历史", "回收站", "连续预览", "写作统计"] {
+    for keep in ["版本历史", "回收站", "写作统计"] {
         assert!(view.iter().any(|(l, _, _, _)| l.contains(keep)), "工程菜单少了「{keep}」");
     }
-    assert!(!view.iter().any(|(l, _, _, _)| l.contains("人物与设定") || l.contains("大纲")), "工程菜单不应再有人物与设定/大纲：{:?}", view.iter().map(|i| i.0).collect::<Vec<_>>());
+    assert!(!view.iter().any(|(l, _, _, _)| l.contains("人物与设定") || l.contains("大纲") || l.contains("连续预览")), "工程菜单不应再有人物与设定/大纲/旧只读连续预览：{:?}", view.iter().map(|i| i.0).collect::<Vec<_>>());
     app.lang = Lang::En;
     let en_view: Vec<String> = menu_items(&app, 4).into_iter().map(|(l, _, _, _)| l.to_string()).collect();
     assert!(en_view.iter().any(|l| l == "Corkboard"), "英文工程菜单缺卡片条目：{en_view:?}");
@@ -480,10 +480,10 @@ fn board_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert_eq!(pit.2, "Corkboard");
     assert!(!has_cjk(pit.2), "命令面板英文名夹了中文");
     assert!(!pal.iter().any(|(id, ..)| *id == "view.inspector"), "批 A：检查器通用 palette 入口已撤");
-    for keep in ["view.history", "view.trash", "view.collection", "view.stats"] {
+    for keep in ["view.history", "view.trash", "view.stats"] {
         assert!(pal.iter().any(|(id, _, _)| *id == keep), "命令面板原有条目 {keep} 还在");
     }
-    for gone in ["view.mentions", "view.outline", "view.favorites", "view.saved_searches"] {
+    for gone in ["view.mentions", "view.outline", "view.favorites", "view.saved_searches", "view.collection"] {
         assert!(!pal.iter().any(|(id, _, _)| *id == gone), "已撤入口不该留在命令面板：{gone}");
     }
     let mention_sc = shortcuts::ALL.iter().filter(|s| s.id == "view.mentions" || s.keys == "Ctrl+Shift+M").count();
@@ -493,7 +493,7 @@ fn board_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert_eq!(shortcuts::hint("view.board"), "Ctrl+Shift+O");
     assert!(!sc.zh.is_empty() && !sc.en.is_empty());
     assert!(!has_cjk(sc.en), "快捷键英文说明夹了中文");
-    assert_eq!(shortcuts::hint("view.collection"), "Ctrl+Shift+P", "原有键位没被改");
+    assert!(!shortcuts::ALL.iter().any(|s| s.id == "view.collection" || s.keys == "Ctrl+Shift+P"), "旧只读连续预览快捷键 Ctrl+Shift+P 已退役");
     assert_eq!(shortcuts::hint("view.inspector"), "Ctrl+Shift+I", "原有键位没被改");
     // 键位不重复（Ctrl+Shift+O 是新的，不和别的条目撞）
     let same: Vec<&str> = shortcuts::ALL.iter().filter(|s| s.keys == "Ctrl+Shift+O").map(|s| s.id).collect();

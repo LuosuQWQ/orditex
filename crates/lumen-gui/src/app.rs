@@ -66,6 +66,8 @@ pub readonly: bool,
     pub toc_truncated: bool,
     /// 保存时发现"磁盘已被外部改过"——需要用户选：覆盖 / 另存为 / 放弃
     pub conflict: bool,
+    /// 连续预览换路径：Some = 这个标签是可编辑的拼接预览（来源快照/区间/基线，见 `stitch.rs`）。
+    pub stitch: Option<crate::stitch::StitchMeta>,
 }
 
 /// 拆到独立窗口的文档（**同一进程的立即视口**）。
@@ -167,6 +169,7 @@ impl Document {
             toc_truncated: false,
         spell_hits: Vec::new(),
             conflict: false,
+            stitch: None,
         }
     }
 
@@ -190,6 +193,7 @@ impl Document {
                 toc_truncated: false,
         spell_hits: Vec::new(),
                 conflict: false,
+                stitch: None,
                 title,
                 path: Some(path),
                 buffer: DocBuffer::from_text(text),
@@ -230,6 +234,7 @@ impl Document {
             toc_truncated: false,
         spell_hits: Vec::new(),
             conflict: false,
+            stitch: None,
             title,
             path: Some(path),
             buffer,
@@ -1684,6 +1689,10 @@ pub struct LumenApp {
     pub project: Option<lumen_store::Project>,
     /// F-30：保存的搜索 / 收藏的 GUI 运行时（.lumen/saved-searches.json + .lumen/favorites.json）。
     pub saved_rt: crate::ui::saved::SavedRuntime,
+    /// 拼接预览离开提示待执行的动作（Some 且 close_confirm == StitchLeave 时有效）。
+    pub stitch_pending: Option<crate::stitch::StitchPending>,
+    /// 拼接预览保存提示的按钮热区（用例/截图脚本按它点）。
+    pub stitch_confirm_hits: crate::stitch::StitchConfirmHits,
     /// 光标最近一次移动/输入的时刻（秒）。用于「刚动过就先实心显示，再开始闪」
     pub caret_epoch: f64,
     /// 上一帧看到的光标位置，用来检测移动
@@ -2208,6 +2217,8 @@ impl LumenApp {
             stats_ui: crate::ui::stats::StatsUiState::default(),
             stats_rt: crate::ui::stats::StatsRuntime::default(),
             saved_rt: crate::ui::saved::SavedRuntime::default(),
+        stitch_pending: None,
+        stitch_confirm_hits: crate::stitch::StitchConfirmHits::default(),
             // F-28：工程体检 / 备份默认关闭；状态全在 health_ui 里
             health_open: false,
             health_ui: crate::ui::health::HealthUiState::default(),
@@ -2656,6 +2667,8 @@ impl LumenApp {
             stats_ui: crate::ui::stats::StatsUiState::default(),
             stats_rt: crate::ui::stats::StatsRuntime::default(),
             saved_rt: crate::ui::saved::SavedRuntime::default(),
+        stitch_pending: None,
+        stitch_confirm_hits: crate::stitch::StitchConfirmHits::default(),
             // F-28：工程体检 / 备份默认关闭；状态全在 health_ui 里
             health_open: false,
             health_ui: crate::ui::health::HealthUiState::default(),
@@ -3126,6 +3139,10 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 欢迎页选择「新建文本」/ 直接在欢迎页键入：进入纯文件模式，丢掉任何残留的工程上下文
     /// （最近工程启动时可能还挂着 project），只保留一张新的未命名临时稿，不再落进工程。
     pub fn welcome_begin_file_mode(&mut self) {
+        if self.stitch_dirty() {
+            return;
+        }
+        self.stitch_reset_soft();
         self.project = None;
         // 文件模式默认收起侧栏（标签栏最左的 › 按钮、Ctrl+B 或菜单仍可展开）。
         self.sidebar_open = false;
@@ -3213,7 +3230,33 @@ pub fn default_save_name(doc: &Document) -> String {
 
     /// 一批标签的关闭流程。**脏文档先保存**，保存失败（比如未命名）就留下，
     /// 绝不静默丢内容——右键菜单最容易误触，这里必须保守。
-    fn close_tab_indices(&mut self, victims: &[usize]) {
+    pub(crate) fn close_tab_indices(&mut self, victims: &[usize]) {
+        // 连续预览：待关的标签里有拼接预览时走专用闸门——脏则弹「保存写回来源 / 不保存丢弃 / 取消」，
+        // 不脏则先摘掉预览再继续关其它普通标签（绝不走另存为，也不把合成缓冲当普通草稿保存）。
+        if let Some(si) = victims.iter().copied().find(|&i| self.docs.get(i).map(|d| d.stitch.is_some()).unwrap_or(false)) {
+            let others: Vec<u64> = victims
+                .iter()
+                .copied()
+                .filter(|&i| i != si)
+                .filter_map(|i| self.docs.get(i).map(|d| d.serial))
+                .collect();
+            if self.docs[si].dirty {
+                self.stitch_pending = Some(crate::stitch::StitchPending::CloseDocs(others));
+                self.close_confirm = Some(CloseIntent::StitchLeave);
+                self.stitch_confirm_hits = crate::stitch::StitchConfirmHits::default();
+                return;
+            }
+            self.stitch_remove_doc();
+            self.sidebar.stitch_selected.clear();
+            let rest: Vec<usize> = others
+                .iter()
+                .filter_map(|s| self.docs.iter().position(|d| d.serial == *s))
+                .collect();
+            if !rest.is_empty() {
+                self.close_tab_indices(&rest);
+            }
+            return;
+        }
         // 有没保存的修改 → **先问**（保存 / 不保存 / 取消），别默默写盘也别默默丢。
         let dirty: Vec<usize> = victims
             .iter()
@@ -3286,6 +3329,8 @@ pub fn default_save_name(doc: &Document) -> String {
                 CloseIntent::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 // 拆窗那条路不走保存队列（见 `save_then_close_detached`）
                 CloseIntent::Detached(vid) => self.close_detached_windows(ctx, &[vid]),
+                // 拼接预览有自己的保存写回流程（stitch_prompt_save/discard），不进通用保存队列。
+                CloseIntent::StitchLeave => {}
             }
             return;
         };
@@ -3293,7 +3338,17 @@ pub fn default_save_name(doc: &Document) -> String {
             self.save_queue.pop();
             return;
         }
-        if self.docs[i].path.is_some() {
+        if self.docs[i].stitch.is_some() {
+            if self.stitch_save_to_sources() {
+                self.save_queue.pop();
+            } else {
+                self.pending_intent = None;
+                self.save_queue.clear();
+                if self.last_error.is_none() {
+                    self.last_error = Some(if self.lang == Lang::Zh { "保存拼接预览失败，已取消关闭".into() } else { "Saving the stitched preview failed; close cancelled".to_string() });
+                }
+            }
+        } else if self.docs[i].path.is_some() {
             if self.docs[i].save() {
                 self.save_queue.pop();
             } else {
@@ -3506,6 +3561,15 @@ pub fn default_save_name(doc: &Document) -> String {
 
     /// 同上，但路径给定（菜单和测试都走这里）
     pub fn open_folder_path(&mut self, dir: &std::path::Path) {
+        if self.stitch_dirty() {
+            self.last_error = Some(if self.lang == Lang::Zh {
+                "拼接预览有未保存修改：请先保存（Ctrl+S）或关闭预览，再切换工程。".into()
+            } else {
+                "The stitched preview has unsaved changes. Save (Ctrl+S) or close it before switching projects.".to_string()
+            });
+            return;
+        }
+        self.stitch_reset_soft();
         let dir = dir.to_path_buf();
         let mut project = crate::sidebar::build::open_project(&dir);
         if project.is_none() {
@@ -3609,6 +3673,15 @@ pub fn default_save_name(doc: &Document) -> String {
     }
 
     fn attach_opened_project(&mut self, p: lumen_store::Project) {
+        if self.stitch_dirty() {
+            self.last_error = Some(if self.lang == Lang::Zh {
+                "拼接预览有未保存修改：请先保存（Ctrl+S）或关闭预览，再切换工程。".into()
+            } else {
+                "The stitched preview has unsaved changes. Save (Ctrl+S) or close it before switching projects.".to_string()
+            });
+            return;
+        }
+        self.stitch_reset_soft();
         let root_dir = p.root().to_path_buf();
         let first_doc = p.docs().into_iter().find(|rel| !lumen_store::project::is_archived_path(rel) && root_dir.join(rel).is_file());
         self.project = Some(p);
@@ -3845,7 +3918,10 @@ pub fn default_save_name(doc: &Document) -> String {
         let Some(root) = self.session_root() else { return };
         let mut tabs = Vec::with_capacity(self.docs.len() + self.detached.len());
         // 拆出去的文档也得存：不然关掉程序，那些窗口里的内容就没了
-        for d in self.docs.iter().chain(self.detached.iter().map(|w| &w.doc)) {
+        for d in self.docs.iter().filter(|d| d.stitch.is_none()).chain(self.detached.iter().map(|w| &w.doc)) {
+            if d.stitch.is_some() {
+                continue;
+            }
             let len = d.buffer.len_bytes();
             let dirty = d.dirty;
             // 草稿只在 dirty 且不太大时存（会话文件不能爆）
@@ -3878,9 +3954,11 @@ pub fn default_save_name(doc: &Document) -> String {
                 base_hash,
             });
         }
+        // 拼接预览是临时标签、不进会话；活动下标折算成普通标签里的位置。
+        let active_plain = self.docs.iter().take(self.active + 1).filter(|d| d.stitch.is_none()).count().saturating_sub(1).min(tabs.len().saturating_sub(1));
         let sess = crate::session::Session {
             tabs,
-            active: self.active,
+            active: active_plain,
             detached_geom: self.detached_geom,
             version: 1,
         };
@@ -4711,6 +4789,11 @@ pub fn default_save_name(doc: &Document) -> String {
     pub fn run_command(&mut self, id: CommandId) {
         match id {
             CommandId::DocSave => {
+                // 连续预览换路径：拼接预览没有自己的磁盘文件，Ctrl+S = 把编辑分摊回各来源并写盘。
+                if self.doc().stitch.is_some() {
+                    let _ = self.stitch_save_to_sources();
+                    return;
+                }
                 if self.doc().path.is_none() {
                     // 工程里新建的草稿：Ctrl+S 应直接落进工程根目录，而不是弹系统另存为
                     // （用户实机反馈：另存为默认落在运行账户目录，选别处还报没权限）。
@@ -4737,6 +4820,17 @@ pub fn default_save_name(doc: &Document) -> String {
                 }
             }
             CommandId::DocSaveAs => {
+                if self.doc().stitch.is_some() {
+                    let zh = self.lang == Lang::Zh;
+                    let msg = if zh {
+                        "拼接预览不另存为新文件：按 Ctrl+S 会把修改写回各自的来源文档。".to_string()
+                    } else {
+                        "A stitched preview is not saved as a new file: Ctrl+S writes changes back to each source document.".to_string()
+                    };
+                    self.sidebar.stitch_notice = Some(msg.clone());
+                    self.last_error = Some(msg);
+                    return;
+                }
                 self.arm_save_as();
                 self.pending_dialog = Some(crate::dialog::Kind::SaveAs);
             }
@@ -4818,6 +4912,12 @@ pub fn default_save_name(doc: &Document) -> String {
     }
 
     fn save_as_to(&mut self, path: std::path::PathBuf) {
+        if self.doc().stitch.is_some() {
+            let zh = self.lang == Lang::Zh;
+            let msg = if zh { "拼接预览不能另存为新文件；Ctrl+S 会写回来源文档。" } else { "A stitched preview cannot be saved as a new file; Ctrl+S writes back to its sources." };
+            self.last_error = Some(msg.into());
+            return;
+        }
         let was_awaiting = self.awaiting_save.take();
         let mut saved_ok = false;
         {
@@ -5949,7 +6049,7 @@ pub fn default_save_name(doc: &Document) -> String {
             ModalLayer::Trash,
         );
         add(self.inspector_open, ModalLayer::Inspector);
-        add(self.collection_open, ModalLayer::Collection);
+        // 旧只读合集连续预览入口已退役（换为侧栏 Ctrl+多选的可编辑拼接预览）；collection 字段/模块仅兼容保留，不再入栈。
         add(self.board_open, ModalLayer::Corkboard);
         // 产品简化批三：人物与设定（提及表）UI 已撤，永不进入模态栈。
         add(self.replace_open, ModalLayer::Replace);
@@ -6235,13 +6335,10 @@ pub fn default_save_name(doc: &Document) -> String {
         if inspector_key && !self.palette_open {
             self.inspector_toggle();
         }
-        // F-29：Ctrl+Shift+P 合集连续预览（只读）。和版本历史同一节奏：先于更宽的组合消费。
-        let collection_key = ctx.input_mut(|i| {
+        // 旧只读合集连续预览入口已退役：Ctrl+Shift+P 不再打开任何面板（仍消费掉，避免被更宽的组合误当别的快捷键）。
+        let _ = ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::P)
         });
-        if collection_key && !self.palette_open {
-            self.collection_toggle();
-        }
         // F-26：Ctrl+Shift+R 项目内替换。和版本历史同一节奏：先于 Ctrl+H 等更宽组合消费。
         let replace_key = ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::R)
@@ -6435,6 +6532,8 @@ pub enum CloseIntent {
     Quit,
     /// 关掉**某个拆出去的窗口**（UI-27）：只关那个窗口，**不合并回主窗口**
     Detached(egui::ViewportId),
+    /// 连续预览换路径：拼接预览有未保存修改，弹专用三选一（保存/不保存/取消）；待办动作在 `stitch_pending`。
+    StitchLeave,
 }
 
     /// 画一个窗口的全部内容。`mode` 决定要不要标签栏/侧栏/浮层。
@@ -6544,7 +6643,6 @@ impl LumenApp {
             // F-22：检查器浮层（文档元数据，稿纸边注；和版本历史 / 回收站同一套 Area 卡片）
             crate::ui::inspector::draw(ctx, self);
             // F-29：合集连续预览浮层（只读；和首选项 / 版本历史 / 回收站同一套 Area 卡片）
-            crate::ui::collection::draw(ctx, self);
             // P3c：卡片墙 / 大纲表已归位中栏 L2（见 draw_window → corkboard::draw_in），不再在浮层区画居中 Area。
             // F-27：人物与设定（提及表）浮层（只读；点命中跳转并关闭，把键盘交还正文）
             // F-26：项目内替换浮层（预览 / 勾选 / 先快照后事务写盘）
@@ -7028,6 +7126,8 @@ impl LumenApp {
         // F-25：写作统计——把活动文档的实时字数喂给 StatsStore（节流落盘）。
         // （键盘暂存已统一到 `key_frame_begin`：docs/44 I1，不再由 replace / stats 各自收事件。）
         self.stats_ui_frame(ctx);
+        // 连续预览换路径：拼接预览标签标题跟随界面语言（中/英）。
+        self.stitch_sync_title();
         // ---- F-15 第二半：缺图占位块的重选请求 → 原生「选图片」对话框 ----
         // 点击发生在上一帧的 `ui::editor::draw` 里（它只记 `image_reselect_request`，不弹任何东西）。
         // 这里在**本帧任何绘制之前**把请求升级成 `pending_dialog`；本帧末尾统一的
@@ -7617,8 +7717,15 @@ impl LumenApp {
                 .collect();
             if !dirty.is_empty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.close_victims = dirty;
-                self.close_confirm = Some(CloseIntent::Quit);
+                if dirty.iter().any(|&i| self.docs[i].stitch.is_some()) {
+                    // 关窗时若有脏的拼接预览：先走专用「写回来源 / 不保存 / 取消」三选一。
+                    self.stitch_pending = Some(crate::stitch::StitchPending::Quit);
+                    self.close_confirm = Some(CloseIntent::StitchLeave);
+                    self.stitch_confirm_hits = crate::stitch::StitchConfirmHits::default();
+                } else {
+                    self.close_victims = dirty;
+                    self.close_confirm = Some(CloseIntent::Quit);
+                }
             }
         }
         // 拆出去的窗口拖回标签条 → 收回成标签（UI-41）。放在画窗口**之前**：

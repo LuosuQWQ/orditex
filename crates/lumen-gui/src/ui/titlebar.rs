@@ -431,13 +431,12 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
                 MenuAction::ToggleTheme,
             ),
         ],
-        // 4 = 工程（仅 `app.project.is_some()`）：项目搜索/全库替换 + 版本/回收站/检查器/连续预览/统计/卡片/体检。
+        // 4 = 工程（仅 `app.project.is_some()`）：项目搜索/全库替换 + 版本/回收站/检查器/统计/卡片/体检。
         4 if app.project.is_some() => vec![
             (t("在工程中查找…", "Search in project…"), crate::shortcuts::hint("nav.project_search"), None, MenuAction::ProjectSearch),
             (t("项目内替换…", "Replace in project…"), crate::shortcuts::hint("edit.project_replace"), None, MenuAction::ShowReplace),
             (t("版本历史…", "Version history…"), crate::shortcuts::hint("view.history"), None, MenuAction::ShowHistory),
             (t("回收站…", "Trash…"), "", None, MenuAction::ShowTrash),
-            (t("连续预览…", "Continuous preview…"), crate::shortcuts::hint("view.collection"), None, MenuAction::ShowCollection),
             (t("写作统计…", "Writing stats…"), crate::shortcuts::hint("view.stats"), None, MenuAction::ShowStats),
             (t("卡片", "Corkboard"), crate::shortcuts::hint("view.board"), None, MenuAction::ShowBoard),
             (t("工程体检 / 备份…", "Project health & backup…"), crate::shortcuts::hint("view.health"), None, MenuAction::ShowHealth),
@@ -460,8 +459,6 @@ pub enum MenuAction {
     ShowTrash,
     /// F-22：检查器（文档元数据：摘要 / 标签 / 关键词）
     ShowInspector,
-    /// F-29：合集连续预览（只读）
-    ShowCollection,
     /// F-26：项目内替换（全库替换：预览 / 勾选 / 先快照后事务写盘）
     ShowReplace,
     /// F-25：写作统计（今日 / 本次 / 章节目标 + 逐章字数表）
@@ -641,7 +638,6 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
             MenuAction::ShowHistory => app.history_open_panel(),
             MenuAction::ShowTrash => app.open_trash(),
             MenuAction::ShowInspector => app.inspector_open_panel(),
-            MenuAction::ShowCollection => app.collection_open_panel(),
             MenuAction::ShowReplace => app.replace_open_panel(),
             MenuAction::ShowBoard => app.main_view_set(crate::ui::corkboard::MainView::Corkboard),
     MenuAction::ShowStats => app.stats_open_panel(),

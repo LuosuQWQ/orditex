@@ -20,6 +20,7 @@ pub mod session;
 pub mod single;
 pub mod shortcuts;
 pub mod sidebar;
+pub mod stitch;
 pub mod templates;
 pub mod theme;
 pub mod ui;

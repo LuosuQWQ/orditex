@@ -190,7 +190,6 @@ impl H {
             ModalLayer::History => self.app.history_open_panel(),
             ModalLayer::Trash => self.app.open_trash(),
             ModalLayer::Inspector => self.app.inspector_open_panel(),
-            ModalLayer::Collection => self.app.collection_open_panel(),
             ModalLayer::Corkboard => self.app.board_open_panel(),
             ModalLayer::Replace => self.app.replace_open_panel(),
             ModalLayer::Stats => self.app.stats_open_panel(),
@@ -229,12 +228,11 @@ fn assert_no_leak(h: &H, layer: ModalLayer, before: &(Vec<u8>, usize, Option<usi
     assert_eq!(after.2, before.2, "{layer:?} 打开时底层选区被改了");
 }
 
-/// 仍是临时浮层/面板的三位老成员（History/Inspector/Collection）。回收站 P3b 已搬到左栏 L1，
-/// 不再是模态层；它的键盘规则改由下面 `trash_furniture_is_l1_confirm_is_gated_and_escape_returns_keyboard` 覆盖。
-const OLDER_PANELS: [ModalLayer; 3] = [
+/// 仍是临时浮层的两位老成员（History/Inspector）。回收站 P3b 已搬到左栏 L1，不再是模态层；
+/// 旧只读合集连续预览（Collection）已按「连续预览换路径」退役：其模块/字段仅兼容保留，不再入栈/绘制/覆盖焦点。
+const OLDER_PANELS: [ModalLayer; 2] = [
     ModalLayer::History,
     ModalLayer::Inspector,
-    ModalLayer::Collection,
 ];
 
 const NEW_LAYERS: [ModalLayer; 11] = [
@@ -251,7 +249,7 @@ const NEW_LAYERS: [ModalLayer; 11] = [
     ModalLayer::ImportReport,
 ];
 
-/// 1) 较老三浮层（历史/检查器/合集）：打开后底层光标不再跟着方向键走，
+/// 1) 较老两浮层（历史/检查器；旧合集 Collection 已退役不再入栈）：打开后底层光标不再跟着方向键走，
 ///    编辑输入与快捷键全部被挡住；Esc 关闭；关闭后键入回到编辑器。
 ///    （回收站已归位为 L1 左栏家具，不在此列——见下方专门用例。）
 #[test]

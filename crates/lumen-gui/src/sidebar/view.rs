@@ -258,9 +258,12 @@ pub fn header(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 egui::FontId::new(13.5, egui::FontFamily::Proportional),
                 color,
             );
-            if resp.clicked() {
-                app.sidebar.mode = Some(*m);
-                app.sidebar.invalidate();
+            if resp.clicked() && *m != app.sidebar.mode() {
+                // 连续预览：切模式先离开预览（脏 → 保存/不保存/取消；取消则模式不变）。
+                if app.stitch_try_leave(crate::stitch::StitchPending::SetMode(*m)) {
+                    app.sidebar.mode = Some(*m);
+                    app.sidebar.invalidate();
+                }
             }
             if on {
                 let bw = cell_w * 0.5;
@@ -353,6 +356,15 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 })
             }).filter(|p| area.contains(*p) && p.x < area.right() - 16.0);
             if let Some(pos) = blank_right { super::actions::open_root_menu(app, pos); }
+            // 空白左键（无 Ctrl）：有拼接预览则按离开语义处理（脏则先问），否则只清多选高亮。
+            let blank_left = ui.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers, .. }
+                        if !(modifiers.ctrl || modifiers.command) => Some(*pos),
+                    _ => None,
+                })
+            }).filter(|p| area.contains(*p) && p.x < area.right() - 16.0);
+            if blank_left.is_some() { app.stitch_on_blank_click(); }
             return;
         }
     }
@@ -412,6 +424,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     let binder_mode = app.sidebar.mode() == Mode::Binder && app.project.is_some();
     let mut tail_clicked: Option<String> = None;
     let mut right_clicked: Option<(Row, egui::Pos2)> = None;
+    let mut stitch_clicked: Option<Row> = None;
 
     for i in first..last {
         let row = app.sidebar.rows[i].clone();
@@ -421,17 +434,22 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             continue;
         }
         let selected = app.sidebar.selected.as_deref() == Some(row.key.as_str());
+        // 连续预览多选态：Ctrl+左键选入的文档（与普通活动行 row_active 区分：accent_sel 底 + accent 左条）。
+        let stitch_on = app.sidebar.stitch_selected.iter().any(|k| k == &row.key);
         app.sidebar.row_hits.push((row.key.clone(), row_rect));
-        // 文件行 = ListItem：名字只有文件名，选中态交给读屏器念"已选中"。
-        // 产品简化批三：不再把草稿/修订/定稿塞进读屏名字，也没有行悬停状态提示。
+        // 文件行 = ListItem：读屏名字是标题；被选入拼接预览时补一句状态说明。
+        let mut row_name = row.title.clone();
+        if stitch_on {
+            row_name.push_str(if app.lang == crate::i18n::Lang::Zh { "，已选入拼接预览" } else { ", selected for stitched preview" });
+        }
         let resp = a11y::interact_with(
             ui,
             row_rect,
             egui::Id::new(("sbrow", &row.key)),
             Sense::click_and_drag(),
             Role::ListItem,
-            row.title.clone(),
-            |b| b.set_selected(selected),
+            row_name,
+            |b| b.set_selected(selected || stitch_on),
         );
         // 行的"悬停"按**指针位置**算，不用 `resp.hovered()`：
         // 行尾的归档图标一冒出来就成了那一层最上面的控件，行的 `hovered()` 立刻变 false，
@@ -443,21 +461,18 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         let row_hovered = resp.hovered() || pointer_in_row;
 
         // 底色：hover 墨色 90ms 淡入淡出；selected 色块 90ms 过渡；左侧 4pt 墨条随选中在行内纵向生长（不占布局）。
-        let bg_target = if selected { theme::row_active() } else if row_hovered { theme::hover() } else { theme::sidebar() };
+        let bg_target = if stitch_on { theme::accent_sel() } else if selected { theme::row_active() } else if row_hovered { theme::hover() } else { theme::sidebar() };
         let bg = crate::ui::motion::color(ui.ctx(), egui::Id::new(("sb_row_bg", &row.key)), bg_target, crate::ui::motion::TICK);
         painter.rect_filled(row_rect.shrink2(Vec2::new(6.0, 1.0)), egui::Rounding::same(theme::RADIUS_SMALL), bg);
-        let bar_p = if selected {
-            crate::ui::motion::t(ui.ctx(), egui::Id::new(("sb_row_bar", &row.key)), true, crate::ui::motion::TICK)
-        } else {
-            crate::ui::motion::t(ui.ctx(), egui::Id::new(("sb_row_bar", &row.key)), false, crate::ui::motion::TICK)
-        };
+        let bar_on = selected || stitch_on;
+        let bar_p = crate::ui::motion::t(ui.ctx(), egui::Id::new(("sb_row_bar", &row.key)), bar_on, crate::ui::motion::TICK);
         if bar_p > 0.001 {
-            let full = ROW_H - 14.0;
+            let full = if stitch_on { ROW_H - 10.0 } else { ROW_H - 14.0 };
             let h = (full * bar_p).max(2.0);
             painter.rect_filled(
                 Rect::from_min_size(egui::pos2(row_rect.left() + 8.0, row_rect.center().y - h * 0.5), Vec2::new(4.0, h)),
                 egui::Rounding::same(theme::RADIUS_SMALL),
-                theme::morandi(0),
+                if stitch_on { theme::accent() } else { theme::morandi(0) },
             );
         }
 
@@ -770,6 +785,13 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     }
 
     // 交互
+        // 连续预览换路径：Binder 里 Ctrl+左键点击是 toggle 多选（不打开、不重命名、不计双击）。
+        let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        if resp.clicked() && ctrl_down && binder_mode && !chevron_hit {
+            stitch_clicked = Some(row.clone());
+            app.sidebar.last_click_at = -10.0;
+            continue;
+        }
         // 双击判定**自己数**（0.5s 窗口），不用 egui 的 double_clicked：
         // egui 的窗口是 0.3s 且依赖它自己的 click 结算时机，注入输入/慢手都会漏。
         let mut is_double = false;
@@ -898,8 +920,14 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             let _ = writeln!(f, "frame: toggled={:?} clicked={:?} rows={} drag={:?}", toggled, clicked, app.sidebar.rows.len(), app.sidebar.drag.is_some());
         }
     }
+    if let Some(row) = stitch_clicked {
+        app.stitch_ctrl_click_row(&row);
+    }
     if let Some(k) = toggled {
-        app.sidebar.toggle(&k);
+        // 折叠/展开视为离开预览上下文：脏则先问；取消时保持原展开态与预览。
+        if app.stitch_try_leave(crate::stitch::StitchPending::ToggleFolder(k.clone())) {
+            app.sidebar.toggle(&k);
+        }
     }
     if let Some((k, pos)) = drag_started {
         app.sidebar.drag = Some(DragState { key: k, start: pos, active: false, target: None, into: false });
@@ -984,8 +1012,31 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
 
     if !tail_fired {
         if let Some(k) = clicked {
-            app.sidebar.selected = Some(k.clone());
-            open_row(app, &k);
+            // 再次普通点击侧栏任一文档：无未保存编辑 → 关预览清多选再打开；脏 → 保存/不保存/取消。
+            // 取消（返回 false）时既不打开目标，也不改当前活动标签/sidebar.selected。
+            if app.stitch_try_leave(crate::stitch::StitchPending::OpenRow(k.clone())) {
+                app.sidebar.selected = Some(k.clone());
+                open_row(app, &k);
+            } else {
+                // 已弹离开提示：别让取消后紧接着的再次点击被误判成双击重命名。
+                app.sidebar.last_click_at = -10.0;
+            }
+        }
+    }
+    // 列表空白处普通左键（无 Ctrl、非行内、非滚动条轨道）：
+    if let Some(pos) = ui.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers, .. }
+                if !(modifiers.ctrl || modifiers.command) => Some(*pos),
+            _ => None,
+        })
+    }) {
+        let blank = ui.rect_contains_pointer(area)
+            && area.contains(pos)
+            && pos.x < area.right() - 16.0
+            && !app.sidebar.row_hits.iter().any(|(_, r)| r.contains(pos));
+        if blank {
+            app.stitch_on_blank_click();
         }
     }
 }

@@ -41,8 +41,6 @@ enum Action {
     ShowTrash,
     /// F-22 检查器（文档元数据：摘要 / 状态 / 标签 / 关键词）
     ShowInspector,
-    /// F-29 合集连续预览（只读）
-    ShowCollection,
     /// F-26：项目内替换（全库替换）
     ShowReplace,
     /// F-25 写作统计（目标 + 逐章字数表）
@@ -56,7 +54,7 @@ enum Action {
 impl Action {
     /// 只在工程里有意义（与顶层工程菜单同一作用域）。
     fn needs_project(self) -> bool {
-        matches!(self, Action::ProjectSearch | Action::ShowReplace | Action::ShowHistory | Action::ShowTrash | Action::ShowInspector | Action::ShowCollection | Action::ShowStats | Action::ShowBoard | Action::ShowHealth)
+        matches!(self, Action::ProjectSearch | Action::ShowReplace | Action::ShowHistory | Action::ShowTrash | Action::ShowInspector | Action::ShowStats | Action::ShowBoard | Action::ShowHealth)
     }
 }
 
@@ -131,7 +129,6 @@ fn items() -> Vec<Item> {
         Item { id: "edit.insert_image", zh: "插入图片…", en: "Insert image…", action: Action::InsertImage },
         Item { id: "view.history", zh: "版本历史（快照）", en: "Version history (snapshots)", action: Action::ShowHistory },
         Item { id: "view.trash", zh: "回收站", en: "Trash", action: Action::ShowTrash },
-        Item { id: "view.collection", zh: "连续预览", en: "Continuous preview", action: Action::ShowCollection },
         Item { id: "edit.project_replace", zh: "项目内替换（全库替换）", en: "Replace in project (whole project)", action: Action::ShowReplace },
         Item { id: "view.stats", zh: "写作统计", en: "Writing stats", action: Action::ShowStats },
         Item { id: "view.board", zh: "卡片", en: "Corkboard", action: Action::ShowBoard },
@@ -358,7 +355,6 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
             Action::ShowHistory => app.history_open_panel(),
             Action::ShowTrash => app.open_trash(),
             Action::ShowInspector => app.inspector_open_panel(),
-            Action::ShowCollection => app.collection_open_panel(),
             Action::ShowReplace => app.replace_open_panel(),
             Action::ShowStats => app.stats_open_panel(),
             Action::ShowBoard => app.main_view_set(crate::ui::corkboard::MainView::Corkboard),

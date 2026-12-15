@@ -205,6 +205,11 @@ pub fn spawn(kind: Kind, ctx: egui::Context) {
 /// 由 Esc 和右上角 × 承担，两者都**不动文档**。
 pub fn draw_close_confirm(ctx: &egui::Context, app: &mut LumenApp) {
     let Some(intent) = app.close_confirm else { return };
+    // 连续预览换路径：拼接预览的保存提示是专用三选一（保存写回来源 / 不保存丢弃 / 取消留在预览）。
+    if intent == CloseIntent::StitchLeave {
+        crate::stitch::draw_confirm(ctx, app);
+        return;
+    }
     // 拆窗的关闭确认只画在**那个窗口里**（UI-27），别跑到主窗口去问
     if let CloseIntent::Detached(vid) = intent {
         if ctx.viewport_id() != vid {

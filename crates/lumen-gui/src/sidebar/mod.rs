@@ -236,6 +236,10 @@ pub struct SidebarState {
     pub confirm: Option<actions::ConfirmState>,
     /// 确认卡片本帧的两个按钮矩形
     pub confirm_hits: Option<actions::ConfirmHits>,
+    /// 连续预览换路径：Ctrl+左键多选的有序相对路径（按 Binder/manifest 展示顺序，不按点击先后）。
+    pub stitch_selected: Vec<String>,
+    /// 多选/拼接预览的就地提示（如：预览有未保存修改，暂不能改选；不支持的文档）。同时会进 last_error/toast。
+    pub stitch_notice: Option<String>,
     /// F-22：工程（Binder）视图的状态筛选。只影响侧栏显示，不改 manifest、不丢数据。
     pub filter: MetaFilter,
     /// F-22：筛选行本帧四个选项的热区（`(筛选项, 矩形)`，顺序：全部 / 草稿 / 修订 / 定稿）。
@@ -278,6 +282,8 @@ impl Default for SidebarState {
             menu_hits: None,
             confirm: None,
             confirm_hits: None,
+            stitch_selected: Vec::new(),
+            stitch_notice: None,
             filter: MetaFilter::All,
             filter_hits: Vec::new(),
             trash_reveal: false,

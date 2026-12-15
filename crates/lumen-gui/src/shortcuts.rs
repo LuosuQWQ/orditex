@@ -53,7 +53,6 @@ pub const ALL: &[Shortcut] = &[
     Shortcut { id: "view.lang", keys: "Ctrl+Shift+L", zh: "切换界面语言", en: "Toggle language", group: Group::View },
     Shortcut { id: "view.typewriter", keys: "Ctrl+Shift+T", zh: "打字机模式（光标行居中）", en: "Typewriter mode", group: Group::View },
     Shortcut { id: "view.history", keys: "Ctrl+Shift+H", zh: "版本历史（快照）", en: "Version history (snapshots)", group: Group::View },
-    Shortcut { id: "view.collection", keys: "Ctrl+Shift+P", zh: "合集连续预览（只读）", en: "Continuous preview (read-only)", group: Group::View },
     Shortcut { id: "view.inspector", keys: "Ctrl+Shift+I", zh: "检查器（摘要 / 标签 / 关键词）", en: "Inspector (synopsis, label, keywords)", group: Group::View },
     Shortcut { id: "view.health", keys: "Ctrl+Shift+E", zh: "工程体检 / 备份", en: "Project health & backup", group: Group::View },
     Shortcut { id: "view.board", keys: "Ctrl+Shift+O", zh: "卡片（正文预览 / 拖拽排序）", en: "Corkboard (body previews, drag to reorder)", group: Group::View },

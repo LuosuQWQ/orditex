@@ -403,7 +403,7 @@ fn view_menu_and_command_palette_both_reach_the_stats_panel() {
     assert!(zh_items.iter().any(|(l, _, _, a)| *a == MenuAction::ShowHistory && l.contains("版本历史")), "别人的菜单项不能被挤掉");
     assert!(zh_items.iter().any(|(_, _, _, a)| *a == MenuAction::ShowTrash));
     assert!(!zh_items.iter().any(|(_, _, _, a)| *a == MenuAction::ShowInspector), "批 A：检查器迁到侧栏右键，不再在工程菜单");
-    assert!(zh_items.iter().any(|(_, _, _, a)| *a == MenuAction::ShowCollection));
+    assert!(!zh_items.iter().any(|(l, _, _, _)| l.contains("连续预览")), "旧只读连续预览入口已退役，工程菜单不再列出");
     h.app.lang = Lang::En;
     let en_items = menu_items(&h.app, 4);
     let en = en_items.iter().find(|(_, _, _, a)| *a == MenuAction::ShowStats).unwrap();
@@ -446,9 +446,10 @@ fn view_menu_and_command_palette_both_reach_the_stats_panel() {
     assert_eq!(it.2, "Writing stats");
     // 别人的条目还在
     assert!(!all.iter().any(|(i, ..)| *i == "view.inspector"), "批 A：检查器通用 palette 入口已撤");
-    for id in ["view.history", "view.trash", "view.collection"] {
+    for id in ["view.history", "view.trash"] {
         assert!(all.iter().any(|(i, _, _)| *i == id), "命令面板丢了 {id}");
     }
+    assert!(!all.iter().any(|(i, ..)| *i == "view.collection"), "旧只读连续预览命令入口已退役");
     h.app.palette_open = true;
     h.app.palette_focus_pending = true;
     h.app.palette_query.clear();

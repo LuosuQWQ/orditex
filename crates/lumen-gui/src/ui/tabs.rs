@@ -772,12 +772,15 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             fill_tab(&painter, draw_rect, *round_left, R_TOP, theme::tab_hover());
         }
 
-        // 标签识别点（莫兰迪色，按序轮换）
-        painter.circle_filled(
-            Pos2::new(draw_rect.left() + TAB_DOT_INSET, rect.center().y),
-            TAB_DOT_RADIUS,
-            theme::morandi(i),
-        );
+        // 标签识别点（莫兰迪色，按序轮换）。连续预览换路径：拼接预览是空心环 + 中间短横，普通稿仍是实心点。
+        let dot_c = Pos2::new(draw_rect.left() + TAB_DOT_INSET, rect.center().y);
+        if app.docs[i].stitch.is_some() {
+            let col = theme::morandi(i);
+            painter.circle_stroke(dot_c, TAB_DOT_RADIUS + 0.6, egui::Stroke::new(1.2, col));
+            painter.line_segment([Pos2::new(dot_c.x - 1.6, dot_c.y), Pos2::new(dot_c.x + 1.6, dot_c.y)], egui::Stroke::new(1.2, col));
+        } else {
+            painter.circle_filled(dot_c, TAB_DOT_RADIUS, theme::morandi(i));
+        }
 
         // 圆点右缘到文字起点留 10.5pt 呼吸（原 8.5pt 太挤）；文字裁剪起点随之前移，右缘/关闭键/标签宽完全不变。
         let text_clip = Rect::from_min_max(
