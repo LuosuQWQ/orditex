@@ -147,16 +147,16 @@ mod imp {
         }
     }
 
-    /// `WM_KEYDOWN wp=VK_PROCESSKEY` 的真实虚拟键码：优先问 IMM（winit 也是这么还原的），
-    /// 拿不到再从 lParam 的扫描码换算。
-    unsafe fn resolve_processkey_vk(hwnd: isize, lp: isize) -> u32 {
+    /// `WM_KEYDOWN wp=VK_PROCESSKEY` 的真实虚拟键码：**只**从 lParam 的扫描码换算。
+    ///
+    /// 2026-12-15 第四轮用户真机反馈「更新后微软拼音直接不显示，输入框也没有」：
+    /// 第三轮曾在这里调用 `ImmGetVirtualKey(hwnd)`（理由：winit 自己也这么还原原键）。
+    /// 但观察者是挂在窗口过程链上的后来者，在输入法正在处理按键的当口额外查询 IMM 并非无害——
+    /// 用户机器上微软拼音（TSF/IMM 兼容层）的组合同步被打断，候选窗/预编辑整个不出现；
+    /// 测试机同版本只是碰巧仍显示。观察者必须严格只读 Win32 消息：去掉一切 IMM 调用，
+    /// VK 仅由 `MapVirtualKeyW(lParam 扫描码)` 纯换算得到（不依赖也不改变任何输入法状态）。
+    unsafe fn resolve_processkey_vk(lp: isize) -> u32 {
         unsafe {
-            let vk = ImmGetVirtualKey(hwnd);
-            // 实机：观察者在链上排在 winit 之后，它已经取走过原键，这里再问 ImmGetVirtualKey
-            // 只会拿回 VK_PROCESSKEY 本身（0xE5）——这种情况改用 lParam 里的扫描码换算。
-            if vk != 0 && vk != VK_PROCESSKEY as u32 {
-                return vk;
-            }
             let scan = ((lp as usize >> 16) & 0xFF) as u32;
             let ext = if (lp as usize) & (1 << 24) != 0 { 0xE000 } else { 0 };
             let mapped = MapVirtualKeyW(scan | ext, MAPVK_VSC_TO_VK_EX);
@@ -204,7 +204,7 @@ mod imp {
         };
         let cur = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
         let extra = if wp == VK_PROCESSKEY && matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
-            format!(" processkey_vk={:#x}", unsafe { resolve_processkey_vk(hwnd, lp) })
+            format!(" processkey_vk={:#x}", unsafe { resolve_processkey_vk(lp) })
         } else {
             String::new()
         };
@@ -222,7 +222,7 @@ mod imp {
             if super::is_ime_processkey_keydown(msg, wp) {
                 // 输入法接管了这一下按键（搜狗 TSF 的字母/退格/回车/空格都走这里）。
                 // 只记录「谁被接管」，不改消息本身：照常交给 winit 与输入法处理。
-                let vk = resolve_processkey_vk(hwnd, lp);
+                let vk = resolve_processkey_vk(lp);
                 if std::env::var_os("LUMEN_IME_LOG").is_some() {
                     os_log(&format!("enqueue hwnd={hwnd} wp={wp:#x} lp={lp:#x} vk={vk:#x}"));
                 }
@@ -319,7 +319,6 @@ mod imp {
         fn ImmReleaseContext(hwnd: Hwnd, himc: Himc) -> i32;
         fn ImmGetCompositionStringW(himc: Himc, index: u32, buf: *mut u16, len: u32) -> i32;
         fn ImmNotifyIME(himc: Himc, action: u32, index: u32, value: u32) -> i32;
-        fn ImmGetVirtualKey(hwnd: Hwnd) -> u32;
         fn ImmSetCompositionWindow(himc: Himc, form: *const CompositionForm) -> i32;
         fn ImmSetCandidateWindow(himc: Himc, form: *const CandidateForm) -> i32;
     }
