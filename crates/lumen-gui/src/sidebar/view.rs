@@ -880,7 +880,26 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         super::actions::archive_row(app, &k, now);
     }
 
-    // 右键：工程模式只给「归档」（归档区给「清空归档 / 删除」），文件模式给「删除」
+    // 右键兜底：行里还有展开箭头、归档/锁定尾标等子控件，它们会先吃掉指针；
+    // 只信 `resp.secondary_clicked()` 时，右键落在图标/文字边缘可能整行都没反应。
+    // 直接在原始指针事件里拿右键松开的位置，再按本帧行矩形找所属行（与自绘菜单同一思路）。
+    if right_clicked.is_none() {
+        let released_at = ui.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, .. } => Some(*pos),
+                _ => None,
+            })
+        });
+        if let Some(pos) = released_at {
+            if let Some((key, _)) = app.sidebar.row_hits.iter().find(|(_, r)| r.contains(pos)) {
+                if let Some(row) = app.sidebar.rows.iter().find(|r| &r.key == key) {
+                    right_clicked = Some((row.clone(), pos));
+                }
+            }
+        }
+    }
+
+    // 右键：工程模式给打开/重命名/归档/锁定等，归档区给还原/清空/删除，文件模式给打开/重命名/删除。
     if let Some((row, pos)) = right_clicked {
         app.sidebar.selected = Some(row.key.clone());
         super::actions::open_menu(app, &row, pos);
