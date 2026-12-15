@@ -9,6 +9,7 @@ use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rec
 use lumen_core::{DocBuffer, TextBuffer};
 use lumen_gui::app::{Document, LumenApp};
 use lumen_gui::i18n::Lang;
+use lumen_gui::sidebar::Mode;
 use lumen_gui::theme;
 use lumen_gui::ui::history::{
     format_size_kb, format_snapshot_time, DIFF_SHOW_ROWS, MANUAL_LABEL,
@@ -570,17 +571,28 @@ fn history_restore_failure_keeps_buffer_and_explains() {
 #[test]
 fn history_entry_is_reachable_from_menu_palette_and_shortcut() {
     let mut app = LumenApp::new_for_test();
-    let view: Vec<String> = lumen_gui::ui::titlebar::menu_items(&app, 3)
+    // 工程专属：无工程时视图菜单没有它、命令面板也搜不到；打开工程才出现在「工程」菜单（槽位 4）。
+    let menu_dir = tmp_root("project-menu");
+    let view_plain: Vec<String> = lumen_gui::ui::titlebar::menu_items(&app, 3).into_iter().map(|(l, _, _, _)| l.to_string()).collect();
+    assert!(!view_plain.iter().any(|l| l.contains("版本历史")), "无工程时视图菜单不该挂工程专属的版本历史：{view_plain:?}");
+    assert!(lumen_gui::ui::titlebar::menu_items(&app, 4).is_empty(), "无工程时没有工程菜单");
+    let visible_plain = lumen_gui::ui::palette::visible_items_for_test(&app);
+    assert!(!visible_plain.iter().any(|(id, ..)| *id == "view.history"), "无工程时命令面板不该出现版本历史");
+    let _p = Project::create(&menu_dir, "F20 入口").unwrap();
+    app.project = Some(Project::open(&menu_dir).unwrap());
+    let view: Vec<String> = lumen_gui::ui::titlebar::menu_items(&app, 4)
         .into_iter()
         .map(|(l, _, _, _)| l.to_string())
         .collect();
-    assert!(view.iter().any(|l| l.contains("版本历史")), "视图菜单缺版本历史：{view:?}");
+    assert!(view.iter().any(|l| l == "版本历史…"), "工程菜单缺版本历史：{view:?}");
+    let view3: Vec<String> = lumen_gui::ui::titlebar::menu_items(&app, 3).into_iter().map(|(l, _, _, _)| l.to_string()).collect();
+    assert!(!view3.iter().any(|l| l.contains("版本历史")), "版本历史应从视图菜单移走：{view3:?}");
     app.lang = Lang::En;
-    let en_view: Vec<String> = lumen_gui::ui::titlebar::menu_items(&app, 3)
+    let en_view: Vec<String> = lumen_gui::ui::titlebar::menu_items(&app, 4)
         .into_iter()
         .map(|(l, _, _, _)| l.to_string())
         .collect();
-    assert!(en_view.iter().any(|l| l == "Version history…"), "英文视图菜单缺条目：{en_view:?}");
+    assert!(en_view.iter().any(|l| l == "Version history…"), "英文工程菜单缺条目：{en_view:?}");
     assert!(!en_view.iter().any(|l| has_cjk(l)), "英文菜单夹了中文：{en_view:?}");
 
     let pal = lumen_gui::ui::palette::all_items_for_test();
@@ -588,6 +600,8 @@ fn history_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert_eq!(item.1, "版本历史（快照）");
     assert_eq!(item.2, "Version history (snapshots)");
     assert!(!has_cjk(item.2), "命令面板英文名夹了中文");
+    let visible_proj = lumen_gui::ui::palette::visible_items_for_test(&app);
+    assert!(visible_proj.iter().any(|(id, ..)| *id == "view.history"), "有工程时命令面板应出现版本历史");
     assert_eq!(lumen_gui::shortcuts::hint("view.history"), "Ctrl+Shift+H");
     let sc = lumen_gui::shortcuts::ALL.iter().find(|s| s.id == "view.history").expect("shortcuts::ALL 缺 view.history");
     assert_eq!(sc.keys, "Ctrl+Shift+H");
@@ -613,7 +627,25 @@ fn history_entry_is_reachable_from_menu_palette_and_shortcut() {
     let out = h.settle(3);
     assert!(!painted_text(&out).contains("版本历史"));
 
-    // 命令面板真执行：搜「版本历史」→ Enter → 面板打开
+    // 无工程：命令面板搜「版本历史」搜不到，Enter 不能打开工程专属动作。
+    h.app.lang = Lang::Zh;
+    h.app.palette_open = true;
+    h.app.palette_query = "版本历史".into();
+    h.app.palette_index = 0;
+    h.app.palette_armed = true;
+    h.app.palette_just_opened = false;
+    h.app.palette_focus_pending = false;
+    h.settle(3);
+    h.tap(Key::Enter);
+    h.idle();
+    assert!(!h.app.history_open, "无工程时命令面板不该命中版本历史");
+    assert!(h.app.palette_open, "无结果时命令面板留着等改查询");
+    h.tap(Key::Escape);
+    h.idle();
+    // 有工程：命令面板真执行：搜「版本历史」→ Enter → 面板打开
+    h.app.project = Some(Project::open(&menu_dir).unwrap());
+    h.app.sidebar.mode = Some(Mode::Binder);
+    h.settle(2);
     h.app.palette_open = true;
     h.app.palette_query = "版本历史".into();
     h.app.palette_index = 0;
@@ -623,10 +655,11 @@ fn history_entry_is_reachable_from_menu_palette_and_shortcut() {
     h.settle(2);
     h.tap(Key::Enter);
     h.idle();
-    assert!(h.app.history_open, "命令面板里执行版本历史应打开面板");
+    assert!(h.app.history_open, "有工程时命令面板里执行版本历史应打开面板");
     assert!(!h.app.palette_open, "执行后命令面板应收起");
     h.tap(Key::Escape);
     assert!(!h.app.history_open);
+    let _ = std::fs::remove_dir_all(&menu_dir);
 }
 
 #[test]

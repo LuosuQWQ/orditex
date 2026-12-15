@@ -313,12 +313,19 @@ fn open_panel(h: &mut H) -> FullOutput {
 
 #[test]
 fn entries_menu_palette_and_shortcut_open_and_close() {
-    let app = LumenApp::new_for_test();
-    let view = menu_items(&app, 3);
+    let mut app = LumenApp::new_for_test();
+    let (menu_dir, menu_project) = make_project("menu-entry", &[]);
+    // 工程专属：无工程不在视图菜单 / 命令面板作用域；有工程出现在槽位 4 的工程菜单。
+    assert!(!menu_items(&app, 3).iter().any(|(l, _, _, _)| l.contains("人物与设定")));
+    assert!(menu_items(&app, 4).is_empty());
+    assert!(!all_items_for_test().is_empty());
+    assert!(!lumen_gui::ui::palette::visible_items_for_test(&app).iter().any(|(id, ..)| *id == "view.mentions"));
+    app.project = Some(menu_project);
+    let view = menu_items(&app, 4);
     let item = view
         .iter()
         .find(|(l, _, _, _)| l.contains("人物与设定"))
-        .unwrap_or_else(|| panic!("视图菜单缺人物与设定：{:?}", view.iter().map(|i| i.0).collect::<Vec<_>>()));
+        .unwrap_or_else(|| panic!("工程菜单缺人物与设定：{:?}", view.iter().map(|i| i.0).collect::<Vec<_>>()));
     assert_eq!(item.0, "人物与设定…");
     assert_eq!(item.1, "Ctrl+Shift+M", "菜单右侧显示 shortcuts::ALL 里的真实键位");
     assert!(item.2.is_none());
@@ -329,8 +336,9 @@ fn entries_menu_palette_and_shortcut_open_and_close() {
     }
     let mut en_app = LumenApp::new_for_test();
     en_app.lang = Lang::En;
-    let en_view: Vec<String> = menu_items(&en_app, 3).into_iter().map(|(l, _, _, _)| l.to_string()).collect();
-    assert!(en_view.iter().any(|l| l == "People & places…"), "英文视图菜单缺条目：{en_view:?}");
+    en_app.project = Some(Project::open(&menu_dir).unwrap());
+    let en_view: Vec<String> = menu_items(&en_app, 4).into_iter().map(|(l, _, _, _)| l.to_string()).collect();
+    assert!(en_view.iter().any(|l| l == "People & places…"), "英文工程菜单缺条目：{en_view:?}");
     assert!(!en_view.iter().any(|l| has_cjk(l)), "英文菜单夹了中文：{en_view:?}");
 
     let pal = all_items_for_test();
@@ -370,7 +378,23 @@ fn entries_menu_palette_and_shortcut_open_and_close() {
     assert!(!h.app.mentions_open, "Ctrl+M 不该打开人物与设定");
     assert_ne!(h.app.render_mode, mode_before, "Ctrl+M 应仍切显示档位");
 
-    // ---- 命令面板真执行：搜「人物与设定」→ Enter → 面板打开，命令面板收起 ----
+    // 无工程：命令面板搜不到人物与设定，Enter 不命中。
+    h.app.palette_open = true;
+    h.app.palette_query = "人物与设定".into();
+    h.app.palette_index = 0;
+    h.app.palette_armed = true;
+    h.app.palette_just_opened = false;
+    h.app.palette_focus_pending = false;
+    h.settle(3);
+    h.tap(Key::Enter);
+    h.idle();
+    assert!(!h.app.mentions_open, "无工程时命令面板不该命中人物与设定");
+    h.tap(Key::Escape);
+    h.idle();
+
+    // ---- 打开工程后：命令面板真执行：搜「人物与设定」→ Enter → 面板打开，命令面板收起 ----
+    h.app.project = Some(Project::open(&menu_dir).unwrap());
+    h.settle(2);
     h.app.palette_open = true;
     h.app.palette_query = "人物与设定".into();
     h.app.palette_index = 0;
@@ -380,10 +404,10 @@ fn entries_menu_palette_and_shortcut_open_and_close() {
     h.settle(2);
     h.tap(Key::Enter);
     h.idle();
-    assert!(h.app.mentions_open, "命令面板里执行人物与设定应打开面板");
+    assert!(h.app.mentions_open, "有工程时命令面板里执行人物与设定应打开面板");
     assert!(!h.app.palette_open, "执行后命令面板应收起");
     let txt = painted_text(&h.settle(5));
-    assert!(txt.contains("人物与设定") && txt.contains("只在工程里可用"), "{txt}");
+    assert!(txt.contains("人物与设定") && !txt.contains("只在工程里可用"), "{txt}");
 
     // ---- Esc / × / 点遮罩 三种关闭 ----
     h.tap(Key::Escape);
@@ -401,6 +425,7 @@ fn entries_menu_palette_and_shortcut_open_and_close() {
     h.click(Pos2::new(8.0, 8.0));
     h.settle(2);
     assert!(!h.app.mentions_open, "点遮罩（面板外）应关闭面板");
+    let _ = std::fs::remove_dir_all(&menu_dir);
 }
 
 // ============================================================ 面板内容：次数 / 标题 / 上下文 / 高亮

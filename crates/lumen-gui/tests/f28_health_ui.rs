@@ -998,24 +998,27 @@ fn palette_menu_shortcut_and_layer_order_are_consistent() {
     assert!(items[0].1.contains("体检"), "zh 名：{}", items[0].1);
     assert!(items[0].2.to_lowercase().contains("health"), "en 名：{}", items[0].2);
 
-    // 视图菜单：中英各恰有一条，键位提示来自 shortcuts::ALL 的 Ctrl+Shift+E
+    // 工程菜单（槽位 4，仅工程模式）：中英各恰有一条，键位提示来自 shortcuts::ALL 的 Ctrl+Shift+E；视图菜单不再有。
+    let menu_dir = fixture_clean("menu-scope");
     for (lang, want_label, want_key) in [
         (Lang::Zh, "工程体检", "Ctrl+Shift+E"),
         (Lang::En, "Project health", "Ctrl+Shift+E"),
     ] {
         let mut app = LumenApp::new_for_test();
         app.lang = lang;
+        assert!(titlebar::menu_items(&app, 4).is_empty(), "无工程没有工程菜单");
+        assert!(!palette::visible_items_for_test(&app).iter().any(|(id, ..)| *id == "view.health"));
+        app.project = Some(Project::open(&menu_dir).unwrap());
         let mut found: Vec<(String, String)> = Vec::new();
-        for which in 0..4 {
-            for (label, key, _cmd, act) in titlebar::menu_items(&app, which) {
-                if act == MenuAction::ShowHealth {
-                    found.push((label.to_string(), key.to_string()));
-                }
+        for (label, key, _cmd, act) in titlebar::menu_items(&app, 4) {
+            if act == MenuAction::ShowHealth {
+                found.push((label.to_string(), key.to_string()));
             }
         }
-        assert_eq!(found.len(), 1, "{lang:?} 视图菜单应恰有一条 ShowHealth：{found:?}");
+        assert_eq!(found.len(), 1, "{lang:?} 工程菜单应恰有一条 ShowHealth：{found:?}");
         assert!(found[0].0.contains(want_label), "菜单文案：{:?}", found[0]);
         assert_eq!(found[0].1, want_key, "菜单右侧键位提示应来自 shortcuts::ALL");
+        assert!(!titlebar::menu_items(&app, 3).iter().any(|(_, _, _, a)| *a == MenuAction::ShowHealth), "ShowHealth 应从视图菜单移入工程菜单");
     }
 
     // I1 层级：Health 在 Stats 之上、在命令面板与确认框之下；Esc 可关

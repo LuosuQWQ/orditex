@@ -394,30 +394,32 @@ fn view_menu_and_command_palette_both_reach_the_stats_panel() {
     open_doc(&mut h, &dir, "第一章.md");
     assert!(!h.app.stats_open);
 
-    // ---- 视图菜单：中文 / 英文标签都在，别人的菜单项没丢 ----
-    let zh_items = menu_items(&h.app, 3);
-    let item = zh_items.iter().find(|(_, _, _, a)| *a == MenuAction::ShowStats).expect("视图菜单应有写作统计");
+    // ---- 工程菜单：中文 / 英文标签都在，别人的目录项没丢；视图菜单不再挂这项 ----
+    let view_items = menu_items(&h.app, 3);
+    assert!(!view_items.iter().any(|(_, _, _, a)| *a == MenuAction::ShowStats), "写作统计应从视图移入工程菜单");
+    let zh_items = menu_items(&h.app, 4);
+    let item = zh_items.iter().find(|(_, _, _, a)| *a == MenuAction::ShowStats).expect("工程菜单应有写作统计");
     assert_eq!(item.0, "写作统计…");
     assert!(zh_items.iter().any(|(l, _, _, a)| *a == MenuAction::ShowHistory && l.contains("版本历史")), "别人的菜单项不能被挤掉");
     assert!(zh_items.iter().any(|(_, _, _, a)| *a == MenuAction::ShowTrash));
     assert!(zh_items.iter().any(|(_, _, _, a)| *a == MenuAction::ShowInspector));
     assert!(zh_items.iter().any(|(_, _, _, a)| *a == MenuAction::ShowCollection));
     h.app.lang = Lang::En;
-    let en_items = menu_items(&h.app, 3);
+    let en_items = menu_items(&h.app, 4);
     let en = en_items.iter().find(|(_, _, _, a)| *a == MenuAction::ShowStats).unwrap();
     assert_eq!(en.0, "Writing stats…");
     h.app.lang = Lang::Zh;
     h.idle();
 
-    // ---- 打开视图菜单，真的点中那一项（行位置按菜单整块高度反推，同 f22/f26）----
-    h.app.menu_open = Some(3);
+    // ---- 打开工程菜单，真的点中那一项（行位置按菜单整块高度反推，同 f22/f26）----
+    h.app.menu_open = Some(4);
     h.app.menu_opened_at = h.t;
     h.idle();
     let menu_rect = h
         .ctx
-        .memory(|m| m.area_rect(egui::Id::new(("menu_area", 3usize))))
-        .expect("视图菜单没画出来");
-    let items = menu_items(&h.app, 3);
+        .memory(|m| m.area_rect(egui::Id::new(("menu_area", 4usize))))
+        .expect("工程菜单没画出来");
+    let items = menu_items(&h.app, 4);
     let idx = items.iter().position(|(l, _, _, a)| *l == "写作统计…" && *a == MenuAction::ShowStats).expect("菜单里没有写作统计…");
     let n = items.len() as f32;
     // 菜单行高 26，行间还有 egui 的 item_spacing（不是 0）：用整块菜单高度反推实际行距
@@ -426,7 +428,7 @@ fn view_menu_and_command_palette_both_reach_the_stats_panel() {
     assert!(menu_rect.contains(p), "算出来的菜单项位置 {p:?} 不在菜单 {menu_rect:?} 里");
     h.click_at(p);
     h.settle(2);
-    assert!(h.app.stats_open, "点视图菜单的「写作统计…」应打开面板");
+    assert!(h.app.stats_open, "点工程菜单的「写作统计…」应打开面板");
     assert!(h.app.menu_open.is_none(), "点完菜单项应收起菜单");
     assert!(h.app.stats_ui.hits.panel.width() > 0.0, "面板应真的画出来");
 

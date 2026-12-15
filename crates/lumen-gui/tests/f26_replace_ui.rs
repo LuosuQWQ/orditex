@@ -242,15 +242,24 @@ fn find_doc<'a>(h: &'a H, name: &str) -> &'a Document {
 #[test]
 fn replace_entry_is_reachable_from_edit_menu_palette_and_shortcut() {
     let mut app = LumenApp::new_for_test();
-    let edit = menu_items(&app, 2);
-    let item = edit.iter().find(|(l, _, _, _)| *l == "项目内替换…").expect("编辑菜单缺「项目内替换…」");
+    // 工程专属：无工程时编辑菜单不再挂它、也没有工程菜单、palette 作用域不含它。
+    let flat_edit = menu_items(&app, 2);
+    assert!(!flat_edit.iter().any(|(_, _, _, a)| *a == MenuAction::ShowReplace), "无工程时编辑菜单不该有项目内替换");
+    assert!(menu_items(&app, 4).is_empty());
+    assert!(!palette::visible_items_for_test(&app).iter().any(|(id, ..)| *id == "edit.project_replace"));
+    let (menu_dir, menu_project) = fixture("entry-menu");
+    app.project = Some(menu_project);
+    let edit = menu_items(&app, 4);
+    let item = edit.iter().find(|(l, _, _, _)| *l == "项目内替换…").expect("工程菜单缺「项目内替换…」");
     assert!(matches!(item.3, MenuAction::ShowReplace));
     assert_eq!(item.1, "Ctrl+Shift+R");
+    let edit2 = menu_items(&app, 2);
+    assert!(!edit2.iter().any(|(_, _, _, a)| *a == MenuAction::ShowReplace), "项目内替换应从编辑菜单移走");
     app.lang = Lang::En;
-    let en_edit = menu_items(&app, 2);
-    let en_item = en_edit.iter().find(|(l, _, _, _)| *l == "Replace in project…").expect("英文编辑菜单缺 Replace in project…");
+    let en_edit = menu_items(&app, 4);
+    let en_item = en_edit.iter().find(|(l, _, _, _)| *l == "Replace in project…").expect("英文工程菜单缺 Replace in project…");
     assert!(matches!(en_item.3, MenuAction::ShowReplace));
-    assert!(!en_edit.iter().any(|(l, _, _, _)| has_cjk(l)), "英文编辑菜单夹了中文");
+    assert!(!en_edit.iter().any(|(l, _, _, _)| has_cjk(l)), "英文工程菜单夹了中文");
 
     let pal = palette::all_items_for_test();
     let pitem = pal.iter().find(|(id, _, _)| *id == "edit.project_replace").expect("命令面板缺 edit.project_replace");
@@ -298,12 +307,12 @@ fn replace_entry_is_reachable_from_edit_menu_palette_and_shortcut() {
     h.tap(Key::Escape);
     assert!(!h.app.replace_open, "Esc 关闭");
 
-    // 真点编辑菜单里的「项目内替换…」
-    h.app.menu_open = Some(2);
+    // 真点工程菜单里的「项目内替换…」
+    h.app.menu_open = Some(4);
     h.app.menu_opened_at = h.t;
     h.idle();
-    let menu_rect = h.ctx.memory(|m| m.area_rect(egui::Id::new(("menu_area", 2usize)))).expect("编辑菜单没画出来");
-    let items = menu_items(&h.app, 2);
+    let menu_rect = h.ctx.memory(|m| m.area_rect(egui::Id::new(("menu_area", 4usize)))).expect("工程菜单没画出来");
+    let items = menu_items(&h.app, 4);
     let idx = items.iter().position(|(l, _, _, _)| *l == "项目内替换…").expect("菜单里没有项目内替换");
     let n = items.len() as f32;
     let pitch = ((menu_rect.height() - 8.0) / n).max(26.0);
@@ -311,9 +320,10 @@ fn replace_entry_is_reachable_from_edit_menu_palette_and_shortcut() {
     assert!(menu_rect.contains(p), "{p:?} 不在菜单 {menu_rect:?}");
     h.click_at(p);
     h.settle(2);
-    assert!(h.app.replace_open, "点编辑菜单的「项目内替换…」应打开面板");
+    assert!(h.app.replace_open, "点工程菜单的「项目内替换…」应打开面板");
     assert!(h.app.menu_open.is_none(), "点完菜单项应收起菜单");
     rm(&dir);
+    let _ = std::fs::remove_dir_all(&menu_dir);
 }
 
 // ============================================================ 主线：预览 → 勾选 → 替换 → 快照 → 报告

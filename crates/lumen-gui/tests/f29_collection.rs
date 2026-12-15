@@ -929,11 +929,16 @@ fn collection_shows_clear_gates_for_no_project_and_empty_project_in_both_languag
 fn collection_entry_is_reachable_from_menu_palette_and_shortcut() {
     use lumen_gui::ui::titlebar::{menu_items, MenuAction};
     let mut app = LumenApp::new_for_test();
-    let view = menu_items(&app, 3);
+    let menu_dir = make_project("entry-menu", &[]);
+    assert!(!menu_items(&app, 3).iter().any(|(l, _, _, _)| l.contains("连续预览")), "无工程时视图菜单不该有连续预览");
+    assert!(menu_items(&app, 4).is_empty());
+    assert!(!lumen_gui::ui::palette::visible_items_for_test(&app).iter().any(|(id, ..)| *id == "view.collection"));
+    app.project = Some(Project::open(&menu_dir).unwrap());
+    let view = menu_items(&app, 4);
     let item = view
         .iter()
         .find(|(l, _, _, _)| l.contains("连续预览"))
-        .unwrap_or_else(|| panic!("视图菜单缺连续预览：{:?}", view.iter().map(|i| i.0).collect::<Vec<_>>()));
+        .unwrap_or_else(|| panic!("工程菜单缺连续预览：{:?}", view.iter().map(|i| i.0).collect::<Vec<_>>()));
     assert_eq!(item.0, "连续预览…");
     assert_eq!(item.1, "Ctrl+Shift+P", "菜单右侧应显示真实键位");
     assert!(item.2.is_none());
@@ -942,13 +947,13 @@ fn collection_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert!(view.iter().any(|(l, _, _, _)| l.contains("版本历史")));
     assert!(view.iter().any(|(l, _, _, _)| l.contains("回收站")));
     app.lang = Lang::En;
-    let en_view: Vec<String> = menu_items(&app, 3).into_iter().map(|(l, _, _, _)| l.to_string()).collect();
-    assert!(en_view.iter().any(|l| l == "Continuous preview…"), "英文视图菜单缺条目：{en_view:?}");
+    let en_view: Vec<String> = menu_items(&app, 4).into_iter().map(|(l, _, _, _)| l.to_string()).collect();
+    assert!(en_view.iter().any(|l| l == "Continuous preview…"), "英文工程菜单缺条目：{en_view:?}");
     assert!(!en_view.iter().any(|l| has_cjk(l)), "英文菜单夹了中文：{en_view:?}");
 
     let pal = lumen_gui::ui::palette::all_items_for_test();
     let pit = pal.iter().find(|(id, _, _)| *id == "view.collection").expect("命令面板缺 view.collection");
-    assert_eq!(pit.1, "合集预览");
+    assert_eq!(pit.1, "连续预览");
     assert_eq!(pit.2, "Continuous preview");
     assert!(!has_cjk(pit.2), "命令面板英文名夹了中文");
     assert!(pal.iter().any(|(id, _, _)| *id == "view.history"), "命令面板原有条目还在");
@@ -973,10 +978,25 @@ fn collection_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert!(!h.app.collection_open, "再按一次 Ctrl+Shift+P 应收起");
     let out = h.settle(3);
     assert!(!painted_text(&out).contains("连续预览"));
-    // 普通 Ctrl+P 不是我们的快捷键（没有绑定）
-    // 命令面板真执行：搜「合集预览」→ Enter → 面板打开，命令面板收起
+    // 无工程：命令面板搜「连续预览」搜不到，Enter 不命中（工程专属作用域）。
     h.app.palette_open = true;
-    h.app.palette_query = "合集预览".into();
+    h.app.palette_query = "连续预览".into();
+    h.app.palette_index = 0;
+    h.app.palette_armed = true;
+    h.app.palette_just_opened = false;
+    h.app.palette_focus_pending = false;
+    h.settle(3);
+    h.tap(Key::Enter);
+    h.idle();
+    assert!(!h.app.collection_open, "无工程时命令面板不该命中连续预览");
+    h.tap(Key::Escape);
+    h.idle();
+    // 打开工程后：命令面板真执行：搜「连续预览」→ Enter → 面板打开，命令面板收起
+    h.app.project = Some(Project::open(&menu_dir).unwrap());
+    h.app.sidebar.mode = Some(lumen_gui::sidebar::Mode::Binder);
+    h.settle(2);
+    h.app.palette_open = true;
+    h.app.palette_query = "连续预览".into();
     h.app.palette_index = 0;
     h.app.palette_armed = true;
     h.app.palette_just_opened = false;
@@ -984,7 +1004,7 @@ fn collection_entry_is_reachable_from_menu_palette_and_shortcut() {
     h.settle(2);
     h.tap(Key::Enter);
     h.idle();
-    assert!(h.app.collection_open, "命令面板里执行合集预览应打开面板");
+    assert!(h.app.collection_open, "有工程时命令面板里执行连续预览应打开面板");
     assert!(!h.app.palette_open, "执行后命令面板应收起");
     let out = h.settle(5);
     assert!(painted_text(&out).contains("连续预览"), "从命令面板打开后应画出面板");
@@ -993,6 +1013,7 @@ fn collection_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert!(!h.app.collection_open, "Esc 应关闭合集预览");
     let out = h.settle(3);
     assert!(!painted_text(&out).contains("连续预览"), "关闭后不再画面板");
+    let _ = std::fs::remove_dir_all(&menu_dir);
 }
 
 // ============================================================ 小窗口（640×420）：面板完整落在窗口里

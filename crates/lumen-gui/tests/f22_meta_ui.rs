@@ -343,13 +343,22 @@ fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
 fn inspector_entry_is_reachable_from_menu_palette_and_shortcut() {
     // ---- 菜单项 / 命令面板 / 快捷键表：中英两套 ----
     let mut app = LumenApp::new_for_test();
-    let view = menu_items(&app, 3);
-    let zh_item = view.iter().find(|(l, _, _, _)| *l == "检查器…").expect("视图菜单缺「检查器…」");
+    let (menu_dir, menu_project) = fixture("entry-menu");
+    // 工程专属：无工程时视图菜单不含检查器、也没有工程菜单；命令面板作用域里也搜不到。
+    let flat_view = menu_items(&app, 3);
+    assert!(!flat_view.iter().any(|(l, _, _, _)| l.contains("检查器")), "无工程时视图菜单不该有检查器：{:?}", flat_view.iter().map(|i| i.0).collect::<Vec<_>>());
+    assert!(menu_items(&app, 4).is_empty());
+    assert!(!palette::visible_items_for_test(&app).iter().any(|(id, ..)| *id == "view.inspector"));
+    app.project = Some(menu_project);
+    let view = menu_items(&app, 4);
+    let zh_item = view.iter().find(|(l, _, _, _)| *l == "检查器…").expect("工程菜单缺「检查器…」");
     assert!(matches!(zh_item.3, MenuAction::ShowInspector), "菜单动作应是 ShowInspector");
     assert_eq!(zh_item.1, "Ctrl+Shift+I", "菜单右侧的键位提示来自 shortcuts::ALL");
+    let view3 = menu_items(&app, 3);
+    assert!(!view3.iter().any(|(_, _, _, a)| *a == MenuAction::ShowInspector), "检查器应从视图菜单移入工程菜单");
     app.lang = Lang::En;
-    let en_view = menu_items(&app, 3);
-    let en_item = en_view.iter().find(|(l, _, _, _)| *l == "Inspector…").expect("英文视图菜单缺 Inspector…");
+    let en_view = menu_items(&app, 4);
+    let en_item = en_view.iter().find(|(l, _, _, _)| *l == "Inspector…").expect("英文工程菜单缺 Inspector…");
     assert!(matches!(en_item.3, MenuAction::ShowInspector));
     assert!(!en_view.iter().any(|(l, _, _, _)| has_cjk(l)), "英文视图菜单夹了中文：{:?}", en_view.iter().map(|i| i.0).collect::<Vec<_>>());
 
@@ -379,7 +388,25 @@ fn inspector_entry_is_reachable_from_menu_palette_and_shortcut() {
     h.key_chord(ctrl_shift(), Key::I);
     assert!(!h.app.inspector_open, "再按一次 Ctrl+Shift+I 应收起");
 
-    // ---- 命令面板真执行：搜「检查器」→ Enter → 面板打开、面板收起 ----
+    // ---- 无工程：命令面板搜「检查器」搜不到，不打开面板 ----
+    h.app.lang = Lang::Zh;
+    h.app.palette_open = true;
+    h.app.palette_query = "检查器".into();
+    h.app.palette_index = 0;
+    h.app.palette_armed = true;
+    h.app.palette_just_opened = false;
+    h.app.palette_focus_pending = false;
+    h.settle(3);
+    h.tap(Key::Enter);
+    h.settle(2);
+    assert!(!h.app.inspector_open, "无工程时命令面板不该命中检查器");
+    h.tap(Key::Escape);
+    h.idle();
+
+    // ---- 打开工程后：命令面板真执行：搜「检查器」→ Enter → 面板打开、面板收起 ----
+    h.app.project = Some(Project::open(&menu_dir).unwrap());
+    h.app.sidebar.mode = Some(Mode::Binder);
+    h.settle(2);
     h.app.palette_open = true;
     h.app.palette_query = "检查器".into();
     h.app.palette_index = 0;
@@ -389,31 +416,32 @@ fn inspector_entry_is_reachable_from_menu_palette_and_shortcut() {
     h.settle(2);
     h.tap(Key::Enter);
     h.settle(2);
-    assert!(h.app.inspector_open, "命令面板里执行「检查器」应打开面板");
+    assert!(h.app.inspector_open, "有工程时命令面板里执行「检查器」应打开面板");
     assert!(!h.app.palette_open, "执行后命令面板应收起");
     assert!(h.app.inspector.hits.panel.width() > 0.0, "面板应真的画出来了");
     h.tap(Key::Escape);
     assert!(!h.app.inspector_open, "Esc 关闭");
 
-    // ---- 真点视图菜单里的「检查器…」----
-    h.app.menu_open = Some(3);
+    // ---- 真点工程菜单里的「检查器…」----
+    h.app.menu_open = Some(4);
     h.app.menu_opened_at = h.t;
     h.idle();
     let menu_rect = h
         .ctx
-        .memory(|m| m.area_rect(egui::Id::new(("menu_area", 3usize))))
-        .expect("视图菜单没画出来");
-    let idx = menu_items(&h.app, 3).iter().position(|(l, _, _, _)| *l == "检查器…").expect("菜单里没有检查器");
-    let n = menu_items(&h.app, 3).len() as f32;
+        .memory(|m| m.area_rect(egui::Id::new(("menu_area", 4usize))))
+        .expect("工程菜单没画出来");
+    let idx = menu_items(&h.app, 4).iter().position(|(l, _, _, _)| *l == "检查器…").expect("工程菜单里没有检查器");
+    let n = menu_items(&h.app, 4).len() as f32;
     // 菜单行高 26，行间还有 egui 的 item_spacing（不是 0）：用整块菜单高度反推实际行距
     let pitch = ((menu_rect.height() - 8.0) / n).max(26.0);
     let p = Pos2::new(menu_rect.left() + 30.0, menu_rect.top() + 4.0 + idx as f32 * pitch + pitch * 0.5);
     assert!(menu_rect.contains(p), "算出来的菜单项位置 {p:?} 不在菜单 {menu_rect:?} 里");
     h.click_at(p);
     h.settle(2);
-    assert!(h.app.inspector_open, "点视图菜单的「检查器…」应打开面板");
+    assert!(h.app.inspector_open, "点工程菜单的「检查器…」应打开面板");
     assert!(h.app.menu_open.is_none(), "点完菜单项应收起菜单");
     assert!(h.app.inspector.hits.panel.width() > 0.0);
+    let _ = std::fs::remove_dir_all(&menu_dir);
 }
 
 // ============================================================ 打字 → 保存 → 重开工程 → 侧栏记号

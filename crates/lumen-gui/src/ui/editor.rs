@@ -19,6 +19,16 @@ pub fn body_font_size(zoom: f32) -> f32 {
     15.0 * zoom
 }
 
+/// IME 自绘预编辑串的顶端 y：与**正文 galley 的顶端**对齐（同一字体同一行内垂直居中）。
+///
+/// 实机反馈（微软拼音）：旧公式 `y + (line_h - g.size().y) * 0.5` 里 `y` 已经是
+/// 「行顶 + (行高 - 正文 galley 高)/2 - 2」——再加一次行高居中就把预编辑串多往下推了约 5px，
+/// 看起来比正文和光标偏低。正文 galley 在 `body_top`、高 `body_h`，预编辑串高 `preedit_h`，
+/// 同一行内居中即可：等高时就是 `body_top`（和光标顶端 `rp.pos.y` 完全一致）。
+pub fn ime_preedit_top(body_top: f32, body_h: f32, preedit_h: f32) -> f32 {
+    body_top + (body_h - preedit_h) * 0.5
+}
+
 /// 标题 1..=6 的字号（points，已含 zoom）：26 / 22 / 19 / 17 / 15.5 / 14.5。
 ///
 /// 为什么不按正文等比放大：中文标题在 H5/H6 这档只比正文略大（甚至略小），
@@ -1581,9 +1591,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                             f.layout_no_wrap(app.ime_preedit.clone(), font.clone(), theme::ink())
                         });
                         let gw = g.size().x;
-                        // 和正文**同一条基线**：正文是按 galley 高度垂直居中的，
-                        // 预编辑串也必须这样算，否则拼音会飘在行上半（用户截图反馈）。
-                        let gy = y + (line_h - g.size().y) * 0.5;
+                        // 和正文**同一条基线**（2026-12-15 实机修正）：以正文 galley 的顶端
+                        // `rp.pos.y` 为基准在正文文字高度内居中，不再拿整行 `line_h` 二次居中
+                        //（旧公式会把微软拼音的预编辑串多推下去约 5px，用户反馈「预编辑偏下」）。
+                        // 光标顶端同样是 `rp.pos.y`，等高时 gy == rp.pos.y == 光标顶端。
+                        let gy = ime_preedit_top(rp.pos.y, rp.galley.size().y, g.size().y);
                         painter.galley(egui::pos2(x, gy), g.clone(), theme::ink());
                         // 下划线用**虚线**（实线看起来像下划线格式，虚点更像"待选"）
                         let uy = gy + g.size().y - 1.0;
@@ -1877,7 +1889,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         }
     }
 
-    let composing = !app.ime_preedit.is_empty();
+    let now = ui.input(|i| i.time);
+    // 组合态三个来源任一（IMM 串 / egui 串 / winit Enabled 态）：搜狗读不到串时靠第三条，
+    // 组合期间的 Backspace/Delete/Enter/方向键一律归输入法，不进正文。
+    let composing = app.ime_is_composing();
+    let mut commit_enter_pending = app.ime_commit_enter_pending(now);
     let events = ui.input(|i| i.events.clone());
     // 翻页步长：可视行数 - 2（留一点上下文）
     let page_step = line_h * ((rect.height() / line_h) - 2.0).max(1.0);
@@ -1913,8 +1929,21 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 app.doc_mut().insert_text(&s)
             }
             egui::Event::Key { key, pressed: true, modifiers, .. } if composing => {
-                // 组合进行中：方向键 / 退格 / 回车都归输入法，不能挪光标也不能插字
+                // 组合进行中：方向键 / 退格 / 回车都归输入法，不能挪光标也不能插字。
+                // 若这一下回车正是「提交英文」带出来的那一下，任务已由上面的 Commit 分支完成，
+                // 守卫也就此消费掉，不会影响之后真正的换行回车。
+                if key == egui::Key::Enter && commit_enter_pending {
+                    commit_enter_pending = false;
+                    app.ime_commit_until = 0.0;
+                }
                 let _ = (key, modifiers);
+            }
+            // 2026-12-15 实机反馈③：中文输入法里打英文按回车提交时，Commit 与同一次物理回车的
+            // Key::Enter 同帧（或紧邻下一帧）到达；提交串已经由 Commit 分支上屏，这里把多余的
+            // Enter 吞掉（一次性、约 60ms 过期），否则「保留英文又多一个换行」。
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, .. } if commit_enter_pending => {
+                commit_enter_pending = false;
+                app.ime_commit_until = 0.0;
             }
             egui::Event::Key { key, pressed: true, modifiers, .. } => match key {
                 egui::Key::Backspace => app.doc_mut().backspace(),

@@ -1371,6 +1371,9 @@ pub struct LumenApp {
     pub find_compiled: Option<regex::Regex>,
     /// 项目级搜索（Ctrl+Shift+F）：面板开着没
     pub project_open: bool,
+    /// Menu/palette opening click must not immediately count as an outside click for project search:
+    /// dispatch sets this and the next frame (before drawing) actually opens the panel.
+    pub pending_project_search_open: bool,
     pub project_query: String,
     pub project_regex: bool,
     pub project_case: bool,
@@ -1425,6 +1428,9 @@ pub struct LumenApp {
     pub session_saved_at: f64,
     /// 待弹出的原生对话框（`run_command` 里拿不到 ctx，先记下来，`ui()` 统一弹）
     pub pending_dialog: Option<crate::dialog::Kind>,
+    /// Test-only injection for native folder pickers: when Some(dir), the next New project action
+    /// behaves as if dir had been chosen in the picker (calls new_project_at, no dialog thread).
+    pub new_project_pick_override: Option<std::path::PathBuf>,
     /// 关闭确认：`Some(..)` 时 UI 上有一张"要不要保存"的窗
     pub close_confirm: Option<CloseIntent>,
     /// 这次确认涉及哪些标签（关闭延后到用户答完）
@@ -1457,6 +1463,13 @@ pub struct LumenApp {
     /// 备用来源：egui 事件里的 `ImeEvent::Preedit`（winit 的 WM_IME_COMPOSITION 转来的）。
     /// 我们自己的 imm32 轮询读不到串时（TSF 输入法），这条路可能读得到。
     pub ime_preedit_egui: String,
+    /// winit/egui 侧的组合态：`ImeEvent::Enabled`/`Preedit` 置真，`Commit`/`Disabled` 置假。
+    /// 搜狗等 TSF 输入法读不到 preedit 字符串，但 winit 仍收到 `WM_IME_START/ENDCOMPOSITION`；
+    /// 有了这个状态，组合期间 Backspace/Delete/Enter/方向键才能统一归输入法（2026-12-15 实机反馈）。
+    pub ime_active_egui: bool,
+    /// 提交帧的「回车吞掉」守卫截止时刻（ui 秒）：`ImeEvent::Commit` 后极短窗口内，
+    /// 同一次物理回车带出来的 `Key::Enter` 不得再在正文里插换行；被消费一次 / 超时 / 其它键即失效。
+    pub ime_commit_until: f64,
     /// 光标矩形（屏幕坐标）。每帧都要上报给输入法，否则组合会被打断
     pub ime_caret: Option<egui::Rect>,
     /// 切换显示档位前的滚动锚点（首行字节，用于切完还原）
@@ -2192,6 +2205,7 @@ impl LumenApp {
             find_error: None,
             find_compiled: None,
             project_open: false,
+            pending_project_search_open: false,
             project_query: String::new(),
             project_regex: false,
             project_case: false,
@@ -2214,6 +2228,7 @@ impl LumenApp {
             hot_exit: std::env::var("LUMEN_NO_HOT_EXIT").is_err(),
             session_saved_at: 0.0,
             pending_dialog: None,
+            new_project_pick_override: None,
             close_confirm: None,
             close_victims: Vec::new(),
             save_queue: Vec::new(),
@@ -2229,6 +2244,8 @@ impl LumenApp {
             click_pos: egui::Pos2::ZERO,
             ime_preedit: String::new(),
             ime_preedit_egui: String::new(),
+            ime_active_egui: false,
+            ime_commit_until: 0.0,
             ime_caret: None,
             scroll_anchor: None,
             wrap: true,
@@ -2608,6 +2625,7 @@ impl LumenApp {
             find_error: None,
             find_compiled: None,
             project_open: false,
+            pending_project_search_open: false,
             project_query: String::new(),
             project_regex: false,
             project_case: false,
@@ -2630,6 +2648,7 @@ impl LumenApp {
             hot_exit: false,
             session_saved_at: 0.0,
             pending_dialog: None,
+            new_project_pick_override: None,
             close_confirm: None,
             close_victims: Vec::new(),
             save_queue: Vec::new(),
@@ -2651,6 +2670,8 @@ impl LumenApp {
             title_cache: String::new(),
             ime_preedit: String::new(),
             ime_preedit_egui: String::new(),
+            ime_active_egui: false,
+            ime_commit_until: 0.0,
             scroll_anchor: None,
             wrap: true,
             resize_from: None,
@@ -2750,12 +2771,28 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 用户按空格上屏，那个字就落进了**新文档**（IX-10）。
     /// 这里同时通知输入法取消组合，免得它还在原处继续画候选窗。
     pub fn clear_ime(&mut self) {
-        if self.ime_preedit.is_empty() && self.ime_preedit_egui.is_empty() {
-            return;
-        }
+        let was = !self.ime_preedit.is_empty() || !self.ime_preedit_egui.is_empty() || self.ime_active_egui;
         self.ime_preedit.clear();
         self.ime_preedit_egui.clear();
-        crate::ime::cancel_composition();
+        self.ime_active_egui = false;
+        self.ime_commit_until = 0.0;
+        if was {
+            crate::ime::cancel_composition();
+        }
+    }
+
+    /// 当前是否正在输入法组合中（docs/44 J2 / J1 的 IME 守卫唯一口径）。
+    ///
+    /// 三个来源任一为真即可：IMM32 读到的预编辑串、egui 事件里的预编辑串、winit 的组合态。
+    /// 第三条专治「搜狗把拼音画在自己的组合窗里、应用读不到串」时 Backspace/Enter 漏进正文；
+    /// 三者都空时返回 false——无组合时 Backspace/Enter/方向键照常编辑，绝不永久禁用。
+    pub fn ime_is_composing(&self) -> bool {
+        !self.ime_preedit.is_empty() || !self.ime_preedit_egui.is_empty() || self.ime_active_egui
+    }
+
+    /// 本次提交是否还在「吞掉同一次回车的 Enter」极短窗口内（无副作用，过期自动为假）。
+    pub fn ime_commit_enter_pending(&self, now: f64) -> bool {
+        self.ime_commit_until > 0.0 && now <= self.ime_commit_until
     }
 
     /// 切到第 `i` 个标签（用户动作入口：标签点击 / Ctrl+Tab / 新建后跳转）。
@@ -3192,22 +3229,45 @@ pub fn default_save_name(doc: &Document) -> String {
 
     /// 新建工程（弹框，后台线程）
     pub fn new_project(&mut self, ctx: &egui::Context) {
+        if let Some(dir) = self.new_project_pick_override.take() {
+            self.new_project_at(&dir);
+            return;
+        }
         crate::dialog::spawn(crate::dialog::Kind::OpenFolder, ctx.clone());
     }
 
-    /// 在指定目录建工程
+    /// 在指定目录建工程（「新建工程…」选完目录后的落点；无头/CLI 也直接调这里）。
+    /// - 目录名就是工程标题（不再写死「未命名工程」）；根目录无文件名时才退回默认名。
+    /// - 目录里已经有 manifest → **打开已有工程**（保留标题、顺序和文档），不报「已存在」也不覆盖。
+    /// - 否则交给既有 `Project::create` 自动建工程；成功切回工程 Binder 模式、清浏览根/展开集合。
     pub fn new_project_at(&mut self, dir: &std::path::Path) {
         let dir = dir.to_path_buf();
-        match lumen_store::Project::create(&dir, "未命名工程") {
+        let title = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if self.lang == Lang::Zh { "未命名工程".into() } else { "Untitled project".into() });
+        // 注意：`Project::open` 对没有 manifest 的目录也会成功（只在内存里扫描，不落盘），
+        // 所以必须先看 manifest 是否真的存在：有 → 只打开；没有 → create 把 manifest/.gitignore 落盘。
+        let opened = if lumen_store::project::manifest_path(&dir).exists() {
+            lumen_store::Project::open(&dir)
+        } else {
+            lumen_store::Project::create(&dir, &title)
+        };
+        match opened {
             Ok(p) => {
                 self.project = Some(p);
-                // 浏览根交还给工程（否则会停在上一本文档所在的文件夹）
+                self.last_error = None;
+                // 浏览根交还给工程（否则会停在上一本文档所在的文件夹）；切到 Binder 并清旧展开态。
                 self.sidebar.browse = None;
                 self.sidebar.forward.clear();
-                self.sidebar.invalidate();
                 self.sidebar.mode = Some(crate::sidebar::Mode::Binder);
                 self.sidebar.expanded.clear();
                 self.sidebar.invalidate();
+                // 上一工程的板式缓存/文件树热区失效，下一帧按新工程根重建；不预设成任何板式视图。
+                self.board.was_open = false;
+                self.sidebar.trash_reveal = false;
+                self.trash_confirm = None;
             }
             Err(e) => self.last_error = Some(format!("新建工程失败：{e}")),
         }
@@ -5793,6 +5853,9 @@ pub fn default_save_name(doc: &Document) -> String {
     }
 }
 
+/// IME 提交帧「吞掉同一次回车的 Enter」守卫窗口（秒）：只够覆盖同帧 / 紧随一帧的重复 Key::Enter。
+pub const IME_COMMIT_GUARD_SECS: f64 = 0.06;
+
 /// 关闭确认的三种情形
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseIntent {
@@ -6358,6 +6421,15 @@ impl LumenApp {
     /// 真正的每帧逻辑。抽出来是为了能在测试里用合成输入直接跑，不需要真的开窗口。
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.ui_now = ctx.input(|i| i.time);
+        // Deferred open for project search from menu/palette (opening click belongs to the menu, not outside).
+        if self.pending_project_search_open {
+            self.pending_project_search_open = false;
+            self.project_open = true;
+            self.project_focus_pending = true;
+            self.project_query.clear();
+            self.project_results.clear();
+            self.project_index = 0;
+        }
         // F-30：加载/刷新保存的搜索与收藏（工程根变化时重载并清掉上一个工程的查询/结果/草稿）。
         self.saved_ensure();
         // F-25：写作统计——把活动文档的实时字数喂给 StatsStore（节流落盘）。
@@ -6408,15 +6480,47 @@ impl LumenApp {
         // 是组合串的**备用来源**。imm32 轮询在 TSF 输入法下读不到串，这条如果通，
         // 拼音就能显示（`LUMEN_IME_LOG=1` 会记下收到的串）。
         {
+            let now = self.ui_now;
+            let events = ctx.input(|i| i.events.clone());
             let mut last: Option<String> = None;
-            for e in ctx.input(|i| i.events.clone()) {
-                if let egui::Event::Ime(ev) = e {
-                    match ev {
-                        egui::ImeEvent::Preedit(s) => last = Some(s),
-                        egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => last = Some(String::new()),
-                        egui::ImeEvent::Enabled => {}
-                    }
+            let mut has_commit = false;
+            // 非回车按键（空格/数字/方向等）：若与 Commit 同帧出现，说明这次提交是选词键带出的，
+            // 不是回车提交——不武装「吞 Enter」守卫，免得吞掉用户紧接着敲的换行。
+            let mut other_key = false;
+            for e in &events {
+                match e {
+                    egui::Event::Ime(ev) => match ev {
+                        egui::ImeEvent::Preedit(s) => {
+                            last = Some(s.clone());
+                            self.ime_active_egui = true;
+                        }
+                        egui::ImeEvent::Commit(_) => {
+                            last = Some(String::new());
+                            has_commit = true;
+                            self.ime_active_egui = false;
+                        }
+                        egui::ImeEvent::Disabled => {
+                            last = Some(String::new());
+                            self.ime_active_egui = false;
+                        }
+                        egui::ImeEvent::Enabled => {
+                            self.ime_active_egui = true;
+                        }
+                    },
+                    egui::Event::Key { key, pressed: true, .. } if *key != egui::Key::Enter => other_key = true,
+                    egui::Event::Text(_) => other_key = true,
+                    _ => {}
                 }
+            }
+            if has_commit {
+                if other_key {
+                    self.ime_commit_until = 0.0;
+                } else {
+                    // 提交帧（含紧随其后的下一帧）里第一下 Key::Enter 视为同一次物理回车，吞掉。
+                    self.ime_commit_until = now + IME_COMMIT_GUARD_SECS;
+                }
+            } else if other_key {
+                self.ime_commit_until = 0.0;
             }
             if let Some(p) = last {
                 if std::env::var("LUMEN_IME_LOG").is_ok() {

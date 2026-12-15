@@ -882,17 +882,23 @@ fn archive_restore_refuses_when_original_path_has_an_unsaved_tab() {
 #[test]
 fn trash_is_reachable_from_view_menu_and_command_palette() {
     let mut app = LumenApp::new_for_test();
-    let view: Vec<String> = lumen_gui::ui::titlebar::menu_items(&app, 3)
+    let (menu_dir, menu_project) = fixture("reach-menu");
+    assert!(!lumen_gui::ui::titlebar::menu_items(&app, 3).iter().any(|(l, _, _, _)| *l == "回收站…"), "无工程时视图菜单不该有回收站");
+    assert!(lumen_gui::ui::titlebar::menu_items(&app, 4).is_empty());
+    assert!(!lumen_gui::ui::palette::visible_items_for_test(&app).iter().any(|(id, ..)| *id == "view.trash"), "无工程时命令面板不应出现回收站");
+    app.project = Some(menu_project);
+    let view: Vec<String> = lumen_gui::ui::titlebar::menu_items(&app, 4)
         .into_iter()
         .map(|(l, _, _, _)| l.to_string())
         .collect();
-    assert!(view.iter().any(|l| l == "回收站…"), "视图菜单缺回收站入口：{view:?}");
+    assert!(view.iter().any(|l| l == "回收站…"), "工程菜单缺回收站入口：{view:?}");
+    assert!(!lumen_gui::ui::titlebar::menu_items(&app, 3).iter().any(|(l, _, _, _)| *l == "回收站…"), "回收站应从视图菜单移入工程菜单");
     app.lang = Lang::En;
-    let en_view: Vec<String> = lumen_gui::ui::titlebar::menu_items(&app, 3)
+    let en_view: Vec<String> = lumen_gui::ui::titlebar::menu_items(&app, 4)
         .into_iter()
         .map(|(l, _, _, _)| l.to_string())
         .collect();
-    assert!(en_view.iter().any(|l| l == "Trash…"), "英文视图菜单缺入口：{en_view:?}");
+    assert!(en_view.iter().any(|l| l == "Trash…"), "英文工程菜单缺入口：{en_view:?}");
     assert!(!en_view.iter().any(|l| has_cjk(l)), "英文菜单夹了中文：{en_view:?}");
 
     let pal = lumen_gui::ui::palette::all_items_for_test();
@@ -901,7 +907,7 @@ fn trash_is_reachable_from_view_menu_and_command_palette() {
     assert_eq!(item.2, "Trash");
     assert!(!has_cjk(item.2), "命令面板英文名夹了中文");
 
-    // 没工程：命令面板真执行「回收站」→ 不假装有节点/空回收站；给可见错误 Toast + last_error。
+    // 没工程：命令面板作用域里根本没有回收站——搜索不命中，Enter 不执行、不弹 Toast；面板留着等改查询。
     let mut h = H::new(1280.0, 800.0);
     h.app.palette_open = true;
     h.app.palette_query = "回收站".into();
@@ -909,17 +915,18 @@ fn trash_is_reachable_from_view_menu_and_command_palette() {
     h.app.palette_armed = true;
     h.app.palette_just_opened = false;
     h.app.palette_focus_pending = false;
-    h.settle(2);
+    h.settle(3);
+    let pt0 = texts_in(&h.idle(), Rect::from_min_size(Pos2::ZERO, h.size)).join("\n");
+    assert!(!pt0.contains("view.trash"), "无工程命令面板不该列出 view.trash：\n{pt0}");
     h.tap(Key::Enter);
     h.settle(3);
-    assert!(!h.app.palette_open, "执行后命令面板应收起");
-    assert!(!h.app.trash_open, "没工程时左栏不该出现回收站节点（文件模式不显示）");
+    assert!(!h.app.trash_open, "没工程时命令面板不该命中回收站（文件模式也不显示节点）");
+    assert!(h.app.palette_open, "无结果时命令面板留着");
+    assert!(toasts(&h).is_empty(), "没命中任何命令就不该弹回执：{:?}", toasts(&h));
+    h.tap(Key::Escape);
+    h.idle();
     assert!(h.app.trash_hits.node == Rect::NOTHING && h.app.trash_hits.panel == Rect::NOTHING);
-    let ts = toasts(&h);
-    assert!(ts.iter().any(|t| t.contains("回收站只在工程里可用") && t.contains("打开一个工程后")), "没工程时要给可见回执：{ts:?}");
-    let out = h.settle(3);
     assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f24_trash_panel"))).is_none(), "旧居中浮层已退役，不该再有 f24_trash_panel");
-    let _ = out;
 
     // 有工程：哪怕此刻是文件模式且侧栏收起，命令面板执行也能切回工作室左栏、工程 Binder、展开节点并聚焦到它。
     let (dir, project) = fixture("reach");
@@ -975,6 +982,7 @@ fn trash_is_reachable_from_view_menu_and_command_palette() {
     h.tap(Key::Escape);
     h.settle(2);
     rm(&dir);
+    rm(&menu_dir);
 }
 
 #[test]

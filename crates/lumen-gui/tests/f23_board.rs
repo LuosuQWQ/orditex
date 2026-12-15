@@ -440,11 +440,17 @@ fn smoke_board_opens_and_paints_cards() {
 #[test]
 fn board_entry_is_reachable_from_menu_palette_and_shortcut() {
     let mut app = LumenApp::new_for_test();
-    let view = menu_items(&app, 3);
+    // 工程专属：无工程时视图菜单没有卡片与大纲、没有工程菜单、palette 作用域也搜不到。
+    let (menu_dir, menu_project) = fixture("p3c-entry-menu");
+    assert!(!menu_items(&app, 3).iter().any(|(l, _, _, _)| l.contains("卡片与大纲")), "无工程时视图菜单不该有卡片与大纲");
+    assert!(menu_items(&app, 4).is_empty());
+    assert!(!palette::visible_items_for_test(&app).iter().any(|(id, ..)| *id == "view.board"));
+    app.project = Some(menu_project);
+    let view = menu_items(&app, 4);
     let item = view
         .iter()
         .find(|(l, _, _, _)| l.contains("卡片与大纲"))
-        .unwrap_or_else(|| panic!("视图菜单缺卡片与大纲：{:?}", view.iter().map(|i| i.0).collect::<Vec<_>>()));
+        .unwrap_or_else(|| panic!("工程菜单缺卡片与大纲：{:?}", view.iter().map(|i| i.0).collect::<Vec<_>>()));
     assert_eq!(item.0, "卡片与大纲…");
     assert_eq!(item.1, "Ctrl+Shift+O", "菜单右侧应显示真实键位");
     assert!(item.2.is_none());
@@ -454,14 +460,14 @@ fn board_entry_is_reachable_from_menu_palette_and_shortcut() {
         assert!(view.iter().any(|(l, _, _, _)| l.contains(keep)), "视图菜单少了「{keep}」");
     }
     app.lang = Lang::En;
-    let en_view: Vec<String> = menu_items(&app, 3).into_iter().map(|(l, _, _, _)| l.to_string()).collect();
-    assert!(en_view.iter().any(|l| l == "Corkboard & Outliner…"), "英文视图菜单缺条目：{en_view:?}");
+    let en_view: Vec<String> = menu_items(&app, 4).into_iter().map(|(l, _, _, _)| l.to_string()).collect();
+    assert!(en_view.iter().any(|l| l == "Corkboard & Outliner…"), "英文工程菜单缺条目：{en_view:?}");
     assert!(!en_view.iter().any(|l| has_cjk(l)), "英文菜单夹了中文：{en_view:?}");
 
     let pal = palette::all_items_for_test();
     let pit = pal.iter().find(|(id, _, _)| *id == "view.board").expect("命令面板缺 view.board");
-    assert_eq!(pit.1, "卡片 / 大纲");
-    assert_eq!(pit.2, "Corkboard / Outliner");
+    assert_eq!(pit.1, "卡片与大纲");
+    assert_eq!(pit.2, "Corkboard & Outliner");
     assert!(!has_cjk(pit.2), "命令面板英文名夹了中文");
     for keep in ["view.history", "view.trash", "view.inspector", "view.collection", "view.stats", "view.mentions"] {
         assert!(pal.iter().any(|(id, _, _)| *id == keep), "命令面板原有条目 {keep} 还在");
@@ -494,9 +500,28 @@ fn board_entry_is_reachable_from_menu_palette_and_shortcut() {
     let out = h.settle(3);
     assert!(!painted_text(&out).contains("卡片与大纲"), "关闭后不再画面板");
 
-    // ---- 命令面板真执行：搜「卡片 / 大纲」→ Enter → 面板打开、命令面板收起 ----
+    // ---- 无工程：命令面板搜不到卡片与大纲，Enter 不命中（文件模式不做工程板式）----
+    h.app.lang = Lang::Zh;
     h.app.palette_open = true;
-    h.app.palette_query = "卡片 / 大纲".into();
+    h.app.palette_query = "卡片与大纲".into();
+    h.app.palette_index = 0;
+    h.app.palette_armed = true;
+    h.app.palette_just_opened = false;
+    h.app.palette_focus_pending = false;
+    h.settle(3);
+    h.tap(Key::Enter);
+    h.idle();
+    assert!(!h.app.board_open, "无工程时命令面板不该命中卡片与大纲");
+    assert!(h.app.palette_open, "无结果时命令面板留着");
+    h.tap(Key::Escape);
+    h.idle();
+
+    // ---- 打开工程后：命令面板真执行：搜「卡片与大纲」→ Enter → 面板打开、命令面板收起 ----
+    h.app.project = Some(Project::open(&menu_dir).unwrap());
+    h.app.sidebar.mode = Some(Mode::Binder);
+    h.settle(2);
+    h.app.palette_open = true;
+    h.app.palette_query = "卡片与大纲".into();
     h.app.palette_index = 0;
     h.app.palette_armed = true;
     h.app.palette_just_opened = false;
@@ -504,22 +529,22 @@ fn board_entry_is_reachable_from_menu_palette_and_shortcut() {
     h.settle(2);
     h.tap(Key::Enter);
     h.idle();
-    assert!(h.app.board_open, "命令面板里执行「卡片 / 大纲」应打开面板");
+    assert!(h.app.board_open, "有工程时命令面板里执行「卡片与大纲」应打开面板");
     assert!(!h.app.palette_open, "执行后命令面板应收起");
     let out = h.settle(4);
     assert!(painted_text(&out).contains("卡片与大纲"), "从命令面板打开后应画出面板");
     h.tap(Key::Escape);
-    assert!(!h.app.board_open, "Esc 应关闭面板");
+    assert!(!h.app.board_open, "Esc 应回正文");
 
-    // ---- 真点视图菜单里的「卡片与大纲…」----
-    h.app.menu_open = Some(3);
+    // ---- 真点工程菜单里的「卡片与大纲…」----
+    h.app.menu_open = Some(4);
     h.app.menu_opened_at = h.t;
     h.idle();
     let menu_rect = h
         .ctx
-        .memory(|m| m.area_rect(egui::Id::new(("menu_area", 3usize))))
-        .expect("视图菜单没画出来");
-    let labels = menu_items(&h.app, 3);
+        .memory(|m| m.area_rect(egui::Id::new(("menu_area", 4usize))))
+        .expect("工程菜单没画出来");
+    let labels = menu_items(&h.app, 4);
     let idx = labels.iter().position(|(l, _, _, _)| *l == "卡片与大纲…").expect("菜单里没有卡片与大纲");
     let n = labels.len() as f32;
     let pitch = ((menu_rect.height() - 8.0) / n).max(26.0);
@@ -527,11 +552,12 @@ fn board_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert!(menu_rect.contains(p), "算出来的菜单项位置 {p:?} 不在菜单 {menu_rect:?} 里");
     h.click_at(p);
     h.settle(3);
-    assert!(h.app.board_open, "点视图菜单的「卡片与大纲…」应打开面板");
+    assert!(h.app.board_open, "点工程菜单的「卡片与大纲…」应打开面板");
     assert!(h.app.menu_open.is_none(), "点完菜单项应收起菜单");
     assert!(h.panel_rect().width() > 0.0);
     h.tap(Key::Escape);
     assert!(!h.app.board_open);
+    rm(&menu_dir);
 }
 
 // ============================================================ 空态：非工程 / 空工程 / 全归档 / 全缺失（中英）
@@ -1933,6 +1959,9 @@ fn topbar_view_switch_fits_narrow_windows_and_is_keyboard_operable() {
     // 640×420 中英两种语言：三段都完整可见、在标题栏内、不重叠、不出窗；窄窗英文自动用短标签。
     for (lang, code, width) in [(Lang::Zh, "zh-640", 640.0_f32), (Lang::En, "en-640", 640.0), (Lang::En, "en-600", 600.0)] {
         let mut h = H::new(width, 420.0);
+        // 顶栏视图三态只在工程模式出现：窄窗测试也必须有真工程。
+        let (ndir, nproject) = fixture(&format!("p3c-narrow-{code}"));
+        with_project(&mut h, nproject);
         h.app.lang = lang;
         let out = h.idle();
         let sw = h.app.view_switch_hits.clone();
@@ -1959,6 +1988,7 @@ fn topbar_view_switch_fits_narrow_windows_and_is_keyboard_operable() {
             assert!(!has_cjk(&joined), "英文顶栏分段夹中文：{joined}");
         }
         assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.editor && *c == theme::accent_sel()), "{code}: 默认选中正文");
+        rm(&ndir);
     }
 
     // 键盘：焦点落在「卡片」→ accent_wash 底 + accent 左缘条；Enter 真切换；
@@ -2039,6 +2069,8 @@ fn topbar_views_work_from_empty_project_and_return_to_editor_without_writing() {
 
     // 稿纸态（欢迎起页）：点顶栏「卡片」先转工作室态并让中栏显示视图；点「正文」回来仍是从前那张空白起页，没写坏稿子。
     let mut hw = H::new(1280.0, 800.0);
+    let (wdir, wproject) = fixture("p3c-welcome");
+    with_project(&mut hw, wproject);
     {
         let d = hw.app.doc_mut();
         d.show_welcome = true;
@@ -2062,4 +2094,5 @@ fn topbar_views_work_from_empty_project_and_return_to_editor_without_writing() {
     let sw = hw.app.view_switch_hits.clone();
     let out = hw.idle();
     assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.editor && *c == theme::accent_sel()), "回稿纸态顶栏正文段仍选中");
+    rm(&wdir);
 }

@@ -86,16 +86,25 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp, detached: bool) {
                 theme::morandi(0),
             );
             x += 14.0;
-            // 菜单：`lumen | 文件 | 编辑 | 视图`
+            // 菜单：`lumen | 文件 | 编辑 | 视图`；只有打开工程时才多出最右的「工程 / Project」。
+            // 槽位编号固定（0..=3 老菜单，4=工程），增删可见菜单不会改变老菜单的命中 id / 用例定位。
             // 「帮助」整个去掉（用户要求）：「关于 / 快捷键」进了 lumen 下拉。
-            let menus: [(&str, &str); 4] = [
-                ("lumen", "lumen"),
-                (t(app.lang, Key::File), t(app.lang, Key::File)),
-                (t(app.lang, Key::Edit), t(app.lang, Key::Edit)),
-                (t(app.lang, Key::View), t(app.lang, Key::View)),
+            let mut menus: Vec<(usize, &'static str)> = vec![
+                (0usize, "lumen"),
+                (1usize, t(app.lang, Key::File)),
+                (2usize, t(app.lang, Key::Edit)),
+                (3usize, t(app.lang, Key::View)),
             ];
-            for (idx, (_, text)) in menus.iter().enumerate() {
-                let text = *text;
+            if app.project.is_some() {
+                menus.push((PROJECT_MENU_SLOT, if zh { "工程" } else { "Project" }));
+            }
+            // 工程关闭 / 切到无工程时，若正好还开着工程菜单，直接收起（不留不可达的 menu_open=Some(4)）。
+            if let Some(open) = app.menu_open {
+                if !menus.iter().any(|(slot, _)| *slot == open) {
+                    app.menu_open = None;
+                }
+            }
+            for (idx, text) in menus.iter().copied() {
                 let galley = ui.painter().layout_no_wrap(
                     text.to_string(),
                     egui::FontId::new(14.0, egui::FontFamily::Proportional),
@@ -129,7 +138,9 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp, detached: bool) {
 
             // P3c：顶栏中部常显的工作视图分段控件「正文 | 卡片 | 大纲」（拆出去的单文档窗口不画）。
             // 当前项 = accent_sel + accent 点（kit capsule RadioButton）；点一下直接把中栏切成对应 L2 视图。
-            let switch_tray = if detached {
+            // 实机反馈：工作室的「文件模式」（无工程）里板式三态不可选，就不画；工程打开/切回才有。
+            // 不画时不占位、不进标题拖动区抠洞（整段照旧可拖）；detached 单文档窗同样不画。
+            let switch_tray = if detached || app.project.is_none() {
                 app.view_switch_hits = crate::ui::corkboard::ViewSwitchHits::default();
                 None
             } else {
@@ -235,9 +246,15 @@ fn draw_view_switch(ui: &mut egui::Ui, app: &mut LumenApp, menus_end: f32, min_l
         compact = true;
         widths = widths_for(ui, true, extra);
     }
+    // 工程模式多出「工程 / Project」菜单后，窄窗中部更紧：逐档收紧胶囊横向内距（不缩字号/命中高度）。
     if tray_w_for(&widths) > avail {
-        extra = 10.0;
-        widths = widths_for(ui, compact, extra);
+        for tier in [10.0_f32, 8.0, 6.0, 4.0, 2.0, 0.0] {
+            extra = tier;
+            widths = widths_for(ui, compact, extra);
+            if tray_w_for(&widths) <= avail {
+                break;
+            }
+        }
     }
     let tray_w = tray_w_for(&widths);
     if tray_w > avail + 0.5 {
@@ -291,20 +308,21 @@ fn draw_view_switch(ui: &mut egui::Ui, app: &mut LumenApp, menus_end: f32, min_l
 
 
 
-/// 四张菜单的内容：全部走既有命令，不新造逻辑。
+/// 顶层「工程 / Project」菜单的固定槽位（只在 `app.project.is_some()` 时出现在菜单栏；
+/// `menu_items(app, 4)` 在无工程时返回空表）。
+pub const PROJECT_MENU_SLOT: usize = 4;
+
+/// 菜单内容：全部走既有命令，不新造逻辑。槽位 0=lumen / 1=文件 / 2=编辑 / 3=视图 / 4=工程（仅工程模式）。
 ///
-/// `pub` 是为了让用例能断言"某个入口还在菜单里"（2026-12-15：帮助菜单删掉时
-/// 「崩溃日志…」没被搬走，`ShowCrashLog` 成了没有入口的死动作）。
+/// 作用域（实机反馈 3+7）：工程专属动作只住在「工程」菜单，视图/编辑只留通用项；
+/// 无工程时 `menu_items(app, PROJECT_MENU_SLOT)` 为空，调用方也不应画这个顶层菜单。
+/// `pub` 是为了让用例能断言"某个入口还在菜单里"（帮助菜单删掉时曾漏搬「崩溃日志…」）。
 pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static str, Option<lumen_core::CommandId>, MenuAction)> {
     use lumen_core::CommandId::*;
     let zh = app.lang == crate::i18n::Lang::Zh;
     let t = |z: &'static str, e: &'static str| if zh { z } else { e };
     match which {
         // 0 = lumen（应用菜单）：关于 / 快捷键 / 首选项 / 崩溃日志 / 退出
-        //
-        // 「崩溃日志…」原来是帮助菜单里的；12-13 删掉帮助菜单时漏搬了，于是
-        // `MenuAction::ShowCrashLog` / `app.crash_open` 整条路没有入口（2026-12-15 复核发现，
-        // 对应 controls.md 的 G-33）。放回应用菜单，和「关于 / 快捷键」一起。
         0 => vec![
             (t("关于 lumen", "About lumen"), "", None, MenuAction::About),
             (t("快捷键一览…", "Keyboard shortcuts…"), "", None, MenuAction::Shortcuts),
@@ -312,8 +330,9 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
             (t("崩溃日志…", "Crash log…"), "", None, MenuAction::ShowCrashLog),
             (t("退出", "Quit"), "", None, MenuAction::Quit),
         ],
-        // 1 = 文件
+        // 1 = 文件（完全通用：新建/打开/保存/导出/导入/关闭标签）
         1 => vec![
+            (t("新建工程…", "New project…"), "", None, MenuAction::NewProject),
             (t("新建", "New"), crate::shortcuts::hint("doc.new"), None, MenuAction::NewDoc),
             (t("打开文件…", "Open file…"), crate::shortcuts::hint("doc.open"), None, MenuAction::OpenFile),
             (t("打开文件夹…", "Open folder…"), "", None, MenuAction::OpenFolder),
@@ -326,7 +345,7 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
             (t("关闭标签", "Close tab"), "", Some(DocClose), MenuAction::Command),
             (t("导入报告…", "Import report…"), "", None, MenuAction::ShowImportReport),
         ],
-        // 2 = 编辑：撤销重做 + 格式 + 查找替换
+        // 2 = 编辑（只留通用：撤销重做、行内格式、单文件查找替换、排版、插图）
         2 => vec![
             (t("撤销", "Undo"), crate::shortcuts::hint("edit.undo"), None, MenuAction::Undo),
             (t("重做", "Redo"), crate::shortcuts::hint("edit.redo"), None, MenuAction::Redo),
@@ -336,13 +355,11 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
             (t("行内代码", "Inline code"), "", Some(FmtInlineCode), MenuAction::Command),
             (t("查找…", "Find…"), crate::shortcuts::hint("nav.find"), None, MenuAction::Find),
             (t("替换…", "Replace…"), crate::shortcuts::hint("nav.replace"), None, MenuAction::Replace),
-            (t("在工程中查找…", "Search in project…"), crate::shortcuts::hint("nav.project_search"), None, MenuAction::ProjectSearch),
-            (t("项目内替换…", "Replace in project…"), crate::shortcuts::hint("edit.project_replace"), None, MenuAction::ShowReplace),
             (t("整理中文排版", "Tidy typography"), "", None, MenuAction::NormalizeCjk),
             (t("插入图片…", "Insert image…"), "", None, MenuAction::InsertImage),
         ],
-        // 3 = 视图
-        _ => vec![
+        // 3 = 视图（只留通用：显示档位/工具栏/行号/侧栏/命令面板/窗口与阅读模式/主题）
+        3 => vec![
             (t("显示档位：循环", "Cycle render mode"), crate::shortcuts::hint("view.render_mode"), None, MenuAction::CycleMode),
             (
                 if app.toolbar_open { t("隐藏工具栏", "Hide toolbar") } else { t("显示工具栏", "Show toolbar") },
@@ -358,14 +375,6 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
             ),
             (t("切换侧栏", "Toggle sidebar"), crate::shortcuts::hint("view.sidebar"), None, MenuAction::ToggleSidebar),
             (t("命令面板", "Command palette"), crate::shortcuts::hint("view.palette"), None, MenuAction::Palette),
-            (t("版本历史…", "Version history…"), crate::shortcuts::hint("view.history"), None, MenuAction::ShowHistory),
-            (t("回收站…", "Trash…"), "", None, MenuAction::ShowTrash),
-            (t("检查器…", "Inspector…"), crate::shortcuts::hint("view.inspector"), None, MenuAction::ShowInspector),
-            (t("连续预览…", "Continuous preview…"), crate::shortcuts::hint("view.collection"), None, MenuAction::ShowCollection),
-            (t("人物与设定…", "People & places…"), crate::shortcuts::hint("view.mentions"), None, MenuAction::ShowMentions),
-            (t("写作统计…", "Writing stats…"), crate::shortcuts::hint("view.stats"), None, MenuAction::ShowStats),
-            (t("卡片与大纲…", "Corkboard & Outliner…"), crate::shortcuts::hint("view.board"), None, MenuAction::ShowBoard),
-        (t("工程体检 / 备份…", "Project health & backup…"), crate::shortcuts::hint("view.health"), None, MenuAction::ShowHealth),
             (if app.fullscreen { t("退出全屏", "Exit full screen") } else { t("全屏", "Full screen") }, "F11", None, MenuAction::ToggleFullscreen),
             (
                 if app.typewriter { t("关闭打字机模式", "Typewriter off") } else { t("打字机模式", "Typewriter mode") },
@@ -391,10 +400,24 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
                 MenuAction::ToggleTheme,
             ),
         ],
+        // 4 = 工程（仅 `app.project.is_some()`）：项目搜索/全库替换 + 版本/回收站/检查器/连续预览/提及/统计/卡片大纲/体检。
+        4 if app.project.is_some() => vec![
+            (t("在工程中查找…", "Search in project…"), crate::shortcuts::hint("nav.project_search"), None, MenuAction::ProjectSearch),
+            (t("项目内替换…", "Replace in project…"), crate::shortcuts::hint("edit.project_replace"), None, MenuAction::ShowReplace),
+            (t("版本历史…", "Version history…"), crate::shortcuts::hint("view.history"), None, MenuAction::ShowHistory),
+            (t("回收站…", "Trash…"), "", None, MenuAction::ShowTrash),
+            (t("检查器…", "Inspector…"), crate::shortcuts::hint("view.inspector"), None, MenuAction::ShowInspector),
+            (t("连续预览…", "Continuous preview…"), crate::shortcuts::hint("view.collection"), None, MenuAction::ShowCollection),
+            (t("人物与设定…", "People & places…"), crate::shortcuts::hint("view.mentions"), None, MenuAction::ShowMentions),
+            (t("写作统计…", "Writing stats…"), crate::shortcuts::hint("view.stats"), None, MenuAction::ShowStats),
+            (t("卡片与大纲…", "Corkboard & Outliner…"), crate::shortcuts::hint("view.board"), None, MenuAction::ShowBoard),
+            (t("工程体检 / 备份…", "Project health & backup…"), crate::shortcuts::hint("view.health"), None, MenuAction::ShowHealth),
+        ],
+        _ => Vec::new(),
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MenuAction {
     /// 拼写检查开关
     ToggleSpell,
@@ -430,6 +453,8 @@ pub enum MenuAction {
     /// 明暗主题切换
     ToggleTheme,
     NewDoc,
+    /// 选一个文件夹当作新工程（已有 manifest 则直接打开；标题用文件夹名）
+    NewProject,
     OpenFile,
     OpenFolder,
     ExportDocx,
@@ -533,6 +558,7 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
         match act {
             MenuAction::Command => app.run_command(cmd),
             MenuAction::NewDoc => app.new_doc(),
+            MenuAction::NewProject => app.new_project(ctx),
             MenuAction::OpenFile => app.open_file_public(ctx),
             MenuAction::OpenFolder => app.open_folder(ctx),
             MenuAction::ExportDocx => app.export_as(lumen_convert::Target::Docx, ctx),
@@ -602,11 +628,8 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
                 app.set_theme(m, ctx);
             }
             MenuAction::ProjectSearch => {
-                app.project_open = true;
-                app.project_focus_pending = true;
-                app.project_query.clear();
-                app.project_results.clear();
-                app.project_index = 0;
+                // The click that chose this menu row lands outside the search panel: open next frame.
+                app.pending_project_search_open = true;
             }
             MenuAction::Palette => {
                 app.palette_open = true;

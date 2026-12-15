@@ -10,6 +10,8 @@ use crate::theme;
 enum Action {
     Command(CommandId),
     NewDoc,
+    /// 选一个文件夹当作新工程（已有 manifest 则打开）；工程/非工程模式都可用
+    NewProject,
     OpenFile,
     ToggleSidebar,
     ToggleLang,
@@ -52,6 +54,13 @@ enum Action {
     ShowHealth,
 }
 
+impl Action {
+    /// 只在工程里有意义（与顶层工程菜单同一作用域）。
+    fn needs_project(self) -> bool {
+        matches!(self, Action::ProjectSearch | Action::ShowReplace | Action::ShowHistory | Action::ShowTrash | Action::ShowInspector | Action::ShowCollection | Action::ShowMentions | Action::ShowStats | Action::ShowBoard | Action::ShowHealth)
+    }
+}
+
 struct Item {
     id: &'static str,
     zh: &'static str,
@@ -64,10 +73,24 @@ pub fn all_items_for_test() -> Vec<(&'static str, &'static str, &'static str)> {
     items().iter().map(|i| (i.id, i.zh, i.en)).collect()
 }
 
+/// Current project scope: what the palette can show and run.
+pub fn visible_items_for_test(app: &LumenApp) -> Vec<(&'static str, &'static str, &'static str)> {
+    scoped_items(app).iter().map(|i| (i.id, i.zh, i.en)).collect()
+}
+
+fn scoped_items(app: &LumenApp) -> Vec<Item> {
+    let mut v = items();
+    if app.project.is_none() {
+        v.retain(|i| !i.action.needs_project());
+    }
+    v
+}
+
 fn items() -> Vec<Item> {
     // 注意：这里只放"没有现成命令"的动作；有 CommandId 的都从命令表来
     use CommandId::*;
     let mut v = vec![
+        Item { id: "project.new", zh: "新建工程", en: "New project", action: Action::NewProject },
         Item { id: "doc.new", zh: "新建文本文件", en: "New text file", action: Action::NewDoc },
         Item { id: "doc.open", zh: "打开文件", en: "Open file", action: Action::OpenFile },
         Item { id: "doc.save", zh: "保存", en: "Save", action: Action::Command(DocSave) },
@@ -100,7 +123,7 @@ fn items() -> Vec<Item> {
             en: "Toggle light/dark theme",
             action: Action::ToggleTheme,
         },
-        Item { id: "ui.project_search", zh: "在工程中查找（跨文件）", en: "Search in project (across files)", action: Action::ProjectSearch },
+        Item { id: "ui.project_search", zh: "在工程中查找", en: "Search in project", action: Action::ProjectSearch },
         Item { id: "ui.prefs", zh: "首选项（字号 / 会话恢复 / 自动保存）", en: "Preferences (font, session, autosave)", action: Action::OpenPrefs },
         Item { id: "ui.import_report", zh: "导入降级报告", en: "Import report", action: Action::ShowImportReport },
         Item { id: "ui.typewriter", zh: "打字机模式（光标行居中）", en: "Typewriter mode (caret centered)", action: Action::ToggleTypewriter },
@@ -110,11 +133,11 @@ fn items() -> Vec<Item> {
         Item { id: "view.history", zh: "版本历史（快照）", en: "Version history (snapshots)", action: Action::ShowHistory },
         Item { id: "view.trash", zh: "回收站", en: "Trash", action: Action::ShowTrash },
         Item { id: "view.inspector", zh: "检查器（文档元数据）", en: "Inspector (document metadata)", action: Action::ShowInspector },
-        Item { id: "view.collection", zh: "合集预览", en: "Continuous preview", action: Action::ShowCollection },
+        Item { id: "view.collection", zh: "连续预览", en: "Continuous preview", action: Action::ShowCollection },
         Item { id: "edit.project_replace", zh: "项目内替换（全库替换）", en: "Replace in project (whole project)", action: Action::ShowReplace },
         Item { id: "view.mentions", zh: "人物与设定", en: "People & places", action: Action::ShowMentions },
         Item { id: "view.stats", zh: "写作统计", en: "Writing stats", action: Action::ShowStats },
-        Item { id: "view.board", zh: "卡片 / 大纲", en: "Corkboard / Outliner", action: Action::ShowBoard },
+        Item { id: "view.board", zh: "卡片与大纲", en: "Corkboard & Outliner", action: Action::ShowBoard },
         Item { id: "view.health", zh: "工程体检 / 备份（体检、修复、备份 zip、导入）", en: "Project health & backup (check, fix, backup zip, import)", action: Action::ShowHealth },
     ];
     v.retain(|i| !i.id.is_empty());
@@ -182,7 +205,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     let enter_committed = edit.lost_focus() && ui.input(|i| i.key_pressed(EKey::Enter));
 
                     let q = app.palette_query.to_lowercase();
-                    let all = items();
+                    // Scope: without a project, project-only commands never enter the candidate list.
+                    let all = scoped_items(app);
                     let filtered: Vec<&Item> = all
                         .iter()
                         .filter(|i| {
@@ -290,9 +314,17 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
         }
     }
     if let Some(action) = chosen {
+        if action.needs_project() && app.project.is_none() {
+            app.palette_just_opened = false;
+            app.palette_open = false;
+            app.palette_query.clear();
+            app.palette_index = 0;
+            return;
+        }
         match action {
             Action::Command(id) => app.run_command(id),
             Action::NewDoc => app.new_doc(),
+            Action::NewProject => app.new_project(ctx),
             Action::OpenFile => app.open_file_public(ctx),
             Action::ToggleSidebar => app.sidebar_open = !app.sidebar_open,
             Action::ToggleLang => app.lang = app.lang.toggled(),
@@ -302,11 +334,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                 app.set_theme(m, ctx);
             }
             Action::ProjectSearch => {
-                app.project_open = true;
-                app.project_focus_pending = true;
-                app.project_query.clear();
-                app.project_results.clear();
-                app.project_index = 0;
+                // Same deferred open as the Project menu: palette Enter/click must not look like clicking outside.
+                app.pending_project_search_open = true;
             }
             Action::OpenPrefs => app.prefs_open = !app.prefs_open,
             Action::ShowImportReport => {
