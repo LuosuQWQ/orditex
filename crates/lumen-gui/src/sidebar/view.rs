@@ -906,8 +906,10 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             if drag.active && resp.hovered() {
                 // 空文件夹也可以作落点；归档/锁定/回收站不作落点。
                 let into = row.kind == RowKind::Folder && !row.archived && row.key != crate::ui::trash::TRASH_KEY;
+                // 文件模式没有清单排序：只允许把文件拖进文件夹（或空白根区移回根）；工程 Binder 仍可插到文档前排序。
+                let plain_files = app.project.is_none() && app.sidebar.mode() == Mode::Files;
                 let valid_drop = (row.kind == RowKind::Folder && !row.archived && row.key != crate::ui::trash::TRASH_KEY)
-                    || (matches!(row.kind, RowKind::Doc | RowKind::External) && !row.archived && !row.locked);
+                    || (!plain_files && matches!(row.kind, RowKind::Doc | RowKind::External) && !row.archived && !row.locked);
                 if valid_drop { drop_into = Some((row.key.clone(), into)); }
                 // 落点提示线
                 // 落点反馈可用 motion 短过渡：墨色线/框在 90ms 内加深到位；Off 立即满浓度。
@@ -1393,6 +1395,11 @@ pub fn apply_drop(app: &mut LumenApp, src: &str, target: &str, into: bool) {
     use std::path::Path;
     let now = ui_time(app);
     if src == target { return; }
+    // 文件模式没有 manifest：拖拽是真实文件系统移动（文件/文件夹不变，只搬普通文件进文件夹或移回浏览根）。
+    if app.project.is_none() && app.sidebar.mode() == Mode::Files {
+        apply_drop_files(app, src, target, now);
+        return;
+    }
     if lumen_store::project::is_archived_path(src) || lumen_store::project::is_archived_path(target) || src == crate::ui::trash::TRASH_KEY || target == crate::ui::trash::TRASH_KEY {
         app.sidebar.toast("归档/回收站特殊节点不能拖拽", now);
         return;
@@ -1475,6 +1482,94 @@ pub fn apply_drop(app: &mut LumenApp, src: &str, target: &str, into: bool) {
     app.sidebar.invalidate();
     app.sidebar.toast("已移动", now);
 }
+/// 文件模式拖拽：只移动普通文件，落到文件夹内或浏览根；不覆盖、不创建目录、不碰工程 manifest。
+/// 成功后同步已打开标签的路径/标题与最近文件索引，并让侧栏重新扫描磁盘。
+fn apply_drop_files(app: &mut LumenApp, src: &str, target: &str, now: f64) {
+    use std::path::Path;
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    let Some(src_row) = app.sidebar.rows.iter().find(|r| r.key == src).cloned() else {
+        app.sidebar.toast(if zh { "找不到要移动的文件" } else { "File to move was not found" }, now);
+        return;
+    };
+    if !matches!(src_row.kind, RowKind::Doc | RowKind::External) {
+        let msg = if zh { "只能拖动文件" } else { "Only files can be dragged" };
+        app.last_error = Some(msg.to_string());
+        app.sidebar.toast(msg, now);
+        return;
+    }
+    let Some(src_path) = src_row.path.clone() else { return };
+    if !src_path.is_file() {
+        app.sidebar.toast(if zh { "文件不存在" } else { "File not found" }, now);
+        return;
+    }
+    let root = app.sidebar.browse.clone().or_else(|| app.sidebar_root());
+    let Some(root) = root else {
+        app.sidebar.toast(if zh { "还没有打开文件夹" } else { "No folder open" }, now);
+        return;
+    };
+    // 浏览根在拖拽途中被换掉/指向别处时宁可不移动，避免把文件搬出当前可视目录树。
+    let old_key = src_path.strip_prefix(&root).ok().map(|p| p.to_string_lossy().replace('\\', "/"));
+    let dest_dir = if target == ROOT_DROP {
+        root.clone()
+    } else {
+        let Some(trow) = app.sidebar.rows.iter().find(|r| r.key == target).cloned() else {
+            app.sidebar.toast(if zh { "找不到目标文件夹" } else { "Destination folder was not found" }, now);
+            return;
+        };
+        if trow.kind != RowKind::Folder {
+            let msg = if zh { "只能拖到文件夹" } else { "Drop files onto a folder" };
+            app.last_error = Some(msg.to_string());
+            app.sidebar.toast(msg, now);
+            return;
+        }
+        let Some(dir) = trow.path.clone() else { return };
+        if !dir.is_dir() {
+            app.sidebar.toast(if zh { "目标文件夹不存在" } else { "Destination folder does not exist" }, now);
+            return;
+        }
+        dir
+    };
+    let Some(fname) = src_path.file_name() else { return };
+    let dest_path = dest_dir.join(fname);
+    if dest_path == src_path || src_path.parent() == Some(dest_dir.as_path()) {
+        return; // 已经在这个文件夹里，无需移动
+    }
+    if dest_path.exists() {
+        let msg = if zh { format!("目标已存在同名文件：{}", fname.to_string_lossy()) } else { format!("A file with that name already exists: {}", fname.to_string_lossy()) };
+        app.last_error = Some(msg.clone());
+        app.sidebar.toast(msg, now);
+        return;
+    }
+    if let Err(e) = std::fs::rename(&src_path, &dest_path) {
+        let msg = if zh { format!("移动失败：{e}") } else { format!("Move failed: {e}") };
+        app.last_error = Some(msg.clone());
+        app.sidebar.toast(msg, now);
+        return;
+    }
+    // 已打开的标签跟随到新路径（不重建 Document、不丢撤销栈）；拆出窗口同样。
+    crate::sidebar::actions::retarget_open_docs(app, &src_path, &dest_path);
+    // 最近文件索引（内存 + 磁盘）也跟随；未记录过的文件不受影响。
+    let old_s = src_path.to_string_lossy().to_lowercase();
+    for r in app.recent_files.iter_mut() {
+        if r.path.replace('/', "\\").to_lowercase() == old_s {
+            r.path = dest_path.to_string_lossy().into_owned();
+            r.title = fname.to_string_lossy().into_owned();
+            r.dir = dest_dir.to_string_lossy().into_owned();
+        }
+    }
+    let _ = crate::recent_files::move_file(&src_path, &dest_path);
+    // 目标文件夹保持展开，让被移动的文件立刻可见；选中跟随到新相对 key。
+    let new_rel = dest_path.strip_prefix(&root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| src.to_string());
+    if target != ROOT_DROP { app.sidebar.expanded.insert(target.to_string()); }
+    if app.sidebar.selected.as_deref() == Some(src) || old_key.is_some() {
+        app.sidebar.selected = Some(new_rel);
+    }
+    app.last_error = None;
+    app.sidebar.invalidate();
+    app.sidebar.toast(if zh { "已移动" } else { "Moved" }, now);
+    let _ = Path::new(&src_path);
+}
+
 fn file_name(rel: &str) -> String {
     rel.rsplit('/').next().unwrap_or(rel).to_string()
 }

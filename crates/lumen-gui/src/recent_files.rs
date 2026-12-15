@@ -66,6 +66,28 @@ pub fn record_at(file: &Path, path: &Path, now: i64) -> std::io::Result<Vec<Rece
     Ok(list)
 }
 
+/// 文件在文件模式里被移动后，把最近文件索引里的旧路径改为新路径（保留打开时间与顺序）。
+pub fn move_at(file: &Path, old: &Path, new: &Path) -> std::io::Result<Vec<RecentFile>> {
+    let mut list = load_at(file);
+    let old_key = key(&old.to_string_lossy());
+    let mut changed = false;
+    for r in list.iter_mut() {
+        if key(&r.path) == old_key {
+            r.path = new.to_string_lossy().into_owned();
+            r.title = new.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| r.path.clone());
+            r.dir = new.parent().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            changed = true;
+        }
+    }
+    if changed { write_list(file, &list)?; }
+    Ok(list)
+}
+
+pub fn move_file(old: &Path, new: &Path) -> Option<Vec<RecentFile>> {
+    let file = index_path()?;
+    move_at(&file, old, new).ok()
+}
+
 pub fn prune_at(file: &Path, exists: impl Fn(&str) -> bool) -> usize {
     let list = load_at(file);
     let before = list.len();
