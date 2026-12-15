@@ -12,6 +12,7 @@
 //! | [`persist`] | `.lumen/index/` 的落盘格式（版本号 + 校验和 + LZ4） |
 //! | [`scan`] | 扫盘找正文、编码探测（复用 `lumen-store`） |
 //! | [`mentions`] | F-27 人物与设定提及表：用户指定的名字/词 → 次数与位置（字面量、无 wiki 语法） |
+//! | [saved] | F-30 保存的搜索 / 收藏文档：.lumen/saved-searches.json + .lumen/favorites.json 的模型、校验、原子写与解析 |
 //!
 //! ## 检索模型（自研倒排，没有 tantivy / lucene / 分词库）
 //!
@@ -65,6 +66,7 @@ pub mod matcher;
 pub mod mentions;
 pub mod persist;
 pub mod query;
+pub mod saved;
 pub mod scan;
 
 pub use index::{
@@ -79,6 +81,15 @@ pub use mentions::{
 };
 pub use persist::{DocRecord, Head, FORMAT_VERSION, INDEX_DIR};
 pub use query::{Scope, SearchHit, SearchOutcome, SearchQuery, DEFAULT_LIMIT, PREVIEW_MAX_CHARS};
+pub use saved::{
+    favorites_backup_path, favorites_path, normalize_alias, resolve_favorite, saved_dir, saved_searches_path,
+    searches_backup_path, validate_favorite_path, validate_name, validate_query, validate_rel_path, warnings_text,
+    EntryState, FavoriteAdd, FavoriteDoc, FavoriteResolved, FavoriteState, FileStamp, IssueKind, Loaded,
+    RefreshReport, SavedError, SavedFavorites, SavedQuery, SavedSearch, SavedSearches, SavedSort, SavedStore,
+    SavedSummary, SavedWarning, ToggleOutcome, WorkspaceIssue, FAVORITES_FILE, FAVORITE_ID_PREFIX,
+    MAX_ALIAS_CHARS, MAX_FAVORITES, MAX_NAME_CHARS, MAX_QUERY_CHARS, MAX_QUERY_LIMIT, MAX_SAVED_SEARCHES,
+    SAVED_SEARCHES_FILE, SAVED_VERSION, SEARCH_ID_PREFIX,
+};
 
 /// 索引实现版本（不是落盘格式版本；落盘格式见 [`FORMAT_VERSION`]）。
 pub const INDEX_VERSION: u32 = 1;
