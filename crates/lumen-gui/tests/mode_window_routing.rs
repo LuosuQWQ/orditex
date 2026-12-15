@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumen_core::{CommandId, DocBuffer};
-use lumen_gui::app::{LumenApp, OpenRoute};
+use lumen_gui::app::{Document, LumenApp, OpenRoute};
+use lumen_gui::i18n::Lang;
 use lumen_store::Project;
 
 static N: AtomicU64 = AtomicU64::new(0);
@@ -34,7 +35,13 @@ fn project_mode_new_document_is_created_in_project_root_and_saved_there() {
     let mut app = LumenApp::new_for_test();
     app.project = Some(Project::open(&root).unwrap());
     assert!(app.doc().show_welcome);
+    // 实机截图：工程建好后有两个同名「未命名」标签，点旧的会回到欢迎页。
+    // 复现为两个空白内存占位稿（其中一个仍是欢迎页），新的工程内新建必须把它们全部清掉。
+    app.docs.push(Document::untitled(Lang::Zh));
+    app.active = app.docs.len() - 1;
+    assert_eq!(app.docs.len(), 2);
     app.new_doc();
+    assert!(app.docs.iter().all(|d| !d.show_welcome && d.path.is_some()), "欢迎占位稿不能残留");
     {
         let d = app.doc();
         let p = d.path.as_ref().expect("工程模式未命名文件应直接有真实路径");

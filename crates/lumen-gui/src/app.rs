@@ -2871,18 +2871,26 @@ pub fn default_save_name(doc: &Document) -> String {
         self.active = i;
     }
 
+    /// 进入工程模式前，把所有「只在内存里的空白未命名占位稿」清掉（不管是不是当前标签）。
+    /// 它们只是欢迎页/启动占位，没有路径、没写过字、也不脏；若留下来会出现两个同名未命名标签，
+    /// 点错旧的还会回到欢迎页。真正的文件模式草稿有内容/脏标记，不会被动。
+    fn purge_empty_untitled_placeholders(&mut self) {
+        let keep_serial = self.docs.get(self.active).map(|d| d.serial);
+        self.docs.retain(|d| {
+            !(d.path.is_none() && d.buffer.len_bytes() == 0 && !d.dirty && !d.readonly && !d.locked)
+        });
+        if let Some(i) = keep_serial.and_then(|s| self.docs.iter().position(|d| d.serial == s)) {
+            self.active = i;
+        } else {
+            self.active = self.active.min(self.docs.len().saturating_sub(1));
+        }
+    }
+
     pub fn new_doc(&mut self) {
         // 工程模式：未命名稿直接落工程根目录（空文件、唯一文件名、绝不覆盖），再作为普通标签打开。
         if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
             self.clear_ime();
-            let drop_empty_placeholder = !self.docs.is_empty() && {
-                let d = self.doc();
-                d.path.is_none() && d.buffer.len_bytes() == 0 && !d.dirty && !d.readonly && !d.locked
-            };
-            if drop_empty_placeholder {
-                self.docs.remove(self.active);
-                self.active = self.active.min(self.docs.len().saturating_sub(1));
-            }
+            self.purge_empty_untitled_placeholders();
             let path = Self::unique_untitled_path(&root, "未命名");
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(f) => {
@@ -2958,6 +2966,7 @@ pub fn default_save_name(doc: &Document) -> String {
         use lumen_core::TextBuffer;
         // 工程模式：不能留只在内存里的未命名标签——直接在工程根建真实的未命名.md 并打开。
         if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
+            self.purge_empty_untitled_placeholders();
             let active_in_project = !self.docs.is_empty()
                 && self.doc().path.as_ref().map(|p| p.starts_with(&root)).unwrap_or(false);
             if !active_in_project { self.new_doc(); }
