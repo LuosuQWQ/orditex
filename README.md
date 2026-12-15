@@ -1,0 +1,55 @@
+# lumen — 轻量写作编辑器（Rust + egui）
+
+> 分类：项目
+> 状态：active
+> 更新：2026-12-15
+
+- **一句话**：Rust + egui 写的极简写作编辑器：Scrivener 式工程库、Markdown 纯文本、超大文件、全库搜索、agent CLI。
+
+## 新会话从这里开始（按顺序，别通读 docs/）
+
+1. [docs/40-最终交接.md](docs/40-最终交接.md) — 现状 / 命令 / 约定 / 坑 / 下一步
+2. [docs/41-功能蓝图.md](docs/41-功能蓝图.md) — 接下来做什么（F-01..F-56，分三个阶段）
+3. [docs/25-总待办与分工.md](docs/25-总待办与分工.md) — 当前未完成项（唯一总账）
+4. 做界面时读 [docs/42-UI设计系统.md](docs/42-UI设计系统.md)；颜色契约 [docs/31-配色令牌与主题契约.md](docs/31-配色令牌与主题契约.md)
+
+`docs/README.md` 是文档地图；`docs/archive/` 是历史资料（默认不读）；`NOTES/` 是会话流水（按需搜）。
+
+## 是什么
+
+Windows 上的纯文本写作编辑器 + Scrivener 式工程库；主要写中文小说与文档，不是 IDE、不是 Word。
+目标：「打开就有感觉」——启动快、字好看、动效克制、键盘优先；**md/txt 是唯一真相**，工程能力做在 `.lumen/` 旁挂元数据里（WAL / 快照 / 锁 / 索引）。
+- 仅 Windows；8 个 crate；单 exe（便携 zip）；不做 WebView / Electron。
+- 文件模式（普通 md/txt）+ 工程模式（Binder 树 + 归档/锁定 + 全库搜索 + agent CLI + docx/HTML 导入导出 + epub 只读）。
+
+## 状态（2026-12-15）
+
+- **可用、可打包**：`cargo test --workspace` = **1318 通过 / 0 失败 / 27 忽略**；`out/lumen-0.1.0-win64.zip` 6.90 MB；冷启动 133 ms（debug）。
+- 已知硬伤：TSF 输入法（搜狗/QQ 候选窗）未做，只有微软拼音完整；无 git 仓库。
+- 未完成清单：[docs/25-总待办与分工.md](docs/25-总待办与分工.md)；功能路线：[docs/41-功能蓝图.md](docs/41-功能蓝图.md)。
+
+## 常用命令
+
+```powershell
+cargo test --workspace
+cargo build --release -p lumen-gui      # target\release\lumen.exe
+cargo build --release -p lumen-cli      # lumen-lum.exe
+.\scripts\package.ps1                   # out\lumen-0.1.0-win64.zip
+.\scripts\check-invariants.ps1          # 颜色 / i18n / 体积 / 冷启动
+.\scripts\shot.ps1 -File tests\snapshots\fixture-glyph.md -Out work\a.png -Render all
+```
+
+快捷键的唯一事实源是 `crates/lumen-gui/src/shortcuts.rs`（菜单键位也读它）。
+
+## 目录
+
+- `crates/` — 8 个 crate：core / syntax / store / convert / index / spell / cli / gui
+- `docs/` — 文档（入口 [docs/README.md](docs/README.md)）；`docs/archive/` 历史
+- `scripts/`、`tests/`、`assets/`、`data/`、`NOTES/`、`out/`、`work/`、`refs/`
+
+## 规矩
+
+- 颜色只在 `theme.rs`（8 令牌）；界面规范见 docs/42；产品边界见 docs/00。
+- 改完必跑 `cargo test --workspace`；**不许改断言放宽**；每项做完写 `NOTES/` 并更新 `docs/25` / `PLAN.md`。
+- 真机驱动 `work/verify/gui.ps1` 会抢前台（先看 docs/40 的坑表）。
+- 详细规范：`docs/40` §四；工作区规则见 `D:\DeepSeekHarnessWork\WORKSPACE-RULES.md`。

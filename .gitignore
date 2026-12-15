@@ -1,0 +1,20 @@
+.lumen/index/
+.lumen/session.json
+.lumen/locks/
+.lumen/wal/
+.lumen/chunks/
+.lumen/snapshots/
+work/logs/
+*.log
+out/*.zip
+out/lumen-*/
+target/
+
+# local evidence / caches (not source)
+/work/
+/refs/
+/backups/
+/_inbox/
+/_scratch/
+/out/
+

@@ -1,0 +1,5 @@
+[package]
+name = "lumen-syntax"
+version.workspace = true
+edition.workspace = true
+description = "Markdown 解析 / 词法着色 / 三档显示 / 显示列映射"

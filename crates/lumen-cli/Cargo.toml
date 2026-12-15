@@ -1,0 +1,18 @@
+[package]
+name = "lumen-cli"
+version.workspace = true
+edition.workspace = true
+description = "命令行：命令表全量 / 审计 / watch / 管道"
+
+# 可执行名故意不叫 lumen：避免和 GUI 的 lumen.exe 撞名
+[[bin]]
+name = "lumen-lum"
+path = "src/bin/lumen-lum.rs"
+
+[dependencies]
+lumen-core = { path = "../lumen-core" }
+lumen-store = { path = "../lumen-store" }
+lumen-convert = { path = "../lumen-convert" }
+lumen-index = { path = "../lumen-index" }
+serde.workspace = true
+serde_json.workspace = true

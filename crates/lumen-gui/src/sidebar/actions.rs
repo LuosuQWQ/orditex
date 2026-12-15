@@ -1,0 +1,1211 @@
+//! 侧栏底栏（纯图标）、归档 / 锁定动作、右键菜单与「确认 / 取消」卡片。
+//!
+//! 分工（docs/32）：
+//! - **布局**：底栏只属于侧栏（`footer_buttons` 给的按钮 + 自己的矩形），页面没有底栏这一说；
+//! - **动作**：归档 / 锁定 / 删除 都在这里落到 `Project`（持久化）和 `Document`（拦住编辑）；
+//! - **菜单**：菜单项是纯函数 `menu_for`，用例直接断言内容，不必截图认字；
+//! - **确认**：删除类动作一律走 `ConfirmState` + 这张两键卡片（防误删）。
+
+use eframe::egui::{self, Align2, Color32, Rect, Sense, Vec2};
+use eframe::egui::accesskit::Role;
+
+use super::{Mode, Row, RowKind};
+use crate::app::LumenApp;
+use crate::theme;
+use crate::ui::a11y;
+
+// ================================================================ 底栏按钮
+
+/// 侧栏底栏上的一个图标按钮（**两种模式都只画图标**，文字只在 tooltip 里）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FooterBtn {
+    NewFile,
+    NewDir,
+    Delete,
+    Archive,
+    Lock,
+    Unlock,
+}
+
+impl FooterBtn {
+    pub fn id(self) -> &'static str {
+        match self {
+            FooterBtn::NewFile => "new_file",
+            FooterBtn::NewDir => "new_dir",
+            FooterBtn::Delete => "delete",
+            FooterBtn::Archive => "archive",
+            FooterBtn::Lock => "lock",
+            FooterBtn::Unlock => "unlock",
+        }
+    }
+
+    /// 悬浮提示 = 读屏器名字。**只说是做什么的**，不写「（点击切换）」这类废话（用户 #10）。
+    pub fn hint(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (FooterBtn::NewFile, true) => "新建文件",
+            (FooterBtn::NewFile, false) => "New file",
+            (FooterBtn::NewDir, true) => "新建文件夹",
+            (FooterBtn::NewDir, false) => "New folder",
+            (FooterBtn::Delete, true) => "删除选中的文件或文件夹",
+            (FooterBtn::Delete, false) => "Delete the selected file or folder",
+            (FooterBtn::Archive, true) => "把选中的文档归档到「归档」",
+            (FooterBtn::Archive, false) => "Move the selected doc to Archive",
+            (FooterBtn::Lock, true) => "锁定选中的文档：锁上后不能编辑、也不能归档",
+            (FooterBtn::Lock, false) => "Lock the selected doc (no editing, no archiving)",
+            (FooterBtn::Unlock, true) => "解锁选中的文档：解除锁定后可以编辑",
+            (FooterBtn::Unlock, false) => "Unlock the selected doc",
+        }
+    }
+}
+
+/// 某种模式下底栏有哪几个按钮（左→右）。
+///
+/// - 文件模式：新建文件 / 新建文件夹 / **删除**（用户 #3：原来的"刷新"改成删除；刷新本来
+///   就是摆设——`build::stamp` 一变列表就重建，每次重建都重新扫盘）
+/// - 工程模式：新建文件 / 新建文件夹 / **归档** / **锁定**（#4 底栏不设删除；#8 底栏有锁定）
+/// - 目录模式（epub 章节）：一个都不给——这里没有可建可删的东西
+pub fn footer_buttons(mode: Mode, locked_selected: bool) -> Vec<FooterBtn> {
+    match mode {
+        Mode::Files => vec![FooterBtn::NewFile, FooterBtn::NewDir, FooterBtn::Delete],
+        Mode::Binder => vec![
+            FooterBtn::NewFile,
+            FooterBtn::NewDir,
+            FooterBtn::Archive,
+            if locked_selected { FooterBtn::Unlock } else { FooterBtn::Lock },
+        ],
+        Mode::Toc => Vec::new(),
+    }
+}
+
+/// 行尾那个小图标是什么（用户 #6 / #8）：归档 = 悬停才出现，锁 = 锁着就一直有。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailIcon {
+    Archive,
+    Lock,
+}
+
+/// 行尾图标这一帧的热区（用例/截图脚本按它点）。
+#[derive(Clone, Debug)]
+pub struct TailHit {
+    pub key: String,
+    pub icon: TailIcon,
+    pub rect: Rect,
+}
+
+/// 底栏这一帧的热区（用例/截图脚本共用；和 `StatusHits` 一个路子）。
+#[derive(Clone, Debug)]
+pub struct FooterHits {
+    /// 底栏矩形（必须完全落在侧栏面板里）
+    pub bar: Rect,
+    /// (按钮 id, 热区矩形)
+    pub buttons: Vec<(&'static str, Rect)>,
+    /// 本帧悬停在哪个按钮上
+    pub hover: Option<&'static str>,
+    /// 本帧的 tooltip 文案（一行）
+    pub hint: Option<&'static str>,
+    /// 悬停底色（必须是 `theme::hover()`）
+    pub hover_fill: Option<Color32>,
+}
+
+impl Default for FooterHits {
+    fn default() -> Self {
+        Self {
+            bar: Rect::NOTHING,
+            buttons: Vec::new(),
+            hover: None,
+            hint: None,
+            hover_fill: None,
+        }
+    }
+}
+
+impl FooterHits {
+    pub fn get(&self, id: &str) -> Option<Rect> {
+        self.buttons.iter().find(|(i, _)| *i == id).map(|(_, r)| *r)
+    }
+    pub fn ids(&self) -> Vec<&'static str> {
+        self.buttons.iter().map(|(i, _)| *i).collect()
+    }
+}
+
+// ================================================================ 矢量图标
+
+/// 底栏图标：全部**矢量自绘**（docs 4.5 条：中文字体常缺 🗑/🔒 这类字形，
+/// 真机上直接是方框；`sidebar/view.rs` 的 `ICON_*` 和工具栏的矢量分支都是这个路子）。
+pub fn paint_footer_icon(p: &egui::Painter, cell: Rect, btn: FooterBtn, color: Color32) {
+    let s = egui::Stroke::new(1.3, color);
+    let c = cell.center();
+    // 统一画在 16×16 的方框里：视觉重量一致，按行高 26 也放得下
+    let r = Rect::from_center_size(c, Vec2::new(15.0, 15.0));
+    match btn {
+        FooterBtn::NewFile => {
+            // 纸 + 右下角加号（纸的右下角留口，加号才不糊）
+            let page = Rect::from_min_max(
+                egui::pos2(r.left() + 1.0, r.top()),
+                egui::pos2(r.right() - 4.0, r.bottom() - 1.0),
+            );
+            p.rect_stroke(page, egui::Rounding::same(1.5), s);
+            for dy in [-2.0_f32, 0.5] {
+                p.line_segment(
+                    [
+                        egui::pos2(page.left() + 2.0, page.center().y + dy),
+                        egui::pos2(page.right() - 2.0, page.center().y + dy),
+                    ],
+                    egui::Stroke::new(1.0, color),
+                );
+            }
+            let plus = egui::pos2(r.right() - 3.0, r.bottom() - 3.0);
+            p.line_segment([egui::pos2(plus.x - 3.0, plus.y), egui::pos2(plus.x + 3.0, plus.y)], s);
+            p.line_segment([egui::pos2(plus.x, plus.y - 3.0), egui::pos2(plus.x, plus.y + 3.0)], s);
+        }
+        FooterBtn::NewDir => {
+            // 文件夹（带标签）+ 右下角加号
+            let body = Rect::from_min_max(
+                egui::pos2(r.left(), r.top() + 3.0),
+                egui::pos2(r.right() - 3.0, r.bottom() - 1.0),
+            );
+            p.rect_stroke(body, egui::Rounding::same(1.5), s);
+            p.line_segment(
+                [
+                    egui::pos2(body.left(), body.top() + 2.0),
+                    egui::pos2(body.left() + 5.0, body.top() + 2.0),
+                ],
+                s,
+            );
+            let plus = egui::pos2(r.right() - 3.0, r.bottom() - 3.0);
+            p.line_segment([egui::pos2(plus.x - 3.0, plus.y), egui::pos2(plus.x + 3.0, plus.y)], s);
+            p.line_segment([egui::pos2(plus.x, plus.y - 3.0), egui::pos2(plus.x, plus.y + 3.0)], s);
+        }
+        FooterBtn::Delete => {
+            // 垃圾桶：盖 + 桶身 + 两条竖纹
+            let lid_y = r.top() + 2.5;
+            p.line_segment(
+                [egui::pos2(r.left() + 2.0, lid_y), egui::pos2(r.right() - 2.0, lid_y)],
+                s,
+            );
+            p.line_segment(
+                [egui::pos2(c.x - 2.5, lid_y - 1.8), egui::pos2(c.x + 2.5, lid_y - 1.8)],
+                s,
+            );
+            let body = Rect::from_min_max(
+                egui::pos2(r.left() + 3.5, lid_y + 1.2),
+                egui::pos2(r.right() - 3.5, r.bottom()),
+            );
+            p.line_segment([body.left_top(), egui::pos2(body.left() + 0.6, body.bottom())], s);
+            p.line_segment([body.right_top(), egui::pos2(body.right() - 0.6, body.bottom())], s);
+            p.line_segment([body.left_bottom(), body.right_bottom()], s);
+            for dx in [-1.6_f32, 1.6] {
+                p.line_segment(
+                    [
+                        egui::pos2(c.x + dx, lid_y + 3.2),
+                        egui::pos2(c.x + dx, r.bottom() - 1.6),
+                    ],
+                    egui::Stroke::new(1.0, color),
+                );
+            }
+        }
+        FooterBtn::Archive => {
+            // 归档箱：箱体 + 盖线 + 向下的箭头（"收进去"）
+            let body = Rect::from_min_max(
+                egui::pos2(r.left() + 0.5, r.top() + 4.0),
+                egui::pos2(r.right() - 0.5, r.bottom()),
+            );
+            p.rect_stroke(body, egui::Rounding::same(1.5), s);
+            // 盖：箱体上沿一条稍长的横线
+            p.line_segment(
+                [
+                    egui::pos2(body.left() - 0.8, body.top()),
+                    egui::pos2(body.right() + 0.8, body.top()),
+                ],
+                egui::Stroke::new(1.6, color),
+            );
+            // 箭头（收进箱子）
+            p.line_segment(
+                [egui::pos2(c.x, body.top() + 2.6), egui::pos2(c.x, body.bottom() - 3.6)],
+                egui::Stroke::new(1.0, color),
+            );
+            p.line_segment(
+                [
+                    egui::pos2(c.x - 2.4, body.bottom() - 5.6),
+                    egui::pos2(c.x, body.bottom() - 3.2),
+                ],
+                egui::Stroke::new(1.0, color),
+            );
+            p.line_segment(
+                [
+                    egui::pos2(c.x + 2.4, body.bottom() - 5.6),
+                    egui::pos2(c.x, body.bottom() - 3.2),
+                ],
+                egui::Stroke::new(1.0, color),
+            );
+        }
+        FooterBtn::Lock | FooterBtn::Unlock => {
+            // 锁：锁体 + 锁梁（解锁时锁梁右移、开口朝右上）
+            let body = Rect::from_min_max(
+                egui::pos2(c.x - 4.0, c.y - 1.0),
+                egui::pos2(c.x + 4.0, c.y + 6.0),
+            );
+            p.rect_stroke(body, egui::Rounding::same(1.5), s);
+            p.circle_filled(egui::pos2(c.x, c.y + 2.2), 1.3, color);
+            let (cx, cy, rad) = (c.x - 1.2, c.y - 3.0, 3.2);
+            let open = matches!(btn, FooterBtn::Unlock);
+            let a0 = if open { -0.35 } else { 0.0 };
+            let a1 = std::f32::consts::PI + if open { -0.35 } else { 0.0 };
+            let n = 10;
+            let mut prev: Option<egui::Pos2> = None;
+            for i in 0..=n {
+                let t = a0 + (a1 - a0) * (i as f32 / n as f32);
+                let pt = egui::pos2(cx + rad * t.cos(), cy - rad * t.sin());
+                if let Some(q) = prev {
+                    p.line_segment([q, pt], s);
+                }
+                prev = Some(pt);
+            }
+            if open {
+                // 解锁：锁梁右侧断开，补一小段往上翘的头
+                p.line_segment(
+                    [egui::pos2(cx + rad - 0.4, cy - 1.2), egui::pos2(cx + rad - 2.4, cy - 3.4)],
+                    s,
+                );
+            }
+        }
+    }
+}
+
+/// 画底栏（**只在侧栏里**，宽度 = 侧栏宽度，位置 = 侧栏最下方）。
+///
+/// 用户 #1：这是**侧边栏的底栏**，不是页面底栏；#2：不要分隔线；
+/// #9：两种模式都不许出现文字，全部图标 + 悬浮提示。
+pub fn footer(ui: &mut egui::Ui, rect: Rect, h: f32, app: &mut LumenApp) {
+    if h <= 0.0 {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    let bar = Rect::from_min_size(
+        egui::pos2(rect.left(), rect.bottom() - h),
+        Vec2::new(rect.width(), h),
+    );
+    // 底栏自己的底色：和列表同一个 `theme::sidebar()`，靠位置分家，**不画分隔线**。
+    painter.rect_filled(bar, egui::Rounding::ZERO, theme::sidebar());
+
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    // 选中的那一行锁没锁：决定第 4 个按钮是「锁定」还是「解锁」
+    let locked_selected = app
+        .sidebar
+        .selected
+        .as_ref()
+        .and_then(|k| app.project.as_ref().map(|p| p.is_locked(k)))
+        .unwrap_or(false);
+    let buttons = footer_buttons(app.sidebar.mode(), locked_selected);
+    let mut hits = FooterHits { bar, ..Default::default() };
+    if buttons.is_empty() {
+        app.sidebar.footer_hits = hits;
+        return;
+    }
+    let cw = bar.width() / buttons.len() as f32;
+    // 按钮画成方形的图标格：横向均分，垂直居中
+    let side = h.min(cw) - 4.0;
+    let mut clicked: Option<FooterBtn> = None;
+    for (i, btn) in buttons.iter().enumerate() {
+        let cell = Rect::from_center_size(
+            egui::pos2(bar.left() + cw * (i as f32 + 0.5), bar.center().y),
+            Vec2::new(cw, h),
+        );
+        let icon_rect = Rect::from_center_size(cell.center(), Vec2::new(side.max(18.0), side.max(18.0)));
+        let resp = a11y::interact(
+            ui,
+            cell,
+            egui::Id::new(("sb_footer", btn.id())),
+            Sense::click(),
+            Role::Button,
+            btn.hint(zh),
+        );
+        if resp.hovered() {
+            painter.rect_filled(
+                icon_rect.shrink(1.0),
+                egui::Rounding::same(theme::RADIUS_SMALL),
+                theme::hover(),
+            );
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            hits.hover = Some(btn.id());
+            hits.hint = Some(btn.hint(zh));
+            hits.hover_fill = Some(theme::hover());
+        }
+        let color = if resp.hovered() { theme::ink() } else { theme::ink_dim() };
+        paint_footer_icon(&painter, cell, *btn, color);
+        // 悬浮提示：**只说做什么**（用户 #10）
+        let resp = resp.on_hover_text(btn.hint(zh));
+        if resp.clicked() {
+            clicked = Some(*btn);
+        }
+        hits.buttons.push((btn.id(), cell));
+    }
+    app.sidebar.footer_hits = hits;
+    if let Some(btn) = clicked {
+        run_footer(ui, app, btn);
+    }
+}
+
+/// 底栏按钮按下去做什么。
+pub fn run_footer(ui: &mut egui::Ui, app: &mut LumenApp, btn: FooterBtn) {
+    match btn {
+        FooterBtn::NewFile | FooterBtn::NewDir => {
+            let is_dir = matches!(btn, FooterBtn::NewDir);
+            if let Some(path) = new_entry(app, is_dir) {
+                if !is_dir {
+                    if let Some(doc) = crate::app::Document::from_path(path) {
+                        app.docs.push(doc);
+                        app.active = app.docs.len() - 1;
+                    }
+                }
+                app.sidebar.invalidate();
+            }
+        }
+        FooterBtn::Delete => {
+            // 删除一律先问一次（和归档区的「清空归档 / 删除」同一张卡片）
+            if let Some(key) = app.sidebar.selected.clone() {
+                if let Some(row) = app.sidebar.rows.iter().find(|r| r.key == key).cloned() {
+                    ask_confirm(app, ConfirmKind::DeleteRow(row.key.clone()), ui.input(|i| i.time));
+                }
+            }
+        }
+        FooterBtn::Archive => {
+            if let Some(key) = app.sidebar.selected.clone() {
+                archive_row(app, &key, ui.input(|i| i.time));
+            }
+        }
+        FooterBtn::Lock | FooterBtn::Unlock => {
+            if let Some(key) = app.sidebar.selected.clone() {
+                let locked = matches!(btn, FooterBtn::Lock);
+                set_locked(app, &key, locked, ui.input(|i| i.time));
+            }
+        }
+    }
+}
+
+/// 在浏览根里造一个不重名的文件/文件夹（工程模式下就是工程根）。
+pub fn new_entry(app: &mut LumenApp, is_dir: bool) -> Option<std::path::PathBuf> {
+    // 建在哪：工程模式建在工程根；文件模式建在**当前浏览的目录**（不是工程根——
+    // 用户在 `章节/` 里点"新建文件"，新文件就该落在 `章节/` 里）。
+    let root = match app.sidebar.mode() {
+        Mode::Binder => app.project.as_ref().map(|p| p.root().to_path_buf()),
+        _ => app.sidebar.browse.clone(),
+    }
+    .or_else(|| app.sidebar.browse.clone())
+    .or_else(|| app.sidebar_root())?;
+    let mut path = root.join(if is_dir { "新建文件夹" } else { "未命名.md" });
+    let mut n = 0u32;
+    while path.exists() && n < 999 {
+        n += 1;
+        path = root.join(if is_dir {
+            format!("新建文件夹 {n}")
+        } else {
+            format!("未命名 {n}.md")
+        });
+    }
+    let res = if is_dir {
+        std::fs::create_dir(&path).map(|_| ())
+    } else {
+        std::fs::write(&path, b"").map(|_| ())
+    };
+    match res {
+        Ok(()) => {
+            app.sidebar.invalidate();
+            if app.project.is_some() {
+                rescan_project(app);
+            }
+            Some(path)
+        }
+        Err(e) => {
+            app.last_error = Some(format!("新建失败：{e}"));
+            None
+        }
+    }
+}
+
+/// 重新与磁盘合并 + 落盘（归档/锁定/新建之后都要走这一下，manifest 才是真源）。
+pub fn rescan_project(app: &mut LumenApp) {
+    let Some(project) = app.project.as_mut() else { return };
+    if let Err(e) = project.rescan() {
+        app.last_error = Some(format!("重新扫描失败：{e}"));
+        return;
+    }
+    if let Err(e) = project.save_if_dirty() {
+        app.last_error = Some(format!("清单落盘失败：{e}"));
+    }
+    app.sidebar.invalidate();
+}
+
+// ================================================================ 动作
+
+fn toast(app: &mut LumenApp, msg: impl Into<String>, now: f64) {
+    app.sidebar.toast(msg, now);
+}
+
+/// 把打开着的文档从旧路径挪到新路径（归档会让文件搬家，标签页不能指向不存在的老路径）。
+pub(crate) fn retarget_open_docs(app: &mut LumenApp, old: &std::path::Path, new: &std::path::Path) {
+    for d in app.docs.iter_mut() {
+        if d.path.as_deref() == Some(old) {
+            d.path = Some(new.to_path_buf());
+            d.title = new
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| d.title.clone());
+            d.io.refresh_stamp(new);
+        }
+    }
+    for w in app.detached.iter_mut() {
+        if w.doc.path.as_deref() == Some(old) {
+            w.doc.path = Some(new.to_path_buf());
+            w.doc.io.refresh_stamp(new);
+        }
+    }
+}
+
+/// 归档一份文档（用户 #6：悬停图标点一下 / 右键菜单都走这里）。
+pub fn archive_row(app: &mut LumenApp, key: &str, now: f64) -> bool {
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    if app.project.is_none() {
+        app.last_error = Some(if zh { "先打开一个工程".into() } else { "No project open".to_string() });
+        return false;
+    }
+    // 先在 manifest 里确认这一行是能归档的文档
+    let (ok, why) = {
+        let p = app.project.as_ref().expect("project");
+        match p.node(key) {
+            None => (false, if zh { "找不到这一项".to_string() } else { "Not found".to_string() }),
+            Some(n) if n.meta.locked => (
+                false,
+                if zh {
+                    "这份文档已锁定，先解锁才能归档".to_string()
+                } else {
+                    "Locked: unlock before archiving".to_string()
+                },
+            ),
+            Some(n) if n.kind != lumen_core::layout::NodeKind::Doc => (
+                false,
+                if zh { "只有文档能归档".to_string() } else { "Only documents can be archived".to_string() },
+            ),
+            Some(_) => (true, String::new()),
+        }
+    };
+    if !ok {
+        app.last_error = Some(why.clone());
+        toast(app, why, now);
+        return false;
+    }
+    let old_abs = app.project.as_ref().map(|p| p.root().join(key.replace('/', std::path::MAIN_SEPARATOR_STR)));
+    let res = app.project.as_mut().expect("project").archive(key);
+    match res {
+        Ok(new_rel) => {
+            let new_abs = app
+                .project
+                .as_ref()
+                .and_then(|p| p.doc_path(&new_rel).ok());
+            if let (Some(o), Some(n)) = (old_abs, new_abs) {
+                retarget_open_docs(app, &o, &n);
+            }
+            rescan_project(app);
+            app.sidebar.selected = Some(new_rel);
+            app.sidebar.invalidate();
+            toast(
+                app,
+                if zh { "已归档".to_string() } else { "Archived".to_string() },
+                now,
+            );
+            true
+        }
+        Err(e) => {
+            app.last_error = Some(format!("归档失败：{e}"));
+            false
+        }
+    }
+}
+
+/// 锁 / 解锁一份文档（用户 #8）。锁上之后：不能编辑、不能归档。
+pub fn set_locked(app: &mut LumenApp, key: &str, locked: bool, now: f64) -> bool {
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    if app.project.is_none() {
+        app.last_error = Some(if zh { "先打开一个工程".into() } else { "No project open".to_string() });
+        return false;
+    }
+    let Some(project) = app.project.as_mut() else { return false };
+    let abs = project.doc_path(key).ok();
+    match project.set_locked(key, locked) {
+        Ok(()) => {
+            let _ = project.save_if_dirty();
+            if let Some(abs) = abs {
+                for d in app.docs.iter_mut() {
+                    if d.path.as_deref() == Some(abs.as_path()) {
+                        d.locked = locked;
+                    }
+                }
+                for w in app.detached.iter_mut() {
+                    if w.doc.path.as_deref() == Some(abs.as_path()) {
+                        w.doc.locked = locked;
+                    }
+                }
+            }
+            app.sidebar.invalidate();
+            toast(
+                app,
+                if locked {
+                    if zh { "已锁定".to_string() } else { "Locked".to_string() }
+                } else if zh {
+                    "已解锁".to_string()
+                } else {
+                    "Unlocked".to_string()
+                },
+                now,
+            );
+            true
+        }
+        Err(e) => {
+            app.last_error = Some(format!("{}", e));
+            false
+        }
+    }
+}
+
+/// 这一行若属于当前工程的 manifest，返回它的工程相对路径（`/` 分隔）。
+///
+/// - 工程模式（Binder）：`key` 本身就是 manifest 相对路径；
+/// - 文件模式但开着工程：行的 `path` 是绝对路径，换算成相对工程根的路径，且**只有 manifest
+///   认得的节点**才算工程的（散落在工程目录里、还没登记的杂项文件仍按文件模式直接删）；
+/// - 归档文件夹本身不是普通目录（它有自己的「清空归档 / 删除」）、目录模式、没工程 → `None`。
+fn project_trash_rel(app: &LumenApp, key: &str) -> Option<String> {
+    let project = app.project.as_ref()?;
+    match app.sidebar.mode() {
+        Mode::Binder => {
+            let rel = key.replace('\\', "/");
+            if rel.is_empty() || lumen_store::project::is_archive_path(&rel) {
+                return None;
+            }
+            if let Some(row) = app.sidebar.rows.iter().find(|r| r.key == key) {
+                if !matches!(row.kind, RowKind::Doc | RowKind::Folder | RowKind::External | RowKind::Missing) {
+                    return None;
+                }
+            }
+            if project.node(&rel).is_none() {
+                return None;
+            }
+            Some(rel)
+        }
+        Mode::Files => {
+            let row = app.sidebar.rows.iter().find(|r| r.key == key)?;
+            if !matches!(row.kind, RowKind::Doc | RowKind::Folder | RowKind::External) {
+                return None;
+            }
+            let abs = row.path.as_ref()?;
+            let rel = abs.strip_prefix(project.root()).ok()?;
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if rel.is_empty() || lumen_store::project::is_archive_path(&rel) || project.node(&rel).is_none() {
+                return None;
+            }
+            Some(rel)
+        }
+        Mode::Toc => None,
+    }
+}
+
+/// 工程里的节点删除 = 移进回收站（F-24）：move_to_trash → 落盘 → 关标签 → rescan → toast。
+/// 原件此时在 `.lumen/trash/<id>/payload/…`，原位置不再有它；回收站面板里可以恢复。
+fn delete_row_to_trash(app: &mut LumenApp, rel: &str, row_key: &str, now: f64) -> bool {
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    let Some(root) = app.project.as_ref().map(|p| p.root().to_path_buf()) else { return false };
+    let abs = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    // 先挡两类存储层也会拒绝的情况：自己先判断，中文 / 英文都能说清「为什么」和「怎么修」
+    if let Some(node) = app.project.as_ref().and_then(|p| p.node(rel)) {
+        if node.meta.locked {
+            app.last_error = Some(if zh {
+                "没有删除：这份文档已锁定。先解锁，再删除。".to_string()
+            } else {
+                "Couldn't delete it: the document is locked. Unlock it first.".to_string()
+            });
+            return false;
+        }
+        if node.meta.archived || lumen_store::project::is_archived_path(rel) {
+            app.last_error = Some(if zh {
+                "没有删除：归档区里的文档不进回收站。先用右键「还原到原位置」把它还原成正文，再删除。".to_string()
+            } else {
+                "Couldn't delete it: archived docs don't go to the trash. Use \"Restore to original location\" first, then delete it.".to_string()
+            });
+            return false;
+        }
+    }
+    let entry = match app.project.as_mut().expect("project").move_to_trash(rel, None) {
+        Ok(e) => e,
+        Err(e) => {
+            let why = crate::ui::trash::error_reason(&e, zh);
+            app.last_error = Some(if zh {
+                format!("没有删除，没能移到回收站：{why}")
+            } else {
+                format!("Couldn't move it to the trash: {why}.")
+            });
+            return false;
+        }
+    };
+    // 清单落盘（rescan_project 里还会再 save_if_dirty 一次，失败会在那里留 last_error）
+    if let Err(e) = app.project.as_mut().expect("project").save_if_dirty() {
+        let why = crate::ui::trash::error_reason(&e, zh);
+        app.last_error = Some(if zh {
+            format!("文件已移到回收站，但工程清单没写进磁盘：{why}")
+        } else {
+            format!("The file went to the trash, but the project manifest couldn't be saved: {why}")
+        });
+    }
+    // 关掉指向被删文件（或文件夹子树）的标签：文件已经不在了，留着只会让「保存」写回幽灵路径
+    let is_folder = entry.kind == lumen_store::TrashKind::Folder;
+    app.docs.retain(|d| match d.path.as_deref() {
+        Some(p) if is_folder => !p.starts_with(&abs),
+        Some(p) => p != abs.as_path(),
+        None => true,
+    });
+    if app.docs.is_empty() {
+        app.docs.push(crate::app::Document::untitled(app.lang));
+    }
+    app.active = app.active.min(app.docs.len().saturating_sub(1));
+    // 选中的若是被删的这一项（或文件夹里的某一项）就清空选中
+    if let Some(sel) = app.sidebar.selected.as_deref() {
+        let subtree = format!("{rel}/");
+        let subtree_row = format!("{row_key}/");
+        if sel == row_key || sel == rel || (is_folder && (sel.starts_with(&subtree) || sel.starts_with(&subtree_row))) {
+            app.sidebar.selected = None;
+        }
+    }
+    rescan_project(app);
+    app.sidebar.invalidate();
+    // 回收站面板缓存失效：下次打开重新读盘
+    app.trash_entries = None;
+    toast(app, if zh { "已移到回收站".to_string() } else { "Moved to trash".to_string() }, now);
+    true
+}
+
+/// 删除一个文件/文件夹（文件模式底栏与右键菜单）。
+///
+/// 工程里的节点（F-24）不直接删盘：移进 `.lumen/trash/`，可以恢复；文件模式（没开工程）
+/// 保持原来的直接删除。工程模式里不走回收站的行（归档文件夹、缺失节点）也不拿相对路径
+/// 去直接删盘——那会删错地方。
+pub fn delete_row(app: &mut LumenApp, key: &str, now: f64) -> bool {
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    if let Some(rel) = project_trash_rel(app, key) {
+        return delete_row_to_trash(app, &rel, key, now);
+    }
+    if app.project.is_some() && app.sidebar.mode() == Mode::Binder {
+        app.last_error = Some(if zh {
+            "这一项不能直接删除：归档区里的文档请先「还原到原位置」，或用归档区右键的「清空归档 / 删除」。".to_string()
+        } else {
+            "This item can't be deleted here. Restore archived docs first, or use Clear archive / Delete on the archive folder.".to_string()
+        });
+        return false;
+    }
+    // ---- 文件模式（没开工程）：原来的直接删除，行为不变 ----
+    // 先看浏览根（文件模式看到的就是它），再退回"当前文档所在目录/工程根"
+    let Some(root) = app.sidebar.browse.clone().or_else(|| app.sidebar_root()) else {
+        app.last_error = Some(if zh { "还没有打开文件夹".into() } else { "No folder open".to_string() });
+        return false;
+    };
+    let rel = key.replace('\\', "/");
+    let path = if let Some(row) = app.sidebar.rows.iter().find(|r| r.key == key) {
+        row.path.clone().unwrap_or_else(|| root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
+    } else {
+        root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+    };
+    let res = if path.is_dir() {
+        std::fs::remove_dir_all(&path)
+    } else {
+        std::fs::remove_file(&path)
+    };
+    match res {
+        Ok(()) => {
+            // 关掉指向它的标签（文件已经没了，留着只会让"保存"写回一个幽灵路径）
+            app.docs.retain(|d| d.path.as_deref() != Some(path.as_path()));
+            if app.docs.is_empty() {
+                app.docs.push(crate::app::Document::untitled(app.lang));
+            }
+            app.active = app.active.min(app.docs.len().saturating_sub(1));
+            if app.sidebar.selected.as_deref() == Some(key) {
+                app.sidebar.selected = None;
+            }
+            rescan_project(app);
+            app.sidebar.invalidate();
+            toast(app, if zh { "已删除".to_string() } else { "Deleted".to_string() }, now);
+            true
+        }
+        Err(e) => {
+            app.last_error = Some(if zh { format!("删除失败：{e}") } else { format!("Delete failed: {e}") });
+            false
+        }
+    }
+}
+/// 清空归档（保留归档文件夹）。
+pub fn clear_archive(app: &mut LumenApp, now: f64) -> bool {
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    let Some(project) = app.project.as_mut() else { return false };
+    match project.clear_archive() {
+        Ok(n) => {
+            let _ = project.save_if_dirty();
+            app.sidebar.invalidate();
+            toast(
+                app,
+                if zh { format!("归档已清空（{n} 份）") } else { format!("Archive cleared ({n})") },
+                now,
+            );
+            true
+        }
+        Err(e) => {
+            app.last_error = Some(format!("{}", e));
+            false
+        }
+    }
+}
+
+/// 删除归档文件夹（连内容一起）。
+pub fn delete_archive(app: &mut LumenApp, now: f64) -> bool {
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    let Some(project) = app.project.as_mut() else { return false };
+    match project.delete_archive() {
+        Ok(n) => {
+            let _ = project.save_if_dirty();
+            app.sidebar.invalidate();
+            toast(
+                app,
+                if zh { format!("归档文件夹已删除（{n} 份）") } else { format!("Archive folder deleted ({n})") },
+                now,
+            );
+            true
+        }
+        Err(e) => {
+            app.last_error = Some(format!("{}", e));
+            false
+        }
+    }
+}
+
+// ================================================================ 右键菜单
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    Archive,
+    Lock,
+    Unlock,
+    ClearArchive,
+    DeleteArchive,
+    Delete,
+    /// F-24：把归档区里的文档还原回原相对位置
+    RestoreArchive,
+}
+
+impl MenuAction {
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (MenuAction::Archive, true) => "归档",
+            (MenuAction::Archive, false) => "Archive",
+            (MenuAction::Lock, true) => "锁定",
+            (MenuAction::Lock, false) => "Lock",
+            (MenuAction::Unlock, true) => "解锁",
+            (MenuAction::Unlock, false) => "Unlock",
+            (MenuAction::ClearArchive, true) => "清空归档",
+            (MenuAction::ClearArchive, false) => "Clear archive",
+            (MenuAction::DeleteArchive, true) => "删除",
+            (MenuAction::DeleteArchive, false) => "Delete",
+            (MenuAction::Delete, true) => "删除",
+            (MenuAction::Delete, false) => "Delete",
+            (MenuAction::RestoreArchive, true) => "还原到原位置",
+            (MenuAction::RestoreArchive, false) => "Restore to original location",
+        }
+    }
+    /// 会不会弹「确认 / 取消」卡片（删除类都要二次确认）。
+    pub fn needs_confirm(self) -> bool {
+        matches!(self, MenuAction::ClearArchive | MenuAction::DeleteArchive | MenuAction::Delete)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuItem {
+    pub action: MenuAction,
+    pub enabled: bool,
+}
+
+/// 右键菜单内容（纯函数：用例直接断言，不必截图认字）。
+///
+/// - **工程模式**：文档行只给「归档」（锁着的给「解锁」——它是归档的出路）；
+///   归档文件夹给「清空归档」「删除」。**没有删除文档这一项**（用户 #4）。
+/// - **文件模式**：给「删除」（和底栏那个删除按钮一致）。
+pub fn menu_for(row: &Row, project_mode: bool) -> Vec<MenuItem> {
+    if project_mode {
+        match row.kind {
+            RowKind::Archive => vec![
+                MenuItem { action: MenuAction::ClearArchive, enabled: true },
+                MenuItem { action: MenuAction::DeleteArchive, enabled: true },
+            ],
+            // F-24：归档区里的文档行给「还原到原位置」（归档文件夹行仍是清空 / 删除）
+            RowKind::Doc if row.archived => vec![MenuItem { action: MenuAction::RestoreArchive, enabled: true }],
+            RowKind::Doc if !row.archived => {
+                if row.locked {
+                    vec![MenuItem { action: MenuAction::Unlock, enabled: true }]
+                } else {
+                    vec![MenuItem { action: MenuAction::Archive, enabled: true }]
+                }
+            }
+            _ => Vec::new(),
+        }
+    } else if matches!(row.kind, RowKind::Doc | RowKind::Folder | RowKind::External) {
+        vec![MenuItem { action: MenuAction::Delete, enabled: true }]
+    } else {
+        Vec::new()
+    }
+}
+
+/// 菜单这一帧的状态（`Some` = 菜单开着）
+#[derive(Clone, Debug)]
+pub struct MenuState {
+    pub key: String,
+    pub at: egui::Pos2,
+    pub items: Vec<MenuItem>,
+}
+
+/// 菜单尺寸（自绘，不用 egui 默认右键菜单：那套自带方框和灰底，和本体配色两个画风）
+pub const MENU_W: f32 = 132.0;
+pub const MENU_ROW_H: f32 = 28.0;
+
+pub fn menu_rect(state: &MenuState, screen: Rect) -> Rect {
+    let h = state.items.len() as f32 * MENU_ROW_H + 8.0;
+    let mut min = state.at;
+    // 贴边时往回收，别跑出窗口
+    if min.x + MENU_W > screen.right() {
+        min.x = (screen.right() - MENU_W).max(screen.left());
+    }
+    if min.y + h > screen.bottom() {
+        min.y = (screen.bottom() - h).max(screen.top());
+    }
+    Rect::from_min_size(min, Vec2::new(MENU_W, h))
+}
+
+/// 画右键菜单；返回被点中的动作。
+pub fn draw_menu(ctx: &egui::Context, app: &mut LumenApp) -> Option<(String, MenuAction)> {
+    let state = app.sidebar.menu.clone()?;
+    let screen = ctx.screen_rect();
+    let rect = menu_rect(&state, screen);
+    let mut picked: Option<MenuAction> = None;
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    let mut closed = false;
+    egui::Area::new(egui::Id::new("sb_ctx_menu"))
+        .order(egui::Order::Foreground)
+        // egui 的 Area 默认带 83ms 淡入：菜单/确认这种"点了就该立刻看清"的东西不要淡入
+        // （截图里也会拍到半透明的一张，看着像 bug）
+        .fade_in(false)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            let p = ui.painter();
+            // 无框线（和标题栏菜单/关闭确认一个画风）：靠 surface 底色和阴影区分层
+            p.rect_filled(rect, egui::Rounding::same(8.0), theme::surface());
+            // 吃掉菜单上的点击，别让它穿到下面的行
+            let _ = ui.interact(rect, egui::Id::new("sb_ctx_menu_panel"), Sense::click());
+            // 命中判定直接吃**原始指针**：菜单是自绘的、叠在侧栏行上面，
+            // 用 widget 的 `clicked()` 会被下面那一行抢走（实测点不动）。
+            let ptr = ui.ctx().input(|i| i.pointer.interact_pos());
+            let released = ui.ctx().input(|i| i.pointer.any_released());
+            let mut y = rect.top() + 4.0;
+            for item in &state.items {
+                let row = Rect::from_min_size(
+                    egui::pos2(rect.left() + 4.0, y),
+                    Vec2::new(rect.width() - 8.0, MENU_ROW_H),
+                );
+                let hovered = item.enabled && ptr.map(|q| row.contains(q)).unwrap_or(false);
+                if hovered {
+                    p.rect_filled(row, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                p.text(
+                    egui::pos2(row.left() + 10.0, row.center().y),
+                    Align2::LEFT_CENTER,
+                    item.action.label(zh),
+                    egui::FontId::new(12.5, egui::FontFamily::Proportional),
+                    if hovered { theme::ink() } else { theme::ink_dim() },
+                );
+                if hovered && released {
+                    picked = Some(item.action);
+                }
+                y += MENU_ROW_H;
+            }
+            app.sidebar.menu_hits = Some(rect);
+        });
+    // 点别处 / Esc 关掉
+    let outside_click = ctx.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .map(|p| !rect.contains(p))
+                .unwrap_or(false)
+    });
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || outside_click {
+        closed = true;
+    }
+    if let Some(action) = picked {
+        closed = true;
+        app.sidebar.menu = None;
+        return Some((state.key.clone(), action));
+    }
+    if closed {
+        app.sidebar.menu = None;
+    }
+    None
+}
+
+// ================================================================ 二次确认
+
+/// 要确认的动作。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmKind {
+    /// 文件模式删除某一行
+    DeleteRow(String),
+    /// 清空归档（保留归档文件夹）
+    ClearArchive,
+    /// 删除归档文件夹（连内容）
+    DeleteArchive,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfirmState {
+    pub kind: ConfirmKind,
+    pub title: String,
+    pub body: String,
+    pub asked_at: f64,
+}
+
+/// 确认卡片这一帧的几何（用例/截图脚本用）
+#[derive(Clone, Copy, Debug)]
+pub struct ConfirmHits {
+    pub panel: Rect,
+    pub ok: Rect,
+    pub cancel: Rect,
+}
+
+impl Default for ConfirmHits {
+    fn default() -> Self {
+        Self { panel: Rect::NOTHING, ok: Rect::NOTHING, cancel: Rect::NOTHING }
+    }
+}
+
+/// 弹「确认 / 取消」卡片。**删除类动作的唯一入口**（防误删，用户 #7）。
+pub fn ask_confirm(app: &mut LumenApp, kind: ConfirmKind, now: f64) {
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    let (title, body) = match &kind {
+        ConfirmKind::DeleteRow(key) => {
+            let name = key.rsplit('/').next().unwrap_or(key).to_string();
+            if project_trash_rel(app, key).is_some() {
+                // F-24：开着工程时删的是工程里的节点——进回收站，能恢复；文案不能再说「找不回来」
+                (
+                    if zh { "移到回收站吗？" } else { "Move to trash?" }.to_string(),
+                    if zh {
+                        format!("「{name}」会从工程里移进回收站，原位置不再有它。之后可以打开回收站恢复。")
+                    } else {
+                        format!("\"{name}\" will move from the project to the trash. You can restore it from the trash later.")
+                    },
+                )
+            } else {
+                (
+                    if zh { "要删除吗？" } else { "Delete?" }.to_string(),
+                    if zh {
+                        format!("「{name}」会被删掉，删了找不回来。")
+                    } else {
+                        format!("\"{name}\" will be removed permanently.")
+                    },
+                )
+            }
+        }
+        ConfirmKind::ClearArchive => {
+            let n = app.project.as_ref().map(|p| p.archived_docs().len()).unwrap_or(0);
+            (
+                if zh { "要清空归档吗？" } else { "Clear the archive?" }.to_string(),
+                if zh {
+                    format!("归档里的 {n} 份文档会被删掉，归档文件夹保留。删了找不回来。")
+                } else {
+                    format!("{n} archived doc(s) will be deleted. The folder stays.")
+                },
+            )
+        }
+        ConfirmKind::DeleteArchive => {
+            let n = app.project.as_ref().map(|p| p.archived_docs().len()).unwrap_or(0);
+            (
+                if zh { "要删除归档文件夹吗？" } else { "Delete the archive folder?" }.to_string(),
+                if zh {
+                    format!("归档文件夹和里面的 {n} 份文档会一起删掉，删了找不回来。")
+                } else {
+                    format!("The folder and {n} archived doc(s) will be deleted.")
+                },
+            )
+        }
+    };
+    app.sidebar.confirm = Some(ConfirmState { kind, title, body, asked_at: now });
+    app.sidebar.menu = None;
+}
+
+/// 画确认卡片（样式照 `dialog.rs` 的关闭确认：surface 底 / 圆角 / 无框线 /
+/// 动作是"文字 + 一条莫兰迪下横线"，按 Esc 或点 × = 取消）。
+pub fn draw_confirm(ctx: &egui::Context, app: &mut LumenApp) {
+    let Some(state) = app.sidebar.confirm.clone() else { return };
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    let screen = ctx.screen_rect();
+    let size = Vec2::new(420.0, 168.0);
+    let rect = Rect::from_center_size(screen.center(), size);
+    let mut action: Option<bool> = None; // Some(true)=确认 / Some(false)=取消
+    // Esc = 取消（键盘用户唯一的退路）
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        action = Some(false);
+    }
+    let pad = 24.0;
+    egui::Area::new(egui::Id::new("sb_confirm"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            let _ = ui.interact(rect, egui::Id::new("sb_confirm_panel"), Sense::click());
+            if ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos())
+                .map(|p| rect.contains(p))
+                .unwrap_or(false)
+            {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+            }
+            let p = ui.painter();
+            p.rect_filled(rect, egui::Rounding::same(12.0), theme::surface());
+            p.text(
+                egui::pos2(rect.left() + pad, rect.top() + 30.0),
+                Align2::LEFT_CENTER,
+                &state.title,
+                egui::FontId::new(15.0, egui::FontFamily::Proportional),
+                theme::ink(),
+            );
+            // 右上角 ×：也是"取消"
+            let close_box = Rect::from_center_size(
+                egui::pos2(rect.right() - 24.0, rect.top() + 30.0),
+                Vec2::new(24.0, 24.0),
+            );
+            let close_resp = ui.interact(close_box, egui::Id::new("sb_confirm_x"), Sense::click());
+            p.text(
+                close_box.center(),
+                Align2::CENTER_CENTER,
+                "×",
+                egui::FontId::new(17.0, egui::FontFamily::Proportional),
+                if close_resp.hovered() { theme::ink() } else { theme::ink_faint() },
+            );
+            if close_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if close_resp.clicked() {
+                action = Some(false);
+            }
+            // 正文
+            p.text(
+                egui::pos2(rect.left() + pad, rect.top() + 66.0),
+                Align2::LEFT_CENTER,
+                &state.body,
+                egui::FontId::new(12.5, egui::FontFamily::Proportional),
+                theme::ink_dim(),
+            );
+            // 两个动作：确认 / 取消（文字 + 下横线，整体居中）
+            let font = egui::FontId::new(13.5, egui::FontFamily::Proportional);
+            let by = rect.bottom() - 30.0;
+            let labels = [(true, if zh { "确认" } else { "Confirm" }), (false, if zh { "取消" } else { "Cancel" })];
+            let gap = 48.0;
+            let widths: Vec<f32> = labels
+                .iter()
+                .map(|(_, l)| {
+                    ui.ctx()
+                        .fonts(|f| f.layout_no_wrap((*l).to_string(), font.clone(), theme::ink_dim()))
+                        .size()
+                        .x
+                })
+                .collect();
+            let total: f32 = widths.iter().sum::<f32>() + gap * (labels.len() as f32 - 1.0);
+            let mut x = rect.center().x - total * 0.5;
+            let mut hits = ConfirmHits { panel: rect, ..Default::default() };
+            for (k, (ok, label)) in labels.iter().enumerate() {
+                let text = (*label).to_string();
+                let galley = ui.ctx().fonts(|f| f.layout_no_wrap(text, font.clone(), theme::ink_dim()));
+                let w = widths[k];
+                let hit = Rect::from_min_size(egui::pos2(x - 6.0, by - 13.0), Vec2::new(w + 12.0, 28.0));
+                let resp = ui.interact(hit, egui::Id::new(("sb_confirm_btn", k)), Sense::click());
+                let color = if resp.hovered() { theme::ink() } else { theme::ink_dim() };
+                p.galley(egui::pos2(x, by - galley.size().y * 0.5), galley.clone(), color);
+                let bar_w = w.max(28.0);
+                let bar_y = by + galley.size().y * 0.5 + 6.0;
+                p.rect_filled(
+                    Rect::from_min_size(egui::pos2(x, bar_y), Vec2::new(bar_w, 3.0)),
+                    egui::Rounding::same(1.5),
+                    if resp.hovered() { theme::ink_dim() } else { theme::morandi(0) },
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    action = Some(*ok);
+                }
+                if *ok {
+                    hits.ok = hit;
+                } else {
+                    hits.cancel = hit;
+                }
+                x += w + gap;
+            }
+            app.sidebar.confirm_hits = Some(hits);
+        });
+    match action {
+        Some(true) => {
+            app.sidebar.confirm = None;
+            app.sidebar.confirm_hits = None;
+            let now = ctx.input(|i| i.time);
+            match state.kind {
+                ConfirmKind::DeleteRow(key) => {
+                    delete_row(app, &key, now);
+                }
+                ConfirmKind::ClearArchive => {
+                    clear_archive(app, now);
+                }
+                ConfirmKind::DeleteArchive => {
+                    delete_archive(app, now);
+                }
+            }
+        }
+        Some(false) => {
+            app.sidebar.confirm = None;
+            app.sidebar.confirm_hits = None;
+        }
+        None => {}
+    }
+}
+
+/// 菜单动作落到具体操作（右键菜单点完之后调）。
+pub fn run_menu_action(app: &mut LumenApp, key: &str, action: MenuAction, now: f64) {
+    match action {
+        MenuAction::Archive => {
+            archive_row(app, key, now);
+        }
+        MenuAction::Lock => {
+            set_locked(app, key, true, now);
+        }
+        MenuAction::Unlock => {
+            set_locked(app, key, false, now);
+        }
+        MenuAction::Delete => ask_confirm(app, ConfirmKind::DeleteRow(key.to_string()), now),
+        MenuAction::ClearArchive => ask_confirm(app, ConfirmKind::ClearArchive, now),
+        MenuAction::DeleteArchive => ask_confirm(app, ConfirmKind::DeleteArchive, now),
+        MenuAction::RestoreArchive => {
+            app.restore_archived_row(key);
+        }
+    }
+}
+
+/// 右键某一行：算出菜单内容并打开。
+pub fn open_menu(app: &mut LumenApp, row: &Row, at: egui::Pos2) {
+    let project_mode = app.project.is_some() && app.sidebar.mode() == Mode::Binder;
+    let items = menu_for(row, project_mode);
+    if items.is_empty() {
+        app.sidebar.menu = None;
+        return;
+    }
+    app.sidebar.menu = Some(MenuState { key: row.key.clone(), at, items });
+}

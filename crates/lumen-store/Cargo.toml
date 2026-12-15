@@ -1,0 +1,17 @@
+[package]
+name = "lumen-store"
+version.workspace = true
+edition.workspace = true
+description = "存储层：原子写 / WAL / 快照 / 编码检测 / 文件锁"
+
+[dependencies]
+lumen-core = { path = "../lumen-core" }
+serde.workspace = true
+serde_json.workspace = true
+encoding_rs = "0.8"
+walkdir = "2.5"
+lz4_flex = "0.11"
+regex = "1"
+
+[dev-dependencies]
+

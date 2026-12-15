@@ -1,0 +1,17 @@
+[package]
+name = "lumen-index"
+version.workspace = true
+edition.workspace = true
+description = "索引与搜索：增量索引 / 全文搜索 / 搜索面板数据源"
+
+[dependencies]
+lumen-core = { path = "../lumen-core" }
+lumen-store = { path = "../lumen-store" }
+serde.workspace = true
+serde_json.workspace = true
+# 纯 Rust：目录遍历（与 lumen-store 同一版本，无新增 C 依赖）
+walkdir = "2.5"
+# 纯 Rust：LZ4 block 压缩（分段存储用）
+lz4_flex = "0.11"
+# 纯 Rust：向量化的首字节锚点搜索（子串匹配热路径）
+memchr = "2"

@@ -1,0 +1,6349 @@
+//! Stage 1：外壳 + 编辑区（自绘）+ 标签 + 状态栏 + 命令面板 + 中英切换
+use eframe::egui;
+use lumen_core::{CommandId, DocBuffer, TextBuffer, UndoStack};
+
+use crate::i18n::{self, Key, Lang};
+use crate::theme;
+use crate::ui;
+
+pub struct Document {
+    /// 进程内唯一的身份。拆窗口（同进程多视口）时用它找回文档——
+    /// 下标会随打开/关闭漂，内容哈希会随编辑变，只有这个不动。
+    pub serial: u64,
+    pub title: String,
+    pub path: Option<std::path::PathBuf>,
+    pub buffer: DocBuffer,
+    pub dirty: bool,
+    /// 「和磁盘一致」时的内容指纹（加载 / 保存成功后更新）。撤销回到这个状态 = 不脏（UI-15）。
+    pub disk_hash: u64,
+    pub cursor: usize,
+    pub anchor: Option<usize>,
+    pub scroll: f32,
+    pub undo: UndoStack,
+    /// 这个标签上次浏览的目录（切换标签时侧栏跟着回来）
+    pub browse: Option<std::path::PathBuf>,
+    /// 只读文档的分页文本（epub/mobi 每章一段）。空 = 普通文档。
+    pub pages: Vec<String>,
+    pub page: usize,
+    /// 行尾风格：`true` = CRLF。打开时按多数派检测，保存时按它写回（不静默改用户的换行）。
+    pub eol_crlf: bool,
+    /// 这份文档是从哪个 **.docx** 导入的。
+    ///
+    /// 有了它，保存就能写回 docx（有限编辑闭环：打开 docx → 改 md → 存回 docx），
+    /// 而不是在 docx 旁边莫名多出一个同名 .md。`None` = 普通 md/txt。
+    pub docx_source: Option<std::path::PathBuf>,
+    /// 打开/保存时算一次的"磁盘正文哈希"（会话草稿的 base_hash 用它，
+    /// 不再每 2 秒整篇读盘重算 —— PF-03）。
+    pub disk_text_hash: Option<u64>,
+    /// 空白文档要不要显示欢迎页。
+///
+/// 以前是"文档为空就画欢迎页"，于是**新建出来的空白文档永远停在欢迎页**，
+/// 光标放不进去、打字也看不见（用户报的"新建文件为什么永远是欢迎页"）。
+/// 现在：只有"启动时那个初始空白文档"显示欢迎页，新建（Ctrl+N）直接给可编辑空页；
+/// 欢迎页上随便打一个字或点一下也会立刻切到编辑态。
+pub show_welcome: bool,
+pub readonly: bool,
+    /// 用户**主动**上的锁（docs/32 §四）。和 `readonly` 的分别：
+    ///
+    /// - `readonly`：**外部原因**——超过 200MB 的大小闸、epub/mobi 只读打开、文件被别的
+    ///   窗口/进程占着。用户改不了这个原因，只能换文件或关掉占它的程序。
+    /// - `locked`：用户自己在侧栏点「锁定」。落在工程 manifest（`meta.locked`）里，
+    ///   重开工程仍然锁着；再点一次「锁定」就解开。
+    ///
+    /// 两者都拦住插入/删除/格式/撤销，提示语不一样，而且 `locked` 还额外拦**保存**和**归档**。
+    pub locked: bool,
+    /// 打开时发现上次未合并的分片
+    pub recovered: bool,
+    /// 磁盘契约（编码/换行/锁/WAL）
+    pub io: crate::io::DocIo,
+    /// 保存失败的原因（状态栏/提示用）
+    pub save_error: Option<String>,
+    /// 只读文档的目录（epub/mobi 才有）；有它侧栏才会出现「目录」
+    pub toc: Vec<(usize, String)>,
+    /// 拼写可疑词的字节区间（按需重算）
+    pub spell_hits: Vec<(usize, usize)>,
+    /// 目录只扫了文件的前一段（大文件）。侧栏会说明，免得用户以为"标题丢了"
+    pub toc_truncated: bool,
+    /// 保存时发现"磁盘已被外部改过"——需要用户选：覆盖 / 另存为 / 放弃
+    pub conflict: bool,
+}
+
+/// 拆到独立窗口的文档（**同一进程的立即视口**）。
+///
+/// 为什么不再起一个进程：每个进程都要单独建一个 OpenGL 上下文，
+/// 实测一个空窗口就要 83 MB 工作集 / 约 45 MB 私有内存（见 docs/25 8.4）。
+/// 同进程多视口共用同一个上下文，第二个窗口只多十几 MB。
+pub struct DetachedWin {
+    pub id: egui::ViewportId,
+    pub doc: Document,
+    /// 它原来在主窗口标签栏里的位置（收回时放回原位，UI-41）。
+    /// `docs.len()` = 追加到末尾（外部双击文件开出来的窗口本来就不在标签栏里）。
+    pub origin: usize,
+}
+
+/// 画哪一档外壳：主窗口有标签栏/侧栏，拆出去的窗口只有标题栏+工具栏+正文+状态栏
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WinMode {
+    Main,
+    Detached,
+}
+
+/// 按"多数派"判断行尾：这一份里 CRLF 多就是 CRLF。
+pub fn detect_crlf(text: &str) -> bool {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count();
+    crlf * 2 > lf
+}
+
+
+
+/// 文档身份自增（拆窗口/多视口靠它对上号）
+static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_serial() -> u64 {
+    NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Document {
+    /// 选区"可见文字"（去掉 `**`/`#` 这类标记）—— 档①的默认复制语义（B13a）。
+    ///
+    /// 逐行用 `render_segments(hide_markers=true)` 还原成屏幕上看得到的字，
+    /// 行与行之间用换行拼回去。`raw = true` 时直接给原文（"连标记一起复制"）。
+    pub fn selection_text(&self, raw: bool) -> String {
+        use lumen_core::TextBuffer;
+        let Some((a, b)) = self.selection() else {
+            return String::new();
+        };
+        let text = self.buffer.slice(a..b).to_string();
+        if raw {
+            return text;
+        }
+        let lang = if self.title.ends_with(".md") { lumen_syntax::highlight::Lang::Markdown } else { lumen_syntax::highlight::Lang::Plain };
+        let mut st = lumen_syntax::highlight::State::default();
+        let mut out = String::new();
+        // 跨行强调：复制的可见文字必须和屏幕上一致（`**跨行` 那两行不能把标记带进剪贴板）
+        let lines: Vec<&str> = text.split('\n').collect();
+        let chain = lumen_syntax::emph::EmphChain::build(&lines, &vec![false; lines.len()]);
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            let segs = lumen_syntax::segments::render_segments_link(line, true, false, lang, &mut st, chain.link(i));
+            for sg in segs {
+                out.push_str(&sg.text);
+            }
+        }
+        out
+    }
+
+
+    pub fn untitled(lang: Lang) -> Self {
+        Self {
+            serial: next_serial(),
+            // 新文档默认就是 **.md**（用户："新建文件应该是默认 .md，连个格式都没有"）
+            title: format!("{}.md", i18n::t(lang, Key::Untitled)),
+            path: None,
+            buffer: DocBuffer::new_empty(),
+            dirty: false,
+            // 空白文档也算「和磁盘一致」：撤销回空内容时脏点要灭
+            disk_hash: lumen_store::fnv1a64(b""),
+            cursor: 0,
+            anchor: None,
+            scroll: 0.0,
+            undo: UndoStack::default(),
+            readonly: false,
+            locked: false,
+            recovered: false,
+            show_welcome: true,
+            disk_text_hash: None,
+            browse: None,
+            pages: Vec::new(),
+            page: 0,
+            eol_crlf: true,
+            docx_source: None,
+            io: crate::io::DocIo::scratch(),
+            save_error: None,
+            toc: Vec::new(),
+            toc_truncated: false,
+        spell_hits: Vec::new(),
+            conflict: false,
+        }
+    }
+
+    pub fn from_path(path: std::path::PathBuf) -> Option<Self> {
+        // 小文件：带 WAL 重放与文件锁；大文件：交给分片自愈
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size <= lumen_core::CHUNK_THRESHOLD {
+            // 先认工程根：工程里的文档 WAL 在工程根，不先定根就重放不到（真机踩过）
+            let proj_root = find_project_root(&path);
+            let (text, io) = crate::io::DocIo::load_text_anchored(&path, proj_root.as_deref());
+            let eol_crlf = detect_crlf(&text);
+            let title = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "untitled".into());
+            let replayed = io.replayed;
+            let text_for_hash = text.clone();
+            return Some(Self {
+                serial: next_serial(),
+                toc: Vec::new(),
+                toc_truncated: false,
+        spell_hits: Vec::new(),
+                conflict: false,
+                title,
+                path: Some(path),
+                buffer: DocBuffer::from_text(text),
+                dirty: replayed > 0,
+                // 加载时的内容指纹：撤销回到这个状态就不算脏（UI-15）
+                disk_hash: lumen_store::fnv1a64(text_for_hash.as_bytes()),
+                cursor: 0,
+                anchor: None,
+                scroll: 0.0,
+                undo: UndoStack::default(),
+                readonly: false,
+                locked: false,
+                recovered: replayed > 0,
+                io,
+                save_error: None,
+                show_welcome: false,
+                // 打开时算好（PF-03：别每 2 秒整篇重读）
+                disk_text_hash: Some(fnv1a64(&text_for_hash)),
+                browse: None,
+                pages: Vec::new(),
+                page: 0,
+                eol_crlf,
+                docx_source: None,
+            });
+        }
+        // 大文件也必须先认工程根再开：`DocIo::open` 会把锁落在「文件旁边」，
+        // 而 CLI 按工程根算锁 —— 两边互相看不见，同一个文档能同时被两边写（DS-04）。
+        let proj_root = find_project_root(&path);
+        let io = crate::io::DocIo::open_at(&path, proj_root.as_deref());
+        let (buffer, recovered) = DocBuffer::open(&path).ok()?;
+        let title = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "untitled".into());
+        Some(Self {
+            serial: next_serial(),
+            toc: Vec::new(),
+            toc_truncated: false,
+        spell_hits: Vec::new(),
+            conflict: false,
+            title,
+            path: Some(path),
+            buffer,
+            dirty: false,
+            // 分片文档不为了算指纹去读全文：给它一个不可能匹配的值，撤销后仍按「脏」处理
+            disk_hash: u64::MAX,
+            cursor: 0,
+            anchor: None,
+            scroll: 0.0,
+            undo: UndoStack::default(),
+            readonly: false,
+            locked: false,
+            recovered,
+            io,
+            save_error: None,
+            disk_text_hash: None,
+            show_welcome: false,
+            browse: None,
+            pages: Vec::new(),
+            page: 0,
+            eol_crlf: true,
+            docx_source: None,
+        })
+    }
+
+    pub fn save(&mut self) -> bool {
+        // 锁定 = 连保存都不做（docs/32 §四）：既然一个字都改不了，落盘只会把
+        // "用户以为改过了"的错觉写进磁盘。解锁后才能存。
+        if self.locked {
+            self.save_error = Some(if self.title.is_empty() {
+                String::from("locked")
+            } else {
+                format!("{} 已锁定，不能保存", self.title)
+            });
+            return false;
+        }
+        // 从 docx 导入的文档：保存 = 导出回 docx（markdown 只是编辑时的中间态）
+        if let Some(src) = self.docx_source.clone() {
+            let md = self.buffer.slice(0..self.buffer.len_bytes()).to_string();
+            // **拿原 docx 当模板**：转换器会复用它的 styles.xml（字体/字号/颜色）与
+            // sectPr（纸张/页边距）。所以"打开 Word → 改字 → 存回 Word"之后，
+            // 样式和页面设置不变；变的只有 md 能表达的那部分语义格式（粗/斜/标题/列表）。
+            // 真正"逐字节只改文字"的 patch 路线在 docs/25 里记成 D7（用 patch_docx_text_bytes）。
+            let opts = lumen_convert::DocxOptions {
+                reference: Some(src.clone()),
+                base_dir: src.parent().map(|p| p.to_path_buf()),
+                ..Default::default()
+            };
+            match lumen_convert::export(&md, lumen_convert::Target::Docx, &opts) {
+                Ok(lumen_convert::Exported::Docx(d)) => {
+                    return match lumen_store::write_atomic(&src, &d.bytes) {
+                        Ok(_) => {
+                            self.dirty = false;
+                            self.disk_hash = lumen_store::fnv1a64(
+                                self.buffer.slice(0..self.buffer.len_bytes()).as_bytes(),
+                            );
+                            self.save_error = None;
+                            true
+                        }
+                        Err(e) => {
+                            self.save_error = Some(format!("{e}"));
+                            false
+                        }
+                    };
+                }
+                Ok(_) => {
+                    self.save_error = Some("导出结果不是 docx".into());
+                    return false;
+                }
+                Err(e) => {
+                    self.save_error = Some(format!("{e}"));
+                    return false;
+                }
+            }
+        }
+        let Some(path) = self.path.clone() else { return false };
+        if self.buffer.is_chunked() {
+            match self.buffer.save_to(&path) {
+                Ok(_) => {
+                    self.dirty = false;
+                    self.save_error = None;
+                    // 分片保存以前不清 WAL（只有 `DocIo::save` 那条路清）：
+                    // 大文件崩过一次之后，下次打开会把 WAL 里早就落盘的编辑又重放一遍，
+                    // 内容重复（静态审读 ST-04）。
+                    self.io.mark_saved(&path);
+                    true
+                }
+                Err(e) => {
+                    self.save_error = Some(format!("{e}"));
+                    false
+                }
+            }
+        } else {
+            let text = self.buffer.slice(0..self.buffer.len_bytes()).to_string();
+            // 行尾**只归一化一次**（在 `DocIo::save` 里按 `io.newline` 做）。
+            //
+            // 以前这里先按 `eol_crlf` 转一遍，`DocIo::save` 又按 `io.newline` 转一遍：
+            // 而 `io.newline` 从来没有跟着 `eol_crlf` 更新（scratch 文档恒为 CRLF），
+            // 于是状态栏那个 CRLF/LF 开关**永远无效**，混排内容还会被来回翻两次。
+            self.io.newline = if self.eol_crlf {
+                lumen_store::NewlineStyle::Crlf
+            } else {
+                lumen_store::NewlineStyle::Lf
+            };
+            match self.io.save(&path, &text) {
+                Ok(_) => {
+                    self.dirty = false;
+                    self.disk_hash = lumen_store::fnv1a64(text.as_bytes());
+                    self.save_error = None;
+                    self.conflict = false;
+                    true
+                }
+                Err(e) => {
+                    // 外部改过 → 弹三选一，而不是只报个错
+                    if e.code == lumen_core::ErrCode::Conflict {
+                        self.conflict = true;
+                    }
+                    self.save_error = Some(format!("保存失败（{}）：{e}", path.display()));
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn word_count(&self) -> usize {
+        // 大文件不逐字统计（状态栏另有开关）
+        if self.buffer.len_bytes() > (2 << 20) {
+            return 0;
+        }
+        let s = self.buffer.slice(0..self.buffer.len_bytes());
+        let cjk = s.chars().filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).count();
+        let latin = s
+            .split(|c: char| !c.is_alphabetic() || ('\u{4e00}'..='\u{9fff}').contains(&c))
+            .filter(|w| !w.is_empty())
+            .count();
+        cjk + latin
+    }
+
+    pub fn line_col(&self) -> (usize, usize) {
+        self.buffer
+            .byte_to_line_col(self.cursor)
+            .unwrap_or((1, 1))
+    }
+
+    /// 光标前一个字符的字节长度（不读全文）
+    fn prev_char_len(&self, at: usize) -> usize {
+        if at == 0 {
+            return 0;
+        }
+        let lo = at.saturating_sub(4);
+        self.buffer
+            .slice(lo..at)
+            .chars()
+            .next_back()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0)
+    }
+
+    fn next_char_len(&self, at: usize) -> usize {
+        let len = self.buffer.len_bytes();
+        if at >= len {
+            return 0;
+        }
+        let hi = (at + 4).min(len);
+        self.buffer
+            .slice(at..hi)
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0)
+    }
+
+    /// 带自动配对的输入：`(` → `()|`，右括号已存在则跳过
+    pub fn insert_typed(&mut self, text: &str) {
+        let mut chars = text.chars();
+        let (Some(first), None) = (chars.next(), chars.next()) else {
+            self.insert_text(text);
+            return;
+        };
+        // 选中一段再打字 = 替换，别走自动配对
+        if self.selection().is_some() {
+            self.insert_text(text);
+            return;
+        }
+        let at = self.cursor;
+        let line_start = self.buffer.line_to_byte(self.line_col().0).unwrap_or(0);
+        let line_end = self
+            .buffer
+            .line_to_byte(self.line_col().0 + 1)
+            .unwrap_or(self.buffer.len_bytes());
+        let before = self.buffer.slice(line_start..at).to_string();
+        let after = self.buffer.slice(at..line_end).to_string();
+        match lumen_syntax::pairs::decide(&before, &after, first) {
+            lumen_syntax::pairs::PairAction::Skip => {
+                self.cursor = at + first.len_utf8();
+                self.anchor = None;
+            }
+            lumen_syntax::pairs::PairAction::Insert(l, r) => {
+                let mut s = String::new();
+                s.push(l);
+                s.push(r);
+                self.insert_text(&s);
+                self.cursor = at + l.len_utf8();
+            }
+            lumen_syntax::pairs::PairAction::None => self.insert_text(text),
+        }
+    }
+
+    /// 把字节偏移夹到**字符边界**（中文/emoji 中间的位置会被往里收）。
+    ///
+    /// 会话恢复、CLI 传进来的 `byte:N`、以及测试直接改 `cursor` 都可能给出非边界位置；
+    /// 不夹的话 `replace` 会失败、输入被静默吞掉（"打字没反应"，ST-05）。
+    pub fn snap_byte(buf: &lumen_core::DocBuffer, at: usize) -> usize {
+        let len = buf.len_bytes();
+        let mut at = at.min(len);
+        let Some((line, _)) = buf.byte_to_line_col(at) else {
+            return at;
+        };
+        let start = buf.line_to_byte(line).unwrap_or(0);
+        let text = buf.line(line).to_string();
+        let mut local = at.saturating_sub(start).min(text.len());
+        while local > 0 && !text.is_char_boundary(local) {
+            local -= 1;
+        }
+        start + local
+    }
+
+    /// 这份文档能不能改（docs/32 §四）。
+    ///
+    /// 插入 / 删除 / 格式 / 撤销 的**唯一**入口判定：外部只读和用户锁定都拦在这里，
+    /// 两边语义不同但闸门是同一道，免得漏掉某一条编辑路径。
+    pub fn editable(&self) -> bool {
+        !self.readonly && !self.locked
+    }
+
+    /// 用户锁定时的提示语（`readonly` 的提示语在 `format_guarded` 里）。
+    pub fn locked_reason(&self, zh: bool) -> String {
+        if zh {
+            "这份文档已锁定：先解锁才能编辑".to_string()
+        } else {
+            "This document is locked".to_string()
+        }
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        // 只读文档（epub/mobi）只允许阅读：所有插入都从这里进，一刀切。
+        // 用户锁定的文档同样拦在这里（docs/32 §四）。
+        if !self.editable() {
+            return;
+        }
+        // 光标/锚点可能落在字符中间（会话恢复、外部传入的字节偏移）：先夹回边界，
+        // 否则 replace 会失败、这一下输入**静默消失**（ST-05）。
+        self.cursor = Self::snap_byte(&self.buffer, self.cursor);
+        if let Some(a) = self.anchor {
+            self.anchor = Some(Self::snap_byte(&self.buffer, a));
+        }
+        // 有选区：输入即替换选区（一次撤销回退整段，不是"删一次 + 插一次"）
+        if let Some((a, b)) = self.selection() {
+            let removed = self.buffer.slice(a..b).to_string();
+            if self.buffer.replace(a..b, text).is_ok() {
+                self.io.append_wal(a, b - a, text);
+                self.undo.record(a, &removed, text);
+                self.cursor = a + text.len();
+                self.anchor = None;
+                self.dirty = true;
+            }
+            return;
+        }
+        let at = self.cursor;
+        match self.buffer.replace(at..at, text) {
+            Ok(_cs) => {
+                self.io.append_wal(at, 0, text);
+                self.undo.record(at, "", text);
+                self.cursor = at + text.len();
+                self.anchor = None;
+                self.dirty = true;
+            }
+            Err(e) => {
+                // 夹过边界还失败就是真问题（只读/越界）：必须让人看见，不能装作没发生。
+                // `Document` 没有单独的提示通道，借 `save_error`（它在 app.rs 里会被弹出来）。
+                self.save_error = Some(format!("这次输入没落下去（{e}）"));
+            }
+        }
+    }
+
+    /// 回车。Markdown 编辑器该有的行为（外部项目的经验）：
+    /// - 列表项内回车 → 续一个同样的标记（有序列表数字 +1）
+    /// - **空列表项回车 → 结束列表**（把标记删掉），而不是再加一个空项
+    /// - 引用内回车 → 续 `> `
+    /// - 光标不在行尾时按普通换行（不猜用户想干什么）
+    pub fn enter(&mut self) {
+        let line_no = self.line_col().0;
+        let line_start = self.buffer.line_to_byte(line_no).unwrap_or(0);
+        let line_end = self
+            .buffer
+            .line_to_byte(line_no + 1)
+            .map(|x| x.saturating_sub(1))
+            .unwrap_or(self.buffer.len_bytes());
+        let line = self.buffer.slice(line_start..line_end).to_string();
+        let at_end = self.cursor >= line_end;
+
+        if at_end {
+            if let Some((indent, marker, rest)) = split_list_item(&line) {
+                if rest.trim().is_empty() {
+                    // 空项：把这一行的标记整个删掉 = 结束列表
+                    let from = line_start;
+                    let to = line_start + indent.len() + marker.len();
+                    let removed = self.buffer.slice(from..to).to_string();
+                    if self.buffer.replace(from..to, "").is_ok() {
+                        self.io.append_wal(from, to - from, "");
+                        self.undo.record(from, &removed, "");
+                        self.cursor = from;
+                        self.anchor = None;
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                let next = next_marker(&marker);
+                self.insert_text(&format!("\n{indent}{next}"));
+                return;
+            }
+            if let Some(q) = quote_prefix(&line) {
+                if line.trim() == ">" || line.trim() == ">" {
+                    // 空引用：结束引用
+                    let from = line_start;
+                    let to = line_start + q.len();
+                    let removed = self.buffer.slice(from..to).to_string();
+                    if self.buffer.replace(from..to, "").is_ok() {
+                        self.io.append_wal(from, to - from, "");
+                        self.undo.record(from, &removed, "");
+                        self.cursor = from;
+                        self.anchor = None;
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                self.insert_text(&format!("\n{q}"));
+                return;
+            }
+        }
+        self.insert_text("\n");
+    }
+
+    /// 让光标所在行进入视野（查找跳转 / 撤销后都用得上）。
+    ///
+    /// 这里只做"最少滚动"：行在视野内就不动，在视野外才把这一行贴到上/下边缘。
+    pub fn scroll_to_cursor(&mut self) {
+        // 行高与编辑器保持一致（26pt 正文行；估算够用）
+        const LINE_H: f32 = 26.0;
+        let line = self.buffer.byte_to_line_col(self.cursor).map(|(l, _)| l).unwrap_or(1);
+        let y = (line.saturating_sub(1)) as f32 * LINE_H;
+        // 可视高度在 Document 里拿不到（要等编辑器布局），保守按 30 行算
+        const VIEW_LINES: f32 = 30.0;
+        let view_h = VIEW_LINES * LINE_H;
+        if y < self.scroll {
+            self.scroll = y;
+        } else if y + LINE_H > self.scroll + view_h {
+            self.scroll = y + LINE_H - view_h;
+        }
+        self.scroll = self.scroll.max(0.0);
+    }
+
+    pub fn backspace(&mut self) {
+        if !self.editable() {
+            return;
+        }
+        if self.selection().is_some() {
+            let _ = self.delete_selection();
+            return;
+        }
+        let n = self.prev_char_len(self.cursor);
+        if n == 0 {
+            return;
+        }
+        let from = self.cursor - n;
+        let removed = self.buffer.slice(from..self.cursor).to_string();
+        if self.buffer.replace(from..self.cursor, "").is_ok() {
+            self.io.append_wal(from, n, "");
+            self.undo.record(from, &removed, "");
+            self.cursor = from;
+            // **必须清掉锚点**：以前只挪 cursor，`anchor` 还停在旧位置，
+            // 于是 Shift+→ ← 退格之后凭空出现一个 1 字节的选区（端点还可能落在
+            // 中文字符中间），接下来打的字被"替换选区"逻辑吞掉（无头压测最小复现 4 步）。
+            self.anchor = None;
+            self.dirty = true;
+        }
+    }
+
+    /// 删除当前选区（剪切/替换用）。返回被删掉的原文。
+    pub fn delete_selection(&mut self) -> Option<String> {
+        if !self.editable() {
+            return None;
+        }
+        let (a, b) = self.selection()?;
+        let removed = self.buffer.slice(a..b).to_string();
+        if self.buffer.replace(a..b, "").is_ok() {
+            self.io.append_wal(a, b - a, "");
+            self.undo.record(a, &removed, "");
+            self.cursor = a;
+            self.anchor = None;
+            self.dirty = true;
+            Some(removed)
+        } else {
+            None
+        }
+    }
+
+    pub fn delete_forward(&mut self) {
+        if !self.editable() {
+            return;
+        }
+        if self.selection().is_some() {
+            let _ = self.delete_selection();
+            return;
+        }
+        let n = self.next_char_len(self.cursor);
+        if n == 0 {
+            return;
+        }
+        let to = self.cursor + n;
+        let removed = self.buffer.slice(self.cursor..to).to_string();
+        if self.buffer.replace(self.cursor..to, "").is_ok() {
+            self.io.append_wal(self.cursor, n, "");
+            self.undo.record(self.cursor, &removed, "");
+            // 同 backspace：删除后锚点必须清掉，否则留下"幽灵选区"
+            self.anchor = None;
+            self.dirty = true;
+        }
+    }
+
+    /// 当前文档用的行尾符（与 `eol_crlf` 一致）。
+    fn line_sep(&self) -> &'static str {
+        if self.eol_crlf { "\r\n" } else { "\n" }
+    }
+
+    /// 行操作范围：`(首行号 1 起, 末行号 1 起, [(内容, 原行尾)], 块起字节, 块止字节)`。
+    /// 选区尾正好落在下一行行首时那一行不算；文档末尾的幽灵空行不算。
+    fn selected_lines(&self) -> (usize, usize, Vec<(String, String)>, usize, usize) {
+        let len = self.buffer.len_bytes();
+        let (a, b) = match self.selection() {
+            Some((x, y)) => (x.min(y).min(len), x.max(y).min(len)),
+            None => (self.cursor.min(len), self.cursor.min(len)),
+        };
+        let first = self.buffer.byte_to_line_col(a).map(|(l, _)| l).unwrap_or(1);
+        let mut last = self
+            .buffer
+            .byte_to_line_col(b)
+            .map(|(l, _)| l)
+            .unwrap_or(first)
+            .max(first);
+        if b > a && last > first && self.buffer.line_to_byte(last) == Some(b) {
+            last -= 1;
+        }
+        last = last.min(self.buffer.line_count()).max(first);
+        let start = self.buffer.line_to_byte(first).unwrap_or(0);
+        let mut end = self.buffer.line_to_byte(last + 1).unwrap_or(len);
+        let mut lines: Vec<(String, String)> = Vec::new();
+        for n in first..=last {
+            let s = self.buffer.line_to_byte(n).unwrap_or(len);
+            let e = self.buffer.line_to_byte(n + 1).unwrap_or(len);
+            let raw = self.buffer.slice(s..e).to_string();
+            let content = self.buffer.line(n).to_string();
+            let term = if raw.len() >= content.len() {
+                raw[content.len()..].to_string()
+            } else {
+                String::new()
+            };
+            lines.push((content, term));
+        }
+        if end == len && lines.len() > 1 {
+            let ghost = lines
+                .last()
+                .map(|(c, t)| c.is_empty() && t.is_empty())
+                .unwrap_or(false);
+            if ghost {
+                lines.pop();
+                last -= 1;
+                end = self.buffer.line_to_byte(last + 1).unwrap_or(len);
+            }
+        }
+        (first, last, lines, start, end)
+    }
+
+    /// F-03：当前行 / 选中行 上移或下移一段（Alt+↑/↓）。一次撤销可回退。
+    pub fn move_lines(&mut self, up: bool) -> bool {
+        if !self.editable() {
+            return false;
+        }
+        let len = self.buffer.len_bytes();
+        let count = self.buffer.line_count();
+        let (first, last, lines, start, end) = self.selected_lines();
+        let sep = self.line_sep();
+        let old_cursor = self.cursor;
+        let old_anchor = self.anchor;
+        let (rs, re, new_text, delta, span) = if up {
+            if first <= 1 {
+                return false;
+            }
+            let prev = self.buffer.line(first - 1).to_string();
+            let rs = self.buffer.line_to_byte(first - 1).unwrap_or(0);
+            let re = end;
+            let mut new_text = String::new();
+            for (i, (c, _)) in lines.iter().enumerate() {
+                new_text.push_str(c);
+                if i + 1 < lines.len() {
+                    new_text.push_str(sep);
+                }
+            }
+            new_text.push_str(sep);
+            new_text.push_str(&prev);
+            if last < count {
+                new_text.push_str(sep);
+            }
+            let delta = -(prev.len() as isize + sep.len() as isize);
+            let span: usize = lines.iter().map(|(c, t)| c.len() + t.len()).sum();
+            (rs, re, new_text, delta, span)
+        } else {
+            if last >= count {
+                return false;
+            }
+            let next = self.buffer.line(last + 1).to_string();
+            let rs = start;
+            let re = if last + 1 < count {
+                self.buffer.line_to_byte(last + 2).unwrap_or(len)
+            } else {
+                len
+            };
+            let mut new_text = String::new();
+            new_text.push_str(&next);
+            new_text.push_str(sep);
+            for (i, (c, _)) in lines.iter().enumerate() {
+                new_text.push_str(c);
+                if i + 1 < lines.len() {
+                    new_text.push_str(sep);
+                }
+            }
+            if last + 1 < count {
+                new_text.push_str(sep);
+            }
+            let delta = next.len() as isize + sep.len() as isize;
+            let span: usize = lines.iter().map(|(c, t)| c.len() + t.len()).sum();
+            (rs, re, new_text, delta, span)
+        };
+        let old = self.buffer.slice(rs..re).to_string();
+        if old == new_text {
+            return false;
+        }
+        let len_delta = new_text.len() as isize - old.len() as isize;
+        let remap = |p: usize| -> usize {
+            if up {
+                let block_start = rs + (-delta) as usize;
+                if p >= block_start && p <= block_start + span {
+                    ((p as isize + delta).max(rs as isize)) as usize
+                } else if p > re {
+                    (p as isize + len_delta) as usize
+                } else {
+                    p
+                }
+            } else if p >= rs && p <= rs + span {
+                (p as isize + delta) as usize
+            } else if p > re {
+                (p as isize + len_delta) as usize
+            } else {
+                p
+            }
+        };
+        match self.buffer.replace(rs..re, &new_text) {
+            Ok(_) => {
+                self.io.append_wal(rs, old.len(), &new_text);
+                self.undo.record(rs, &old, &new_text);
+                let new_len = self.buffer.len_bytes();
+                self.cursor = remap(old_cursor).min(new_len);
+                self.anchor = old_anchor.map(|p| remap(p).min(new_len));
+                self.dirty = true;
+                true
+            }
+            Err(e) => {
+                self.save_error = Some(format!("移动行失败：{e}"));
+                false
+            }
+        }
+    }
+
+    /// F-03：复制当前行 / 选中行（Ctrl+D）。光标留在原行。
+    pub fn duplicate_lines(&mut self) -> bool {
+        if !self.editable() {
+            return false;
+        }
+        let len = self.buffer.len_bytes();
+        let count = self.buffer.line_count();
+        let (_first, last, lines, _start, end) = self.selected_lines();
+        let sep = self.line_sep();
+        let mut joined = String::new();
+        for (i, (c, _)) in lines.iter().enumerate() {
+            joined.push_str(c);
+            if i + 1 < lines.len() {
+                joined.push_str(sep);
+            }
+        }
+        let (at, ins) = if last < count {
+            (end, format!("{joined}{sep}"))
+        } else {
+            (len, format!("{sep}{joined}"))
+        };
+        match self.buffer.replace(at..at, &ins) {
+            Ok(_) => {
+                self.io.append_wal(at, 0, &ins);
+                self.undo.record(at, "", &ins);
+                self.anchor = None;
+                self.dirty = true;
+                true
+            }
+            Err(e) => {
+                self.save_error = Some(format!("复制行失败：{e}"));
+                false
+            }
+        }
+    }
+
+    /// F-03：删除当前行 / 选中行（Ctrl+Shift+K）。一次撤销可回退。
+    pub fn delete_lines(&mut self) -> bool {
+        if !self.editable() {
+            return false;
+        }
+        let len = self.buffer.len_bytes();
+        let count = self.buffer.line_count();
+        let sep = self.line_sep();
+        let (first, last, _lines, start, end) = self.selected_lines();
+        let (ds, de) = if last < count {
+            (start, end)
+        } else if first > 1 {
+            (start.saturating_sub(sep.len()), len)
+        } else {
+            (0, len)
+        };
+        if de <= ds {
+            return false;
+        }
+        let old = self.buffer.slice(ds..de).to_string();
+        match self.buffer.replace(ds..de, "") {
+            Ok(_) => {
+                self.io.append_wal(ds, old.len(), "");
+                self.undo.record(ds, &old, "");
+                self.cursor = ds.min(self.buffer.len_bytes());
+                self.anchor = None;
+                self.dirty = true;
+                true
+            }
+            Err(e) => {
+                self.save_error = Some(format!("删除行失败：{e}"));
+                false
+            }
+        }
+    }
+
+    /// F-04：整理当前文档的中文排版。返回 `Some(改动处数)`；只读/锁定返回 `None`。
+    pub fn normalize_cjk(&mut self) -> Option<usize> {
+        if !self.editable() {
+            return None;
+        }
+        let len = self.buffer.len_bytes();
+        let old = self.buffer.slice(0..len).to_string();
+        let (new, changes) = crate::cjkfmt::normalize(&old);
+        if changes == 0 || new == old {
+            return Some(0);
+        }
+        match self.buffer.replace(0..len, &new) {
+            Ok(_) => {
+                self.io.append_wal(0, len, &new);
+                self.undo.record(0, &old, &new);
+                self.cursor = self.cursor.min(self.buffer.len_bytes());
+                self.anchor = None;
+                self.dirty = true;
+                Some(changes)
+            }
+            Err(e) => {
+                self.save_error = Some(format!("排版整理失败：{e}"));
+                None
+            }
+        }
+    }
+
+    /// 撤销/重做之后重新判定脏标记：**退回和磁盘一致的状态时脏点要消失**（UI-15）。
+    ///
+    /// 以前 `dirty` 只在保存时清，撤销回原文也一直显示「未保存」，用户会以为还得再存一次。
+    fn refresh_dirty(&mut self) {
+        let text = self.buffer.slice(0..self.buffer.len_bytes());
+        let h = lumen_store::fnv1a64(text.as_bytes());
+        self.dirty = h != self.disk_hash;
+    }
+
+    pub fn undo(&mut self) {
+        if !self.editable() {
+            return;
+        }
+        if let Ok(Some(at)) = self.undo.undo(&mut self.buffer) {
+            self.cursor = at.min(self.buffer.len_bytes());
+            self.anchor = None;
+            self.dirty = true;
+            self.refresh_dirty();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if !self.editable() {
+            return;
+        }
+        if let Ok(Some(at)) = self.undo.redo(&mut self.buffer) {
+            self.cursor = at.min(self.buffer.len_bytes());
+            self.anchor = None;
+            self.dirty = true;
+            self.refresh_dirty();
+        }
+    }
+
+    pub fn move_cursor(&mut self, dir: i32, extend: bool) {
+        let target = if dir < 0 {
+            self.cursor - self.prev_char_len(self.cursor)
+        } else {
+            self.cursor + self.next_char_len(self.cursor)
+        };
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = target;
+    }
+
+    /// 按词移动（Ctrl+←/→，IX-07）。
+    ///
+    /// 规则（和双击选词同一套"词"的定义）：
+    /// - 拉丁/数字：整词（`foo_bar` 算一个）
+    /// - 中文：一次 2 字（双字词占绝对多数，见 `lumen_syntax::words`）
+    /// - 标点/空白：先跳过，再落到词边界上（`、双击` 上按 Ctrl+→ 会落到"选"）
+    pub fn move_cursor_word(&mut self, dir: i32, extend: bool) {
+        fn is_cjk(c: char) -> bool {
+            matches!(c as u32,
+                0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F)
+        }
+        let len = self.buffer.len_bytes();
+        let at = self.cursor.min(len);
+        let text = self.buffer.slice(0..len).to_string();
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let is_word = |c: char| c.is_alphanumeric() || c == '_' || is_cjk(c);
+        let mut idx = chars.partition_point(|(o, _)| *o < at);
+        let target = if dir < 0 {
+            while idx > 0 && !is_word(chars[idx - 1].1) {
+                idx -= 1;
+            }
+            let mut n = 0usize;
+            while idx > 0 && is_word(chars[idx - 1].1) {
+                let c = chars[idx - 1].1;
+                idx -= 1;
+                n += 1;
+                if is_cjk(c) && n >= 2 {
+                    break;
+                }
+            }
+            chars.get(idx).map(|(o, _)| *o).unwrap_or(0)
+        } else {
+            while idx < chars.len() && !is_word(chars[idx].1) {
+                idx += 1;
+            }
+            let mut n = 0usize;
+            while idx < chars.len() && is_word(chars[idx].1) {
+                let c = chars[idx].1;
+                idx += 1;
+                n += 1;
+                if is_cjk(c) && n >= 2 {
+                    break;
+                }
+            }
+            chars.get(idx).map(|(o, _)| *o).unwrap_or(len)
+        };
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = target.min(len);
+    }
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let a = self.anchor?;
+        if a == self.cursor {
+            None
+        } else if a < self.cursor {
+            Some((a, self.cursor))
+        } else {
+            Some((self.cursor, a))
+        }
+    }
+}
+
+/// 选区里已经**正好**被 `mark` 包着 → 脱掉一层（点第二次 = 取消格式）。
+///
+/// `***x***` 这种歧义（`*` 与 `**` 共用字符）不拆：宁可再叠一层，也不要把粗体降级成斜体。
+fn strip_wrapping(inner: &str, mark: &str) -> Option<String> {
+    let m = mark.len();
+    if m == 0 || inner.len() < 2 * m {
+        return None;
+    }
+    if !inner.starts_with(mark) || !inner.ends_with(mark) {
+        return None;
+    }
+    let c = mark.chars().next()?;
+    let after_head = inner[m..].chars().next();
+    let before_tail = inner[..inner.len() - m].chars().next_back();
+    if after_head == Some(c) || before_tail == Some(c) {
+        return None;
+    }
+    Some(inner[m..inner.len() - m].to_string())
+}
+
+fn prev_boundary(s: &str, at: usize) -> usize {
+    if at == 0 {
+        return 0;
+    }
+    let mut i = at - 1;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_boundary(s: &str, at: usize) -> usize {
+    let len = s.len();
+    if at >= len {
+        return len;
+    }
+    let mut i = at + 1;
+    while i < len && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// 打开体积闸门（PF-02）：>200MB 只读、>2GB 拒绝。
+///
+/// 以前这两条只写在**启动参数**那条路上，`open_file_at`（文件→打开 / 双击 / 最近列表）
+/// 完全没有闸门 —— 300MB 的 md 照样整篇载入、可读可写。
+pub enum SizeGate {
+    Ok,
+    /// 超过 200MB：能看能搜，但不允许改
+    ReadOnly(String),
+    /// 超过 2GB：直接拒绝（防止把内存吃光）
+    Refuse(String),
+}
+
+pub fn size_gate(path: &std::path::Path, zh: bool) -> SizeGate {
+    let Ok(m) = std::fs::metadata(path) else {
+        return SizeGate::Ok;
+    };
+    let size = m.len();
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if size > 2 << 30 {
+        return SizeGate::Refuse(if zh {
+            format!("《{name}》有 {:.1} GB，超过 2 GB 上限，不打开（防止把内存吃光）", size as f64 / (1u64 << 30) as f64)
+        } else {
+            format!("File is {:.1} GB, over the 2 GB limit", size as f64 / (1u64 << 30) as f64)
+        });
+    }
+    if size > 200 << 20 {
+        return SizeGate::ReadOnly(if zh {
+            format!("《{name}》超过 200 MB，以只读方式打开")
+        } else {
+            format!("{name} is over 200 MB, opened read-only")
+        });
+    }
+    SizeGate::Ok
+}
+
+/// 段落级标记的种类（UI-32/33）：编号要按行递增，标记要**替换**不要叠加。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LineMark {
+    Quote,
+    Bullet,
+    /// 有序列表：第一行用起始号（已有编号就接着数），后面依次 +1
+    Ordered,
+    Heading(u8),
+}
+
+/// F-11：正在拖右下角把手的图片
+#[derive(Debug, Clone)]
+pub struct ImageResize {
+    pub src: String,
+    pub start_x: f32,
+    pub start_w: f32,
+    pub cur_w: f32,
+}
+
+pub struct LumenApp {
+    pub lang: Lang,
+    pub docs: Vec<Document>,
+    pub active: usize,
+    pub sidebar_open: bool,
+    pub sidebar_w: f32,
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_index: usize,
+    pub render_mode: lumen_syntax::RenderMode,
+    pub zoom: f32,
+    pub status_right: String,
+    /// F-31：欢迎页的状态（模板样张的热区 / 滚动偏移 / 可视区）。不在欢迎页时是默认值。
+    pub welcome: crate::ui::welcome::WelcomeState,
+    pub maximized: bool,
+    /// 菜单刚打开的时刻：用来忽略"打开它的那一次点击"，否则点开就被自己的 click 关掉
+    pub menu_opened_at: f64,
+    /// 编辑区右键菜单的位置（`Some` = 菜单开着）
+    pub editor_menu: Option<egui::Pos2>,
+    /// 单行格式工具栏是否显示（视图菜单可开关）
+    pub toolbar_open: bool,
+    /// 编辑区行号槽是否显示（视图菜单可关）
+    pub line_numbers: bool,
+    /// 上一帧的活动标签（用来检测"切换了标签"，好同步侧栏目录）
+    pub last_active: usize,
+    /// 工具栏「样式」下拉是否展开
+    /// 最后一次**非空**选区 `(a, b)`。
+    ///
+    /// 用户报"选中后点 B 无效、跨行也失效"：点击工具栏那一帧选区被别的逻辑清掉了，
+    /// 于是 `wrap_selection` 拿到 None，只在光标处插了一对空 `****`。
+    /// 记一份，命令执行时优先用当前选区、没有就用它。
+    pub sel_memo: Option<(usize, usize)>,
+    pub style_menu: bool,
+    /// 菜单打开的时刻：避免"刚打开就被『点外面』关掉"（首帧 area_rect 还是 None）
+    pub style_menu_at: f64,
+    /// 是否处于全屏（F11 / 视图菜单）。全屏时标题栏的最大化按钮变成"退出全屏"。
+    pub fullscreen: bool,
+    pub font_missing: bool,
+    pub last_error: Option<String>,
+    pub polished: bool,
+    pub last_size: (f32, f32),
+    /// --debug-keys：把按键事件写进 lumen-keys.log
+    pub debug_keys: bool,
+    /// 当前打开的下拉菜单（0=文件 1=编辑 2=视图 3=帮助）
+    pub menu_open: Option<usize>,
+    /// 命令面板刚打开：下一帧把焦点给输入框（之后不再抢，否则收不到 Enter）
+    pub palette_focus_pending: bool,
+    /// 已设置的窗口标题（变了才发 ViewportCommand，避免每帧刷）
+    pub title_cache: String,
+    /// 「关于」窗口是否打开
+    pub about_open: bool,
+    /// F-20：版本历史（快照）浮层开着没
+    pub history_open: bool,
+    /// F-20：版本历史面板的缓存状态（列表 / 选中 / diff / 状态行 / 命中区）
+    pub history: crate::ui::history::HistoryState,
+    /// F-22：检查器（文档元数据：摘要 / 状态 / 标签 / 关键词）浮层开着没
+    pub inspector_open: bool,
+    /// F-22：检查器表单 / 结果行 / 热区（见 `ui::inspector`）
+    pub inspector: crate::ui::inspector::InspectorState,
+    /// F-29：合集连续预览（只读）浮层开着没
+    pub collection_open: bool,
+    /// F-29：合集连续预览的选章 / 按需载入 / 热区状态
+    pub collection: crate::ui::collection::CollectionState,
+    /// F-23：卡片与大纲（Corkboard / Outliner）浮层开着没
+    pub board_open: bool,
+    /// F-23：卡片墙 + 大纲表的缓存、选中、拖拽、虚拟化窗口与回执（见 `ui::corkboard`）
+    pub board: crate::ui::corkboard::BoardState,
+    /// F-27：人物与设定（提及表）浮层开着没
+    pub mentions_open: bool,
+    /// F-27：提及表面板状态（词表 / 输入 / 缓存索引 / 回执 / 热区，见 `ui::mentions`）
+    pub mentions_ui: crate::ui::mentions::MentionsUiState,
+    /// F-27：浮层打开时本帧暂存的输入事件（只在浮层里放出来，正文编辑器收不到）
+    pub mentions_deferred_events: Vec<egui::Event>,
+    /// F-26：项目内替换（全库替换）浮层开着没
+    pub replace_open: bool,
+    /// F-26：项目内替换的查询 / 预览 / 勾选 / 后台结果 / 报告（见 `ui::replace`）
+    pub replace_ui: crate::ui::replace::ReplaceUiState,
+    /// F-25：写作统计浮层开着没（视图菜单 / 命令面板 / 用例都设它）
+    pub stats_open: bool,
+    /// F-25：写作统计面板的表单 / 逐章表 / 回执 / 热区（见 `ui::stats`）
+    pub stats_ui: crate::ui::stats::StatsUiState,
+    /// F-25：统计的运行时状态（`.lumen/stats.json` 的 StatsStore、节流、注入日期、键盘暂存）
+    pub stats_rt: crate::ui::stats::StatsRuntime,
+    /// 提示条（错误必须让人看见——之前 last_error 只赋值不渲染）
+    pub toasts: Vec<crate::ui::toast::Toast>,
+    /// 底栏这一帧的热区与悬停状态（UI-36/37）：用例与截图脚本都读它
+    pub status_hits: crate::ui::statusbar::StatusHits,
+    /// 标签栏横向滚动偏移（标签超过 13 个就放不下了，e2e-c 57）
+    pub tab_scroll: f32,
+    /// 命令面板是否已"进入待选"（按过 ↓ 或已有查询串）
+    pub palette_armed: bool,
+    /// 查找/替换面板
+    pub find_open: bool,
+    pub find_replace_mode: bool,
+    pub find_query: String,
+    pub find_replace: String,
+    pub find_case: bool,
+    pub find_whole_word: bool,
+    /// 命中区间（字节），升序
+    pub find_hits: Vec<(usize, usize)>,
+    /// 当前命中下标
+    pub find_index: usize,
+    /// 下一帧把焦点给查找输入框
+    pub find_focus_pending: bool,
+    /// 打开查找时的光标位置（Esc 关回去用）
+    pub find_origin: usize,
+    /// 命中数被截断（显示 "20000+"，但仍作用于全文）
+    pub find_capped: bool,
+    /// 上一次刷新命中的时刻（大文档做防抖）
+    pub find_last_refresh: f64,
+    /// 期间发生过替换（此时 Esc 不回原位，否则光标会落进被改写的区域）
+    pub find_replaced: bool,
+    /// 待确认的"全部替换"（命中数太大时先问一句）
+    pub find_confirm_all: bool,
+    /// 正则模式（查找与替换共用同一个开关）
+    pub find_regex: bool,
+    /// 正则语法错误。**不弹 toast**，就写在查找面板里——边打字边改，弹窗会一直糊屏
+    pub find_error: Option<String>,
+    /// 正则模式编译好的表达式：替换时要靠它展开 `$1`
+    pub find_compiled: Option<regex::Regex>,
+    /// 项目级搜索（Ctrl+Shift+F）：面板开着没
+    pub project_open: bool,
+    pub project_query: String,
+    pub project_regex: bool,
+    pub project_case: bool,
+    /// 搜索结果的平铺列表（按文件路径、再按偏移排序）
+    pub project_results: Vec<crate::ui::project_search::Hit>,
+    pub project_index: usize,
+    /// 这一轮扫了几个文件、结果有没有被截断
+    pub project_files: usize,
+    pub project_truncated: bool,
+    pub project_error: Option<String>,
+    pub project_focus_pending: bool,
+    /// 上一次项目搜索的时刻（打字防抖：0.35 秒静下来才扫盘）
+    pub project_last_search: f64,
+    /// 后台项目搜索的接收端：UI 线程不再自己扫盘（PF-07），每帧来收一次结果
+    pub project_pending: Option<
+        std::sync::mpsc::Receiver<Result<crate::ui::project_search::Outcome, String>>,
+    >,
+    /// 后台搜索还在跑（摘要行显示「搜索中…」，并且要持续请求重绘）
+    pub project_searching: bool,
+    /// 最近打开过的工程（欢迎页直接用，省一次读盘）
+    pub recent: Vec<crate::session::RecentProject>,
+    /// 上次写 GUI 状态文件的时刻（节流 1 秒）与上次写的内容（内容没变就不落盘）
+    pub status_saved_at: f64,
+    pub status_last: String,
+    /// IME 日志用：上一次上报的光标位置
+    pub ime_log_last: String,
+    /// 是否已经发过 IMEAllowed(true)
+    pub ime_allowed_sent: bool,
+    /// 上报过多少次 IME 矩形（日志用）
+    pub ime_report_frames: u64,
+    /// 全局配置（字号/会话恢复三态/自动保存）
+    pub config: crate::config::Config,
+    /// 首选项窗口开着没
+    pub prefs_open: bool,
+    /// 快捷键一览开着没
+    pub shortcuts_open: bool,
+    /// 崩溃日志窗口开着没
+    pub crash_open: bool,
+    /// 崩溃日志内容（路径, 正文）
+    pub crash_info: Option<(String, String)>,
+    /// 导入降级报告（标题、一行摘要、详情）
+    pub import_report: Option<(String, String, String)>,
+    /// 拼写检查器（词表加载失败就是空的，不会把满屏标红）
+    pub spell: lumen_spell::SpellChecker,
+    /// 拼写检查开着没（默认开，写作软件的预期）
+    pub spell_on: bool,
+    /// 上次检查时的（长度, 文档版本），避免每次重算
+    pub spell_stamp: (usize, u64),
+    /// 会话恢复开关（hot exit，由 config 派生）
+    pub hot_exit: bool,
+    /// 上次写会话的时刻（节流用，Zed 是 100ms，我们 2s 足够）
+    pub session_saved_at: f64,
+    /// 待弹出的原生对话框（`run_command` 里拿不到 ctx，先记下来，`ui()` 统一弹）
+    pub pending_dialog: Option<crate::dialog::Kind>,
+    /// 关闭确认：`Some(..)` 时 UI 上有一张"要不要保存"的窗
+    pub close_confirm: Option<CloseIntent>,
+    /// 这次确认涉及哪些标签（关闭延后到用户答完）
+    pub close_victims: Vec<usize>,
+    /// 选"保存"时按顺序处理：有路径的直接存，没路径的弹"另存为"，队列空才真正关闭
+    pub save_queue: Vec<usize>,
+    /// 正在等"另存为"对话框的那个标签
+    pub awaiting_save: Option<usize>,
+    /// 用户已经点了"保存"：等队列跑完要执行的关闭动作（关标签 / 关窗口）
+    pub pending_intent: Option<CloseIntent>,
+    /// 命令面板刚打开（用于跳过"打开它的那一次点击"的关外判定）
+    pub palette_just_opened: bool,
+    /// 面板打开的时刻：0.2 秒内都不做"点外面关掉"（egui 一帧可能跑多趟，
+    /// 单靠一个 bool 会在第二趟被清掉）
+    pub palette_opened_time: f64,
+    /// 连击计数（自己数，不依赖 egui 的 double_clicked——它要求"同一个 widget"，
+    /// 而编辑区是自绘的，没有 widget 响应）
+    pub click_seq: u8,
+    /// 上一次按下的时刻与位置
+    pub click_at: f64,
+    pub click_pos: egui::Pos2,
+    /// IME 预编辑串（拼音还没上屏那一段）
+    pub ime_preedit: String,
+    /// 备用来源：egui 事件里的 `ImeEvent::Preedit`（winit 的 WM_IME_COMPOSITION 转来的）。
+    /// 我们自己的 imm32 轮询读不到串时（TSF 输入法），这条路可能读得到。
+    pub ime_preedit_egui: String,
+    /// 光标矩形（屏幕坐标）。每帧都要上报给输入法，否则组合会被打断
+    pub ime_caret: Option<egui::Rect>,
+    /// 切换显示档位前的滚动锚点（首行字节，用于切完还原）
+    pub scroll_anchor: Option<usize>,
+    /// 软换行开关
+    pub wrap: bool,
+    /// 打字机模式：光标行垂直居中（F-01，2026-12-15）
+    pub typewriter: bool,
+    /// 专注模式：非当前段落降明度（F-02）
+    pub focus_mode: bool,
+    /// 上一帧编辑区的矩形（用例 / 打字机居中自检用；和 theme 常量不一定对得上）
+    pub last_editor_rect: egui::Rect,
+    /// F-10..F-13 图片：纹理 LRU 缓存（每 app 一份）
+    pub image_cache: crate::ui::imageblock::ImageCache,
+    /// 图片显示宽度覆盖（key = md 里的 src 原文；工程模式存 `.lumen/images.json`）
+    pub image_widths: std::collections::HashMap<String, f32>,
+    /// `image_widths` 是按哪个工程根读的（切换工程时重读）
+    pub image_widths_root: Option<std::path::PathBuf>,
+    /// 宽度覆盖 / 布局变化时 +1（进换行缓存 key，保证图片高度跟着重算）
+    pub image_epoch: u64,
+    /// 正在拖拽调宽的图片
+    pub image_resize: Option<ImageResize>,
+    /// F-15 第二半：缺图占位块被点了「重新选择」——(逻辑行号 0 起, 当时行里的 src 原文)。
+    /// editor 只写这里；`ui()` 在**下一帧开头**把它转成 `pending_dialog` 的 `ReselectImage`。
+    pub image_reselect_request: Option<(usize, String)>,
+    /// F-24：回收站浮层是否打开（标题栏视图菜单 / 命令面板 / 用例都设它）
+    pub trash_open: bool,
+    /// F-24：回收站条目缓存（`None` = 下次画面板时从磁盘重读）
+    pub trash_entries: Option<Vec<lumen_store::TrashEntry>>,
+    /// F-24：回收站里正在等第二次确认的动作（永久删除一条 / 清空回收站）
+    pub trash_confirm: Option<crate::ui::trash::TrashConfirm>,
+    /// F-24：回收站面板里就地显示的错误（同时进 `last_error` → 全局错误提示，不自动消失）
+    pub trash_error: Option<String>,
+    /// F-24：恢复时撞到同名文件的条目 id（面板据此把「恢复」换成「换个名字恢复」）
+    pub trash_conflict: Option<String>,
+    /// F-24：回收站面板本帧的按钮热区（用例 / 截图脚本用）
+    pub trash_hits: crate::ui::trash::TrashHits,
+    /// 本帧的 egui 时间（`ui()` 开头更新）：拿不到 ctx 的 App 层动作（回收站恢复等）用它给信息提示计时
+    pub ui_now: f64,
+    /// 刚在 handle_shortcuts 里用剪贴板位图插入了图片：本帧的文本 Paste 事件要吞掉
+    pub paste_image_consumed: bool,
+    /// F-10：上一帧系统按键 V 是否按下（边沿检测，防长按连插）
+    pub clip_v_down: bool,
+    /// 打字机上次居中时的状态 (活动标签, 光标字节, 文档版本, 视口高度 x100)：
+    /// 只有变了才重新居中，用户手滚时不被每帧拽回
+    pub typewriter_seen: Option<(usize, usize, u64, i32)>,
+    /// 正在拖边 resize：(按下点, 按下时的窗口尺寸)
+    pub resize_from: Option<(egui::Pos2, egui::Vec2)>,
+    /// 拖标题栏时记录起点，用于判断"拖到屏幕顶 = 最大化"
+    /// 拆到独立窗口的文档（同进程立即视口）
+    pub detached: Vec<DetachedWin>,
+    /// 拆窗口的自增序号：保证 ViewportId 不会复用同一个（关掉再拆要能重开）
+    pub detach_seq: u64,
+    /// 刚被拖出去的窗口：`(视口, 抓点相对窗口左上角的偏移, 松手时指针的屏幕坐标)`。
+    /// 只用来在创建那一帧把窗口摆到光标底下（见 `draw_detached_windows`）。
+    pub drag_out: Option<(egui::ViewportId, egui::Vec2, egui::Pos2)>,
+    /// 已经补过 DWM 圆角/描边的子窗口（只补一次，运行中反复改样式会缩窗口）
+    pub polished_children: Vec<egui::ViewportId>,
+    /// 主窗口的 hwnd（启动时 `win::polish` 认下来就记住，0 = 还没认到）。
+    ///
+    /// 为什么必须记住：拆出去的窗口标题也是 `<文档> — lumen`，运行中按标题现查会把
+    /// 刚拆出去的那个认成主窗口，于是**真正要补圆角的窗口被排除掉**（UI-26）。
+    pub main_hwnd: isize,
+    /// 已经认领到原生窗口的子视口：(视口, hwnd)。圆角按 hwnd 补，不按标题猜。
+    pub child_hwnd: Vec<(egui::ViewportId, isize)>,
+    /// 拆窗关闭时选了「保存」、正在等「另存为」结果的那个视口（UI-27）。
+    pub detached_save_wait: Option<egui::ViewportId>,
+    /// 下一帧要把哪个子窗口提到前台（外部双击文件、重复打开同一个文件时用）
+    pub pending_focus: Option<egui::ViewportId>,
+    /// 上次自动保存的时刻（秒，egui 时钟）。`config.autosave_secs > 0` 才用。
+    pub last_autosave: f64,
+    /// 上次拆出去窗口的几何 `[x, y, w, h]`（点）。甩新窗口时按它摆回原处。
+    pub detached_geom: Option<[f32; 4]>,
+    /// 编辑区上帧算出的"首个可见行号"（0 基）：切档还原要用它，不能用 scroll/行高 反推
+    pub visible_first_line: Option<usize>,
+    /// 新拆出去的窗口还要强制重绘几帧。
+    ///
+    /// 为什么不是"重绘一次"：拖标签甩窗口时，文档是在**主窗口绘制过程中**才挂进
+    /// `detached` 的，子窗口的**首帧**往往还是旧内容（真机上表现为"新窗口里是欢迎页"，
+    /// 而 `--detach=0` 启动的窗口一切正常）。给几帧把正确的画面画上去。
+    pub child_boot: Vec<(egui::ViewportId, u8)>,
+    /// 拆出去的窗口**这一帧**的外框（屏幕坐标，点）。只在 `show_viewport_immediate`
+    /// 里取得到，所以每帧采一次缓存下来：拖动窗口边框是系统在管，egui 收不到那次拖动，
+    /// "子窗口压在标签条上"只能靠外框自己算（UI-41）。
+    pub child_rects: Vec<(egui::ViewportId, egui::Rect)>,
+    /// 上一帧左键按着吗（边沿检测：**按下 → 松开**那一帧才收回，UI-41）
+    pub drag_back_down: bool,
+    /// 这一趟按下是从"标签条外面"开始的吗。
+    ///
+    /// 为什么要有它：窗口已经停在标签条上时，用户点它是想**用它**（点正文、点按钮），
+    /// 不是想收回。只有"从外面拖进来"这一趟才允许松手收回。
+    pub drag_back_armed: bool,
+    /// 有子窗口压在标签条上时，它的外框（**主窗口客户区坐标**）。
+    /// `ui/tabs.rs` 拿它画"松手会收回"的高亮（UI-41）。
+    pub drag_back_rect: Option<egui::Rect>,
+    /// 关主窗时从拆窗收回来的那些文档（按 `serial`）。关窗确认列表据此给它们加
+    /// 「（拆出窗口）」标记：用户刚看着那个窗口，得知道它也在未保存清单里（UI-42）。
+    pub merged_serials: Vec<u64>,
+    /// 编辑区当前的行高（pt）。`record_scroll_anchor` 要用它把像素偏移换算成行号——
+    /// 以前这里写死 26.0，而实际行高是 `row_h * 1.66`（15pt 字号下约 31），
+    /// 于是记下来的锚点比真实位置偏下 20%，切换显示档位后正文会整体跳一下。
+    pub last_line_h: f32,
+    /// 行表重建次数（PF-08 的探针：没改动的文档连画多帧，这个数不该涨）
+    pub lines_rebuilds: u64,
+    /// 甩出来的窗口"该摆在哪"：从松手到窗口真正建出来之间要记着（IX-06）。
+    pub pending_child_pos: Option<(egui::ViewportId, egui::Pos2)>,
+    /// 这一帧正在画的是**拆出去的子窗口**（`WinMode::Detached`）。
+    ///
+    /// 有些快捷键在子窗口里语义不同：子窗口没有标签栏，Ctrl+W 该关**窗口**
+    /// （文档回到标签栏），而不是把文档从 `docs` 里删掉 —— 删掉之后
+    /// `draw_detached_doc` 的"画完再搬回去"就找不回文档，子窗口会永远停在
+    /// 空白的 `未命名` 文档上（状态栏 `1:1 0 字 0 字符`，UI-24）。
+    pub in_child: bool,
+    /// 本帧工具栏**画出来**的按钮 id（IX-08 的探针）
+    pub toolbar_shown: Vec<&'static str>,
+    /// 关窗确认浮层里「正文最后一行」到「动作行」的间距（IX-11 的探针，单位 pt）
+    pub close_confirm_gap: f32,
+    /// 关窗确认浮层里有几个动作（保存 / 不保存，UI-28 的探针：取消只留 × 和 Esc）
+    pub close_confirm_actions: usize,
+    /// 本帧因为窗口太窄而收进「⋯」菜单的按钮 id（IX-08 的探针）
+    pub toolbar_overflow: Vec<&'static str>,
+    /// 行表缓存（PF-08）。挂在 app 上而不是全局：多实例并行时不会互相顶掉。
+    pub(crate) lines_cache: Option<std::sync::Arc<crate::ui::editor::LinesCache>>,
+    /// 编辑区上帧算出的总视觉行数（软换行 / 硬切超长行之后）。验收探针：PF-01。
+    pub last_total_rows: usize,
+    pub drag_start: Option<egui::Pos2>,
+    /// 侧栏状态（P9）
+    pub sidebar: crate::sidebar::SidebarState,
+    /// 打开的工程（有 project.json 才有）
+    pub project: Option<lumen_store::Project>,
+    /// 光标最近一次移动/输入的时刻（秒）。用于「刚动过就先实心显示，再开始闪」
+    pub caret_epoch: f64,
+    /// 上一帧看到的光标位置，用来检测移动
+    pub last_caret: usize,
+}
+
+/// 构建时间戳：首次使用才格式化一次
+pub(crate) fn build_stamp() -> &'static str {
+    use std::sync::OnceLock;
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| {
+        let d = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("rust {}.{} · {}", 0, 0, d)
+    })
+}
+
+
+/// 拆列表项：返回 (缩进, 标记, 标记之后的内容)
+fn split_list_item(line: &str) -> Option<(String, String, String)> {
+    let indent: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+    let rest = &line[indent.len()..];
+    // 无序：- * +
+    for m in ["- ", "* ", "+ "] {
+        if let Some(r) = rest.strip_prefix(m) {
+            return Some((indent, m.to_string(), r.to_string()));
+        }
+    }
+    // 有序：1. / 1)
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        let after = &rest[digits.len()..];
+        for m in [". ", ") "] {
+            if let Some(r) = after.strip_prefix(m) {
+                return Some((indent, format!("{digits}{m}"), r.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// 下一个标记：有序列表 +1，无序原样
+fn next_marker(marker: &str) -> String {
+    let digits: String = marker.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return marker.to_string();
+    }
+    let n: u64 = digits.parse().unwrap_or(1);
+    let tail = &marker[digits.len()..];
+    format!("{}{}", n + 1, tail)
+}
+
+/// 引用前缀（可以是嵌套 `> > `）
+fn quote_prefix(line: &str) -> Option<String> {
+    let mut prefix = String::new();
+    let mut rest = line;
+    loop {
+        let t = rest.trim_start_matches([' ', '\t']);
+        if let Some(r) = t.strip_prefix('>') {
+            let r = r.strip_prefix(' ').unwrap_or(r);
+            prefix.push_str("> ");
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    if prefix.is_empty() { None } else { Some(prefix) }
+}
+
+
+/// 命中数上限（渲染层降级，正确性不降级——学 VS Code 的 MATCHES_LIMIT）
+pub const FIND_HITS_CAP: usize = 20_000;
+
+/// "全部替换"超过这个数量就先确认（我们是单线程 UI，一口气跑大会僵住）
+pub const FIND_CONFIRM_THRESHOLD: usize = 500;
+
+/// 在 `text` 里找 `query` 的全部命中（不重叠，按字节升序）。
+///
+/// `case_sensitive` 关掉时按小写比较；`whole_word` 要求两侧不是字母数字/下划线。
+/// 编译查找用的正则。`whole_word` 用 `\b` 包一层（用户视角的"整个词"）。
+///
+/// 多行模式是必须的：写作者按行写 Markdown，`^#` 该匹配每一行的行首，
+/// "只匹配全文开头"那种行为没人要。
+pub fn build_find_regex(
+    pattern: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Result<regex::Regex, String> {
+    let pat = if whole_word { format!(r"\b(?:{pattern})\b") } else { pattern.to_string() };
+    regex::RegexBuilder::new(&pat)
+        .case_insensitive(!case_sensitive)
+        .multi_line(true)
+        // 上限 4MB：`(a{999}){999}` 这种写法会在编译期把内存吃光，宁可报错也不卡死 UI
+        .size_limit(1 << 22)
+        .build()
+        .map_err(|e| e.to_string().lines().next().unwrap_or("正则语法有误").to_string())
+}
+
+/// 正则模式下的全部命中（字节区间，升序）。语法错误 → Err，面板里直接显示。
+/// 只有正则模式才编译；返回 `Ok(None)` 表示"按字面量找"。
+fn build_find_regex_opt(app: &LumenApp) -> Result<Option<regex::Regex>, String> {
+    if !app.find_regex {
+        return Ok(None);
+    }
+    build_find_regex(&app.find_query, app.find_case, app.find_whole_word).map(Some)
+}
+
+pub fn find_all_regex(
+    text: &str,
+    pattern: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Result<Vec<(usize, usize)>, String> {
+    let re = build_find_regex(pattern, case_sensitive, whole_word)?;
+    Ok(re.find_iter(text).take(FIND_HITS_CAP + 1).map(|m| (m.start(), m.end())).collect())
+}
+
+pub fn find_all(text: &str, query: &str, case_sensitive: bool, whole_word: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if query.is_empty() {
+        return out;
+    }
+    let hay = if case_sensitive { text.to_string() } else { text.to_lowercase() };
+    let needle = if case_sensitive { query.to_string() } else { query.to_lowercase() };
+    // 注意：小写化后字节长度可能变（土耳其 dotless i 之类），中文/ASCII 不受影响，
+    // 这里用 find 循环而不是按索引映射，遇到长度不一致就退回大小写敏感匹配。
+    let shifted = hay.len() != text.len();
+    let src = if shifted { text } else { hay.as_str() };
+    let pat = if shifted { query } else { needle.as_str() };
+    let mut from = 0usize;
+    while let Some(rel) = src[from..].find(pat) {
+        let a = from + rel;
+        let b = a + pat.len();
+        let ok = if whole_word { is_word_boundary(src, a, b) } else { true };
+        if ok {
+            out.push((a, b));
+        }
+        from = (a + pat.len().max(1)).min(src.len());
+        if from >= src.len() {
+            break;
+        }
+    }
+    out
+}
+
+fn is_word_boundary(text: &str, a: usize, b: usize) -> bool {
+    let l = text[..a].chars().next_back().map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
+    let r = text[b..].chars().next().map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
+    !l && !r
+}
+
+
+/// 超过这个大小的文档不做拼写检查（每次编辑都会全文重查，大文件扛不住）
+pub const SPELL_MAX_BYTES: usize = 2 << 20;
+
+/// 目录扫描的字节上限。200MB 的日志文件不该在"打开"这个动作里被复制+扫一遍；
+/// 4MB 足够装下一本书的标题，越界就停并告诉用户（`toc_truncated`）。
+pub const TOC_MAX_BYTES: usize = 4 << 20;
+/// 目录条目上限：再多侧栏也翻不动，前面这些已经够导航了
+pub const TOC_MAX_ITEMS: usize = 4_000;
+
+/// 有上限地扫目录：最多读前 `max_bytes`，最多收 `max_items` 条。
+///
+/// 返回 `(标题列表, 是否被截断)`。**不再把整个文件复制成 String** ——
+/// 那是"打开 200MB 文件卡住"的真凶（一次 200MB 分配 + 全量逐行扫描）。
+pub fn scan_headings_capped(
+    buf: &DocBuffer,
+    max_bytes: usize,
+    max_items: usize,
+) -> (Vec<(usize, String)>, bool) {
+    let len = buf.len_bytes();
+    let take = len.min(max_bytes);
+    let text = buf.slice(0..take).to_string();
+    let mut out = scan_headings(&text);
+    let mut truncated = len > max_bytes;
+    if out.len() > max_items {
+        out.truncate(max_items);
+        truncated = true;
+    }
+    (out, truncated)
+}
+
+/// 扫 Markdown 的 ATX 标题（`#`），返回 (级别, 文本)。
+/// 跳过围栏代码块里的内容——里面写 `# 注释` 不是标题。
+pub fn scan_headings(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut fence: Option<&str> = None;
+    for line in text.lines() {
+        let t = line.trim_start();
+        let is_fence = t.starts_with("```") || t.starts_with("~~~");
+        if is_fence {
+            let mark = if t.starts_with("```") { "```" } else { "~~~" };
+            match fence {
+                None => fence = Some(mark),
+                Some(m) if m == mark => fence = None,
+                _ => {}
+            }
+            continue;
+        }
+        if fence.is_some() {
+            continue;
+        }
+        let hashes = t.chars().take_while(|c| *c == '#').count();
+        if hashes == 0 || hashes > 6 {
+            continue;
+        }
+        let rest = &t[hashes..];
+        if !rest.starts_with(' ') {
+            continue;
+        }
+        let title = rest.trim().trim_end_matches('#').trim();
+        if !title.is_empty() {
+            out.push((hashes, title.to_string()));
+        }
+    }
+    out
+}
+
+/// 词表位置：安装后是 `exe目录/dict`，开发时退回源码树里的 dict。
+fn load_spell_checker() -> lumen_spell::SpellChecker {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("dict"));
+        }
+    }
+    candidates.push(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("lumen-spell")
+            .join("dict"),
+    );
+    for dir in candidates {
+        if dir.join("en_common.dic").exists() {
+            return lumen_spell::SpellChecker::load(&dir);
+        }
+    }
+    lumen_spell::SpellChecker::empty()
+}
+
+/// 报告窗口里显示的文件名
+fn doc_title_for_report(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
+/// 内容指纹（和 store 里用的是同一套 FNV-1a）
+pub fn fnv1a64(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// 启动时把"上一次崩溃留下的 WAL"重放落盘（返回给用户的提示，None = 什么都没发生）。
+///
+/// 为什么要有这一步：`load_text` 只在**打开某篇文档**时重放它的 WAL；如果上次崩溃时
+/// 开着的那篇这次没被打开（用户从别处进），它的 WAL 就一直躺着——`replay_all` 本来就是
+/// 为这个场景写的，但一直没有调用点（静态审读 ST-07）。
+pub fn startup_recover(root: &std::path::Path) -> Option<String> {
+    let list = lumen_store::Wal::new(root).replay_all().ok()?;
+    let applied: usize = list.iter().map(|r| r.applied).sum();
+    let dropped: usize = list.iter().map(|r| r.dropped).sum();
+    if applied == 0 && dropped == 0 {
+        return None;
+    }
+    Some(if dropped > 0 {
+        format!("启动恢复：重放 {applied} 条编辑，另有 {dropped} 条没能重放（WAL 已保留）")
+    } else {
+        format!("启动恢复：重放 {applied} 条上次崩溃前没落盘的编辑")
+    })
+}
+
+/// 从文件路径往上找工程根（有 `.lumen/project.json` 的那一层）。
+///
+/// "双击工程里的一篇文档"不会先打开工程，但 WAL 必须锚在工程根上，
+/// 否则 CLI/启动重放都找不到它（真机测出来过）。
+pub fn find_project_root(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut cur = path.parent()?;
+    loop {
+        if cur.join(".lumen").join("project.json").is_file() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+/// 启动形态：决定窗口大小与侧栏展开与否（用户 2026-12-13 的口径）
+///
+/// - 单独打开一个 md/txt（不在任何 lumen 工程里）→ **小窗**：几百像素高就够看，
+///   侧栏默认收起。多开几个 txt 也不该每个都占一屏。
+/// - 工程文件 / docx / epub / 无参数启动 → **大窗**：侧栏展开、全功能。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shell {
+    Compact,
+    Full,
+}
+
+/// 从命令行参数判断启动形态（`main` 决定窗口尺寸、`LumenApp::new` 决定侧栏都用它）
+pub fn startup_shell_of(args: &[String]) -> Shell {
+    let mut file: Option<&String> = None;
+    for a in args {
+        if a.starts_with("--") {
+            // `--project=…`（打开工程）、`--prefs`、`--find=` 这些都是"带着活儿来的"
+            if a.starts_with("--project=") || a == "--prefs" || a == "--shortcuts" {
+                return Shell::Full;
+            }
+            continue;
+        }
+        file = Some(a);
+        break;
+    }
+    let Some(f) = file else {
+        return Shell::Full; // 无参：欢迎页 + 最近工程，给大窗
+    };
+    let path = std::path::PathBuf::from(f);
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "md" | "markdown" | "txt") {
+        return Shell::Full; // docx / epub / mobi / 其它：只读或转换，给大窗
+    }
+    if inside_project(&path) {
+        Shell::Full
+    } else {
+        Shell::Compact
+    }
+}
+
+/// 文件是否落在某个 lumen 工程里：祖先目录里有 `.lumen/project.json`
+///
+/// **必须看 `project.json`，不能只看 `.lumen/`**：会话草稿会往"文件旁边"写
+/// `.lumen/session/`（`session.rs`），于是单独开一个 md 的文件夹里也会冒出 `.lumen`。
+/// 只看目录名的话，第一次打开是"小窗的单文件"，第二次就变成"工程文件"——
+/// 窗口尺寸跟着跳变，用户会觉得"怎么每次开都不一样大"。
+pub fn inside_project(path: &std::path::Path) -> bool {
+    let start = if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent()
+    };
+    let mut cur = start;
+    while let Some(dir) = cur {
+        if dir.join(".lumen").join("project.json").is_file() {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+/// 当前进程的启动形态
+pub fn startup_shell() -> Shell {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    startup_shell_of(&args)
+}
+
+impl LumenApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // `--render=hidden|cursorline|all` 便于脚本化验收
+        let mut arg_files: Vec<std::path::PathBuf> = Vec::new();
+        // 默认「仅当前行」：不编辑的行隐藏标记，光标行露出源码（Typora 那种手感）。
+        // 用户上一次的选择存在 config.render_mode 里，下面读出来覆盖。
+        let mut start_mode = lumen_syntax::RenderMode::CursorLine;
+        let mut render_mode_arg_seen = false;
+        let mut project_arg: Option<std::path::PathBuf> = None;
+        let mut sidebar_arg: Option<crate::sidebar::Mode> = None;
+        let mut prefs_arg = false;
+        // `--find=<文本>`：带着查找面板和命中高亮启动（截图验收用，
+        // 否则"命中高亮长什么样"只能靠人眼在真机上点）
+        let mut find_arg: Option<String> = None;
+        // `--theme=dark|light`：命令行临时覆盖配置（截图验收、多人共用一台机器时用）
+        let mut theme_arg: Option<crate::theme::Mode> = None;
+        // `--project-search=<文本>`：带着项目搜索面板和结果启动（截图验收用）
+        let mut project_search_arg: Option<String> = None;
+        let mut find_regex_arg = false;
+        // `--detach=<下标>`：启动后把那一个标签拆到独立窗口（同进程立即视口）。
+        // 手工验收 / 截图要用——私有桌面上敲不了 Ctrl+K。
+        let mut detach_arg: Option<usize> = None;
+        let mut shortcuts_arg = false;
+        // `--about`：带着「关于」浮层启动（截图验收用，和 --prefs/--shortcuts 同族）
+        let mut about_arg = false;
+        // `--demo=<场景>`：把"用户点了几下"的效果直接摆出来（截图验收用，见 `demo_setup`）。
+        // 为什么不靠脚本点鼠标：选区跨几行、光标要落在 `**x**` 的 x 上，都依赖字体度量，
+        // 脚本按坐标点会随字号/DPI 漂——而截图要能一key重放。
+        let mut demo_arg: Option<String> = None;
+        for a in std::env::args().skip(1) {
+            if a == "--shortcuts" {
+                shortcuts_arg = true;
+                continue;
+            }
+            if a == "--about" {
+                about_arg = true;
+                continue;
+            }
+            if let Some(v) = a.strip_prefix("--demo=") {
+                demo_arg = Some(v.to_string());
+                continue;
+            }
+            if a == "--prefs" {
+                prefs_arg = true;
+                continue;
+            }
+            if let Some(v) = a.strip_prefix("--project-search=") {
+                project_search_arg = Some(v.to_string());
+                continue;
+            }
+            if let Some(v) = a.strip_prefix("--theme=") {
+                theme_arg = crate::theme::Mode::parse(v);
+                continue;
+            }
+            if a == "--find-regex" {
+                find_regex_arg = true;
+                continue;
+            }
+            if let Some(v) = a.strip_prefix("--find=") {
+                find_arg = Some(v.to_string());
+                continue;
+            }
+            if let Some(v) = a.strip_prefix("--detach=") {
+                detach_arg = v.parse().ok();
+                continue;
+            }
+            if let Some(v) = a.strip_prefix("--sidebar=") {
+                sidebar_arg = Some(match v {
+                    "toc" => crate::sidebar::Mode::Toc,
+                    "binder" => crate::sidebar::Mode::Binder,
+                    _ => crate::sidebar::Mode::Files,
+                });
+                continue;
+            }
+            if let Some(v) = a.strip_prefix("--project=") {
+                project_arg = Some(std::path::PathBuf::from(v));
+            } else if let Some(v) = a.strip_prefix("--render=") {
+                render_mode_arg_seen = true;
+                start_mode = match v {
+                    "hidden" => lumen_syntax::RenderMode::Hidden,
+                    _ => lumen_syntax::RenderMode::CursorLine,
+                };
+            } else if a.starts_with("--") {
+                // 认不出的开关：忽略，**不要**当成文件打开
+                // （`--debug-keys` 曾经开出一个叫 "--debug-keys" 的假标签）
+            } else {
+                arg_files.push(std::path::PathBuf::from(a));
+            }
+        }
+        // 配置必须**先读**：主题是配置的一部分，apply 之后再设就会先闪一下浅色再变深
+        let config = {
+            let mut c = crate::config::Config::load();
+            c.sanitize();
+            // 上次的显示档位（`--render=` 优先级更高，已经在上面设过 start_mode）
+            if !render_mode_arg_seen {
+                start_mode = match c.render_mode.as_str() {
+                    "hidden" => lumen_syntax::RenderMode::Hidden,
+                    "all" => lumen_syntax::RenderMode::All,
+                    _ => lumen_syntax::RenderMode::CursorLine,
+                };
+            }
+            c
+        };
+        let cjk = if config.font_cjk.is_empty() { None } else { Some(std::path::Path::new(&config.font_cjk)) };
+        let latin = if config.font_latin.is_empty() { None } else { Some(std::path::Path::new(&config.font_latin)) };
+        // 单开的 md/txt（小窗）不装粗体字体：省一份 ~19MB 的字体常驻，
+        // 代价只是 `**粗体**` 用描边模拟（editor.rs 里早有这条退化路径）
+        let shell = startup_shell();
+        crate::fonts::install_tuned(&cc.egui_ctx, cjk, latin, shell != Shell::Compact);
+        theme::set_mode(theme_arg.unwrap_or_else(|| config.theme_mode()));
+        // docs/43 P1: apply the configured four-colour preset/custom theme right after the light/dark mode
+        theme::apply_config(&config);
+        theme::apply(&cc.egui_ctx);
+        // `LUMEN_DEBUG_WIDGETS=1`：把每个控件的**命中矩形**画出来（真机排查坐标/重叠用）。
+        // 注意：egui 的 `style.debug` 只在 debug_assertions 下存在，所以这段只在 debug 构建里编。
+        #[cfg(debug_assertions)]
+        if std::env::var("LUMEN_DEBUG_WIDGETS").is_ok() {
+            cc.egui_ctx.all_styles_mut(|s| {
+                s.debug.show_widget_hits = true;
+                s.debug.show_interactive_widgets = true;
+            });
+        }
+        let font_missing = crate::fonts::system_fonts().ui_path.is_none();
+        // 窗口一出世就把 DWM 圆角/边框样式定好（首帧再改容易被 DWM 缓存）
+        // `polish` 顺手把**主窗口的 hwnd** 交回来：拆窗补圆角要靠它排除主窗口
+        let main_hwnd = crate::win::polish("lumen");
+        // 原生文件对话框以主窗为 owner（UI-GAP-4）：没有 owner 会被激活的主窗盖住
+        crate::dialog::set_owner_hwnd(main_hwnd);
+        let polished_at_create = main_hwnd != 0;
+        // 界面语言从配置读回来（G-27/G-30）：以前写死 `Lang::Zh`，
+        // 首选项里选了 English 重启就变回中文。
+        let lang = Lang::from_config(&config.lang).unwrap_or(Lang::Zh);
+        let typewriter0 = config.typewriter;
+        let focus0 = config.focus_mode;
+        let mut app = Self {
+            lang,
+            typewriter: typewriter0,
+            focus_mode: focus0,
+            typewriter_seen: None,
+            last_editor_rect: egui::Rect::NOTHING,
+            image_cache: Default::default(),
+            image_widths: Default::default(),
+            image_widths_root: None,
+            image_epoch: 0,
+            image_resize: None,
+            image_reselect_request: None,
+            paste_image_consumed: false,
+            clip_v_down: false,
+            trash_open: false,
+            trash_entries: None,
+            trash_confirm: None,
+            trash_error: None,
+            trash_conflict: None,
+            trash_hits: crate::ui::trash::TrashHits::default(),
+            ui_now: 0.0,
+            // F-25：写作统计默认关闭；store 在第一次 stats_tick / 打开面板时按工程载入
+            stats_open: false,
+            stats_ui: crate::ui::stats::StatsUiState::default(),
+            stats_rt: crate::ui::stats::StatsRuntime::default(),
+            config,
+            prefs_open: false,
+            shortcuts_open: false,
+            spell: load_spell_checker(),
+            spell_on: true,
+            spell_stamp: (usize::MAX, u64::MAX),
+            crash_open: false,
+            crash_info: None,
+            import_report: None,
+            docs: vec![Document::untitled(lang)],
+            active: 0,
+            // 小窗（单开的 md/txt）默认不展开侧栏：窗口本来就窄，侧栏一占就没正文了
+            sidebar_open: startup_shell() != Shell::Compact,
+            sidebar_w: theme::SIDEBAR_W,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_index: 0,
+            render_mode: start_mode,
+            zoom: 1.0,
+            status_right: String::new(),
+            maximized: false,
+            menu_opened_at: -10.0,
+            editor_menu: None,
+            toolbar_open: true,
+            line_numbers: true,
+            last_active: 0,
+            style_menu: false,
+            sel_memo: None,
+            style_menu_at: -10.0,
+            fullscreen: false,
+            font_missing,
+            last_error: None,
+            polished: polished_at_create,
+            last_size: (0.0, 0.0),
+            debug_keys: std::env::args().any(|a| a == "--debug-keys"),
+            menu_open: None,
+            palette_focus_pending: false,
+            title_cache: String::new(),
+            about_open: false,
+            history_open: false,
+            history: crate::ui::history::HistoryState::default(),
+            inspector_open: false,
+            inspector: crate::ui::inspector::InspectorState::default(),
+            collection_open: false,
+            collection: crate::ui::collection::CollectionState::default(),
+            board_open: false,
+            board: crate::ui::corkboard::BoardState::default(),
+            mentions_open: false,
+            mentions_ui: crate::ui::mentions::MentionsUiState::default(),
+            mentions_deferred_events: Vec::new(),
+            replace_open: false,
+            replace_ui: crate::ui::replace::ReplaceUiState::default(),
+            toasts: Vec::new(),
+            tab_scroll: 0.0,
+            palette_armed: false,
+            find_open: false,
+            find_replace_mode: false,
+            find_query: String::new(),
+            find_replace: String::new(),
+            find_case: false,
+            find_whole_word: false,
+            find_hits: Vec::new(),
+            find_index: 0,
+            find_focus_pending: false,
+            find_origin: 0,
+            find_capped: false,
+            find_last_refresh: 0.0,
+            find_replaced: false,
+            find_confirm_all: false,
+            find_regex: false,
+            find_error: None,
+            find_compiled: None,
+            project_open: false,
+            project_query: String::new(),
+            project_regex: false,
+            project_case: false,
+            project_results: Vec::new(),
+            project_index: 0,
+            project_files: 0,
+            project_truncated: false,
+            project_error: None,
+            project_focus_pending: false,
+            project_last_search: 0.0,
+            project_pending: None,
+            project_searching: false,
+            recent: Vec::new(),
+            status_saved_at: 0.0,
+            status_last: String::new(),
+            status_hits: Default::default(),
+            ime_log_last: String::new(),
+            ime_allowed_sent: false,
+            ime_report_frames: 0,
+            hot_exit: std::env::var("LUMEN_NO_HOT_EXIT").is_err(),
+            session_saved_at: 0.0,
+            pending_dialog: None,
+            close_confirm: None,
+            close_victims: Vec::new(),
+            save_queue: Vec::new(),
+            awaiting_save: None,
+            pending_intent: None,
+            palette_just_opened: false,
+            palette_opened_time: 0.0,
+            click_seq: 0,
+            click_at: -10.0,
+            click_pos: egui::Pos2::ZERO,
+            ime_preedit: String::new(),
+            ime_preedit_egui: String::new(),
+            ime_caret: None,
+            scroll_anchor: None,
+            wrap: true,
+            resize_from: None,
+            detached: Vec::new(),
+            detach_seq: 0,
+            drag_out: None,
+            polished_children: Vec::new(),
+            main_hwnd: 0,
+            child_hwnd: Vec::new(),
+            detached_save_wait: None,
+            pending_focus: None,
+            last_line_h: 26.0,
+            lines_rebuilds: 0,
+            pending_child_pos: None,
+            in_child: false,
+            toolbar_shown: Vec::new(),
+            close_confirm_gap: 0.0,
+            close_confirm_actions: 0,
+            toolbar_overflow: Vec::new(),
+            lines_cache: None,
+            last_total_rows: 0,
+            visible_first_line: None,
+            detached_geom: None,
+            last_autosave: 0.0,
+            child_boot: Vec::new(),
+            child_rects: Vec::new(),
+            drag_back_down: false,
+            drag_back_armed: false,
+            drag_back_rect: None,
+            merged_serials: Vec::new(),
+            drag_start: None,
+            sidebar: Default::default(),
+            project: None,
+            caret_epoch: 0.0,
+            welcome: crate::ui::welcome::WelcomeState::default(),
+            last_caret: usize::MAX,
+        };
+        // 主窗口 hwnd 从 `polish` 拿到就记住（拆窗补圆角要靠它排除主窗口）
+        app.main_hwnd = main_hwnd;
+        // **启动恢复**（ST-07）：`Wal::replay_all` 以前没有任何调用点，等于整条
+        // "上次崩溃留下的 WAL → 落盘 → 删 WAL" 的路径是死代码。
+        // 放在打开文档**之前**：先把磁盘上的内容修好，再按正常流程打开，
+        // 避免"打开拿到旧内容 + 保存把 WAL 删掉"这种半吊子恢复。
+        {
+            let root = project_arg
+                .clone()
+                .or_else(|| arg_files.first().and_then(|p| find_project_root(p)));
+            if let Some(root) = root {
+                if let Some(msg) = startup_recover(&root) {
+                    app.last_error = Some(msg);
+                }
+            }
+        }
+
+        let mut opened = 0usize;
+        let arg_files_last = arg_files.last().cloned();
+        // 非文本格式（epub/mobi/docx）不在这里内联构造，交给 open_any 的专门路径
+        let mut deferred: Vec<std::path::PathBuf> = Vec::new();
+        for path in arg_files {
+            let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+            if matches!(ext.as_str(), "epub" | "mobi" | "docx") {
+                deferred.push(path);
+                continue;
+            }
+            // 体积闸门（PF-02）：>200MB 只读、>2GB 拒绝。和 `open_file_at` 共用一套。
+            let gate = size_gate(&path, app.lang == Lang::Zh);
+            if let SizeGate::Refuse(msg) = &gate {
+                app.last_error = Some(msg.clone());
+                continue;
+            }
+            if let Some(mut doc) = Document::from_path(path) {
+                app.anchor_doc_to_project(&mut doc);
+                if let SizeGate::ReadOnly(msg) = &gate {
+                    doc.readonly = true;
+                    app.last_error = Some(msg.clone());
+                }
+                if let Some(msg) = doc.io.lock_err.clone() {
+                    doc.readonly = true;
+                    app.last_error = Some(msg);
+                }
+                // 崩溃恢复出问题（WAL 读不了 / 有记录没能重放）：降只读 + 明说，
+                // 因为它意味着"磁盘上的内容不是你最后看到的样子"（ST-03）。
+                if let Some(msg) = doc.io.replay_err.clone() {
+                    doc.readonly = true;
+                    app.last_error = Some(msg);
+                }
+                // 目录数据要在打开时就填好（CLI 打开的文件不走 open_file_at）
+                {
+                    let (toc, truncated) =
+                        scan_headings_capped(&doc.buffer, TOC_MAX_BYTES, TOC_MAX_ITEMS);
+                    doc.toc = toc;
+                    doc.toc_truncated = truncated;
+                }
+                if opened == 0 {
+                    app.docs[0] = doc;
+                } else {
+                    app.docs.push(doc);
+                }
+                opened += 1;
+            }
+        }
+        if opened > 0 {
+            app.active = opened - 1;
+        }
+        // 配置生效：字号 + 会话恢复三态
+        app.zoom = app.config.zoom;
+        app.hot_exit = app.config.hot_exit != crate::config::HotExit::Off
+            && std::env::var("LUMEN_NO_HOT_EXIT").is_err();
+
+        if prefs_arg {
+            app.prefs_open = true;
+        }
+        if shortcuts_arg {
+            app.shortcuts_open = true;
+        }
+        if about_arg {
+            app.about_open = true;
+        }
+        if let Some(m) = sidebar_arg {
+            app.sidebar.mode = Some(m);
+        }
+        if let Some(q) = find_arg {
+            app.find_open = true;
+            app.find_query = q;
+            app.find_regex = find_regex_arg;
+            app.find_refresh();
+        }
+
+        // 有工程就尝试恢复上次会话（hot exit）
+        if app.hot_exit {
+            if let Some(root) = project_arg.as_ref() {
+                let n = app.restore_session(root);
+                if n > 0 {
+                    app.last_error = Some(format!("恢复了上次的 {n} 个标签"));
+                }
+            }
+        }
+
+        if let Some(root) = project_arg {
+            // 和「打开文件夹」保持一致：没有 project.json 就建一个（空目录也能当工程）
+            let mut p = crate::sidebar::build::open_project(&root);
+            if p.is_none() && root.is_dir() {
+                let title = root
+                    .file_name()
+                    .map(|x| x.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "未命名工程".into());
+                if lumen_store::Project::create(&root, &title).is_ok() {
+                    p = crate::sidebar::build::open_project(&root);
+                }
+            }
+            app.project = p;
+            app.sidebar.mode = Some(if app.project.is_some() {
+                crate::sidebar::Mode::Binder
+            } else {
+                crate::sidebar::Mode::Files
+            });
+            app.sidebar.expanded = Default::default();
+            app.sidebar.invalidate();
+        }
+        // 启动行为按配置：不显示欢迎页 → 直接开一个空的 `未命名.md`
+        if !app.config.show_welcome {
+            app.new_doc();
+        }
+        app.recent = crate::session::load_recent();
+        if app.project.is_some() {
+            app.touch_recent();
+        }
+        if let Some(q) = project_search_arg {
+            app.project_open = true;
+            app.project_query = q;
+            app.project_focus_pending = false;
+            app.project_search_refresh();
+        }
+        for p in deferred {
+            app.open_any(p);
+        }
+        if let Some(n) = detach_arg {
+            if n < app.docs.len() {
+                app.detach_tab(n);
+            }
+        }
+        if let Some(name) = demo_arg {
+            app.demo_setup(&name);
+        }
+        // 命令行明确给了文件，就**停在那个文件上**。
+        //
+        // 之前会被后面追加的空白草稿（热退出恢复 / 欢迎页）抢走焦点：
+        // `lumen a.md` 打开后看到的是"未命名"空白页，文件躺在第二个标签里，
+        // 用户以为没打开。所有启动期动作（args / restore / 草稿恢复）都跑完之后再定一次。
+        if let Some(last) = arg_files_last.as_ref() {
+            let want = std::fs::canonicalize(last).unwrap_or_else(|_| last.clone());
+            if let Some(i) = app.docs.iter().position(|d| {
+                d.path
+                    .as_ref()
+                    .map(|p| std::fs::canonicalize(p).map(|c| c == want).unwrap_or(*p == want))
+                    .unwrap_or(false)
+            }) {
+                app.active = i;
+            }
+        }
+        app
+    }
+
+    /// 截图验收用的"摆场景"钩子（`--demo=<名字>`）。
+    ///
+    /// 每个场景 = 一段固定文本 + 把光标/选区放到确定位置 + 调一次真实命令。
+    /// 这样截图证明的是**命令执行的结果**，而不是"脚本点得准不准"。
+    pub fn demo_setup(&mut self, name: &str) {
+        let put = |app: &mut LumenApp, text: &str| {
+            app.doc_mut().buffer = DocBuffer::from_text(text.to_string());
+            app.doc_mut().cursor = 0;
+            app.doc_mut().anchor = None;
+            app.doc_mut().show_welcome = false;
+            app.doc_mut().dirty = false;
+        };
+        let select_all = |app: &mut LumenApp| {
+            let n = app.doc().buffer.len_bytes();
+            app.doc_mut().anchor = Some(0);
+            app.doc_mut().cursor = n;
+        };
+        match name {
+            // UI-32：三行选区 → 有序列表（1./2./3.）
+            "ol3" => {
+                put(self, "alpha\nbeta\ngamma");
+                select_all(self);
+                self.apply_line_mark(LineMark::Ordered);
+            }
+            // UI-32：从已有 5. 续编号（5./6./7.）
+            "olcont" => {
+                put(self, "5. five\nsix\nseven");
+                select_all(self);
+                self.apply_line_mark(LineMark::Ordered);
+            }
+            // UI-33：四种组合各点一次，屏幕上只该剩一种标记
+            "markers" => {
+                put(self, "1. 有序变无序\n- 无序变有序\n## 标题变无序\n- 列表变标题");
+                for (line, cmd) in [
+                    (1usize, CommandId::FmtListBullet),
+                    (2, CommandId::FmtListOrdered),
+                    (3, CommandId::FmtListBullet),
+                    (4, CommandId::FmtHeading),
+                ] {
+                    let s = self.doc().buffer.line_to_byte(line).unwrap_or(0);
+                    let len = self.doc().buffer.line(line).to_string().len();
+                    self.doc_mut().anchor = Some(s);
+                    self.doc_mut().cursor = s + len;
+                    self.run_command(cmd);
+                }
+            }
+            // UI-34：光标在 `**x**` 里再点 B → 只剩 x
+            "boldtoggle" => {
+                put(self, "**x**");
+                self.doc_mut().cursor = 3;
+                self.run_command(CommandId::FmtBold);
+            }
+            // UI-35：光标在粗+删里 → B 和 S 两个按钮都是激活态
+            "boldactive" => {
+                put(self, "**~~这一行同时是粗体和删除线~~**\n\n- 下面一行是列表（光标不在这里）");
+                self.doc_mut().cursor = 12;
+            }
+            // UI-36：有未保存改动 → 底栏脏点出现（配合悬停看提示）
+            "dirty" => {
+                put(self, "# 状态栏脏点\n\n改一个字就会脏：这里是改动。\n");
+                self.doc_mut().cursor = 4;
+                self.doc_mut().dirty = true;
+            }
+            // UI-37：底栏热区（悬停脚本按 hits 坐标点上去）
+            "status" => {
+                put(self, "状态栏四个可点区域：档位 / 编码 / 行尾 / 缩放。\n");
+                self.doc_mut().cursor = 2;
+            }
+            _ => {}
+        }
+    }
+
+    /// 测试用构造器：不碰 `eframe::CreationContext`、不读命令行、不装字体/主题、不调 DWM。
+    ///
+    /// 空文档 + 默认档位。字体由测试自己 `crate::fonts::install(&ctx)`（不装也能跑，
+    /// 只是中文宽度不对）；主题不 apply —— 布局吃的是 `theme::` 常量，不吃 egui style。
+    pub fn new_for_test() -> Self {
+        Self {
+            lang: Lang::Zh,
+            typewriter: false,
+            focus_mode: false,
+            typewriter_seen: None,
+            last_editor_rect: egui::Rect::NOTHING,
+            image_cache: Default::default(),
+            image_widths: Default::default(),
+            image_widths_root: None,
+            image_epoch: 0,
+            image_resize: None,
+            image_reselect_request: None,
+            paste_image_consumed: false,
+            clip_v_down: false,
+            trash_open: false,
+            trash_entries: None,
+            trash_confirm: None,
+            trash_error: None,
+            trash_conflict: None,
+            trash_hits: crate::ui::trash::TrashHits::default(),
+            ui_now: 0.0,
+            // F-25：写作统计默认关闭；store 在第一次 stats_tick / 打开面板时按工程载入
+            stats_open: false,
+            stats_ui: crate::ui::stats::StatsUiState::default(),
+            stats_rt: crate::ui::stats::StatsRuntime::default(),
+            config: crate::config::Config::default(),
+            prefs_open: false,
+            shortcuts_open: false,
+            spell: load_spell_checker(),
+            spell_on: true,
+            spell_stamp: (usize::MAX, u64::MAX),
+            crash_open: false,
+            crash_info: None,
+            import_report: None,
+            docs: vec![Document::untitled(Lang::Zh)],
+            active: 0,
+            sidebar_open: true,
+            sidebar_w: theme::SIDEBAR_W,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_index: 0,
+            // 默认「仅当前行」：不编辑的行不显示 ** ## 这些标记，光标所在行露出来方便改
+            render_mode: lumen_syntax::RenderMode::CursorLine,
+            zoom: 1.0,
+            status_right: String::new(),
+            maximized: false,
+            menu_opened_at: -10.0,
+            editor_menu: None,
+            toolbar_open: true,
+            line_numbers: true,
+            last_active: 0,
+            style_menu: false,
+            sel_memo: None,
+            style_menu_at: -10.0,
+            fullscreen: false,
+            font_missing: false,
+            last_error: None,
+            polished: false,
+            about_open: false,
+            history_open: false,
+            history: crate::ui::history::HistoryState::default(),
+            inspector_open: false,
+            inspector: crate::ui::inspector::InspectorState::default(),
+            collection_open: false,
+            collection: crate::ui::collection::CollectionState::default(),
+            board_open: false,
+            board: crate::ui::corkboard::BoardState::default(),
+            mentions_open: false,
+            mentions_ui: crate::ui::mentions::MentionsUiState::default(),
+            mentions_deferred_events: Vec::new(),
+            replace_open: false,
+            replace_ui: crate::ui::replace::ReplaceUiState::default(),
+            toasts: Vec::new(),
+            tab_scroll: 0.0,
+            palette_armed: false,
+            find_open: false,
+            find_replace_mode: false,
+            find_query: String::new(),
+            find_replace: String::new(),
+            find_case: false,
+            find_whole_word: false,
+            find_hits: Vec::new(),
+            find_index: 0,
+            find_focus_pending: false,
+            find_origin: 0,
+            find_capped: false,
+            find_last_refresh: 0.0,
+            find_replaced: false,
+            find_confirm_all: false,
+            find_regex: false,
+            find_error: None,
+            find_compiled: None,
+            project_open: false,
+            project_query: String::new(),
+            project_regex: false,
+            project_case: false,
+            project_results: Vec::new(),
+            project_index: 0,
+            project_files: 0,
+            project_truncated: false,
+            project_error: None,
+            project_focus_pending: false,
+            project_last_search: 0.0,
+            project_pending: None,
+            project_searching: false,
+            recent: Vec::new(),
+            status_saved_at: 0.0,
+            status_last: String::new(),
+            status_hits: Default::default(),
+            ime_log_last: String::new(),
+            ime_allowed_sent: false,
+            ime_report_frames: 0,
+            hot_exit: false,
+            session_saved_at: 0.0,
+            pending_dialog: None,
+            close_confirm: None,
+            close_victims: Vec::new(),
+            save_queue: Vec::new(),
+            awaiting_save: None,
+            pending_intent: None,
+            palette_just_opened: false,
+            palette_opened_time: 0.0,
+            click_seq: 0,
+            click_at: -10.0,
+            click_pos: egui::Pos2::ZERO,
+            ime_caret: None,
+            last_size: (0.0, 0.0),
+            debug_keys: false,
+            menu_open: None,
+            palette_focus_pending: false,
+            title_cache: String::new(),
+            ime_preedit: String::new(),
+            ime_preedit_egui: String::new(),
+            scroll_anchor: None,
+            wrap: true,
+            resize_from: None,
+            detached: Vec::new(),
+            detach_seq: 0,
+            drag_out: None,
+            polished_children: Vec::new(),
+            main_hwnd: 0,
+            child_hwnd: Vec::new(),
+            detached_save_wait: None,
+            pending_focus: None,
+            last_line_h: 26.0,
+            lines_rebuilds: 0,
+            pending_child_pos: None,
+            in_child: false,
+            toolbar_shown: Vec::new(),
+            close_confirm_gap: 0.0,
+            close_confirm_actions: 0,
+            toolbar_overflow: Vec::new(),
+            lines_cache: None,
+            last_total_rows: 0,
+            visible_first_line: None,
+            detached_geom: None,
+            last_autosave: 0.0,
+            child_boot: Vec::new(),
+            child_rects: Vec::new(),
+            drag_back_down: false,
+            drag_back_armed: false,
+            drag_back_rect: None,
+            merged_serials: Vec::new(),
+            drag_start: None,
+            sidebar: Default::default(),
+            project: None,
+            caret_epoch: 0.0,
+            welcome: crate::ui::welcome::WelcomeState::default(),
+            last_caret: usize::MAX,
+        }
+    }
+
+    pub fn doc(&self) -> &Document {
+        &self.docs[self.active]
+    }
+
+    pub fn doc_mut(&mut self) -> &mut Document {
+        &mut self.docs[self.active]
+    }
+
+    /// 在 `dir` 里挑一个没被占用的 `未命名.md` / `未命名 2.md` / …
+    ///
+    /// 抽成纯函数便于单测：新建文件不该覆盖已有文件（用户目录里很可能就叫"未命名.md"）。
+    pub fn unique_untitled_path(dir: &std::path::Path, base: &str) -> std::path::PathBuf {
+    let first = dir.join(format!("{base}.md"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..10_000 {
+        let p = dir.join(format!("{base} {n}.md"));
+        if !p.exists() {
+            return p;
+        }
+    }
+    // 极端情况（一万个都占着）：带上时间戳，保证不覆盖
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    dir.join(format!("{base} {stamp}.md"))
+}
+
+    
+
+/// 「另存为」对话框里的默认文件名：文档有标题就用标题，否则 `未命名.md`。
+///
+/// 新建的临时文档必须**带上 .md**（用户："连个格式都没有"），
+/// 否则保存出来是个没后缀的文件，双击都不认。
+pub fn default_save_name(doc: &Document) -> String {
+    let t = doc.title.trim();
+    if t.is_empty() {
+        return "未命名.md".to_string();
+    }
+    if t.contains('.') {
+        t.to_string()
+    } else {
+        format!("{t}.md")
+    }
+}
+
+
+/// 新建文档：**临时草稿，不落盘**（用户明确要求，也是 A7.1 的原意）。
+    ///
+    /// "临时"= 内存里这一份；关标签 / 关窗口时弹三选一
+    /// （保存 → 选路径才真落盘 / 不保存 / 取消）。
+    /// 之前误实现成"直接在目录里写一个 未命名.md"——那不是临时文件，是凭空造了个正式文件。
+    /// 丢掉正在进行的输入法组合（切标签 / 新建 / 关标签时用）。
+    ///
+    /// 组合串是**应用级**状态：以前切标签只改 `active`，拼音还挂在界面上，
+    /// 用户按空格上屏，那个字就落进了**新文档**（IX-10）。
+    /// 这里同时通知输入法取消组合，免得它还在原处继续画候选窗。
+    pub fn clear_ime(&mut self) {
+        if self.ime_preedit.is_empty() && self.ime_preedit_egui.is_empty() {
+            return;
+        }
+        self.ime_preedit.clear();
+        self.ime_preedit_egui.clear();
+        crate::ime::cancel_composition();
+    }
+
+    /// 切到第 `i` 个标签（用户动作入口：标签点击 / Ctrl+Tab / 新建后跳转）。
+    pub fn activate_doc(&mut self, i: usize) {
+        if i >= self.docs.len() {
+            return;
+        }
+        if i != self.active {
+            self.clear_ime();
+        }
+        self.active = i;
+    }
+
+    pub fn new_doc(&mut self) {
+        let n = self.docs.iter().filter(|d| d.path.is_none()).count();
+        let mut doc = Document::untitled(self.lang);
+        doc.show_welcome = false;
+        if n > 0 {
+            doc.title = format!("{} {}.md", i18n::t(self.lang, Key::Untitled), n);
+        }
+        // 之前这里只造了 Document 却**没 push 进 docs**，active 指到最后一个旧文档，
+        // 表现就是"点新建没反应"（用户验收报的 G-10 / H-20）。
+        self.clear_ime();
+        self.docs.push(doc);
+        self.active = self.docs.len() - 1;
+    }
+
+    /// F-31：用内置模板新建一份可写的稿子。
+    ///
+    /// - 当前就是欢迎页那张空白草稿（`show_welcome` 且没有路径、没有内容）时**直接用它**，
+    ///   不再多开一个标签；否则走 `new_doc()` 新开一个可编辑的未命名标签并切过去。
+    /// - 文档 buffer 换成模板正文；`show_welcome = false`，滚动归零，撤销栈清空，
+    ///   选区落在 H1 的占位词上（如「第一章 标题」的「标题」，见 `templates::caret_for`），
+    ///   直接打字就换成你的题目；空白模板停在开头 0、无选区。
+    /// - 标签名仍是「未命名.md」、`path` 仍是 `None`：还没有落盘，不伪装成某个文件；
+    ///   `dirty = false` 是因为模板刚装入、还没有用户的改动；`disk_hash` 记的是模板正文的指纹，
+    ///   所以编辑后再撤销回模板，脏点会灭（和保存过的文档同一套判定）。
+    pub fn new_doc_from_template(&mut self, kind: crate::templates::TemplateKind) {
+        use crate::templates::TemplateKind;
+        let lang = self.lang;
+        let body = kind.body(lang);
+        self.clear_ime();
+        // 欢迎页那张空白草稿：直接续用；别的任何情况都新开一个标签（不动已有文档）
+        let reuse = {
+            let d = self.doc();
+            d.show_welcome && d.path.is_none() && d.buffer.len_bytes() == 0 && !d.readonly && !d.locked
+        };
+        if !reuse {
+            self.new_doc();
+        }
+        let (cursor, anchor) = kind.caret(lang);
+        {
+            let d = self.doc_mut();
+            d.show_welcome = false;
+            d.anchor = anchor;
+            d.cursor = cursor.min(body.len());
+            d.scroll = 0.0;
+            d.dirty = false;
+            d.save_error = None;
+            d.conflict = false;
+            d.spell_hits.clear();
+            if kind != TemplateKind::Blank {
+                d.buffer = DocBuffer::from_text(body.to_string());
+                d.disk_hash = lumen_store::fnv1a64(body.as_bytes());
+                d.disk_text_hash = None;
+                d.undo = UndoStack::default();
+            }
+        }
+        if kind != TemplateKind::Blank {
+            // 模板里的 H1/H2 立刻进侧栏目录，不用等切一次标签
+            self.refresh_toc();
+        }
+        // 欢迎页的滚动与热区属于上一份画面，离开就清掉
+        self.welcome = crate::ui::welcome::WelcomeState::default();
+    }
+
+    pub fn close_active(&mut self) {
+        self.clear_ime();
+        // 走统一关闭流程：有未保存内容就先问（保存 / 不保存 / 取消）。
+        // 以前这里是直接 `docs.remove`，最后一个标签还会被换成空白文档 —— 内容悄悄没了。
+        self.close_tab_indices(&[self.active]);
+    }
+
+    /// 标签右键菜单：除 `keep` 之外全关（脏文档先落盘，落不下就留着）。
+    pub fn close_tabs_except(&mut self, keep: usize) {
+        let n = self.docs.len();
+        if n < 2 {
+            return;
+        }
+        let keep = keep.min(n - 1);
+        let victims: Vec<usize> = (0..n).filter(|i| *i != keep).collect();
+        self.close_tab_indices(&victims);
+    }
+
+    /// 标签右键菜单：关掉 `from` 右边的所有标签（含脏文档处理）。返回关了几个。
+    pub fn close_tabs_right(&mut self, from: usize) -> usize {
+        let n = self.docs.len();
+        if from + 1 >= n {
+            return 0;
+        }
+        let victims: Vec<usize> = ((from + 1)..n).collect();
+        let before = n;
+        self.close_tab_indices(&victims);
+        before - self.docs.len()
+    }
+
+    /// 一批标签的关闭流程。**脏文档先保存**，保存失败（比如未命名）就留下，
+    /// 绝不静默丢内容——右键菜单最容易误触，这里必须保守。
+    fn close_tab_indices(&mut self, victims: &[usize]) {
+        // 有没保存的修改 → **先问**（保存 / 不保存 / 取消），别默默写盘也别默默丢。
+        let dirty: Vec<usize> = victims
+            .iter()
+            .copied()
+            .filter(|&i| self.docs.get(i).map(|d| d.dirty && !d.readonly).unwrap_or(false))
+            .collect();
+        if !dirty.is_empty() {
+            self.close_victims = victims.to_vec();
+            self.save_queue.clear();
+            self.awaiting_save = None;
+            self.close_confirm = Some(CloseIntent::Tabs);
+            return;
+        }
+        self.remove_tabs(victims);
+    }
+
+    /// 真正把标签摘掉（关闭流程的最后一步，也可能是"不保存"的路径）
+    fn remove_tabs(&mut self, victims: &[usize]) {
+        let mut remove: Vec<usize> = Vec::new();
+        for &i in victims {
+            let Some(d) = self.docs.get_mut(i) else { continue };
+            let unsaved = d.dirty && !d.save();
+            if !unsaved {
+                remove.push(i);
+            }
+        }
+        for &i in remove.iter().rev() {
+            if i >= self.docs.len() {
+                continue;
+            }
+            self.docs.remove(i);
+            if self.active > i {
+                self.active -= 1;
+            } else if self.active == i {
+                self.active = self.active.min(self.docs.len().saturating_sub(1));
+            }
+        }
+        if self.docs.is_empty() {
+            self.docs.push(Document::untitled(self.lang));
+            self.active = 0;
+        }
+    }
+
+    /// 「要不要保存」的确认窗：保存 / 不保存（UI-28 删掉了「取消」）。
+    ///
+    /// 需求 A7.1：新建的是**临时**文档，真落盘只发生在用户明确保存（并选了路径）的时候。
+    /// 所以关标签、关窗口都必须先问一次，绝不替用户决定。
+    ///
+    /// 画法在 `dialog.rs::draw_close_confirm`：它和原生文件对话框同属"关之前先问"，
+    /// 但浮层本身是自绘的（不用 `egui::Window`，那套系统灰底和纸面配色不搭）。
+    pub fn draw_close_confirm(&mut self, ctx: &egui::Context) {
+        crate::dialog::draw_close_confirm(ctx, self);
+    }
+
+    /// 保存队列：有路径的直接存，没路径的切到它再弹「另存为」，队列空了才执行关闭动作。
+    pub fn process_save_queue(&mut self, ctx: &egui::Context) {
+        if self.close_confirm.is_some() || self.awaiting_save.is_some() {
+            return;
+        }
+        let Some(intent) = self.pending_intent else { return };
+        let Some(&i) = self.save_queue.last() else {
+            // 队列跑完 → 真正关闭
+            self.pending_intent = None;
+            let victims = self.close_victims.clone();
+            self.close_victims.clear();
+            match intent {
+                CloseIntent::Tabs => self.remove_tabs(&victims),
+                CloseIntent::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                // 拆窗那条路不走保存队列（见 `save_then_close_detached`）
+                CloseIntent::Detached(vid) => self.close_detached_windows(ctx, &[vid]),
+            }
+            return;
+        };
+        if i >= self.docs.len() {
+            self.save_queue.pop();
+            return;
+        }
+        if self.docs[i].path.is_some() {
+            if self.docs[i].save() {
+                self.save_queue.pop();
+            } else {
+                // 存不下来就别再往下走（否则用户以为保住了）
+                self.pending_intent = None;
+                self.save_queue.clear();
+                self.last_error = Some(if self.lang == Lang::Zh {
+                    "保存失败，已取消关闭".into()
+                } else {
+                    "Save failed; close cancelled".to_string()
+                });
+            }
+        } else {
+            // 没路径：切到它，让「另存为」把内容写到用户选的位置
+            self.active = i;
+            self.awaiting_save = Some(i);
+            let name = Self::default_save_name(&self.docs[i]);
+            crate::dialog::spawn_save_as(ctx.clone(), Some(name));
+        }
+    }
+
+    /// 第 `i` 个标签对应的磁盘路径（未命名 → None）
+    pub fn tab_path_of(&self, i: usize) -> Option<std::path::PathBuf> {
+        self.docs.get(i).and_then(|d| d.path.clone())
+    }
+
+    /// 在资源管理器里定位第 `i` 个标签的文件。返回是否成功拉起。
+    pub fn reveal_tab(&mut self, i: usize) -> bool {
+        let Some(p) = self.tab_path_of(i) else {
+            self.last_error = Some(if self.lang == Lang::Zh {
+                "这个标签还没保存过，没有文件可以定位".into()
+            } else {
+                "This tab has no file on disk yet".to_string()
+            });
+            return false;
+        };
+        let ok = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", p.display()))
+            .spawn()
+            .is_ok();
+        if !ok {
+            self.last_error = Some(format!("打不开资源管理器：{}", p.display()));
+        }
+        ok
+    }
+
+    /// 把第 `from` 个标签移到第 `to` 位（拖拽排序用）。
+    /// 顺序计算交给 `ui::tabs::reorder`（纯函数，可单测），越界自动夹住。
+    /// `active` **跟着文档走**：拖的若是当前标签，active 指到新位置；
+    /// 拖的是别的标签，当前文档不变（索引按位移调整）——否则松手瞬间编辑器会跳到别人的文档上。
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        let len = self.docs.len();
+        if len < 2 {
+            return;
+        }
+        let order = crate::ui::tabs::reorder(len, from, to);
+        if order.iter().copied().eq(0..len) {
+            return; // 原地：什么都不用做
+        }
+        let active_new = order.iter().position(|&old| old == self.active).unwrap_or(0);
+        let mut slots: Vec<Option<Document>> = self.docs.drain(..).map(Some).collect();
+        for old in order {
+            if let Some(d) = slots[old].take() {
+                self.docs.push(d);
+            }
+        }
+        self.active = active_new.min(self.docs.len().saturating_sub(1));
+    }
+
+    /// 导出当前文档为 docx / html / plain（弹框走后台线程，见 `dialog` 模块）
+    pub fn export_as(&mut self, target: lumen_convert::Target, ctx: &egui::Context) {
+        let kind = match target {
+            lumen_convert::Target::Docx => crate::dialog::Kind::ExportWord,
+            lumen_convert::Target::Html => crate::dialog::Kind::ExportHtml,
+            _ => crate::dialog::Kind::ExportPlain,
+        };
+        crate::dialog::spawn(kind, ctx.clone());
+    }
+
+    /// 导出到指定路径（对话框回来之后走这里）
+    pub fn export_to(&mut self, target: lumen_convert::Target, path: &std::path::Path) {
+        // F-14：导出前先确保宽度覆盖是按当前工程读的（`.lumen/images.json`）
+        self.sync_image_widths();
+        let doc = self.doc();
+        let md = doc.buffer.slice(0..doc.buffer.len_bytes()).to_string();
+        // 有 docx 来源就用它当模板（导出后字体/字号/页面跟原文档一致）
+        let opts = lumen_convert::DocxOptions {
+            reference: doc.docx_source.clone(),
+            base_dir: path.parent().map(|p| p.to_path_buf()),
+            ..Default::default()
+        };
+        // F-14：图片按文档所在目录找；宽度覆盖用工程的；上限取正文列宽默认 640
+        let images = lumen_convert::ImageExport::new(self.doc_base_dir())
+            .with_widths(self.image_widths.clone())
+            .with_max_width(640.0);
+        match lumen_convert::export_with_images(&md, target, &opts, Some(&images)) {
+            Ok(out) => {
+                let bytes = match out {
+                    lumen_convert::Exported::Docx(d) => d.bytes,
+                    lumen_convert::Exported::Text(t) => t.into_bytes(),
+                };
+                match lumen_store::write_atomic(path, &bytes) {
+                    Ok(_) => self.last_error = None,
+                    Err(e) => self.last_error = Some(format!("写入失败：{e}")),
+                }
+            }
+            Err(e) => self.last_error = Some(format!("导出失败：{e}")),
+        }
+    }
+
+    /// 导入 docx → 新标签（弹框）
+    pub fn import_docx(&mut self, ctx: &egui::Context) {
+        crate::dialog::spawn(crate::dialog::Kind::ImportDocx, ctx.clone());
+    }
+
+    /// 导入指定 docx
+
+    /// 「保存为项目」：把当前临时文档落到选定目录，然后把该目录当工程打开（A7.1 的第三个选项）。
+    /// 侧栏重命名的唯一入口（UI 和测试都走这里）。
+    ///
+    /// 里面会改磁盘 + 改 manifest，并把「清单落盘失败」明确告诉用户（ST-17）。
+    pub fn rename_entry(&mut self, key: &str, new_name: &str) {
+        crate::sidebar::view::commit_rename(self, key, new_name);
+    }
+
+    pub fn save_into_project(&mut self, dir: &std::path::Path) {
+        let name = {
+            let t = self.doc().title.trim().to_string();
+            if t.contains('.') { t } else { format!("{t}.md") }
+        };
+        let name = if name.is_empty() { "未命名.md".to_string() } else { name };
+        let path = dir.join(&name);
+        let text = {
+            use lumen_core::TextBuffer;
+            self.doc().buffer.slice(0..self.doc().buffer.len_bytes()).to_string()
+        };
+        // 落盘走 `DocIo::save`：保编码（GBK 文档别悄悄转成 UTF-8）、保换行、原子替换、带空文件守卫。
+        // 以前是 `std::fs::write(text.as_bytes())`：非原子、强制 UTF-8、无守卫（ST-12）。
+        match self.doc_mut().io.save(&path, &text) {
+            Ok(()) => {
+                self.doc_mut().path = Some(path.clone());
+                self.doc_mut().dirty = false;
+                self.sidebar.browse = None;
+                self.open_folder_path(dir);
+                self.open_file_at(path);
+                self.last_error = Some(if self.lang == Lang::Zh {
+                    format!("已保存为项目：{}", dir.display())
+                } else {
+                    format!("Saved as project: {}", dir.display())
+                });
+            }
+            Err(e) => self.last_error = Some(format!("{}", e)),
+        }
+    }
+
+    pub fn import_docx_at(&mut self, path: &std::path::Path) {
+        let path = path.to_path_buf();
+        match lumen_convert::open(&path) {
+            Ok(lumen_convert::Opened::Markdown(imported)) => {
+                let mut doc = Document::untitled(self.lang);
+                doc.title = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| doc.title.clone());
+                doc.buffer = DocBuffer::from_text(imported.markdown);
+                doc.recovered = true;
+                // 记住来源：保存时写回这个 .docx（而不是在旁边生成同名 .md）。
+                // 这就是"打开 docx → 改 → 存回 docx"的最小闭环：
+                // 编辑的仍是 markdown（格式子集由转换器决定，超出的进降级报告）。
+                doc.path = Some(path.clone());
+                doc.docx_source = Some(path.clone());
+                self.docs.push(doc);
+                self.active = self.docs.len() - 1;
+                // 导入降级报告：一行摘要进提示条，全文进"导入报告"窗口。
+                // 之前报告算出来了却没人展示，用户看到的是"格式莫名其妙丢了"。
+                if !imported.report.is_empty() {
+                    let summary = imported.report.summary(if self.lang == Lang::Zh { "zh" } else { "en" });
+                    self.import_report = Some((
+                        doc_title_for_report(&path),
+                        summary.clone(),
+                        imported.report.to_text(),
+                    ));
+                    self.last_error = Some(summary);
+                } else {
+                    self.import_report = None;
+                }
+            }
+            Ok(_) => self.last_error = Some("暂不支持该格式导入".into()),
+            Err(e) => self.last_error = Some(format!("导入失败：{e}")),
+        }
+    }
+
+    /// 侧栏扫盘用：工程根优先，其次当前文档所在目录
+    pub fn sidebar_root(&self) -> Option<std::path::PathBuf> {
+        if let Some(p) = &self.project {
+            return Some(p.root().to_path_buf());
+        }
+        self.doc()
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    }
+
+    /// 打开一个文件夹作为工作根。
+    /// 有 `project.json` 就直接打开；**没有就建一个**——
+    /// 用户验收 I-12 的原话是"不知道怎么用它当工程打开"，那就别让他知道。
+    pub fn open_folder(&mut self, ctx: &egui::Context) {
+        crate::dialog::spawn(crate::dialog::Kind::OpenFolder, ctx.clone());
+    }
+
+    /// 同上，但路径给定（菜单和测试都走这里）
+    pub fn open_folder_path(&mut self, dir: &std::path::Path) {
+        let dir = dir.to_path_buf();
+        let mut project = crate::sidebar::build::open_project(&dir);
+        if project.is_none() {
+            let title = dir
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "未命名工程".into());
+            match lumen_store::Project::create(&dir, &title) {
+                Ok(_) => project = crate::sidebar::build::open_project(&dir),
+                Err(e) => self.last_error = Some(format!("建工程失败：{e}")),
+            }
+        }
+        self.project = project;
+        self.sidebar.mode = Some(if self.project.is_some() {
+            crate::sidebar::Mode::Binder
+        } else {
+            crate::sidebar::Mode::Files
+        });
+        self.sidebar.expanded.clear();
+        self.sidebar.invalidate();
+        // 根目录里第一个 md 直接打开
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+            files.sort();
+            if let Some(f) = files.into_iter().find(|p| {
+                matches!(p.extension().and_then(|e| e.to_str()), Some("md") | Some("markdown") | Some("txt"))
+            }) {
+                self.open_path(f);
+            }
+        }
+        self.touch_recent();
+    }
+
+    /// 新建工程（弹框，后台线程）
+    pub fn new_project(&mut self, ctx: &egui::Context) {
+        crate::dialog::spawn(crate::dialog::Kind::OpenFolder, ctx.clone());
+    }
+
+    /// 在指定目录建工程
+    pub fn new_project_at(&mut self, dir: &std::path::Path) {
+        let dir = dir.to_path_buf();
+        match lumen_store::Project::create(&dir, "未命名工程") {
+            Ok(p) => {
+                self.project = Some(p);
+                // 浏览根交还给工程（否则会停在上一本文档所在的文件夹）
+                self.sidebar.browse = None;
+                self.sidebar.forward.clear();
+                self.sidebar.invalidate();
+                self.sidebar.mode = Some(crate::sidebar::Mode::Binder);
+                self.sidebar.expanded.clear();
+                self.sidebar.invalidate();
+            }
+            Err(e) => self.last_error = Some(format!("新建工程失败：{e}")),
+        }
+        self.touch_recent();
+    }
+
+    pub fn open_path(&mut self, path: std::path::PathBuf) {
+        self.open_file_at(path);
+    }
+
+    /// 窗口边缘热区：改光标，按下时把 resize 交给系统（ViewportCommand::BeginResize）
+    fn handle_resize(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+        if self.menu_open.is_some() || !self.sidebar_open && pos.x < 16.0 {
+            return;
+        }
+        let e = 8.0;
+        let left = pos.x < screen.left() + e;
+        let right = pos.x > screen.right() - e;
+        let top = pos.y < screen.top() + e;
+        let bottom = pos.y > screen.bottom() - e;
+
+        use egui::viewport::ResizeDirection as D;
+        let dir = match (left, right, top, bottom) {
+            (true, _, true, _) => Some(D::NorthWest),
+            (_, true, true, _) => Some(D::NorthEast),
+            (true, _, _, true) => Some(D::SouthWest),
+            (_, true, _, true) => Some(D::SouthEast),
+            (true, _, _, _) => Some(D::West),
+            (_, true, _, _) => Some(D::East),
+            (_, _, true, _) => Some(D::North),
+            (_, _, _, true) => Some(D::South),
+            _ => None,
+        };
+        if std::env::var("LUMEN_RESIZE_LOG").is_ok() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-resize.log") {
+                let _ = writeln!(f, "hot pos={:?} screen={:?} dir={:?}", pos, screen, dir);
+            }
+        }
+        let Some(dir) = dir else { return };
+
+        ctx.set_cursor_icon(match dir {
+            D::NorthWest | D::SouthEast => egui::CursorIcon::ResizeNwSe,
+            D::NorthEast | D::SouthWest => egui::CursorIcon::ResizeNeSw,
+            D::West | D::East => egui::CursorIcon::ResizeHorizontal,
+            D::North | D::South => egui::CursorIcon::ResizeVertical,
+        });
+
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
+    }
+
+    /// 把刚打开的文档收进 app 之前，先把它的 WAL 锚到工程根（见 `DocIo::anchor_to_project`）。
+    ///
+    /// 不在工程里（单独打开一个 md/txt）：保持原样，WAL 就在文件旁边。
+    fn anchor_doc_to_project(&self, doc: &mut Document) {
+        let Some(path) = doc.path.clone() else { return };
+        // 先认 app 打开着的工程；没有就从文件往上找 `.lumen/project.json`
+        // （"双击工程里的一篇文档"这条路不会先打开工程）
+        let root = self
+            .project
+            .as_ref()
+            .map(|p| p.root().to_path_buf())
+            .or_else(|| find_project_root(&path));
+        let Some(root) = root else { return };
+        if let Ok(rel) = path.strip_prefix(&root) {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            doc.io.anchor_to_project(&root, &rel);
+        }
+    }
+
+    pub fn record_scroll_anchor(&mut self) {
+        // 首选：编辑区上帧记下的**首个可见行号**（软换行下才准）。
+        // 兜底：没画过正文（比如刚启动）时，按真实行高估一个。
+        let line_no = match self.visible_first_line {
+            Some(li) => li + 1,
+            None => {
+                let line_h = self.last_line_h.max(1.0);
+                (self.doc().scroll / line_h).floor().max(0.0) as usize + 1
+            }
+        };
+        let byte = self.doc().buffer.line_to_byte(line_no);
+        self.scroll_anchor = byte;
+    }
+
+    /// 切显示档位（**唯一入口**）：先记锚点再切，保证还原时停在同一行。
+    ///
+    /// 以前状态栏 / 视图菜单 / 命令面板三个入口各写各的，其中两个连锚点都不记，
+    /// 于是"从菜单切档视图乱跳"（审计报告的 A05/A06b）。
+    pub fn cycle_render_mode(&mut self) {
+        self.record_scroll_anchor();
+        self.render_mode = self.render_mode.next();
+        // 记住这一档：以前切了只活到本次运行，下次启动又回到默认（用户会以为开关坏了）
+        self.config.render_mode = match self.render_mode {
+            lumen_syntax::RenderMode::Hidden => "hidden",
+            lumen_syntax::RenderMode::All => "all",
+            lumen_syntax::RenderMode::CursorLine => "cursor",
+        }
+        .to_string();
+        self.persist_config();
+    }
+
+    /// 选中文本。隐藏标记档位下只返回可见文字（设计清单 U12）'
+    pub fn selection_text(&self) -> Option<String> {
+        let doc = self.doc();
+        let (a, b) = doc.selection()?;
+        if !matches!(self.render_mode, lumen_syntax::RenderMode::Hidden) {
+            return Some(doc.buffer.slice(a..b).to_string());
+        }
+        let mut out = String::new();
+        let start_line = doc.buffer.byte_to_line_col(a).map(|(l, _)| l).unwrap_or(1);
+        let end_line = doc.buffer.byte_to_line_col(b).map(|(l, _)| l).unwrap_or(1);
+        let mut st = lumen_syntax::highlight::State::default();
+        let lines: Vec<String> = (start_line..=end_line).map(|n| doc.buffer.line(n).to_string()).collect();
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        // 跨行强调：与屏幕上同一套（隐藏档下复制的就是看到的字）
+        let chain = lumen_syntax::emph::EmphChain::build(&refs, &vec![false; refs.len()]);
+        for (idx, line_no) in (start_line..=end_line).enumerate() {
+            let line = &lines[idx];
+            let segs = lumen_syntax::segments::render_segments_link(
+                line,
+                true,
+                false,
+                lumen_syntax::highlight::Lang::Markdown,
+                &mut st,
+                chain.link(idx),
+            );
+            for seg in segs {
+                out.push_str(&seg.text);
+            }
+            if line_no < end_line {
+                out.push('\n');
+            }
+        }
+        Some(out)
+    }
+
+    /// 拼写检查：内容变了才重扫（1MB 约 4ms，但没必要每帧跑）
+    pub fn refresh_spell(&mut self) {
+        if !self.spell_on {
+            return;
+        }
+        // 大文件不查拼写：这一步要把全文复制成 String 再逐词查，
+        // 20MB 的稿子每敲一个字都重来一次，卡顿就是这么来的。
+        // 而且几十万行的日志上标红也没有任何意义。
+        if self.doc().buffer.len_bytes() > SPELL_MAX_BYTES {
+            if !self.doc().spell_hits.is_empty() {
+                self.doc_mut().spell_hits.clear();
+            }
+            return;
+        }
+        let (len, stamp, text) = {
+            let d = self.doc();
+            let len = d.buffer.len_bytes();
+            let stamp = (len, d.undo.depth() as u64);
+            if stamp == self.spell_stamp {
+                return;
+            }
+            (len, stamp, d.buffer.slice(0..len).to_string())
+        };
+        self.spell_stamp = stamp;
+        let _ = len;
+        let hits: Vec<(usize, usize)> = self
+            .spell
+            .check(&text)
+            .into_iter()
+            .map(|m| (m.start, m.end))
+            .collect();
+        self.doc_mut().spell_hits = hits;
+    }
+
+    // ---------------------------------------------------------------- 会话恢复
+
+    /// 会话根目录：有工程用工程，没有就用当前文档所在目录
+    pub fn session_root(&self) -> Option<std::path::PathBuf> {
+        if let Some(p) = &self.project {
+            return Some(p.root().to_path_buf());
+        }
+        self.doc().path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    }
+
+    /// 把当前状态写成会话文件
+    pub fn save_session(&mut self) {
+        if !self.hot_exit {
+            return;
+        }
+        let Some(root) = self.session_root() else { return };
+        let mut tabs = Vec::with_capacity(self.docs.len() + self.detached.len());
+        // 拆出去的文档也得存：不然关掉程序，那些窗口里的内容就没了
+        for d in self.docs.iter().chain(self.detached.iter().map(|w| &w.doc)) {
+            let len = d.buffer.len_bytes();
+            let dirty = d.dirty;
+            // 草稿只在 dirty 且不太大时存（会话文件不能爆）
+            let draft = if dirty && len <= crate::session::DRAFT_MAX_BYTES {
+                Some(d.buffer.slice(0..len).to_string())
+            } else {
+                None
+            };
+            // **不要每 2 秒重读整篇**：10MB 的文档闲置 12 秒实测读盘 60MB（PF-03）。
+            // 打开/保存时算一次、存在 Document 上，之后直接用。
+            let base_hash = match (&d.path, d.disk_text_hash) {
+                (Some(_), Some(h)) => Some(h),
+                (Some(p), None) => std::fs::read(p).ok().map(|b| {
+                    let t = lumen_store::encoding::decode(&b).text;
+                    fnv1a64(&t)
+                }),
+                (None, _) => None,
+            };
+            tabs.push(crate::session::TabSnapshot {
+                path: d
+                    .path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                title: d.title.clone(),
+                cursor: d.cursor,
+                scroll: d.scroll,
+                dirty,
+                draft,
+                base_hash,
+            });
+        }
+        let sess = crate::session::Session {
+            tabs,
+            active: self.active,
+            detached_geom: self.detached_geom,
+            version: 1,
+        };
+        let _ = crate::session::save(&root, std::process::id(), &sess, self.hot_exit);
+    }
+
+    /// 启动时尝试恢复上次会话。返回恢复了几个标签。
+    pub fn restore_session(&mut self, root: &std::path::Path) -> usize {
+        let Some(sess) = crate::session::load(root, std::process::id()) else { return 0 };
+        if let Some(g) = sess.detached_geom {
+            self.detached_geom = Some(g);
+        }
+        if sess.tabs.is_empty() {
+            return 0;
+        }
+        let mut docs: Vec<Document> = Vec::new();
+        let mut restored_drafts = 0usize;
+        for t in &sess.tabs {
+            let path = std::path::PathBuf::from(&t.path);
+            let mut doc = if t.path.is_empty() {
+                Document::untitled(self.lang)
+            } else {
+                match Document::from_path(path.clone()) {
+                    Some(mut d) => {
+                        // 工程里的文档：WAL 要和 CLI 锚在同一个地方
+                        if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
+                            if let Ok(rel) = path.strip_prefix(&root) {
+                                let rel = rel.to_string_lossy().replace('\\', "/");
+                                d.io.anchor_to_project(&root, &rel);
+                            }
+                        }
+                        d
+                    }
+                    None => continue,
+                }
+            };
+            doc.title = t.title.clone();
+            // **夹到字符边界**：只 min 长度的话，光标可能落在中文/emoji 中间，
+            // 之后所有输入都会被 replace 拒绝并静默吞掉（"打字没反应"，ST-18）。
+            // 顺带改成 `snap_byte`：老写法每次都 `slice(0..len)` 拷一遍全文再判边界，太浪费。
+            doc.cursor = Document::snap_byte(&doc.buffer, t.cursor);
+            doc.scroll = t.scroll;
+            // 有草稿就恢复成 dirty；但磁盘被外部改过时不能直接盖，标成冲突让用户决定。
+            //
+            // 两个额外的判断（2026-12-14 踩到过：草稿把磁盘内容顶掉了，用户一脸问号）：
+            // 1. 草稿和磁盘**内容一样** → 不恢复、不标 dirty（否则白标一个"未保存"）
+            // 2. 真的恢复了 → 给一句提示，别让人猜"我文件里怎么多了个字符"
+            if let Some(draft) = &t.draft {
+                let disk_now = std::fs::read(&path).ok().map(|b| lumen_store::encoding::decode(&b).text);
+                if disk_now.as_deref() == Some(draft.as_str()) {
+                    docs.push(doc);
+                    continue;
+                }
+                let disk_still_same = t.base_hash.map(|h| {
+                    std::fs::read(&path)
+                        .ok()
+                        .map(|b| {
+                            let txt = lumen_store::encoding::decode(&b).text;
+                            fnv1a64(&txt) == h
+                        })
+                        .unwrap_or(false)
+                });
+                match disk_still_same {
+                    Some(false) => {
+                        // 磁盘变了：保留草稿但标记冲突（保存时会弹三选一）
+                        doc.buffer = DocBuffer::from_text(draft.clone());
+                        doc.dirty = true;
+                        doc.conflict = true;
+                    }
+                    _ => {
+                        doc.buffer = DocBuffer::from_text(draft.clone());
+                        doc.dirty = true;
+                    }
+                }
+                restored_drafts += 1;
+            }
+            docs.push(doc);
+        }
+        if docs.is_empty() {
+            return 0;
+        }
+        let n = docs.len();
+        self.docs = docs;
+        self.active = sess.active.min(n - 1);
+        if restored_drafts > 0 {
+            self.last_error = Some(if self.lang == crate::i18n::Lang::Zh {
+                format!("已恢复 {restored_drafts} 个标签的未保存草稿（Ctrl+Z 可撤销、Ctrl+S 覆盖磁盘）")
+            } else {
+                format!("Restored unsaved drafts for {restored_drafts} tab(s) (Ctrl+Z to undo, Ctrl+S to overwrite)")
+            });
+        }
+        n
+    }
+
+    // ---------------------------------------------------------------- 查找 / 替换
+
+    /// 重新算命中。查询为空就清空。
+    pub fn find_refresh(&mut self) {
+        self.find_hits.clear();
+        self.find_index = 0;
+        self.find_capped = false;
+        self.find_error = None;
+        self.find_compiled = None;
+        if self.find_query.is_empty() {
+            return;
+        }
+        // 大文件按窗口扫：不再把整份正文复制成一个 String（200MB 那样是几个 GB/s 的浪费）。
+        // 小文件仍然走"整份取一次"的原路径——窗口切分对它们只是多一层壳。
+        let mut hits = match build_find_regex_opt(self) {
+            Ok(None) => crate::findscan::scan_windows(
+                &self.doc().buffer,
+                &self.find_query,
+                self.find_case,
+                self.find_whole_word,
+                None,
+            ),
+            Ok(Some(re)) => {
+                let h = crate::findscan::scan_windows(
+                    &self.doc().buffer,
+                    &self.find_query,
+                    self.find_case,
+                    self.find_whole_word,
+                    Some(&re),
+                );
+                // 编译好的留着：替换时要靠它把 `$1` 展开成这一处的分组内容
+                self.find_compiled = Some(re);
+                h
+            }
+            Err(e) => {
+                self.find_error = Some(e.to_string());
+                return;
+            }
+        };
+        // 上限只影响"画多少/数多少"，查找和替换本身仍作用于全文
+        if hits.len() > FIND_HITS_CAP {
+            hits.truncate(FIND_HITS_CAP);
+            self.find_capped = true;
+        }
+        self.find_hits = hits;
+        // 从光标位置往后挑第一个命中
+        if !self.find_hits.is_empty() {
+            let cur = self.doc().cursor;
+            self.find_index = self
+                .find_hits
+                .iter()
+                .position(|(s, _)| *s >= cur)
+                .unwrap_or(0);
+        }
+    }
+
+    /// 跳到下一个/上一个命中并选中它
+    pub fn find_step(&mut self, forward: bool) {
+        if self.find_hits.is_empty() {
+            return;
+        }
+        let n = self.find_hits.len();
+        self.find_index = if forward {
+            (self.find_index + 1) % n
+        } else {
+            (self.find_index + n - 1) % n
+        };
+        let (a, b) = self.find_hits[self.find_index];
+        let d = self.doc_mut();
+        d.cursor = b;
+        d.anchor = Some(a);
+        d.scroll_to_cursor();
+    }
+
+    /// 定位到当前命中（打开面板 / 改了查询之后）
+    pub fn find_goto_current(&mut self) {
+        if let Some((a, b)) = self.find_hits.get(self.find_index).copied() {
+            let d = self.doc_mut();
+            d.cursor = b;
+            d.anchor = Some(a);
+            d.scroll_to_cursor();
+        }
+    }
+
+    /// 这一处命中该替换成什么。
+    ///
+    /// 正则模式下用 `regex::Captures::expand`，所以 `$1` / `${name}` / `$0` 都是活的；
+    /// 字面量模式原样替换。分组内容只能从**这一处**重新抓，不能拿第一条的。
+    fn replacement_for(&self, text: &str, hit: (usize, usize)) -> String {
+        if !self.find_regex {
+            return self.find_replace.clone();
+        }
+        let Some(re) = self.find_compiled.as_ref() else { return self.find_replace.clone() };
+        let Some(caps) = re.captures_at(text, hit.0) else { return self.find_replace.clone() };
+        match caps.get(0) {
+            Some(m) if m.start() == hit.0 && m.end() == hit.1 => {
+                let mut out = String::new();
+                caps.expand(&self.find_replace, &mut out);
+                out
+            }
+            _ => self.find_replace.clone(),
+        }
+    }
+
+    /// 替换当前命中
+    pub fn find_replace_current(&mut self) {
+        let Some((a, b)) = self.find_hits.get(self.find_index).copied() else { return };
+        let text = self.doc().buffer.slice(0..self.doc().buffer.len_bytes()).to_string();
+        let rep = self.replacement_for(&text, (a, b));
+        let d = self.doc_mut();
+        let removed = d.buffer.slice(a..b).to_string();
+        if d.buffer.replace(a..b, &rep).is_ok() {
+            d.io.append_wal(a, b - a, &rep);
+            // 用户验收 V06：替换也要能撤销
+            d.undo.record(a, &removed, &rep);
+            d.cursor = a + rep.len();
+            d.anchor = None;
+            d.dirty = true;
+        }
+        self.find_replaced = true;
+        self.find_refresh();
+    }
+
+    /// 全部替换。返回替换了几处。
+    pub fn find_replace_all(&mut self) -> usize {
+        if self.find_query.is_empty() || self.find_hits.is_empty() {
+            return 0;
+        }
+        let hits = self.find_hits.clone();
+        // 先把每一处的替换文本算好（正则要重新抓分组），再动缓冲区——
+        // 边改边算会让后面的字节偏移全部失效
+        let text = self.doc().buffer.slice(0..self.doc().buffer.len_bytes()).to_string();
+        let reps: Vec<(usize, usize, String)> =
+            hits.into_iter().map(|(a, b)| (a, b, self.replacement_for(&text, (a, b)))).collect();
+        let mut n = 0;
+        // 从后往前换，前面命中的偏移不受影响
+        for (a, b, rep) in reps.into_iter().rev() {
+            let d = self.doc_mut();
+            let removed = d.buffer.slice(a..b).to_string();
+            if d.buffer.replace(a..b, &rep).is_ok() {
+                d.io.append_wal(a, b - a, &rep);
+                // 全部替换也逐条进撤销栈（从后往前换，撤销时顺序天然正确）
+                d.undo.record(a, &removed, &rep);
+                d.dirty = true;
+                n += 1;
+            }
+        }
+        self.find_replaced = true;
+        self.find_refresh();
+        n
+    }
+
+    // ---------------------------------------------------------------- 项目级搜索
+
+    /// 重扫工程目录。查询为空只清结果，不扫盘。
+    pub fn project_search_refresh(&mut self) {
+        self.project_results.clear();
+        self.project_index = 0;
+        self.project_truncated = false;
+        self.project_error = None;
+        self.project_files = 0;
+        self.project_pending = None;
+        self.project_searching = false;
+        if self.project_query.trim().is_empty() {
+            return;
+        }
+        let Some(root) = self.sidebar_root() else {
+            self.project_error = Some(if self.lang == Lang::Zh {
+                "还没有打开工程目录（文件 → 打开文件夹…）".into()
+            } else {
+                "No project folder open (File → Open folder…)".to_string()
+            });
+            return;
+        };
+        // 扫盘丢到后台（PF-07）：以前 1000 个文件要 1 秒，整段时间 UI 线程完全堵死。
+        // 这里立刻返回，结果由 `project_search_poll` 每帧来收。
+        let (query, regex_mode, case) = (
+            self.project_query.clone(),
+            self.project_regex,
+            self.project_case,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let out = crate::ui::project_search::search(&root, &query, regex_mode, case);
+            let _ = tx.send(out);
+        });
+        self.project_pending = Some(rx);
+        self.project_searching = true;
+    }
+
+    /// 每帧收一次后台搜索结果（不阻塞）。
+    pub fn project_search_poll(&mut self) {
+        let Some(rx) = self.project_pending.as_ref() else {
+            return;
+        };
+        use std::sync::mpsc::TryRecvError;
+        match rx.try_recv() {
+            Ok(Ok(out)) => {
+                self.project_results = out.hits;
+                self.project_files = out.files;
+                self.project_truncated = out.truncated;
+                self.project_pending = None;
+                self.project_searching = false;
+            }
+            Ok(Err(e)) => {
+                self.project_error = Some(e);
+                self.project_pending = None;
+                self.project_searching = false;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.project_pending = None;
+                self.project_searching = false;
+            }
+        }
+    }
+
+    /// 打开第 `i` 条项目搜索结果：开文件 → 选中命中 → 滚到光标。
+    pub fn project_open_hit(&mut self, i: usize) {
+        let Some(h) = self.project_results.get(i).cloned() else { return };
+        self.open_file_at(h.path.clone());
+        let len = self.doc().buffer.len_bytes();
+        let d = self.doc_mut();
+        d.cursor = h.offset.min(len);
+        // 0 宽命中（正则的 `^`）没有可选区间，只放光标
+        d.anchor = if h.len > 0 { Some((h.offset + h.len).min(len)) } else { None };
+        d.scroll_to_cursor();
+        self.project_open = false;
+    }
+
+    // ---------------------------------------------------------------- 最近工程
+
+    /// 记一次"最近打开的工程"，并刷新内存里的列表。
+    ///
+    /// 写索引失败**不影响打开工程**——索引是锦上添花，不能因为它把主流程搞挂。
+    pub fn touch_recent(&mut self) {
+        if let Some(p) = &self.project {
+            let root = p.root().to_path_buf();
+            let title = p.manifest().title.clone();
+            let tabs = self.docs.len();
+            if let Some(list) = crate::session::record_project(&root, &title, tabs) {
+                self.recent = list;
+                return;
+            }
+        }
+        // 没有工程（只开了一个文件）：把列表从盘上读回来就行
+        self.recent = crate::session::load_recent();
+    }
+
+    /// 打开最近工程（欢迎页里点一条）
+    pub fn open_recent(&mut self, path: &str) {
+        let p = std::path::PathBuf::from(path);
+        if !p.is_dir() {
+            self.last_error = Some(format!(
+                "{} 已经不在了（可能被移动或删除）",
+                p.display()
+            ));
+            // 顺手把它从索引里清掉，别让死链一直挂在欢迎页
+            crate::session::prune_missing();
+            self.recent = crate::session::load_recent();
+            return;
+        }
+        self.open_folder_path(&p);
+    }
+
+    /// 把当前状态写到 `%LOCALAPPDATA%\lumen\gui-status.json`，供
+    /// `lumen-lum gui.status` 读（agent 靠它知道"人正在编辑哪个文件、光标在哪"）。
+    ///
+    /// 节流 1 秒 + 内容没变不写：既让外部拿到的信息够新，又不至于每秒磨盘。
+    pub fn write_gui_status(&mut self, now: f64) {
+        if std::env::var("LUMEN_IPC_LOG").is_ok() && now - self.status_saved_at >= 1.0 {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-ipc.log") {
+                let _ = writeln!(f, "status tick now={now:.1} dir={:?}", crate::config::appdata_dir());
+            }
+        }
+        if now - self.status_saved_at < 1.0 {
+            return;
+        }
+        self.status_saved_at = now;
+        let Some(dir) = crate::config::appdata_dir() else { return };
+        let path = dir.join("gui-status.json");
+        let (line, col) = self.doc().line_col();
+        let json = serde_json::json!({
+            "pid": std::process::id(),
+            "doc_path": self.doc().path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "title": self.doc().title,
+            "cursor": self.doc().cursor,
+            "line": line,
+            "col": col,
+            "dirty": self.doc().dirty,
+            "tabs": self.docs.len(),
+            "updated_unix": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+        })
+        .to_string();
+        if json == self.status_last {
+            return;
+        }
+        self.status_last = json.clone();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = lumen_store::write_atomic(&path, json.as_bytes());
+    }
+
+    /// 切换明暗主题：改色板 → 重设 egui style → 重设 DWM 描边 → 记进配置。
+    ///
+    /// DWM 那圈 1px 描边是 Windows 画的，不跟着我们的色板走，所以每次换主题
+    /// 都要把颜色重新灌一次，否则深色正文配浅色窗框。
+    /// 落盘配置的唯一入口。
+    ///
+    /// 失败**必须让人看见**：以前三处调用都是 `let _ = self.config.save()`，写不进去时
+    /// 用户以为改动生效了，下次启动主题/字号/字体/自动保存全部静默回默认（ST-11）。
+    pub fn persist_config(&mut self) -> bool {
+        // 测试/截图会把配置来回改：别因此改写用户真实的 config.json（原有约定）
+        if std::env::var("LUMEN_NO_CONFIG_WRITE").is_ok() {
+            return true;
+        }
+        match self.config.save() {
+            Ok(()) => true,
+            Err(e) => {
+                self.last_error = Some(format!("配置没写进磁盘（{e}）：这次改动只在本次运行有效"));
+                false
+            }
+        }
+    }
+
+    /// F-01：切换打字机模式（菜单 / 快捷键 / 命令面板共用）。写回 config。
+    pub fn toggle_typewriter(&mut self) {
+        self.typewriter = !self.typewriter;
+        self.typewriter_seen = None;
+        self.config.typewriter = self.typewriter;
+        self.persist_config();
+    }
+
+    /// F-02：切换专注模式。写回 config。
+    pub fn toggle_focus_mode(&mut self) {
+        self.focus_mode = !self.focus_mode;
+        self.config.focus_mode = self.focus_mode;
+        self.persist_config();
+    }
+
+    /// F-04：整理当前文档的中文排版（菜单 / 命令面板入口）。反馈走 toast。
+    pub fn tidy_typography(&mut self) {
+        let zh = self.lang == Lang::Zh;
+        match self.doc_mut().normalize_cjk() {
+            Some(0) => {
+                self.last_error = Some(if zh {
+                    "排版已经很整齐，没有需要改的地方".into()
+                } else {
+                    "Nothing to tidy".to_string()
+                })
+            }
+            Some(n) => {
+                self.last_error = Some(if zh {
+                    format!("已整理排版（{n} 处），Ctrl+Z 可撤销")
+                } else {
+                    format!("Tidied typography ({n} changes), Ctrl+Z to undo")
+                })
+            }
+            None => {
+                self.last_error = Some(if zh {
+                    "这份文档现在不能改（只读或已锁定）".into()
+                } else {
+                    "This document is read-only or locked".to_string()
+                })
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- F-10..F-13 图片
+
+    /// 当前文档解析相对图片路径的基准目录：文档所在目录；没有路径就用工程根 / 当前目录。
+    pub fn doc_base_dir(&self) -> std::path::PathBuf {
+        self.doc()
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .or_else(|| self.project.as_ref().map(|p| p.root().to_path_buf()))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
+    }
+
+    /// 工程切换时读 `.lumen/images.json`（根没变就什么都不做）。
+    pub fn sync_image_widths(&mut self) {
+        let root = self.project.as_ref().map(|p| p.root().to_path_buf());
+        if self.image_widths_root == root {
+            return;
+        }
+        let mut map = std::collections::HashMap::new();
+        if let Some(r) = &root {
+            if let Ok(text) = std::fs::read_to_string(r.join(".lumen").join("images.json")) {
+                if let Ok(m) = serde_json::from_str::<std::collections::HashMap<String, f32>>(&text) {
+                    map = m;
+                }
+            }
+        }
+        self.image_widths = map;
+        self.image_widths_root = root;
+        self.image_epoch = self.image_epoch.wrapping_add(1);
+        self.typewriter_seen = None;
+    }
+
+    /// 把宽度覆盖写回工程 `.lumen/images.json`（非工程模式只在内存里生效）。
+    pub fn save_image_widths(&mut self) {
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
+            return;
+        };
+        let dir = root.join(".lumen");
+        let path = dir.join("images.json");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&self.image_widths) {
+            if let Err(e) = std::fs::write(&path, text) {
+                self.last_error = Some(format!("图片宽度没保存：{e}"));
+            }
+        }
+    }
+
+    /// F-10：把已编码的图片（png/jpeg）存进 `assets/images/` 或文档旁的 `images/`，
+    /// 并在光标处插入一行 `![图片](相对路径)`。返回是否插入。
+    pub fn insert_image_encoded(&mut self, bytes: &[u8], ext: &str) -> bool {
+        use lumen_core::TextBuffer;
+        let zh = self.lang == Lang::Zh;
+        let Some(rel) = self.store_image_bytes(bytes, ext) else {
+            return false;
+        };
+        let alt = if zh { "图片" } else { "image" };
+        let line = self.doc().line_col().0;
+        let line_start = self.doc().buffer.line_to_byte(line).unwrap_or(0);
+        let at = self.doc().cursor.min(self.doc().buffer.len_bytes());
+        let before_is_blank = self.doc().buffer.slice(line_start..at).trim().is_empty();
+        let mut md = String::new();
+        if !before_is_blank {
+            md.push('\n');
+        }
+        md.push_str(&format!("![{alt}]({rel})\n"));
+        self.doc_mut().insert_text(&md);
+        self.last_error = Some(if zh { format!("已插入图片：{rel}") } else { format!("Inserted image: {rel}") });
+        true
+    }
+
+    /// F-10 / F-15：把图片字节（只收 png / jpg / jpeg，且必须解得开）按内容哈希存进
+    /// 工程 `assets/images/` 或文档旁的 `images/`，返回 markdown 里该写的相对路径。
+    ///
+    /// 插入（`insert_image_encoded`）与重选（`reselect_image_at`）共用这一份落盘逻辑：
+    /// 目录、哈希命名、去重（同名已存在就不重写）与失败文案都和原先的插入路径一致。
+    /// 不能改文档、格式不收、解不开、目录建不出来、写盘失败：原因写进 `last_error`，返回 None。
+    fn store_image_bytes(&mut self, bytes: &[u8], ext: &str) -> Option<String> {
+        let zh = self.lang == Lang::Zh;
+        if !self.doc().editable() {
+            self.last_error = Some(if zh { "这份文档现在不能改（只读或已锁定）".into() } else { "This document is read-only or locked".to_string() });
+            return None;
+        }
+        let ext = ext.to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+            self.last_error = Some(format!("不支持的图片格式：{ext}（只支持 png / jpg）"));
+            return None;
+        }
+        if image::load_from_memory(bytes).is_err() {
+            self.last_error = Some(if zh { "这张图片解不开（文件损坏或格式不支持）".into() } else { "Could not decode this image".to_string() });
+            return None;
+        }
+        let base_dir = self.doc_base_dir();
+        let dir = match self.project.as_ref() {
+            Some(p) => p.root().join("assets").join("images"),
+            None => base_dir.join("images"),
+        };
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.last_error = Some(format!("图片目录建不出来（{}）：{e}", dir.display()));
+            return None;
+        }
+        let hash = lumen_store::fnv1a64(bytes);
+        let name = format!("{hash:016x}.{ext}");
+        let target = dir.join(&name);
+        if !target.exists() {
+            if let Err(e) = std::fs::write(&target, bytes) {
+                self.last_error = Some(format!("图片没写进磁盘（{}）：{e}", target.display()));
+                return None;
+            }
+        }
+        Some(crate::ui::imageblock::relative_path(&base_dir, &target))
+    }
+
+    /// F-15 第二半：把文档里某一行图片引用换成用户刚选中的本地图片（png / jpg）。
+    ///
+    /// - `line`：点占位块时那一行的逻辑行号（0 起，和编辑器里的一致）；`old_src`：当时行里的 src 原文。
+    /// - 对话框开着的时候文档可能被改过：先看第 `line` 行还是不是那张图；不是就按 `old_src`
+    ///   在全文找第一处同一引用的图片行；都找不到就报错返回 false（不动文档、不复制文件）。
+    /// - 新行沿用旧行的 alt（旧 alt 为空就写 `![](rel)`），只替换那一行的内容，不碰换行符与别的行。
+    /// - 成功后记入 WAL / 撤销栈（一次 Ctrl+Z 回到旧引用），版本 +1 让纹理与行表重算。
+    /// - 光标：原本不在被替换行就留在原处（后面的偏移随新行长度调整），下一帧这张图就以图片块显示；
+    ///   原本就在这一行（直接调 API 的情况）则移到替换后该行换行符之后的行首，同样为了立刻显示成图。
+    pub fn reselect_image_at(&mut self, line: usize, old_src: &str, picked: &std::path::Path) -> bool {
+        let zh = self.lang == Lang::Zh;
+        if !self.doc().editable() {
+            self.last_error = Some(if zh { "这份文档现在不能改（只读或已锁定）".into() } else { "This document is read-only or locked".to_string() });
+            return false;
+        }
+        let ext = picked
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+            self.last_error = Some(format!("不支持的图片格式：{}（只支持 png / jpg）", picked.display()));
+            return false;
+        }
+        let bytes = match std::fs::read(picked) {
+            Ok(b) => b,
+            Err(e) => {
+                self.last_error = Some(format!("图片读不了（{}）：{e}", picked.display()));
+                return false;
+            }
+        };
+        if image::load_from_memory(&bytes).is_err() {
+            self.last_error = Some(if zh { "这张图片解不开（文件损坏或格式不支持）".into() } else { "Could not decode this image".to_string() });
+            return false;
+        }
+        // 逻辑行表：(行首字节, 行尾字节（不含 \n / \r）, 行内容（去掉行尾换行）)。
+        // 口径和 DocBuffer 一致：按 \n 分行，行尾的 \r 属于换行符，不属于行内容。
+        let len = self.doc().buffer.len_bytes();
+        let text = self.doc().buffer.slice(0..len).to_string();
+        let mut rows: Vec<(usize, usize, &str)> = Vec::new();
+        let mut start = 0usize;
+        for part in text.split('\n') {
+            let content = part.trim_end_matches('\r');
+            rows.push((start, start + content.len(), content));
+            start += part.len() + 1;
+        }
+        // 优先认行号；行号对不上（文档在对话框开着时被改过）就按旧 src 找第一处同引用的图片行。
+        let alt_at = |idx: usize| -> Option<String> {
+            let (_, _, content) = rows.get(idx)?;
+            let parsed = crate::ui::imageblock::parse_image_line(content)?;
+            if parsed.src == old_src {
+                Some(parsed.alt)
+            } else {
+                None
+            }
+        };
+        let target = if let Some(alt) = alt_at(line) {
+            Some((line, alt))
+        } else {
+            (0..rows.len()).find_map(|i| alt_at(i).map(|alt| (i, alt)))
+        };
+        let Some((idx, alt)) = target else {
+            self.last_error = Some("图片引用已经变了，找不到要替换的那张图".to_string());
+            return false;
+        };
+        let (from, to) = (rows[idx].0, rows[idx].1);
+        drop(rows);
+        let Some(rel) = self.store_image_bytes(&bytes, &ext) else {
+            return false;
+        };
+        let new_line = if alt.is_empty() {
+            format!("![]({rel})")
+        } else {
+            format!("![{alt}]({rel})")
+        };
+        let applied = {
+            let doc = self.doc_mut();
+            let old_line = doc.buffer.slice(from..to).to_string();
+            let old_cursor = doc.cursor.min(doc.buffer.len_bytes());
+            let delta = new_line.len() as isize - old_line.len() as isize;
+            match doc.buffer.replace(from..to, &new_line) {
+                Ok(_) => {
+                    doc.io.append_wal(from, old_line.len(), &new_line);
+                    doc.undo.record(from, &old_line, &new_line);
+                    let new_len = doc.buffer.len_bytes();
+                    // 光标落点见函数说明：不在被替换行里就不动它；在该行里才挪到行尾换行符之后。
+                    let cur = if old_cursor < from {
+                        old_cursor
+                    } else if old_cursor > to {
+                        (old_cursor as isize + delta).max(from as isize) as usize
+                    } else {
+                        let mut c = from + new_line.len();
+                        while c < new_len
+                            && matches!(doc.buffer.slice(c..c + 1).as_bytes().first().copied(), Some(b'\r') | Some(b'\n'))
+                        {
+                            c += 1;
+                        }
+                        c
+                    };
+                    doc.cursor = cur.min(new_len);
+                    doc.anchor = None;
+                    doc.dirty = true;
+                    true
+                }
+                Err(e) => {
+                    doc.save_error = Some(format!("重新选择图片失败：{e}"));
+                    false
+                }
+            }
+        };
+        if !applied {
+            return false;
+        }
+        // 旧引用的宽度覆盖作废；新路径按自身尺寸显示（版本 +1 让换行缓存与纹理重算）。
+        self.image_widths.remove(old_src);
+        self.image_widths.remove(&rel);
+        self.image_epoch = self.image_epoch.wrapping_add(1);
+        self.typewriter_seen = None;
+        self.last_error = Some(format!("已重新选择图片：{rel}"));
+        true
+    }
+
+    /// F-10：插入磁盘上的图片文件（拖入 / 菜单选文件）。
+    pub fn insert_image_file(&mut self, path: &std::path::Path) -> bool {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+            self.last_error = Some(format!("不支持的图片格式：{}（只支持 png / jpg）", path.display()));
+            return false;
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => self.insert_image_encoded(&bytes, &ext),
+            Err(e) => {
+                self.last_error = Some(format!("图片读不了（{}）：{e}", path.display()));
+                false
+            }
+        }
+    }
+
+    /// F-10：剪贴板里有位图就粘贴成图片（Ctrl+V 时先试它，失败再走文本粘贴）。
+    pub fn paste_clipboard_image(&mut self) -> bool {
+        let Some((bytes, ext)) = crate::ui::imageblock::clipboard_image() else {
+            return false;
+        };
+        let ok = self.insert_image_encoded(&bytes, ext);
+        self.paste_image_consumed = true;
+        ok
+    }
+
+    pub fn set_theme(&mut self, mode: crate::theme::Mode, ctx: &egui::Context) {
+        crate::theme::set_mode(mode);
+        crate::theme::apply(ctx);
+        // 只改边框色，**不要**再 polish（重设窗口样式会把窗口缩成 16×16）
+        crate::win::set_border_color("lumen");
+        self.config.theme = mode.as_str().to_string();
+        // 测试/截图会把主题来回切：`persist_config` 自己认 `LUMEN_NO_CONFIG_WRITE`
+        self.persist_config();
+        ctx.request_repaint();
+    }
+
+    /// 只读文档上禁止一切格式命令（`readonly` 以前只挡打字，工具照样改，用户当场发现）。
+    fn format_guarded(&mut self) -> bool {
+        if self.doc().readonly {
+            self.last_error = Some(if self.lang == Lang::Zh {
+                "这份文档是只读的（可能被另一个窗口/进程占着），改不了".to_string()
+            } else {
+                "This document is read-only".to_string()
+            });
+            return false;
+        }
+        // 用户锁定：禁用一切格式命令（和 `readonly` 同一道闸，提示语不同）
+        if self.doc().locked {
+            let msg = self.doc().locked_reason(self.lang == Lang::Zh);
+            self.last_error = Some(msg);
+            return false;
+        }
+        true
+    }
+
+    pub fn run_command(&mut self, id: CommandId) {
+        match id {
+            CommandId::DocSave => {
+                let ok = self.doc_mut().save();
+                if !ok {
+                    self.pending_dialog = Some(crate::dialog::Kind::SaveAs);
+                }
+            }
+            CommandId::DocSaveAs => self.pending_dialog = Some(crate::dialog::Kind::SaveAs),
+            CommandId::DocClose => self.close_active(),
+            CommandId::FmtBold => {
+                if self.format_guarded() {
+                    self.wrap_selection("**")
+                }
+            }
+            CommandId::FmtItalic => {
+                if self.format_guarded() {
+                    self.wrap_selection("*")
+                }
+            },
+            CommandId::FmtStrike => {
+                if self.format_guarded() {
+                    self.wrap_selection("~~")
+                }
+            },
+            CommandId::FmtInlineCode => {
+                if self.format_guarded() {
+                    self.wrap_selection("`")
+                }
+            },
+            // 段落级标记全走 `apply_line_mark`：它负责"先拆旧标记、再按行加新的"，
+            // 并让有序列表**按行递增**（UI-32/33）。以前四个分支各自 `prefix_lines("… ")`，
+            // 于是多行选区全是 `1.`、`1. x` 上点列表会变成 `- 1. x`。
+            CommandId::FmtQuote => self.apply_line_mark(LineMark::Quote),
+            CommandId::FmtListBullet => self.apply_line_mark(LineMark::Bullet),
+            CommandId::FmtListOrdered => self.apply_line_mark(LineMark::Ordered),
+            CommandId::FmtHeading => self.apply_line_mark(LineMark::Heading(1)),
+            _ => {}
+        }
+    }
+
+    fn save_as(&mut self, ctx: &egui::Context) {
+        let name = Self::default_save_name(self.doc());
+        crate::dialog::spawn_save_as(ctx.clone(), Some(name));
+    }
+
+    fn save_as_to(&mut self, path: std::path::PathBuf) {
+        let was_awaiting = self.awaiting_save.take();
+        let mut saved_ok = false;
+        {
+            let doc = self.doc_mut();
+            match doc.buffer.save_to(&path) {
+                Ok(_) => {
+                    doc.path = Some(path.clone());
+                    doc.title = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| doc.title.clone());
+                    doc.dirty = false;
+                    doc.conflict = false;
+                    doc.io.refresh_stamp(&path);
+                    saved_ok = true;
+                }
+                Err(e) => self.last_error = Some(e.to_string()),
+            }
+        }
+        // 这是「关闭确认」里排队的保存：成功了就把队列推进一格，
+        // 关标签/关窗口的动作在队列空了以后由 `process_save_queue` 执行。
+        if let Some(i) = was_awaiting {
+            if saved_ok && self.save_queue.last() == Some(&i) {
+                self.save_queue.pop();
+            } else if !saved_ok {
+                self.pending_intent = None;
+                self.save_queue.clear();
+                self.close_victims.clear();
+            }
+        }
+    }
+
+    pub fn open_file_public(&mut self, ctx: &egui::Context) {
+        self.open_file(ctx);
+    }
+
+    fn open_file(&mut self, ctx: &egui::Context) {
+        crate::dialog::spawn(crate::dialog::Kind::OpenFile, ctx.clone());
+    }
+
+    /// 打开指定文件为新标签
+    /// 扫 Markdown 标题填 `toc`（侧栏「目录」模式用）。
+    /// 只认 ATX 标题（`#` 开头），跳过代码块里的 `#`。
+    pub fn refresh_toc(&mut self) {
+        let d = self.doc_mut();
+        let (toc, truncated) = scan_headings_capped(&d.buffer, TOC_MAX_BYTES, TOC_MAX_ITEMS);
+        d.toc = toc;
+        d.toc_truncated = truncated;
+    }
+
+    /// 按扩展名分发：md/txt 编辑；docx 导入后编辑并写回；epub/mobi 只读打开。
+
+    /// 把第 `i` 个标签"拖出去"：**轻量方案——交给新进程**。
+    ///
+    /// 有路径且不脏 → 直接用那个文件开新窗口；脏就先存盘；没有路径（临时草稿）→
+    /// 先写成一个草稿文件再开，绝不把没保存的内容丢掉。
+    /// 把所有拆出去的文档收回 `docs`（关窗口、存会话之前调）。
+    ///
+    /// 收回来的顺序：先主窗口现有的，再按拆出顺序追加 —— 会话恢复后它们就是普通标签。
+    pub fn merge_detached_back(&mut self) {
+        if self.detached.is_empty() {
+            return;
+        }
+        // 视口相关的状态要跟着一起清（ST-26）：不清的话，下次拆出窗口会以为
+        // 「这个视口已经补过 DWM 边」「还在等它首帧」，或者拖拽状态永远挂着一个不存在的视口。
+        let ids: Vec<egui::ViewportId> = self.detached.iter().map(|w| w.id).collect();
+        for w in self.detached.drain(..) {
+            // 记下"这几份是从拆窗收回来的"：关窗确认列表要给它们加标记（UI-42）
+            self.merged_serials.push(w.doc.serial);
+            self.docs.push(w.doc);
+        }
+        self.child_rects.clear();
+        self.polished_children.retain(|v| !ids.contains(v));
+        self.child_hwnd.retain(|(v, _)| !ids.contains(v));
+        self.child_boot.retain(|(v, _)| !ids.contains(v));
+        if self.pending_focus.map(|v| ids.contains(&v)).unwrap_or(false) {
+            self.pending_focus = None;
+        }
+        if self.drag_out.map(|(v, _, _)| ids.contains(&v)).unwrap_or(false) {
+            self.drag_out = None;
+        }
+        self.active = self.active.min(self.docs.len().saturating_sub(1));
+        self.last_active = usize::MAX;
+    }
+
+    /// 每帧：子窗口压在标签条上就亮高亮，**左键由按下变松开那一帧**把它收回（UI-41）。
+    ///
+    /// 为什么读系统左键状态（`win::cursor_screen_points` → `GetAsyncKeyState`）而不是
+    /// egui 的事件：拖动窗口边框进的是系统模态移动循环，egui 这一路根本收不到那次拖动；
+    /// 而"松手"这件事只在这一帧拿得到 —— 早了就是"把窗口从用户手里抢走"。
+    pub fn drag_back_tick(&mut self, ctx: &egui::Context, down: bool) -> Option<egui::ViewportId> {
+        let outer = ctx.input(|i| i.viewport().outer_rect);
+        self.drag_back_tick_at(ctx, down, outer)
+    }
+
+    /// 同上，但主窗口外框由调用方给（无头测试里 `viewport().outer_rect` 是 `None`）。
+    ///
+    /// 判定全在 [`crate::ui::tabs::drop_hits_strip`]（纯几何），这里只负责
+    /// "什么时候算数"和"收哪个"。
+    pub fn drag_back_tick_at(
+        &mut self,
+        ctx: &egui::Context,
+        down: bool,
+        main_outer: Option<egui::Rect>,
+    ) -> Option<egui::ViewportId> {
+        let released = self.drag_back_down && !down;
+        let pressed = !self.drag_back_down && down;
+        let Some(main_outer) = main_outer else {
+            self.drag_back_down = down;
+            self.drag_back_rect = None;
+            return None;
+        };
+        // 候选：外框压在标签条上、中心在主窗口里，而且
+        // · 不是刚拆出去还在"开机"的那几帧（那时窗口本来就压在光标底下，见 `child_boot`）
+        // · 不是正被 `drag_out` 拎着走的那一趟（拖标签甩窗口的路上不算"拖回来"）
+        let hit = if self.drag_out.is_some() {
+            None
+        } else {
+            self.child_rects
+                .iter()
+                .find(|(v, r)| {
+                    crate::ui::tabs::drop_hits_strip(*r, main_outer)
+                        && !self.child_boot.iter().any(|(bv, n)| bv == v && *n > 0)
+                })
+                .map(|(v, r)| (*v, *r))
+        };
+        if pressed {
+            // 这一趟是从标签条**外面**开始的吗？在条上按下去 = 用户想用它（点正文、点按钮），
+            // 不是想收回 —— 那种情况松手不许收，否则窗口会从手底下消失。
+            self.drag_back_armed = hit.is_none();
+        }
+        self.drag_back_down = down;
+        // 高亮位置换算成**主窗口客户区**坐标（`ui/tabs.rs` 直接用这个坐标画）
+        let origin = ctx
+            .input(|i| i.viewport().inner_rect)
+            .map(|r| r.min)
+            .unwrap_or(main_outer.min);
+        self.drag_back_rect = hit.map(|(_, r)| r.translate(-origin.to_vec2()));
+        if hit.is_some() || down {
+            // 拖窗口期间主窗口收不到输入（系统在模态移动循环里），得自己续帧，
+            // 否则"靠近标签条"的高亮要等下一次输入才出现，看着就是没反应。
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        if !released {
+            return None;
+        }
+        let armed = self.drag_back_armed;
+        self.drag_back_armed = false; // 一次按下只收回一次
+        if !armed {
+            return None;
+        }
+        let (vid, _) = hit?;
+        self.merge_back_from_drag(ctx, vid).then_some(vid)
+    }
+
+    /// 把一个拆出去的窗口收回主窗口的标签栏（UI-41：拖回标签条松手）。
+    ///
+    /// 和 [`Self::merge_detached_back`]（关主窗口 / 存会话）是两条路：这条只收**一个**，
+    /// 放回它原来那个标签位，并立刻聚焦。
+    pub fn merge_back_from_drag(&mut self, ctx: &egui::Context, vid: egui::ViewportId) -> bool {
+        let Some(pos) = self.detached.iter().position(|w| w.id == vid) else {
+            return false;
+        };
+        let w = self.detached.remove(pos);
+        let at = w.origin.min(self.docs.len());
+        let title = w.doc.title.clone();
+        let dirty = w.doc.dirty;
+        self.docs.insert(at, w.doc);
+        self.active = at;
+        self.last_active = usize::MAX;
+        // 视口相关状态全清（和 ST-26 同一套口径）：不清的话下次拆窗会以为
+        // "这个视口已经补过 DWM 边 / 还在等它首帧"，或者拖拽状态永远挂着一个不存在的视口。
+        self.polished_children.retain(|v| *v != vid);
+        self.child_hwnd.retain(|(v, _)| *v != vid);
+        self.child_boot.retain(|(v, _)| *v != vid);
+        self.child_rects.retain(|(v, _)| *v != vid);
+        if self.pending_focus == Some(vid) {
+            self.pending_focus = None;
+        }
+        if self.detached_save_wait == Some(vid) {
+            self.detached_save_wait = None;
+        }
+        if self.drag_out.map(|(v, _, _)| v == vid).unwrap_or(false) {
+            self.drag_out = None;
+        }
+        if self.pending_child_pos.map(|(v, _)| v == vid).unwrap_or(false) {
+            self.pending_child_pos = None;
+        }
+        self.drag_back_rect = None;
+        // 真把原生窗口关掉：`detached` 里没它了，下一帧不会再 `show_viewport_immediate`
+        // 画它，但窗口本身得收到 Close 才走。
+        ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Close);
+        let now = ctx.input(|i| i.time);
+        let msg = if self.lang == Lang::Zh {
+            format!("已收回标签栏{}：{title}", if dirty { "（有未保存的修改）" } else { "" })
+        } else {
+            format!("Back to tabs{}: {title}", if dirty { " (unsaved changes)" } else { "" })
+        };
+        self.toasts.push(crate::ui::toast::Toast::info(msg, now));
+        true
+    }
+
+    /// 关窗确认里要列出的文档名（UI-42）。
+    ///
+    /// 从拆窗收回来的那几份要带标记：用户刚才看着那几个窗口，确认框里只给一串名字，
+    /// 他会以为"窗口没了 = 内容也没了"。标记按 `serial` 认，不按名字（可能重名）。
+    pub fn close_confirm_titles(&self) -> Vec<String> {
+        let zh = self.lang == Lang::Zh;
+        self.close_victims
+            .iter()
+            .filter_map(|&i| self.docs.get(i))
+            .map(|d| {
+                if self.merged_serials.contains(&d.serial) {
+                    if zh {
+                        format!("{}（拆出窗口）", d.title)
+                    } else {
+                        format!("{} (detached window)", d.title)
+                    }
+                } else {
+                    d.title.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// 从**外部**打开一个文件（资源管理器双击 / 命令行 / 另一个 lumen 进程转发）：
+    /// 开一个**新窗口**，走同进程立即视口——和"启动时单开一个 md/txt"是同一档形态。
+    ///
+    /// 规则：
+    /// - md / txt → 新窗口（没有标签栏、没有侧栏，就是这一份文档）
+    /// - 已经在标签栏或别的窗口里开着 → 不再开第二个，把那个提到前面
+    /// - docx / epub / mobi 这类要转换或只读的 → 交回 [`Self::open_any`]（当标签打开），
+    ///   它们本来就是"在应用里看的东西"，开一堆窗口反而乱
+    pub fn open_in_new_window(&mut self, path: std::path::PathBuf) -> bool {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "md" | "markdown" | "txt") {
+            self.open_any(path);
+            return false;
+        }
+        if self.focus_if_open(&path) {
+            return true;
+        }
+        let Some(doc) = Document::from_path(path.clone()) else {
+            // 打开失败（权限/文件没了）：退回通用路径，它会把错误报出来
+            self.open_any(path);
+            return false;
+        };
+        self.detach_seq += 1;
+        let id = egui::ViewportId::from_hash_of(("lumen-detach", self.detach_seq));
+        let title = doc.title.clone();
+        // 外部开出来的窗口本来就不在标签栏里 → 收回时追加到末尾
+        let origin = self.docs.len();
+        self.detached.push(DetachedWin { id, doc, origin });
+        // 让新窗口一出现就在前台（下一帧在 draw_detached_windows 里发）
+        self.pending_focus = Some(id);
+        self.last_error = Some(if self.lang == Lang::Zh {
+            format!("已在新窗口打开：{title}")
+        } else {
+            format!("Opened in a new window: {title}")
+        });
+        true
+    }
+
+    /// 这个文件是不是已经开着（标签里或拆出去的窗口里）？开着就把它提到前面。
+    fn focus_if_open(&mut self, path: &std::path::Path) -> bool {
+        let same = |a: &std::path::PathBuf| -> bool {
+            if a == path {
+                return true;
+            }
+            match (std::fs::canonicalize(a), std::fs::canonicalize(path)) {
+                (Ok(x), Ok(y)) => x == y,
+                _ => false,
+            }
+        };
+        if let Some(i) = self.docs.iter().position(|d| d.path.as_ref().map(&same).unwrap_or(false)) {
+            self.active = i;
+            self.last_active = usize::MAX;
+            return true;
+        }
+        if let Some(k) = self.detached.iter().position(|w| w.doc.path.as_ref().map(&same).unwrap_or(false)) {
+            let id = self.detached[k].id;
+            self.pending_focus = Some(id);
+            return true;
+        }
+        false
+    }
+
+    /// 把第 `i` 个标签拆到一个**独立窗口**里。
+    ///
+    /// 默认走「同进程立即视口」：一个进程、一份 OpenGL 上下文、一根字体缓存，
+    /// 第二个窗口只多十几 MB（改之前是每窗口一个新进程，实测 +110 MB 工作集，
+    /// 见 docs/25 8.4）。`LUMEN_DETACH_PROCESS=1` 保留老的新进程路线做 A/B。
+    pub fn detach_tab(&mut self, i: usize) {
+        let _ = self.detach_tab_ex(i);
+    }
+
+    /// 同上，但把新窗口的视口 id 交回去（拖拽甩出要拿它让窗口跟着光标走）。
+    pub fn detach_tab_ex(&mut self, i: usize) -> Option<egui::ViewportId> {
+        if i >= self.docs.len() {
+            return None;
+        }
+        if std::env::var("LUMEN_DETACH_PROCESS").is_ok() {
+            self.detach_tab_as_process(i);
+            return None;
+        }
+        let doc = self.docs.remove(i);
+        self.detach_seq += 1;
+        let id = egui::ViewportId::from_hash_of(("lumen-detach", self.detach_seq));
+        let title = doc.title.clone();
+        self.detached.push(DetachedWin { id, doc, origin: i });
+        // 主窗口至少要留一个标签，并且别让 active 越界
+        if self.docs.is_empty() {
+            self.docs.push(Document::untitled(self.lang));
+        }
+        self.active = i.min(self.docs.len() - 1);
+        self.last_active = usize::MAX;
+        self.last_error = Some(if self.lang == Lang::Zh {
+            format!("已在新窗口打开（同一进程）：{title}")
+        } else {
+            format!("Opened in a new window (same process): {title}")
+        });
+        Some(id)
+    }
+
+    /// 拆窗前的「先把脏内容落盘」。返回 false = 保存失败，**不要继续拆**。
+    ///
+    /// 以前这里是 `let _ = self.docs[i].save();`：保存失败照样 spawn 新进程 + `remove_tabs`，
+    /// 内存里的脏内容随标签一起消失，新窗口打开的是磁盘旧版（ST-19）。
+    pub fn detach_save_first(&mut self, i: usize) -> bool {
+        if i >= self.docs.len() {
+            return false;
+        }
+        if !self.docs[i].dirty {
+            return true;
+        }
+        if self.docs[i].save() {
+            return true;
+        }
+        let detail = self.docs[i].save_error.clone().unwrap_or_else(|| "未知原因".to_string());
+        self.last_error = Some(if self.lang == Lang::Zh {
+            format!("没有拆出去：这份文档保存失败（{detail}）。先处理保存问题，免得丢内容")
+        } else {
+            format!("Not detached: saving failed ({detail})")
+        });
+        false
+    }
+
+    /// 老路线：起一个新进程打开这份文件（`LUMEN_DETACH_PROCESS=1` 时用）。
+    fn detach_tab_as_process(&mut self, i: usize) {
+        if i >= self.docs.len() {
+            return;
+        }
+        if !self.detach_save_first(i) {
+            return;
+        }
+        let target = {
+            let d = &self.docs[i];
+            match d.path.clone() {
+                Some(p) => p,
+                None => {
+                    let dir = crate::config::appdata_dir().unwrap_or_else(std::env::temp_dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = Self::unique_untitled_path(&dir, if self.lang == Lang::Zh { "脱离的草稿" } else { "detached" });
+                    let text = {
+                        use lumen_core::TextBuffer;
+                        d.buffer.slice(0..d.buffer.len_bytes()).to_string()
+                    };
+                    if let Err(e) = std::fs::write(&path, text) {
+                        self.last_error = Some(format!("没有拆出去：草稿写不进 {}（{e}）", path.display()));
+                        return;
+                    }
+                    path
+                }
+            }
+        };
+        if let Ok(exe) = std::env::current_exe() {
+            // `--allow-multi` 跳过单实例限制：否则新进程只会把文件转回本窗口
+            let _ = std::process::Command::new(exe)
+                .arg("--allow-multi")
+                .arg(&target)
+                .spawn();
+        }
+        self.remove_tabs(&[i]);
+        self.last_error = Some(if self.lang == Lang::Zh {
+            format!("已在新窗口打开：{}", target.display())
+        } else {
+            format!("Opened in a new window: {}", target.display())
+        });
+    }
+
+
+    /// 只读文档翻页（epub/mobi 按章）。`delta` 为 ±1。
+    pub fn page_step(&mut self, delta: i32) {
+        let (len, cur) = (self.doc().pages.len(), self.doc().page);
+        if len == 0 {
+            return;
+        }
+        let next = (cur as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        if next == cur {
+            return;
+        }
+        let text = {
+            let d = self.doc();
+            d.pages.get(next).cloned().unwrap_or_default()
+        };
+        let d = self.doc_mut();
+        d.page = next;
+        d.buffer = DocBuffer::from_text(text);
+        d.cursor = 0;
+        d.anchor = None;
+        d.dirty = false;
+    }
+
+    pub fn open_any(&mut self, path: std::path::PathBuf) {
+        // **体积闸门**（PF-02）：`docs/00` S10 写了">200MB 只读、>2GB 拒绝"，
+        // 但代码里只有 5MB 切分片——2.1GB 的文件照开，峰值 4.5GB、卡近 10 秒。
+        if let Ok(m) = std::fs::metadata(&path) {
+            let size = m.len();
+            if size > 2 << 30 {
+                self.last_error = Some(if self.lang == Lang::Zh {
+                    format!(
+                        "《{}》有 {:.1} GB，超过 2 GB 上限，不打开（防止把内存吃光）",
+                        path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                        size as f64 / (1u64 << 30) as f64
+                    )
+                } else {
+                    format!("File is {:.1} GB, over the 2 GB limit", size as f64 / (1u64 << 30) as f64)
+                });
+                return;
+            }
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "docx" => self.import_docx_at(&path),
+            "epub" | "mobi" => self.open_readonly(&path),
+            _ => self.open_file_at(path),
+        }
+    }
+
+    /// 只读打开（epub / mobi）：正文抽出来**能正确读**，但不允许改。
+    pub fn open_readonly(&mut self, path: &std::path::Path) {
+        // 1) 体积闸门：几百 MB 的书会把解析器拖死（真机上直接退出过），
+        //    先明确拒绝，别让用户以为"崩了"。
+        const MAX_RO: u64 = 24 << 20;
+        if let Ok(m) = std::fs::metadata(path) {
+            if m.len() > MAX_RO {
+                self.last_error = Some(if self.lang == Lang::Zh {
+                    format!(
+                        "这个文件 {:.0} MB，超过只读打开的 {} MB 上限；请先拆分或用别的方式查看",
+                        m.len() as f64 / 1048576.0,
+                        MAX_RO / 1048576
+                    )
+                } else {
+                    format!("File is too large ({:.0} MB) to open read-only", m.len() as f64 / 1048576.0)
+                });
+                return;
+            }
+        }
+        match lumen_convert::open(path) {
+            Ok(lumen_convert::Opened::Readonly(rd)) => {
+                // 2) 没有文本层 = 扫描件（图片）。现在没有 OCR（docs/25 D4），
+                //    与其打开一个空白页，不如直接说清楚。
+                if rd.full_text().trim().is_empty() {
+                    self.last_error = Some(if self.lang == Lang::Zh {
+                        format!(
+                            "《{}》没有可抽取的文字层",
+                            rd.title
+                        )
+                    } else {
+                        format!("{} has no text layer", rd.title)
+                    });
+                    return;
+                }
+                let mut doc = Document::untitled(self.lang);
+                doc.title = rd.title.clone();
+                doc.pages = rd.chapters.iter().map(|c| c.text.clone()).collect();
+                doc.page = 0;
+                doc.buffer = DocBuffer::from_text(
+                    doc.pages.first().cloned().unwrap_or_default(),
+                );
+                doc.toc = rd.toc.iter().map(|t| (t.level.max(1) as usize, t.title.clone())).collect();
+                doc.path = Some(path.to_path_buf());
+                doc.readonly = true;
+                doc.show_welcome = false;
+                self.docs.push(doc);
+                self.active = self.docs.len() - 1;
+                self.last_error = Some(if self.lang == Lang::Zh {
+                    format!("{}（只读）", rd.title)
+                } else {
+                    format!("{} (read-only)", rd.title)
+                });
+            }
+            Ok(_) => self.last_error = Some("这个文件不是只读格式".into()),
+            Err(e) => self.last_error = Some(format!("{e}")),
+        }
+    }
+
+    pub fn open_file_at(&mut self, path: std::path::PathBuf) {
+        // 同一个文件已经在标签里：切过去，不再开一个（e2e-b 发现会重复开）
+        if let Some(i) = self.docs.iter().position(|d| d.path.as_deref() == Some(path.as_path())) {
+            self.active = i;
+            return;
+        }
+        // 体积闸门（PF-02）：文件→打开 / 双击 / 最近列表也走这条路，闸门必须在这里
+        let gate = size_gate(&path, self.lang == Lang::Zh);
+        if let SizeGate::Refuse(msg) = &gate {
+            self.last_error = Some(msg.clone());
+            return;
+        }
+        // 打开失败不能静默（PF-10）：以前 `if let Some(doc)` 什么也不说，
+        // 用户拖一个目录进来、点「打开」之后界面毫无反应，以为自己点错了。
+        if path.is_dir() {
+            self.last_error = Some(if self.lang == Lang::Zh {
+                format!("{} 是个目录，不是文件", path.display())
+            } else {
+                format!("{} is a folder, not a file", path.display())
+            });
+            return;
+        }
+        if !path.exists() {
+            self.last_error = Some(if self.lang == Lang::Zh {
+                format!("文件不存在：{}", path.display())
+            } else {
+                format!("File not found: {}", path.display())
+            });
+            return;
+        }
+        let opened = Document::from_path(path.clone());
+        let Some(mut doc) = opened else {
+            self.last_error = Some(if self.lang == Lang::Zh {
+                format!("打不开 {}（可能是编码/权限/占用问题）", path.display())
+            } else {
+                format!("Cannot open {}", path.display())
+            });
+            return;
+        };
+        {
+            self.anchor_doc_to_project(&mut doc);
+            if let SizeGate::ReadOnly(msg) = &gate {
+                doc.readonly = true;
+                self.last_error = Some(msg.clone());
+            }
+            // 拿不到锁 = 另一个实例正开着它。降为只读并告知，绝不静默双写（e2e-c 56）
+            if let Some(msg) = doc.io.lock_err.clone() {
+                doc.readonly = true;
+                let now = 0.0; // ui() 里会用真实时间补
+                let _ = now;
+                self.last_error = Some(msg);
+            }
+            // 崩溃恢复失败：只读 + 明说（别让用户对着旧内容继续编辑再保存）
+            if let Some(msg) = doc.io.replay_err.clone() {
+                doc.readonly = true;
+                self.last_error = Some(msg);
+            }
+            self.docs.push(doc);
+            self.active = self.docs.len() - 1;
+            self.refresh_toc();
+        }
+    }
+
+    /// 只读拦截 + 包标记。工具栏的上标/下标走这里（`wrap_selection` 是私有的）。
+    pub fn wrap_selection_guarded(&mut self, mark: &str) {
+        if self.format_guarded() {
+            self.wrap_selection(mark);
+        }
+    }
+
+    /// 光标落在某个已有格式里、又没有选区时，再点同一个按钮 = **拆掉这层标记**（UI-34）。
+    ///
+    /// UI-25 只做了"选中同一标记再按一次=取消"；光标在 `**x**` 里（不选中）时，
+    /// 点 B 以前会再插一对 `**` 变成 `**|****x**`。这里认"光标被哪一对标记包着"，
+    /// 从内侧切掉 `mark.len()` 个字节：`***x***` 点 B 只降一层（`*x*`）。
+    fn clear_mark_at_cursor(&mut self, mark: &str) -> bool {
+        let len = self.doc().buffer.len_bytes();
+        let (line_no, _) = self.doc().line_col();
+        let line_start = self.doc().buffer.line_to_byte(line_no).unwrap_or(0);
+        let line = self.doc().buffer.line(line_no).to_string();
+        let at = self.doc().cursor.saturating_sub(line_start).min(line.len());
+        let Some((lcut, rcut)) = crate::mdmark::enclosing_mark(&line, at, mark) else {
+            return false;
+        };
+        let l0 = line_start + lcut.start;
+        let l1 = line_start + lcut.end;
+        let r0 = line_start + rcut.start;
+        let r1 = line_start + rcut.end;
+        if r1 > len {
+            return false;
+        }
+        let (old, middle) = {
+            let buf = &self.doc().buffer;
+            (buf.slice(l0..r1).to_string(), buf.slice(l1..r0).to_string())
+        };
+        // 光标落在被切掉的左标记之后 → 跟着左移；右标记在光标之后，不影响
+        let new_cursor = self.doc().cursor.saturating_sub(l1 - l0);
+        let mut doc = self.doc_mut();
+        if doc.buffer.replace(l0..r1, &middle).is_err() {
+            return false;
+        }
+        doc.undo.record(l0, &old, &middle);
+        doc.cursor = new_cursor.min(doc.buffer.len_bytes());
+        doc.anchor = None;
+        doc.dirty = true;
+        true
+    }
+
+    fn wrap_selection(&mut self, mark: &str) {
+        let memo = self.sel_memo;
+        let len = self.doc().buffer.len_bytes();
+        // 没有选区（含上次的 memo 也用不上）→ 先问"光标是不是正落在这种格式里"
+        let has_sel = self
+            .doc()
+            .selection()
+            .or(memo)
+            .map(|(x, y)| x.min(y) < y.max(x))
+            .unwrap_or(false);
+        if !has_sel && self.clear_mark_at_cursor(mark) {
+            return;
+        }
+        let doc = self.doc_mut();
+        // 选区可能已经过期（上一次加格式之后偏移整体挪了）：夹进文档范围，夹完还空就当没选。
+        // 以前抓着过期偏移去 replace，第二次加格式就落到标记上，产出 `****x****`。
+        let sel = doc
+            .selection()
+            .or(memo)
+            .map(|(x, y)| (x.min(y).min(len), y.max(x).min(len)))
+            .filter(|(a, b)| b > a);
+        let Some((a, b)) = sel else {
+            doc.insert_text(mark);
+            doc.insert_text(mark);
+            doc.cursor -= mark.len();
+            return;
+        };
+        let inner = doc.buffer.slice(a..b).to_string();
+        let m = mark.len();
+
+        // ---- ① 同一个标记再来一次 = 取消（`**` 套 `**` 会拼成 `****x****`）----
+        // 两种形态都要认：标记在选区**外面**（隐藏档下用户选中的就是 x），
+        // 或者标记被一起框进了选区（全显示档下拖选会带上 `**x**`）。
+        let before = if a >= m { doc.buffer.slice(a - m..a).to_string() } else { String::new() };
+        let after = doc.buffer.slice(b..(b + m).min(len)).to_string();
+        if before == mark && after == mark {
+            let _ = doc.buffer.replace(b..b + m, "");
+            let _ = doc.buffer.replace(a - m..a, "");
+            // 选区跟着退回内容上：用户接着点别的格式还能叠
+            doc.anchor = Some(a - m);
+            doc.cursor = b - m;
+            doc.dirty = true;
+            return;
+        }
+        if let Some(stripped) = strip_wrapping(&inner, mark) {
+            match doc.buffer.replace(a..b, &stripped) {
+                Ok(_) => doc.undo.record(a, &inner, &stripped),
+                Err(e) => {
+                    self.last_error = Some(format!("取消格式失败（选区 {}..{}）：{e}", a, b));
+                    return;
+                }
+            }
+            doc.anchor = Some(a);
+            doc.cursor = a + stripped.len();
+            doc.dirty = true;
+            return;
+        }
+        // **跨行选区要按行分别包**：渲染是行级的，`**a\nb**` 里第二行看不到开标记、
+        // 会把 `**` 当正文画出来（用户报"跨行选取未在第一行末/第二行初补标记"）。
+        // 正确做法：`**a**\n**b**` —— 每行各自成对。
+        let wrapped = if inner.contains('\n') {
+            inner
+                .split('\n')
+                .map(|line| {
+                    if line.trim().is_empty() {
+                        line.to_string()
+                    } else {
+                        format!("{mark}{line}{mark}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            format!("{mark}{inner}{mark}")
+        };
+        match doc.buffer.replace(a..b, &wrapped) {
+            Ok(_) => doc.undo.record(a, &inner, &wrapped),
+            // **失败要说话**：落点不在字符边界/越界时以前是静默放弃，
+            // 用户点了 B 什么都没有、也不知道为什么（静态审读 ST-05）。
+            Err(e) => {
+                self.last_error = Some(format!("加格式失败（选区 {}..{}）：{e}", a, b));
+                return;
+            }
+        }
+        // ---- ② 选区落在**内容**上，不是整段（含标记）----
+        // 这样第二次点别的格式才会嵌进去（`**x**` + 删除线 = `**~~x~~**`），
+        // 而不是把标记也包上（`~~**x**~~` 变成 `~~**~~x~~**~~`）。
+        if inner.contains('\n') {
+            // 跨行是每行各自成对，没有统一的内层：整块选上，用户看得见改了什么
+            doc.anchor = Some(a);
+            doc.cursor = a + wrapped.len();
+        } else {
+            doc.anchor = Some(a + m);
+            doc.cursor = b + m;
+        }
+        doc.dirty = true;
+    }
+
+    /// 给选中的每一行设段落标记：**先拆旧标记，再按行加新的**。
+    ///
+    /// 用户报的两条（UI-32/33）都出在这里：
+    /// ① 多行选区给每行加同一个 `1. `，于是全是 1.（有序列表必须按行递增，
+    ///    而且要从选区第一行**已有的编号**接着数：从 `3. ` 起选就从 3 开始）；
+    /// ② 只在行首插前缀、不认已有标记，于是在 `1. x` 上点无序列表得到 `- 1. x`
+    ///    （旧标记变成了正文）。正确行为是**替换**：`- x`；标题 ↔ 列表同理。
+    pub fn apply_line_mark(&mut self, mark: LineMark) {
+        if !self.format_guarded() {
+            return;
+        }
+        let memo = self.sel_memo;
+        let doc = self.doc_mut();
+        let len = doc.buffer.len_bytes();
+        let sel = doc.selection().or(memo).map(|(x, y)| (x.min(y).min(len), y.max(x).min(len)));
+        let single = sel.is_none();
+        let (a, b) = sel.unwrap_or((doc.cursor.min(len), doc.cursor.min(len)));
+
+        // 受影响的行：从选区头所在行到最后一行（标记是行级的，选区落在行中间也整行改）
+        let first_line = doc.buffer.byte_to_line_col(a).map(|(l, _)| l).unwrap_or(1);
+        let last_line = doc.buffer.byte_to_line_col(b).map(|(l, _)| l).unwrap_or(first_line).max(first_line);
+        let block_start = doc.buffer.line_to_byte(first_line).unwrap_or(0);
+        let mut block_end = doc.buffer.line_to_byte(last_line + 1).unwrap_or(len);
+
+        // 逐行取「内容 + 原始行尾符」：行尾原样保留（CRLF 文档不能因为点个列表就变 LF）
+        let mut lines: Vec<(String, String)> = Vec::new();
+        for n in first_line..=last_line {
+            let s = doc.buffer.line_to_byte(n).unwrap_or(len);
+            let e = doc.buffer.line_to_byte(n + 1).unwrap_or(len);
+            let raw = doc.buffer.slice(s..e).to_string();
+            let content = doc.buffer.line(n).to_string();
+            let term = if raw.len() >= content.len() { raw[content.len()..].to_string() } else { String::new() };
+            lines.push((content, term));
+        }
+        // 文档以换行结尾时，ropé 会多出一个**空行**（`"a\nb\n"` 是 3 行）。
+        // 全选之后给这个幽灵行也加 `3. ` 会凭空长出一行空列表项（用例
+        // `ui32_crlf_document_keeps_its_line_endings` 就是这么红的）。整块末尾的空行不算。
+        while lines.len() > 1 && block_end == len && lines.last().map(|(c, t)| c.is_empty() && t.is_empty()).unwrap_or(false) {
+            lines.pop();
+            let last_line = first_line + lines.len() - 1;
+            block_end = doc.buffer.line_to_byte(last_line + 1).unwrap_or(len);
+        }
+        if lines.is_empty() {
+            return;
+        }
+        // 有序列表的起始编号：第一行原来就有编号就接着数（UI-32 的「尊重已有编号」）
+        let start_no = match (mark, crate::mdmark::scan_prefix(&lines[0].0).block) {
+            (LineMark::Ordered, crate::mdmark::Block::Ordered(n)) => n.max(1),
+            _ => 1,
+        };
+        let mut new_block = String::new();
+        let mut first_content = block_start;
+        let mut last_content_end = block_start;
+        for (i, (content, term)) in lines.iter().enumerate() {
+            let pre = crate::mdmark::scan_prefix(content);
+            let indent = &content[..pre.indent.min(content.len())];
+            let body = &content[pre.len.min(content.len())..];
+            let marker = match mark {
+                LineMark::Quote => "> ".to_string(),
+                LineMark::Bullet => "- ".to_string(),
+                LineMark::Ordered => format!("{}. ", start_no + i as u32),
+                LineMark::Heading(lv) => format!("{} ", "#".repeat(lv.clamp(1, 6) as usize)),
+            };
+            if i == 0 {
+                first_content = block_start + indent.len() + marker.len();
+            }
+            new_block.push_str(indent);
+            new_block.push_str(&marker);
+            new_block.push_str(body);
+            new_block.push_str(term);
+            last_content_end = block_start + new_block.len() - term.len();
+        }
+        let old_block = doc.buffer.slice(block_start..block_end).to_string();
+        if old_block == new_block {
+            // 标记完全没变（再点一次同一个按钮）：不动文本，但把光标放到标记后面，
+            // 用户接着打字不会插在 `1. ` 前面
+            doc.cursor = first_content.min(len);
+            doc.anchor = if single { None } else { Some(first_content.min(len)) };
+            return;
+        }
+        match doc.buffer.replace(block_start..block_end, &new_block) {
+            Ok(_) => doc.undo.record(block_start, &old_block, &new_block),
+            Err(e) => {
+                self.last_error = Some(format!("加标记失败（{block_start}..{block_end}）：{e}"));
+                return;
+            }
+        }
+        doc.dirty = true;
+        if single {
+            doc.cursor = first_content;
+            doc.anchor = None;
+        } else {
+            // 选区留在整块内容上：可以接着点下一个标记（连续操作的手感）
+            doc.anchor = Some(first_content);
+            doc.cursor = last_content_end.max(first_content);
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // F-27：人物与设定浮层是模态层——开着时键盘归它（J1 一个主人）：别的快捷键不生效，
+        // 只留开关 Ctrl+Shift+M；输入事件由 `mentions_stash_events` 收起、只在浮层里放出来。
+        if self.mentions_open {
+            let toggle = ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::M)
+            });
+            if toggle && !self.palette_open {
+                self.mentions_close();
+            }
+            return;
+        }
+        // F-23：卡片与大纲浮层是模态层——开着时键盘归它（docs/44 J1 一个主人）：
+        // 导航键在 board_handle_keys 里结算，其余键入 / 粘贴被拿走，不再往下漏；
+        // 浮层关着时 Ctrl+Shift+O 打开（必须先于更宽的 Ctrl+O「打开文件」消费）。
+        if self.board_open && !self.palette_open {
+            self.board_handle_keys(ctx);
+            return;
+        }
+        if !self.palette_open
+            && !self.board_open
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::O)
+            })
+        {
+            self.board_open_panel();
+            return;
+        }
+        if self.debug_keys {
+            let evs = ctx.input(|i| {
+                let mut v = Vec::new();
+                for e in &i.events {
+                    if let egui::Event::Key { key, pressed, modifiers, .. } = e {
+                        v.push(format!("{key:?} pressed={pressed} mods={{ctrl:{},shift:{},alt:{},cmd:{}}}", modifiers.ctrl, modifiers.shift, modifiers.alt, modifiers.command));
+                    }
+                }
+                v
+            });
+            if !evs.is_empty() {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-keys.log") {
+                    for e in evs { let _ = writeln!(f, "{e}"); }
+                }
+            }
+        }
+        // F-10：Ctrl+V 且剪贴板里是位图 → 插入图片（纯文本粘贴仍走编辑器的 Event::Paste）。
+        // 真机修正：egui-winit 把 Ctrl+V 吞成粘贴命令（无文本时连 Paste 事件都不发），
+        // 所以不能靠 egui 的 Key::V，直接轮询系统按键状态做上升沿检测。
+        // 真机验收补丁：轮询的是**全局**按键状态，必须确认 lumen 自己是前台窗口，
+        // 否则用户在别的程序里 Ctrl+V 贴图也会被这里插进 lumen 当前文档。
+        let lumen_focused = ctx.input(|i| i.focused);
+        if lumen_focused && !self.palette_open && !self.find_open && self.sidebar.renaming.is_none() && !self.board_open && self.doc().editable() {
+            let (v_down, ctrl_down) = crate::win::v_pressed_with_ctrl();
+            if v_down && !self.clip_v_down && ctrl_down {
+                let _ = self.paste_clipboard_image();
+            }
+            self.clip_v_down = v_down;
+        } else {
+            self.clip_v_down = false;
+        }
+        // 注意顺序：先取 Ctrl+Shift+Z（重做），再取 Ctrl+Z（撤销）。
+        // 之前三个键合并成一个 ctrl_z 只调 undo，导致 Ctrl+Y / Ctrl+Shift+Z 也在撤销。
+        let (redo_key, undo_key) = ctx.input_mut(|i| {
+            // 用户验收 R05：Ctrl+Y 是重复功能，去掉，重做只认 Ctrl+Shift+Z
+            let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+            let undo = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+            (redo, undo)
+        });
+        // Ctrl+Shift+F：项目级搜索。必须在 Ctrl+F 之前消费——egui 的 consume_key
+        // 要求修饰键完全一致，但"先精确后宽松"的习惯不能丢
+        let project_key =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F));
+        if project_key && !self.palette_open {
+            // 再按一次收起（和查找面板一致）
+            self.project_open = !self.project_open;
+            self.project_focus_pending = self.project_open;
+            if self.project_open {
+                self.project_query.clear();
+                self.project_results.clear();
+                self.project_index = 0;
+                self.project_error = None;
+                self.project_files = 0;
+                self.project_truncated = false;
+            }
+        }
+        // Ctrl+Shift+D：明暗切换（D = dark）
+        let theme_key =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::D));
+        if theme_key && !self.palette_open {
+            let m = crate::theme::mode().toggled();
+            self.set_theme(m, ctx);
+        }
+        // F-27：Ctrl+Shift+M 人物与设定（提及表）。必须排在 Ctrl+M（显示档位）之前消费：
+        // 后者只看 command 按下 + M（不区分 shift），不先拿走 Ctrl+Shift+M 会一次触发两件事。
+        let mentions_key = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::M)
+        });
+        if mentions_key && !self.palette_open {
+            self.mentions_open_panel();
+        }
+        // F-20：Ctrl+Shift+H 版本历史。必须排在 Ctrl+H（替换）之前消费：
+        // egui 的 consume_key 对 shift 是宽松匹配，先让它看到 Ctrl+Shift+H 会把替换也打开。
+        let history_key = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::H)
+        });
+        if history_key && !self.palette_open {
+            self.history_toggle();
+        }
+        // F-22：Ctrl+Shift+I 检查器（文档元数据）。和版本历史同一节奏：先于更宽的组合消费。
+        let inspector_key = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::I)
+        });
+        if inspector_key && !self.palette_open {
+            self.inspector_toggle();
+        }
+        // F-29：Ctrl+Shift+P 合集连续预览（只读）。和版本历史同一节奏：先于更宽的组合消费。
+        let collection_key = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::P)
+        });
+        if collection_key && !self.palette_open {
+            self.collection_toggle();
+        }
+        // F-26：Ctrl+Shift+R 项目内替换。和版本历史同一节奏：先于 Ctrl+H 等更宽组合消费。
+        let replace_key = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::R)
+        });
+        if replace_key && !self.palette_open {
+            self.replace_toggle();
+        }
+        let (ctrl_f, ctrl_h) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::F),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::H),
+            )
+        });
+        if (ctrl_f || ctrl_h) && !self.palette_open {
+            // 已经开着就收起（用户验收 S04：第二次 Ctrl+F 必须能关掉）
+            if self.find_open {
+                self.find_open = false;
+                if !self.find_replaced {
+                    self.doc_mut().cursor = self.find_origin;
+                    self.doc_mut().anchor = None;
+                }
+                self.find_replaced = false;
+                ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("find_query")));
+                ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("find_replace")));
+            } else {
+                self.find_origin = self.doc().cursor;
+                self.find_open = true;
+                self.find_replace_mode = ctrl_h;
+                self.find_focus_pending = true;
+                // 用户验收 U04：每次打开都从空查询开始，不要留着上次的
+                self.find_query.clear();
+                self.find_replace.clear();
+                self.find_hits.clear();
+                self.find_index = 0;
+                self.find_capped = false;
+                if !self.find_query.is_empty() {
+                    self.find_refresh();
+                }
+            }
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) && !self.palette_open {
+            self.prefs_open = !self.prefs_open;
+        }
+
+        // Ctrl+W 关标签（以前只有菜单项、没有任何快捷键，见 shortcuts::ALL 的 doc.close）
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W))
+            && !self.palette_open
+            && self.close_confirm.is_none()
+        {
+            if self.in_child {
+                // 子窗口：关这个**窗口**。UI-27 起这里是「像普通窗口一样关掉」——
+                // 有未保存改动会先弹保存确认，关掉之后文档不会合并回标签栏。
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.close_active();
+            }
+        }
+        // Ctrl+= / Ctrl+- 缩放正文（状态栏的百分比也能点，见 statusbar）
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals)
+                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus)
+        }) {
+            self.zoom = (self.zoom + 0.1).clamp(0.5, 3.0);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Minus)) {
+            self.zoom = (self.zoom - 0.1).clamp(0.5, 3.0);
+        }
+
+        // F-01 / F-02：打字机 / 专注（必须排在 Ctrl+K 之前消费 Ctrl+Shift+K 这类更具体的组合）
+        let del_line_key = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::K)
+        });
+        if del_line_key && !self.palette_open {
+            self.doc_mut().delete_lines();
+        }
+        let (tw_key, focus_key) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::T),
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::G),
+            )
+        });
+        if tw_key && !self.palette_open {
+            self.toggle_typewriter();
+        }
+        if focus_key && !self.palette_open {
+            self.toggle_focus_mode();
+        }
+        // F-03：Alt+↑/↓ 上移/下移段落；Ctrl+D 复制行（Ctrl+Shift+D 主题在上面已消费）
+        let (move_up, move_down) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown),
+            )
+        });
+        if move_up {
+            self.doc_mut().move_lines(true);
+        }
+        if move_down {
+            self.doc_mut().move_lines(false);
+        }
+        let dup_line_key = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::D)
+        });
+        if dup_line_key && !self.palette_open {
+            self.doc_mut().duplicate_lines();
+        }
+
+        let (ctrl_k, ctrl_b, ctrl_s, ctrl_o, ctrl_n, ctrl_lang) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::K),
+                // Ctrl+B 折侧栏（菜单上标的也是 Ctrl+B），Ctrl+\\ 作为别名
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)
+                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Backslash),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::L),
+            )
+        });
+
+        if ctrl_k {
+            self.palette_open = !self.palette_open;
+            self.palette_query.clear();
+            self.palette_index = 0;
+            self.palette_focus_pending = self.palette_open;
+            self.palette_just_opened = self.palette_open;
+            self.palette_armed = false;
+        }
+        if ctrl_b {
+            self.sidebar_open = !self.sidebar_open;
+        }
+        // 注意：Ctrl+B 已经绑定"折叠侧栏"，加粗必须用别的键，否则一次按键两件事
+        // （实测会把 `**` 打进正文，而侧栏没折）。约定：加粗 Ctrl+Shift+B。
+        let ctrl_bold = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::B)
+        });
+        if ctrl_bold && !self.palette_open {
+            self.run_command(CommandId::FmtBold);
+        }
+        if ctrl_s {
+            self.run_command(CommandId::DocSave);
+        }
+        if ctrl_o {
+            self.pending_dialog = Some(crate::dialog::Kind::OpenFile);
+        }
+        if ctrl_n {
+            self.new_doc();
+        }
+        // 只读文档（epub/mobi）：PgUp / PgDn 翻页
+        if !self.doc().pages.is_empty() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)) {
+                self.page_step(-1);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)) {
+                self.page_step(1);
+            }
+        }
+        // F11 全屏（对齐视图菜单里的那一项）
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
+            self.fullscreen = !self.fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        }
+        if undo_key && !self.palette_open {
+            self.doc_mut().undo();
+        }
+        if redo_key && !self.palette_open {
+            self.doc_mut().redo();
+        }
+        // 显式判断：shift+ctrl 且按下 M。consume_key 的组合修饰键比较在 Windows 上不可靠
+        let cycle_mode = ctx.input_mut(|i| {
+            let hit = i.modifiers.command && i.key_pressed(egui::Key::M);
+            if hit {
+                let _ = i.consume_key(egui::Modifiers::COMMAND, egui::Key::M);
+                let _ = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::M);
+            }
+            hit
+        });
+        if cycle_mode && !self.palette_open {
+            self.record_scroll_anchor();
+            self.render_mode = self.render_mode.next();
+        }
+        if ctrl_lang {
+            self.lang = self.lang.toggled();
+        }
+    }
+}
+
+/// 关闭确认的三种情形
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseIntent {
+    /// 关掉几个标签
+    Tabs,
+    /// 关掉整个窗口
+    Quit,
+    /// 关掉**某个拆出去的窗口**（UI-27）：只关那个窗口，**不合并回主窗口**
+    Detached(egui::ViewportId),
+}
+
+    /// 画一个窗口的全部内容。`mode` 决定要不要标签栏/侧栏/浮层。
+    ///
+    /// 抽出来是为了**同进程多视口**：拆出去的窗口调同一份代码，只是外壳少一层
+    /// （`WinMode::Detached`）。文档由调用方临时挂进 `self.docs` 并设好 `self.active`。
+impl LumenApp {
+    pub fn draw_window(&mut self, ctx: &egui::Context, mode: WinMode) {
+        let main = mode == WinMode::Main;
+        self.in_child = !main;
+        // 浮层（查找/命令面板/首选项）**跟着焦点窗口走**：在子窗口里按 Ctrl+F，
+        // 面板就该出现在子窗口里。没有窗口有焦点时（鼠标在别的程序上）主窗口兜底。
+        let focused = ctx.input(|i| i.focused);
+        let overlays = main || focused;
+        // 子窗口也要吃快捷键：`handle_shortcuts` 用的是**这个视口**的输入队列，
+        // 所以每个窗口各调一次不会互相抢（Ctrl+S 在哪个窗口按都在哪个窗口生效）。
+        if !main {
+            self.handle_shortcuts(ctx);
+        }
+        ui::titlebar::draw(ctx, self, !main);
+
+        if main && self.sidebar_open {
+            // 可拖拽改宽度：**不能**用 `exact_width`（它会覆盖拖拽结果），
+            // 用 default_width + width_range，拖完把新宽度记回 `sidebar_w`
+            //（标签栏、把手位置都靠它对齐）。
+            let w = self.sidebar_w.clamp(crate::sidebar::WIDTH_MIN, crate::sidebar::WIDTH_MAX);
+            // 宽度自己管：`exact_width` 是**确定**的（`resizable(true)` 会让面板宽度
+            // 带上 egui 自己算的边距，正文/标签栏的 x 就跟着漂几个像素，点击会落到隔壁字符）。
+            // 拖拽由下面那条 6px 的窄条负责：拖多少就改多少 `sidebar_w`。
+            egui::SidePanel::left("sidebar")
+                .exact_width(w)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::none().fill(theme::sidebar()))
+                .show(ctx, |ui| {
+                    crate::sidebar::draw(ui, self);
+                });
+            // 拖拽条做成**跨在边界线上**的独立层：放在面板里会被裁到面板内侧，
+            // 从正文那一侧（x > sidebar_w）根本够不到。
+            crate::ui::sidebar::draw_resize_grip(ctx, self);
+        }
+        // 悬浮把手（展开时是 ‹、收起时是 ›）：收起后侧栏**不占布局宽度**，
+        // 正文从窗口左边缘开始，只有鼠标靠过来才浮出把手。
+        if main {
+            crate::ui::sidebar::draw_handle(ctx, self);
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(theme::paper()))
+            .show(ctx, |ui| {
+                let full = ui.max_rect();
+                let status_rect = egui::Rect::from_min_size(
+                    egui::pos2(full.left(), full.bottom() - theme::STATUS_H),
+                    egui::vec2(full.width(), theme::STATUS_H),
+                );
+                // 工具栏在**标签栏下方**，只占编辑区宽度（不越过侧栏）
+                // 欢迎页：标签栏和工具栏都还没"存在"（用户：概念在欢迎页之后才有）
+                let welcome = {
+                    use lumen_core::TextBuffer;
+                    self.doc().show_welcome && self.doc().buffer.len_bytes() == 0 && !self.palette_open
+                };
+                // 拆出去的窗口没有标签栏（它只显示一份文档）
+                let tabs_h = if main && !welcome { theme::TAB_BAR_H } else { 0.0 };
+                let tabs_rect = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), tabs_h));
+                let tb_h = if self.toolbar_open && !welcome { theme::TOOLBAR_H } else { 0.0 };
+                let toolbar_rect = egui::Rect::from_min_size(
+                    egui::pos2(full.left(), tabs_rect.bottom()),
+                    egui::vec2(full.width(), tb_h),
+                );
+                let editor_rect = egui::Rect::from_min_max(
+                    egui::pos2(full.left(), tabs_rect.bottom() + tb_h),
+                    egui::pos2(full.right(), status_rect.top()),
+                );
+                if main && !welcome {
+                    ui::tabs::draw(ui, tabs_rect, self);
+                }
+                if self.toolbar_open && !welcome {
+                    crate::ui::toolbar::draw_in(ui, toolbar_rect, self);
+                }
+                // F-31：空白欢迎页画稿纸样张（ui/welcome.rs）；其余一律 editor。
+                // welcome::draw 返回 false = 刚敲了字，本帧立刻接着画编辑区，输入不丢。
+                let stay_welcome = welcome && ui::welcome::draw(ui, editor_rect, self);
+                if !stay_welcome {
+                    ui::editor::draw(ui, editor_rect, self);
+                }
+                ui::statusbar::draw(ui, status_rect, self);
+        if overlays {
+            crate::ui::findbar::draw(ctx, self);
+            crate::ui::project_search::draw(ctx, self);
+            crate::ui::prefs::draw_prefs(ctx, self);
+            crate::ui::prefs::draw_shortcuts(ctx, self);
+            crate::ui::prefs::draw_crash(ctx, self);
+            crate::ui::prefs::draw_import_report(ctx, self);
+            // F-20：版本历史浮层（和首选项/关于同一套 Area 卡片，画在浮层区）
+            crate::ui::history::draw(ctx, self);
+            crate::ui::trash::draw(ctx, self);
+            // F-22：检查器浮层（文档元数据，稿纸边注；和版本历史 / 回收站同一套 Area 卡片）
+            crate::ui::inspector::draw(ctx, self);
+            // F-29：合集连续预览浮层（只读；和首选项 / 版本历史 / 回收站同一套 Area 卡片）
+            crate::ui::collection::draw(ctx, self);
+            // F-23：卡片与大纲浮层（卡片墙 / 大纲表；和合集预览同一套 Area 卡片）
+            crate::ui::corkboard::draw(ctx, self);
+            // F-27：人物与设定（提及表）浮层（只读；点命中跳转并关闭，把键盘交还正文）
+            crate::ui::mentions::draw(ctx, self);
+            // F-26：项目内替换浮层（预览 / 勾选 / 先快照后事务写盘）
+            crate::ui::replace::draw(ctx, self);
+            // F-25：写作统计浮层（今日 / 本次 / 章节目标 + 逐章字数表 + 目标设置）
+            crate::ui::stats::draw(ctx, self);
+            let now = ctx.input(|i| i.time);
+            let lang = self.lang;
+            crate::ui::toast::draw(ctx, &mut self.toasts, now, lang);
+        }
+            });
+        if overlays && self.palette_open {
+            ui::palette::draw(ctx, self);
+        }
+        // 本帧的文本 Paste 已处理完（或被图片插入吞掉）→ 清掉防吞标志
+        self.paste_image_consumed = false;
+    }
+}
+
+
+impl eframe::App for LumenApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let c = theme::paper();
+        [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ui(ctx);
+        // 拆出去的窗口：同一进程、同一个 GL 上下文，只是多一个原生窗口
+        self.draw_detached_windows(ctx);
+    }
+}
+
+/// `(指针在窗口内的位置, 窗口外框)` → 指针在屏幕上的坐标。
+trait ScreenPos {
+    fn pipe_screen(self) -> Option<egui::Pos2>;
+}
+
+impl ScreenPos for (Option<egui::Pos2>, Option<egui::Rect>) {
+    fn pipe_screen(self) -> Option<egui::Pos2> {
+        match self {
+            (Some(p), Some(outer)) => Some(outer.min + p.to_vec2()),
+            _ => None,
+        }
+    }
+}
+
+fn drag_log(msg: &str) {
+    use std::io::Write;
+    if std::env::var_os("LUMEN_DRAG_LOG").is_none() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-drag.log") {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+impl LumenApp {
+    /// 把每个拆出去的文档画到它自己的窗口里（egui 的「立即视口」）。
+    ///
+    /// 文档平时住在 `self.detached`，画之前临时挂进 `self.docs` 并设成 active ——
+    /// 这样编辑区/状态栏/工具栏那一整套代码一行都不用改，也不需要第二套状态。
+    fn draw_detached_windows(&mut self, ctx: &egui::Context) {
+        if self.detached.is_empty() {
+            return;
+        }
+        let ids: Vec<egui::ViewportId> = self.detached.iter().map(|w| w.id).collect();
+        // 每帧重采一次子窗口外框（UI-41 的判定靠它；窗口没画出来的那几帧就没有记录）
+        self.child_rects.clear();
+        let mut close_ids: Vec<egui::ViewportId> = Vec::new();
+        for (k, vid) in ids.into_iter().enumerate() {
+            if k >= self.detached.len() {
+                break;
+            }
+            let title = format!("{} — lumen", self.detached[k].doc.title);
+            let (want_w, want_h) = match self.detached_geom {
+                Some([_, _, w, h]) => (w.max(420.0), h.max(300.0)),
+                None => (820.0, 560.0),
+            };
+            let mut builder = egui::ViewportBuilder::default()
+                .with_title(title.clone())
+                .with_decorations(false)
+                .with_inner_size([want_w, want_h])
+                .with_min_inner_size([420.0, 300.0]);
+            // 甩出来的窗口：**创建时就摆到落点**（IX-06）。
+            // 只靠后面的 `OuterPosition` 命令不行：新窗口首帧还没建出来，命令会被丢掉，
+            // 真机表现就是「不跟手、落在级联位置」（实测：落点 (300,400)，窗口开在 (162,226)）。
+            if let Some((dvid, grab, screen)) = self.drag_out {
+                if dvid == vid {
+                    builder = builder.with_position(screen - grab);
+                }
+            }
+            if let Some((pvid, pos)) = self.pending_child_pos {
+                if pvid == vid {
+                    builder = builder.with_position(pos);
+                }
+            }
+            let mut close_me = false;
+            // 拖出去的那个窗口：还没补过 DWM 圆角/描边就补一次（只在创建后补，别每帧）
+            if !self.polished_children.contains(&vid) && self.polish_child_once(vid, &title) {
+                self.polished_children.push(vid);
+                // 窗口这下真的存在了：把落点再发一次，然后清掉待办
+                if self.pending_child_pos.map(|(p, _)| p == vid).unwrap_or(false) {
+                    if let Some((_, pos)) = self.pending_child_pos {
+                        drag_log(&format!("polish send pos={pos:?}"));
+                        ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::OuterPosition(pos));
+                    }
+                    self.pending_child_pos = None;
+                }
+                // 摆到**上次那个位置**（除非这次是"拖出去甩出来的"，那条自己跟光标）
+                if self.drag_out.map(|(v, _, _)| v != vid).unwrap_or(true) {
+                    if let Some([x, y, _, _]) = self.detached_geom {
+                        // 别摆到屏幕外：和主窗口同一套工作区钳位
+                        let (sw, sh) = crate::win::screen_points();
+                        let x = x.clamp(0.0, (sw - 200.0).max(0.0));
+                        let y = y.clamp(0.0, (sh - 120.0).max(0.0));
+                        ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                    }
+                }
+            }
+            // 新窗口的第一帧可能画在"文档还没换进来"的时刻（真机：拆出去的窗口
+            // 一直停在欢迎页，因为它首帧之后没有输入就不重绘）。这里强制多画几帧，
+            // 让文档内容一定被画出来。
+            // 新窗口前几帧持续重绘，直到画面稳定（见 `child_boot` 的注释）
+            let boot = match self.child_boot.iter_mut().find(|(v, _)| *v == vid) {
+                Some((_, n)) => Some(n),
+                None => {
+                    self.child_boot.push((vid, 3));
+                    self.child_boot.last_mut().map(|(_, n)| n)
+                }
+            };
+            if let Some(n) = boot {
+                if *n > 0 {
+                    *n -= 1;
+                    ctx.request_repaint_of(vid);
+                    ctx.request_repaint();
+                }
+            }
+
+            // 外部双击文件 / 重复打开时：把目标窗口提到前台（只发一次）
+            if self.pending_focus == Some(vid) {
+                ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Focus);
+                self.pending_focus = None;
+            }
+            // 「甩出来」的窗口：摆到光标底下；**按着不放的时候继续跟着走**。
+            //
+            // 用**主窗口**的指针算屏幕坐标（`外框左上角 + 指针`），不用子窗口的：
+            // 子窗口跟着挪，它自己的指针坐标会和外框互相抵消/追赶，算出来是抖的。
+            // Windows 的隐式捕获会把"按住期间的移动"继续发给按下时那个窗口，
+            // 所以主窗口在这一段里仍然读得到指针；读不到就退化成"只摆一次"。
+            if let Some((dvid, grab, screen)) = self.drag_out {
+                if dvid == vid {
+                    // 光标位置直接问系统（`GetCursorPos`）：按下发生在主窗口、指针马上落到
+                    // 新窗口上，两个视口各只有一半事件；而这条是纯读操作，最准。
+                    match crate::win::cursor_screen_points(ctx.pixels_per_point()) {
+                        // 还按着：窗口跟着光标走（光标在窗口里的相对位置保持不变）
+                        Some((cx, cy, true)) => {
+                            ctx.send_viewport_cmd_to(
+                                vid,
+                                egui::ViewportCommand::OuterPosition(egui::pos2(cx, cy) - grab),
+                            );
+                        }
+                        // 松手了（或读不到）→ 摆一次就收工，窗口留在原地
+                        _ => {
+                            // 松手了：**记住落点**再清 `drag_out`。
+                            // 窗口这时往往还没建出来（首帧之后才有原生窗口），
+                            // 所以命令发出去会被丢掉 —— 真机表现就是「落在级联位置」（IX-06）。
+                            // `screen` 是**刚离开标签栏那一刻**记的：拖到落点的过程中指针一直在动，
+                            // 用它算出来的位置会停在半路（真机：落点 (300,400)，窗口开在 (207,268)）。
+                            // 松手这一帧用**当前**指针和当前外框重算。
+                            let live = ctx
+                                .input(|i| (i.pointer.interact_pos(), i.viewport().outer_rect))
+                                .pipe_screen()
+                                .unwrap_or(screen);
+                            let pos = live - grab;
+                            drag_log(&format!(
+                                "release: stale={screen:?} live={live:?} grab={grab:?} pos={pos:?}"
+                            ));
+                            ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::OuterPosition(pos));
+                            self.pending_child_pos = Some((vid, pos));
+                            self.drag_out = None;
+                        }
+                    }
+                }
+            }
+            ctx.show_viewport_immediate(vid, builder, |cctx, _class| {
+                if let Some(r) = cctx.input(|i| i.viewport().outer_rect) {
+                    self.detached_geom = Some([r.min.x, r.min.y, r.width(), r.height()]);
+                    self.child_rects.push((vid, r));
+                }
+                // 用户按了 Alt+F4 / 点了这个窗口的 × —— **像普通窗口一样关掉**（UI-27），
+                // 不再把文档合并回主窗口的标签栏。
+                if cctx.input(|i| i.viewport().close_requested()) {
+                    if self.request_close_detached(vid) {
+                        // 没有未保存内容：直接关，文档跟着窗口一起消失（不合并）
+                        close_me = true;
+                    } else {
+                        // 脏文档：先把窗口留住，等用户在确认窗里选完
+                        cctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    }
+                    return;
+                }
+                self.draw_detached_doc(cctx, k);
+            });
+            if close_me {
+                // **只记下来，循环结束后统一摘**（ST-15）：
+                // 以前在这里直接 `detached.remove(k)`，后面的下标全部左移，
+                // 这一帧会跳过 / 画错剩下的子窗口。
+                close_ids.push(vid);
+            }
+        }
+        if !close_ids.is_empty() {
+            self.close_detached_windows(ctx, &close_ids);
+        }
+    }
+
+    /// 关掉指定的拆分窗口：文档回到标签栏 + 清理所有视口相关状态。
+    ///
+    /// 按 **id** 找，不按下标：一次可能关多个，下标在删除过程中会漂（ST-15）。
+    pub fn close_detached_windows(&mut self, ctx: &egui::Context, ids: &[egui::ViewportId]) {
+        let now = ctx.input(|i| i.time);
+        for vid in ids {
+            let Some(pos) = self.detached.iter().position(|w| w.id == *vid) else {
+                continue;
+            };
+            // **不合并回标签栏**（UI-27）：用户关掉一个窗口，就是关掉那个窗口。
+            // 以前这里把文档 push 回 docs，等于「关不掉」—— 窗口没了，标签栏里又冒出来一个。
+            let _dropped = self.detached.remove(pos);
+            self.polished_children.retain(|v| v != vid);
+            self.child_hwnd.retain(|(v, _)| v != vid);
+            self.child_boot.retain(|(v, _)| v != vid);
+            if self.drag_out.map(|(v, _, _)| v == *vid).unwrap_or(false) {
+                self.drag_out = None;
+            }
+            if self.pending_focus == Some(*vid) {
+                self.pending_focus = None;
+            }
+            if self.detached_save_wait == Some(*vid) {
+                self.detached_save_wait = None;
+            }
+            // 真把原生窗口关掉（关确认那一路先发了 CancelClose，这里补一刀）
+            ctx.send_viewport_cmd_to(*vid, egui::ViewportCommand::Close);
+            let msg = if self.lang == Lang::Zh {
+                "窗口已关闭".to_string()
+            } else {
+                "Window closed".to_string()
+            };
+            self.toasts.push(crate::ui::toast::Toast::info(msg, now));
+        }
+    }
+
+    /// 拆出去的窗口收到「关闭」请求（× / Alt+F4）时的判定（UI-27）。
+    ///
+    /// 返回 `true` = 可以立刻关（文档跟着窗口一起丢弃），`false` = 窗口先留住（脏文档要问）。
+    /// 有未保存改动时**沿用现有的关闭确认**：挂一个 `CloseIntent::Detached(vid)`，
+    /// 由 `dialog::draw_close_confirm` 画出「保存 / 不保存」。
+    pub fn request_close_detached(&mut self, vid: egui::ViewportId) -> bool {
+        let dirty = self
+            .detached
+            .iter()
+            .find(|w| w.id == vid)
+            .map(|w| w.doc.dirty && !w.doc.readonly)
+            .unwrap_or(false);
+        if !dirty {
+            return true;
+        }
+        if self.close_confirm.is_none() && self.pending_intent.is_none() {
+            self.close_victims.clear();
+            self.close_confirm = Some(CloseIntent::Detached(vid));
+        }
+        false
+    }
+
+    /// 拆窗关闭的确认被收掉时清干净（用户选了保存/不保存之后调）。
+    pub fn clear_detached_prompt(&mut self) {
+        self.close_victims.clear();
+    }
+
+    /// 拆窗关闭时选了「保存」（UI-27）：有路径就直接存、存完关窗；没路径先另存为。
+    ///
+    /// 保存失败 / 用户取消另存为 → **窗口留着**，绝不静默丢内容。
+    pub fn save_then_close_detached(&mut self, ctx: &egui::Context, vid: egui::ViewportId) {
+        let Some(k) = self.detached.iter().position(|w| w.id == vid) else {
+            return;
+        };
+        if self.detached[k].doc.path.is_none() {
+            // 没落过盘：先让用户选位置。结果回来时由 `detached_save_wait` 那条路收尾。
+            self.detached_save_wait = Some(vid);
+            let name = Self::default_save_name(&self.detached[k].doc);
+            crate::dialog::spawn_save_as(ctx.clone(), Some(name));
+            return;
+        }
+        if self.detached[k].doc.save() {
+            self.close_detached_windows(ctx, &[vid]);
+        } else {
+            self.detached_save_wait = None;
+            self.last_error = Some(if self.lang == Lang::Zh {
+                "保存失败，窗口没有关".to_string()
+            } else {
+                "Save failed; window kept open".to_string()
+            });
+        }
+    }
+
+    /// 把拆出去窗口里的文档另存到 `path`（`save_as_to` 的拆窗版：不碰主窗口的 active 文档）。
+    pub fn save_detached_to(&mut self, vid: egui::ViewportId, path: std::path::PathBuf) -> bool {
+        let Some(k) = self.detached.iter().position(|w| w.id == vid) else {
+            return false;
+        };
+        let doc = &mut self.detached[k].doc;
+        match doc.buffer.save_to(&path) {
+            Ok(_) => {
+                doc.title = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| doc.title.clone());
+                doc.path = Some(path.clone());
+                doc.dirty = false;
+                doc.conflict = false;
+                doc.io.refresh_stamp(&path);
+                true
+            }
+            Err(e) => {
+                self.last_error = Some(e.to_string());
+                false
+            }
+        }
+    }
+
+    /// 给这个拆出去的视口补 DWM 圆角，返回是否补上了。
+    ///
+    /// **按 hwnd 认窗口，不按标题猜**（2026-12-14 真机复验，UI-26）：
+    /// 以前用 `find_window_suffix("lumen")` 拿「主窗口」，再按标题找孩子。真机上：
+    /// · 子窗口标题同样是 `<文档> — lumen`，Z 序里排在前面 →「主窗口」取到的就是子窗口；
+    /// · 于是 `find_other_window(title, main=子窗口)` 把真正要补的那个排除了，转头把主窗口
+    ///   又补了一遍（日志里 `child hwnd=<主窗口 hwnd>`）；
+    /// · 第二个拆出去的窗口一次都没轮到 → 屏幕抓图里四角全 0（直角），就是用户报的这条。
+    /// 现在：本进程里**新出现、不是主窗口、没被别的视口认领**的那个窗口。
+    fn polish_child_once(&mut self, vid: egui::ViewportId, title: &str) -> bool {
+        let main = self.main_hwnd_now();
+        let claimed: Vec<isize> = self.child_hwnd.iter().map(|(_, h)| *h).collect();
+        let mut cands: Vec<(isize, String)> = crate::win::windows_of_pid(std::process::id())
+            .into_iter()
+            .filter(|(h, _)| *h != main && !claimed.contains(h))
+            .collect();
+        if cands.is_empty() {
+            return false;
+        }
+        // 同一帧可能刚建出好几个窗口：优先认标题对得上的那个（脏标签带 `●`，所以用 contains）
+        let hwnd = match cands.iter().position(|(_, t)| t.contains(title)) {
+            Some(i) => cands.swap_remove(i).0,
+            None if cands.len() == 1 => cands[0].0,
+            None => return false,
+        };
+        let ok = crate::win::polish_hwnd(hwnd);
+        if ok {
+            self.child_hwnd.push((vid, hwnd));
+        }
+        ok
+    }
+
+    /// 主窗口的 hwnd：启动时认下来的那个；万一没认到（窗口还没建出来）再按标题查一次。
+    fn main_hwnd_now(&mut self) -> isize {
+        if self.main_hwnd == 0 {
+            self.main_hwnd = crate::win::find_window_suffix("lumen");
+        }
+        crate::dialog::set_owner_hwnd(self.main_hwnd);
+        self.main_hwnd
+    }
+
+    /// 画"第 k 个拆出去的文档"：临时挂进 docs → 画 → 取回来。
+    ///
+    /// 用 `serial` 认领，不用下标：画的这一帧里用户可能又开了文件/关了标签，下标会漂。
+    /// 画一个拆出去窗口里的文档（`pub` 是为了能在集成测试里直接跑：
+    /// `show_viewport_immediate` 没法在无头环境里开真窗口，但这个函数不需要窗口。）
+    pub fn draw_detached_doc(&mut self, ctx: &egui::Context, k: usize) {
+        if k >= self.detached.len() {
+            return;
+        }
+        let placeholder = Document::untitled(self.lang);
+        let doc = std::mem::replace(&mut self.detached[k].doc, placeholder);
+        let serial = doc.serial;
+        self.docs.push(doc);
+        let saved_active = self.active;
+        let saved_last = self.last_active;
+        self.active = self.docs.len() - 1;
+        if std::env::var("LUMEN_DETACH_LOG").is_ok() {
+            use std::io::Write;
+            let d = &self.docs[self.active];
+            use lumen_core::TextBuffer;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("lumen-detach.log")
+            {
+                let _ = writeln!(
+                    f,
+                    "enter k={k} serial={serial} docs={} active={} title={:?} path={:?} welcome={} len={}",
+                    self.docs.len(), self.active, d.title, d.path, d.show_welcome, d.buffer.len_bytes()
+                );
+            }
+        }
+        self.last_active = self.active; // 侧栏目录同步逻辑不参与（子窗口没有侧栏）
+        // 子窗口里我们不自己摆 IME 候选窗（那套是按主窗口的 hwnd 算的）
+        crate::ime::set_suppressed(true);
+        self.draw_window(ctx, WinMode::Detached);
+        // 这个窗口的关闭确认画在**它自己**里（UI-27）：`draw_close_confirm` 只对
+        // "当前 ctx 就是这个视口" 的情形动手，别的窗口调用会自己返回。
+        self.draw_close_confirm(ctx);
+        if std::env::var("LUMEN_DETACH_LOG").is_ok() {
+            use std::io::Write;
+            let d = self.doc();
+            use lumen_core::TextBuffer;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("lumen-detach.log")
+            {
+                let _ = writeln!(
+                    f,
+                    "after-draw docs={} active={} title={:?} welcome={} len={} found={}",
+                    self.docs.len(), self.active, d.title, d.show_welcome, d.buffer.len_bytes(),
+                    self.docs.iter().position(|x| x.serial == serial).is_some()
+                );
+            }
+        }
+        crate::ime::set_suppressed(false);
+        self.active = saved_active;
+        self.last_active = saved_last;
+        if let Some(pos) = self.docs.iter().position(|d| d.serial == serial) {
+            let d = self.docs.remove(pos);
+            if pos < self.active {
+                self.active = self.active.saturating_sub(1);
+            }
+            self.active = self.active.min(self.docs.len().saturating_sub(1));
+            self.detached[k].doc = d;
+        }
+    }
+}
+
+// `update` 只是 eframe 的壳子；真正的每帧逻辑放在普通方法里，测试才好直接调。
+impl LumenApp {
+    /// 真正的每帧逻辑。抽出来是为了能在测试里用合成输入直接跑，不需要真的开窗口。
+    pub fn ui(&mut self, ctx: &egui::Context) {
+        self.ui_now = ctx.input(|i| i.time);
+        // F-26：项目内替换浮层开着时，先把本帧原始事件收起来（编辑区 / 全局快捷键这一帧看不到），
+        // 由 `ui::replace::draw` 开头原样还给浮层——键盘只归浮层一个主人（docs/44 J1）。
+        if self.replace_open {
+            let evs = ctx.input_mut(|i| std::mem::take(&mut i.events));
+            self.replace_ui.stashed_events.extend(evs);
+        }
+        // F-25：写作统计——把活动文档的实时字数喂给 StatsStore（节流落盘）；目标输入框持有键盘时暂收键盘事件
+        self.stats_ui_frame(ctx);
+        // ---- F-15 第二半：缺图占位块的重选请求 → 原生「选图片」对话框 ----
+        // 点击发生在上一帧的 `ui::editor::draw` 里（它只记 `image_reselect_request`，不弹任何东西）。
+        // 这里在**本帧任何绘制之前**把请求升级成 `pending_dialog`；本帧末尾统一的
+        // `pending_dialog.take() → dialog::spawn` 再把它交给后台线程去弹 rfd。
+        // 为什么不放在下面 spawn 那一段的前面：editor 在本函数里先画，若在那里转换，
+        // 点击当帧就会立刻 spawn（无窗口测试里点一下占位块就会弹真对话框）。
+        // 已有别的对话框在排队就不抢，请求留到下一帧。
+        if self.pending_dialog.is_none() {
+            if let Some((line, old_src)) = self.image_reselect_request.take() {
+                self.pending_dialog = Some(crate::dialog::Kind::ReselectImage { line, old_src });
+            }
+        }
+        // 验收探针：把每帧开头 egui 收到的原始事件打出来（只读，LUMEN_EVENT_LOG=1 才写）
+        if std::env::var("LUMEN_EVENT_LOG").is_ok() {
+            let evs: Vec<String> =
+                ctx.input(|i| i.events.iter().map(|e| format!("{e:?}")).collect());
+            if !evs.is_empty() {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("lumen-events.log")
+                {
+                    let _ = writeln!(f, "{}", evs.join(" ; "));
+                }
+            }
+        }
+        // 截图模式 / 明确关动画时：把 egui 的动画时间清零。
+        // 否则 eframe 在第 2 帧存图，窗口还没淡入完，截出来是一片空白。
+        if std::env::var("EFRAME_SCREENSHOT_TO").is_ok() || std::env::var("LUMEN_NO_ANIM").is_ok() {
+            ctx.style_mut(|st| st.animation_time = 0.0);
+        }
+        // 测试钩子：强制缩放（验 150% / 200% 排版用）。
+        // 改系统缩放要注销，这个不用，也不影响别人。
+        if let Ok(v) = std::env::var("LUMEN_SCALE") {
+            if let Ok(f) = v.parse::<f32>() {
+                if (0.5..=4.0).contains(&f) && (ctx.pixels_per_point() - f).abs() > 0.01 {
+                    ctx.set_pixels_per_point(f);
+                }
+            }
+        }
+        // egui 的 IME 事件：`ImeEvent::Preedit` 是 winit 从 `WM_IME_COMPOSITION` 转过来的，
+        // 是组合串的**备用来源**。imm32 轮询在 TSF 输入法下读不到串，这条如果通，
+        // 拼音就能显示（`LUMEN_IME_LOG=1` 会记下收到的串）。
+        {
+            let mut last: Option<String> = None;
+            for e in ctx.input(|i| i.events.clone()) {
+                if let egui::Event::Ime(ev) = e {
+                    match ev {
+                        egui::ImeEvent::Preedit(s) => last = Some(s),
+                        egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => last = Some(String::new()),
+                        egui::ImeEvent::Enabled => {}
+                    }
+                }
+            }
+            if let Some(p) = last {
+                if std::env::var("LUMEN_IME_LOG").is_ok() {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-ime.log") {
+                        let _ = writeln!(f, "egui preedit={p:?}");
+                    }
+                }
+                self.ime_preedit_egui = p;
+            }
+        }
+        // 临时输入探针（`LUMEN_INPUT_LOG=1`）：把 app 实际收到的指针事件写进文件，
+        // 用来对比"工具送出去的坐标"与"应用理解的坐标"（排查 150% DPI 的命中问题）。
+        if std::env::var("LUMEN_INPUT_LOG").is_ok() {
+            let (pos, click, down, rect, ppp, screen) = ctx.input(|i| (
+                i.pointer.interact_pos(),
+                i.pointer.any_click(),
+                i.pointer.primary_down(),
+                i.viewport().inner_rect,
+                i.viewport().native_pixels_per_point.unwrap_or(0.0),
+                i.screen_rect(),
+            ));
+            if click || down {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("lumen-input.log")
+                {
+                    let phys = crate::win::cursor_and_window_rect(crate::win::find_window_suffix("lumen"));
+                    let _ = writeln!(
+                        f,
+                        "pos={:?} click={click} down={down} inner={:?} screen={:?} native_ppp={ppp} ppp={} phys(cursor x,y / win l,t,r,b)={:?}",
+                        pos, rect, screen, ctx.pixels_per_point(), phys
+                    );
+                }
+            }
+        }
+
+        // 单实例转发过来的"打开这个文件"（另一个 lumen 进程发来的 WM_COPYDATA）。
+        //
+        // 用户口径（2026-12-14）：**双击文件打开 = 开一个新窗口**，不是塞进已有窗口的标签。
+        // 塞成标签的话，人双击完看到的是原来那个文档，"文件没打开"的错觉；而且同进程
+        // 多视口已经很便宜（第二个窗口 +6 MB），没必要省这一下。
+        // `LUMEN_OPEN_AS_TAB=1` 可以退回"当标签打开"的老行为。
+        for path in crate::ipc::pump() {
+            if std::env::var("LUMEN_OPEN_AS_TAB").is_ok() {
+                self.open_any(path);
+            } else {
+                self.open_in_new_window(path);
+            }
+        }
+        self.refresh_spell();
+        self.handle_resize(ctx);
+        // 显式允许 IME：只靠 output.ime 的副作用在 winit 上不可靠
+        // （实测 Preedit/Commit 事件 0 次，用户完全看不到拼音）。
+        if !self.ime_allowed_sent {
+            self.ime_allowed_sent = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::IMEAllowed(true));
+            if std::env::var("LUMEN_IME_LOG").is_ok() {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-ime.log") {
+                    let _ = writeln!(f, "sent ViewportCommand::IMEAllowed(true)");
+                }
+            }
+        }
+        // **自动保存**（LB-03）：`config.autosave_secs` 以前只有首选项面板读写，
+        // 全仓没有消费者——设成 4 秒等 15 秒，磁盘一个字节都没动。这里补上真正的消费者。
+        if self.config.autosave_secs > 0 {
+            let now = ctx.input(|i| i.time);
+            let due = self.config.autosave_secs as f64;
+            if now - self.last_autosave >= due {
+                self.last_autosave = now;
+                if self.doc().dirty && self.doc().path.is_some() && !self.doc().readonly {
+                    let ok = self.doc_mut().save();
+                    if !ok {
+                        if let Some(e) = self.doc().save_error.clone() {
+                            self.last_error = Some(format!("自动保存失败：{e}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 大段编辑（>64KiB）：WAL 明确不收（`FullFlushRequired`），必须当场整篇落盘，
+        // 否则这段内容在崩溃前没有任何保护（ST-08：以前连标记都被丢掉）。
+        if self.doc().io.flush_required && self.doc().path.is_some() && !self.doc().readonly {
+            self.doc_mut().io.flush_required = false;
+            let ok = self.doc_mut().save();
+            if !ok {
+                if let Some(e) = self.doc().save_error.clone() {
+                    self.last_error = Some(format!("大段编辑落盘失败：{e}"));
+                }
+            }
+        }
+        // 打字停下来 250ms：把 WAL 补一次 fsync（DS-13）。
+        // 否则「断电最多丢 200ms」只在**持续打字**时成立，停手后的最后一条可能无限期不落盘。
+        self.doc_mut().io.idle_sync();
+        // 会话恢复：每 2 秒把标签/光标/滚动/未保存草稿写一次（有改动才写）
+        self.write_gui_status(ctx.input(|i| i.time));
+        if self.hot_exit {
+            let now = ctx.input(|i| i.time);
+            if now - self.session_saved_at > 2.0 {
+                self.session_saved_at = now;
+                self.save_session();
+            }
+        }
+        // 错误必须可见：把 last_error 转成提示条（之前它是死字段）。
+        // 同一条错误还在屏幕上时不叠第二条：提示条留 8 秒，连着改两次档就会并排两条
+        // 一模一样的红条（用户报的"反复弹红色 toast"）。
+        if let Some(msg) = self.last_error.take() {
+            if !self.toasts.iter().any(|t| t.text == msg) {
+                let now = ctx.input(|i| i.time);
+                self.toasts.push(crate::ui::toast::Toast::error(msg, now));
+            }
+        }
+        if let Some(msg) = self.doc().save_error.clone() {
+            if !self.toasts.iter().any(|t| t.text == msg) {
+                let now = ctx.input(|i| i.time);
+                self.toasts.push(crate::ui::toast::Toast::error(msg, now));
+            }
+            self.doc_mut().save_error = None;
+        }
+        // ---- 原生对话框：全部在后台线程弹，这里只取结果（不然 UI 线程会被冻住）----
+        if let Some(kind) = self.pending_dialog.take() {
+            crate::dialog::spawn(kind, ctx.clone());
+        }
+        if let Some((kind, picked)) = crate::dialog::poll() {
+            // 拆窗「保存后关闭」时用户取消了另存为：窗口留着，别把内容悄悄丢掉
+            if picked.is_none()
+                && kind == crate::dialog::Kind::SaveAs
+                && self.detached_save_wait.take().is_some()
+            {
+                self.last_error = Some(if self.lang == Lang::Zh {
+                    "没有选择保存位置，窗口没关".into()
+                } else {
+                    "No save location chosen; window kept open".to_string()
+                });
+            }
+            if picked.is_none()
+                && kind == crate::dialog::Kind::SaveAs
+                && self.awaiting_save.take().is_some()
+            {
+                // 用户取消了「另存为」：放弃这次关闭，别把内容悄悄丢掉
+                self.pending_intent = None;
+                self.save_queue.clear();
+                self.close_victims.clear();
+                self.last_error = Some(if self.lang == Lang::Zh {
+                    "没有选择保存位置，已取消关闭".into()
+                } else {
+                    "No save location chosen; close cancelled".to_string()
+                });
+            }
+            if let Some(path) = picked {
+                match kind {
+                    crate::dialog::Kind::OpenFile => self.open_any(path),
+                    crate::dialog::Kind::OpenFolder => self.open_folder_path(&path),
+                    crate::dialog::Kind::ImportDocx => self.import_docx_at(&path),
+                    crate::dialog::Kind::InsertImage => {
+                        self.insert_image_file(&path);
+                    }
+                    crate::dialog::Kind::ReselectImage { line, old_src } => {
+                        self.reselect_image_at(line, &old_src, &path);
+                    }
+                    crate::dialog::Kind::SaveAs => {
+                        // 拆窗「保存后关闭」：另存为的结果落到**那个子窗口的文档**上，
+                        // 不能落到主窗口当前标签（UI-27）。
+                        if let Some(vid) = self.detached_save_wait.take() {
+                            if self.save_detached_to(vid, path) {
+                                self.close_detached_windows(ctx, &[vid]);
+                            }
+                        } else {
+                            self.save_as_to(path)
+                        }
+                    }
+                    crate::dialog::Kind::SaveProjectFolder => self.save_into_project(&path),
+                    crate::dialog::Kind::ExportWord => {
+                        self.export_to(lumen_convert::Target::Docx, &path)
+                    }
+                    crate::dialog::Kind::ExportHtml => {
+                        self.export_to(lumen_convert::Target::Html, &path)
+                    }
+                    crate::dialog::Kind::ExportPlain => {
+                        self.export_to(lumen_convert::Target::Plain, &path)
+                    }
+                }
+            }
+        }
+        self.process_save_queue(ctx);
+        self.draw_close_confirm(ctx);
+        // 确认窗收掉之后，「刚从拆窗收回来」的标记就过期了（UI-42）：不清的话，
+        // 下次关窗会把早就变成普通标签的文档也标成「（拆出窗口）」。
+        if self.close_confirm.is_none() {
+            self.merged_serials.clear();
+        }
+        // 每帧都上报 IME 光标矩形。
+        // egui-winit 的规则是「这一帧 output.ime 为 None 就 set_ime_allowed(false)」，
+        // 所以只在画光标那一支里设会导致组合中途被打断（用户验收报的 H-07 第二半）。
+        if !self.palette_open {
+            if let Some(caret) = self.ime_caret {
+                if std::env::var("LUMEN_IME_LOG").is_ok() {
+                    let key = format!("{:.1},{:.1}", caret.min.x, caret.min.y);
+                    if !self.ime_log_last.is_empty() && self.ime_log_last != key {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-ime.log") {
+                            let _ = writeln!(f, "IMERect moved to {:?}", caret);
+                        }
+                    }
+                    if !self.ime_log_last.is_empty() && self.ime_log_last == "first" {
+                        // 首次
+                    }
+                    self.ime_log_last = if self.ime_log_last.is_empty() { "first".into() } else { key };
+                }
+                ctx.output_mut(|o| {
+                    o.ime = Some(egui::output::IMEOutput { rect: caret, cursor_rect: caret })
+                });
+                self.ime_report_frames += 1;
+                if std::env::var("LUMEN_IME_LOG").is_ok() && self.ime_report_frames % 60 == 0 {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-ime.log") {
+                        let _ = writeln!(f, "alive: reported IME rect {} times", self.ime_report_frames);
+                    }
+                }
+            }
+        }
+        // 全部替换确认（命中太多时先问一句，避免 UI 僵住）
+        if self.find_confirm_all {
+            let n = self.find_hits.len();
+            let mut go: Option<bool> = None;
+            egui::Window::new(if self.lang == Lang::Zh { "全部替换" } else { "Replace all" })
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.label(format!(
+                        "{} {} {}",
+                        if self.lang == Lang::Zh { "将替换" } else { "About to replace" },
+                        if self.find_capped { format!("{n}+") } else { n.to_string() },
+                        if self.lang == Lang::Zh { "处。这一步不可中途取消。" } else { "occurrences." }
+                    ));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(if self.lang == Lang::Zh { "替换" } else { "Replace" }).clicked() {
+                            go = Some(true);
+                        }
+                        if ui.button(if self.lang == Lang::Zh { "取消" } else { "Cancel" }).clicked() {
+                            go = Some(false);
+                        }
+                    });
+                });
+            match go {
+                Some(true) => {
+                    self.find_confirm_all = false;
+                    let n = self.find_replace_all();
+                    self.last_error = Some(format!(
+                        "{} {}",
+                        if self.lang == Lang::Zh { "替换了" } else { "replaced" },
+                        n
+                    ));
+                }
+                Some(false) => self.find_confirm_all = false,
+                None => {}
+            }
+        }
+
+        // 磁盘冲突三选一（保存时发现文件被外部改过）
+        if self.doc().conflict {
+            let mut choice: Option<u8> = None;
+            let path_label = self
+                .doc()
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            egui::Window::new(if self.lang == Lang::Zh { "文件已被外部修改" } else { "File changed on disk" })
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.label(format!(
+                        "磁盘上的 {} 在打开之后被别的程序改过。",
+                        path_label
+                    ));
+                    ui.label(egui::RichText::new(if self.lang == Lang::Zh {
+                        "直接覆盖会丢掉对方的改动。"
+                    } else {
+                        "Overwriting will discard the other change."
+                    }).color(theme::ink_faint()).size(12.0));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(if self.lang == Lang::Zh { "覆盖保存" } else { "Overwrite" }).clicked() {
+                            choice = Some(1);
+                        }
+                        if ui.button(if self.lang == Lang::Zh { "另存为…" } else { "Save as…" }).clicked() {
+                            choice = Some(2);
+                        }
+                        if ui.button(if self.lang == Lang::Zh { "放弃" } else { "Discard" }).clicked() {
+                            choice = Some(3);
+                        }
+                    });
+                });
+            match choice {
+                Some(1) => {
+                    let text = self.doc().buffer.slice(0..self.doc().buffer.len_bytes()).to_string();
+                    if let Some(path) = self.doc().path.clone() {
+                        let r = self.doc_mut().io.force_save(&path, &text);
+                        match r {
+                            Ok(_) => {
+                                self.doc_mut().dirty = false;
+                                self.doc_mut().conflict = false;
+                                self.doc_mut().save_error = None;
+                            }
+                            Err(e) => {
+                                self.doc_mut().conflict = false;
+                                self.doc_mut().save_error = Some(format!("{e}"));
+                            }
+                        }
+                    }
+                }
+                Some(2) => {
+                    self.doc_mut().conflict = false;
+                    crate::dialog::spawn(crate::dialog::Kind::SaveAs, ctx.clone());
+                }
+                Some(3) => {
+                    self.doc_mut().conflict = false;
+                    self.doc_mut().save_error = Some("已放弃保存（磁盘上的版本保留）".into());
+                }
+                _ => {}
+            }
+        }
+
+        // 关于浮层：和首选项/快捷键/导入报告**同一套**面板（`ui/about.rs`：
+        // Area + Order::Tooltip + Frame::none().fill(surface()).rounding(RADIUS_CARD)）。
+        // 不用 `egui::Window` —— 那套系统灰底 / 系统标题栏 / 灰色默认按钮和纸面配色
+        // 完全是两个画风（用户截图吐槽过，UI-29）。
+        crate::ui::about::draw_about(ctx, self);
+        // 窗口标题跟着当前文档走，便于多窗口时在任务栏区分
+        {
+            let want = {
+                let d = self.doc();
+                match d.path.as_ref().and_then(|p| p.file_name()) {
+                    Some(n) => format!("{} — lumen", n.to_string_lossy()),
+                    None => "lumen".to_string(),
+                }
+            };
+            if want != self.title_cache {
+                self.title_cache = want.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(want));
+            }
+        }
+        // 光标一动就重置闪烁相位：先实心 0.45 秒，再开始闪
+        let now = ctx.input(|i| i.time);
+        let cur = self.doc().cursor;
+        if cur != self.last_caret {
+            self.last_caret = cur;
+            self.caret_epoch = now;
+        }
+        if std::env::var("LUMEN_MEM_LOG").is_ok() {
+            let (galleys, fps) = (ctx.fonts(|f| f.num_galleys_in_cache()), ctx.input(|i| i.time));
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-mem.log") {
+                let _ = writeln!(f, "t={fps:.1} galleys={galleys}");
+            }
+        }
+        // 关窗口前先问（有没保存的修改时）。eframe 会真的关，所以要 CancelClose。
+        // 拆出去的文档也在这条路上：先收回来，脏文档才问得到、会话才存得下。
+        if ctx.input(|i| i.viewport().close_requested()) && !self.detached.is_empty() {
+            self.merge_detached_back();
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.close_confirm.is_none()
+            && self.pending_intent.is_none()
+        {
+            let dirty: Vec<usize> = self
+                .docs
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.dirty && !d.readonly)
+                .map(|(i, _)| i)
+                .collect();
+            if !dirty.is_empty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_victims = dirty;
+                self.close_confirm = Some(CloseIntent::Quit);
+            }
+        }
+        // 拆出去的窗口拖回标签条 → 收回成标签（UI-41）。放在画窗口**之前**：
+        // 收回来的文档这一帧就该以标签的形式画出来，高亮也不该晚一帧。
+        // 左键状态问系统（拖窗口是系统在管的模态循环，egui 收不到）。
+        let down = crate::win::cursor_screen_points(ctx.pixels_per_point())
+            .map(|(_, _, d)| d)
+            .unwrap_or(false);
+        self.drag_back_tick(ctx, down);
+        self.handle_shortcuts(ctx);
+        {
+            // F-10：拖进窗口的图片文件 → 插入成图片
+            let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .filter(|p| crate::ui::imageblock::is_image_ext(p))
+                    .collect()
+            });
+            for p in dropped {
+                self.insert_image_file(&p);
+            }
+        }
+
+        // 切换标签 → 侧栏目录跟着这个标签（各标签记住自己上次在哪）
+        if self.active != self.last_active {
+            if let Some(d) = self.docs.get_mut(self.last_active) {
+                d.browse = self.sidebar.browse.clone();
+            }
+            self.sidebar.browse = self.docs.get(self.active).and_then(|d| d.browse.clone());
+            self.sidebar.invalidate();
+            self.last_active = self.active;
+        }
+        // F-27：人物与设定浮层开着时，本帧输入事件先收起，只在浮层里放出来（J1 一个主人）
+        self.mentions_stash_events(ctx);
+        self.draw_window(ctx, WinMode::Main);
+
+        // ── 验收探针（只读）：LUMEN_TRACE_LOG=1 时每帧追加一行状态，不改任何行为 ──
+        if std::env::var("LUMEN_TRACE_LOG").is_ok() {
+            use std::io::Write;
+            let t = ctx.input(|i| i.time);
+            let doc_path = self
+                .doc()
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().to_string());
+            let cursor = self.doc().cursor;
+            let scroll = self.doc().scroll;
+            let dirty = self.doc().dirty;
+            let tabs: Vec<String> = self
+                .docs
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{}@{:.0}",
+                        d.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "<untitled>".into()),
+                        d.scroll
+                    )
+                })
+                .collect();
+            let rows: Vec<String> = self
+                .sidebar
+                .rows
+                .iter()
+                .map(|r| format!("{:?}:{}", r.kind, r.key))
+                .collect();
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("lumen-trace.log")
+            {
+                let _ = writeln!(
+                    f,
+                    "t={t:.3} tabs={} active={} doc={:?} cursor={} scroll={:.1} dirty={} wrap={} rows={} renaming={:?} blurred={} toast={:?}",
+                    self.docs.len(), self.active, doc_path, cursor, scroll, dirty, self.wrap,
+                    self.sidebar.rows.len(), self.sidebar.renaming, self.sidebar.rename_blurred,
+                    self.sidebar.toast
+                );
+                let _ = writeln!(f, "  tabs=[{}]", tabs.join(", "));
+                let _ = writeln!(f, "  rows=[{}]", rows.join(", "));
+            }
+        }                // 窗口外一圈的描边与圆角全部交给 DWM（见 win.rs），不在 UI 里画
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

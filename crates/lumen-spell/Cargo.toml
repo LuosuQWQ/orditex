@@ -1,0 +1,9 @@
+[package]
+name = "lumen-spell"
+version.workspace = true
+edition.workspace = true
+description = "中英混排拼写检查：中文不查 / 只查英文片段 / 词表来自 dict/*.dic"
+
+# 刻意零依赖：词表用 std 的 HashSet<Box<str>>，不引 phf（生成宏要 build 脚本）、
+# 也不引任何 *-sys（这个项目被 zstd-sys 坑过，不再引入 C 工具链）。
+[dependencies]

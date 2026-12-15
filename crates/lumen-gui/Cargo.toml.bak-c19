@@ -1,0 +1,37 @@
+[package]
+name = "lumen-gui"
+version.workspace = true
+edition.workspace = true
+description = "lumen 图形前端（lib + bin，逻辑可测）"
+
+[lib]
+name = "lumen_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lumen"
+path = "src/main.rs"
+
+[features]
+# 测试用：允许 EFRAME_SCREENSHOT_TO 截一帧后退出（读自己的 GL framebuffer，不依赖 DWM）
+screenshot = ["eframe/__screenshot"]
+
+[dependencies]
+lumen-core = { path = "../lumen-core" }
+lumen-syntax = { path = "../lumen-syntax" }
+lumen-store = { path = "../lumen-store" }
+lumen-convert = { path = "../lumen-convert" }
+egui.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
+serde = { workspace = true, features = ["derive"] }
+lumen-spell = { version = "0.1.0", path = "../lumen-spell" }
+regex = "1"
+lumen-index = { version = "0.1.0", path = "../lumen-index" }
+
+[build-dependencies]
+winres = "0.1.12"
+# LaTeX 数学公式渲染（纯 Rust，输出 shape/png；走 png 是为了和 egui 版本解耦）
+latex-rust = { version = "3", features = ["png"] }
+png = "0.17"
