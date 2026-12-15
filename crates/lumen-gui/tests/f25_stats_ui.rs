@@ -1039,7 +1039,18 @@ fn narrow_window_omits_status_stats_gracefully_and_never_overlaps() {
     let out = w.settle(2);
     let hits = w.app.status_hits.clone();
     if let Some(dot) = hits.dirty {
-        assert!(dot.left() >= r.right() + 2.0, "脏点不能压到统计读数：{dot:?} vs {r:?}");
+        // P3a（2026-12-15）：统计段搬到状态栏正中后，脏点回到左串之后的原锚点（它属于左侧「文档状态」），
+        // 不再跟在统计读数右边。这里只更新坐标推导，断言不放宽：仍夹在左串与右串之间，
+        // 且与统计读数、统计可点热区（含脏点自己的悬停外扩）都不得相交。
+        assert!(
+            dot.left() >= hits.left_text.right() + 2.0,
+            "脏点压到了左侧基础文字：{dot:?} vs {:?}",
+            hits.left_text
+        );
+        assert!(!dot.intersects(r), "脏点不能压到统计读数：{dot:?} vs {r:?}");
+        if let Some(zone) = hits.stats_zone {
+            assert!(!dot.expand(2.0).intersects(zone), "脏点的悬停块不能压到统计热区：{dot:?} vs {zone:?}");
+        }
         assert!(dot.right() <= hits.right_text.left() - 2.0, "脏点不能压到右侧信息");
     }
     let _ = painted_text(&out);

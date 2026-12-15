@@ -5,16 +5,19 @@ use crate::app::LumenApp;
 use crate::i18n::{t, Key};
 use crate::theme;
 use crate::ui::a11y;
+use crate::ui::kit;
 use eframe::egui::accesskit::Role;
 use lumen_core::TextBuffer;
 
-/// 底栏这一帧的**热区与悬停状态**（UI-36/37）。
+/// 底栏这一帧的**热区与悬停状态**（UI-36/37；P3a 起含正中的写作统计）。
 ///
 /// 为什么把状态暴露出来：底栏是全自绘的，用例没有控件表可读；截图脚本也靠它拿到
 /// 精确坐标去 `PostMessage` 悬停。有了这份状态，"悬停底色画了没有""脏点压没压字"
 /// 都能直接断言，不用做像素比对。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct StatusHits {
+    /// P3a：整条底栏的矩形（`draw` 收到的那块）。统计段以 `bar.center().x` 为水平中心。
+    pub bar: Rect,
     /// 左侧那串（`1:1  N 词  N 字符  Markdown`）实际占的矩形
     pub left_text: Rect,
     /// 右侧那串（`{档位}  UTF-8  {换行}  {缩放}%`）实际占的矩形
@@ -25,15 +28,18 @@ pub struct StatusHits {
     pub zoom: Option<Rect>,
     /// 脏点（只在 dirty 时 `Some`）
     pub dirty: Option<Rect>,
-    /// 本帧指针悬停在哪个热区："mode"/"enc"/"eol"/"zoom"/"dirty"
+    /// 本帧指针悬停在哪个热区："mode"/"enc"/"eol"/"zoom"/"dirty"/"stats"
     pub hover: Option<&'static str>,
-    /// 悬停底色（必须是 `theme::hover()`）
+    /// 悬停底色：`dirty`/右串沿用 `theme::hover()`；`stats` 是 kit 中性墨（`kit::tint(sidebar, Hover)`）
     pub hover_fill: Option<Color32>,
     /// 悬停提示文案（一行）
     pub hover_hint: Option<&'static str>,
-    /// F-25：「今日 320 / 1000 字」这段统计读数实际占的矩形（非工程 / 窄窗放不下 = None）
+    /// F-25：「今日 320 / 1000 字」这段统计读数**文字**实际占的矩形（非工程 / 窄窗放不下 = None）
     pub stats: Option<Rect>,
-    /// F-25：今日进度条的底槽（`theme::surface_2()`，无描边；没设日目标 / 放不下 = None）
+    /// P3a：整段统计（文字 + 墨条 + 对称内边距）的**唯一可点热区**；降级只留文字时也跟着缩成文字区。
+    /// 非工程 / 窄窗整段放不下 = None（此时不画、不注册按钮、不可点）。
+    pub stats_zone: Option<Rect>,
+    /// F-25：今日进度条的底槽（`theme::surface_2()`，无描边；没设日目标 / 只留文字 = None）
     pub stats_bar: Option<Rect>,
     /// F-25：今日进度条的已填部分（`theme::accent()` 实心块；0 字 = None）
     pub stats_fill: Option<Rect>,
@@ -42,6 +48,7 @@ pub struct StatusHits {
 impl Default for StatusHits {
     fn default() -> Self {
         Self {
+            bar: Rect::NOTHING,
             left_text: Rect::NOTHING,
             right_text: Rect::NOTHING,
             mode: None,
@@ -53,6 +60,7 @@ impl Default for StatusHits {
             hover_fill: None,
             hover_hint: None,
             stats: None,
+            stats_zone: None,
             stats_bar: None,
             stats_fill: None,
         }
@@ -68,6 +76,7 @@ impl StatusHits {
             "eol" => self.eol,
             "zoom" => self.zoom,
             "dirty" => self.dirty,
+            "stats" => self.stats_zone,
             _ => None,
         }
     }
@@ -80,6 +89,79 @@ pub fn dirty_hint(zh: bool) -> &'static str {
     } else {
         "Unsaved changes · click to save"
     }
+}
+
+/// P3a：底栏统计段的按钮身份（`a11y::interact` 的 Id；键盘/读屏用例可以用它请求焦点）
+pub const STATS_ID: &str = "status_stats";
+
+/// P3a：统计段的点击提示（一行；tooltip 与 `StatusHits::hover_hint` 共用）
+pub fn stats_hint(zh: bool) -> &'static str {
+    if zh {
+        "查看写作统计"
+    } else {
+        "View writing stats"
+    }
+}
+
+// ---- P3a 统计段排版常量（只影响这段；其余底栏文字的位置/字号不动）----
+
+/// 热区在文字/墨条两侧各留的内边距（左右对称 → 热区中心 == 可见组中心）
+pub const STATS_PAD_X: f32 = 8.0;
+/// 热区高度（底栏高 26，上下各让 3）
+pub const STATS_HOT_H: f32 = 20.0;
+/// 热区边沿到左串文字 / 右串文字 / 脏点悬停块的最小净距
+pub const STATS_CLEAR: f32 = 6.0;
+/// 文字读数矩形高（沿用 F-25）
+pub const STATS_TEXT_H: f32 = 18.0;
+/// 墨条：56 × 3.5pt，圆角 1.75，accent 实心填充 / surface_2 底（沿用 F-25）
+pub const STATS_BAR_W: f32 = 56.0;
+pub const STATS_BAR_H: f32 = 3.5;
+/// 文字到墨条的间距
+pub const STATS_BAR_GAP: f32 = 10.0;
+
+/// P3a：统计段在给定可用区间里怎么放（纯几何，配色/命中/绘制不在这里）。
+///
+/// - `band = (left_limit, right_limit)`：热区左右边沿允许落到的最外位置（已经扣掉相邻文字/脏点的净距）；
+/// - `center_x`：底栏水平中心；
+/// - `seg_w`：读数文字宽；`wants_bar`：有日目标（想画墨条）。
+///
+/// 降级顺序（docs/45 §2/§4：正中常显；紧张时先舍条、再让位/省略，绝不重叠）：
+/// 1. **整组居中**：文字 + 墨条 + 对称内边距塞得进 `[left_limit, right_limit]` → 组中心 = 底栏中心；
+/// 2. **只留文字居中**：整组放不下（或本来就没目标）→ 舍掉墨条，文字热区仍以底栏中心居中；
+/// 3. **只留文字让位**：正中心也放不下 → 在左右障碍之间那条**空带里居中**（靠边但仍是带内对称、不压任何一侧）；
+/// 4. **整段省略**：空带连文字热区都放不下 → 返回 `None`（不画半截、不可点、不留空热区）。
+///
+/// 返回 `(热区, 是否带墨条)`；文字从 `热区.center().x - 组宽/2` 起画。
+pub fn layout_stats(center_x: f32, center_y: f32, left_limit: f32, right_limit: f32, seg_w: f32, wants_bar: bool) -> Option<(Rect, bool)> {
+    let zone = |group_w: f32, center: f32| -> Rect {
+        Rect::from_min_size(
+            egui::pos2(center - group_w * 0.5 - STATS_PAD_X, center_y - STATS_HOT_H * 0.5),
+            egui::Vec2::new(group_w + 2.0 * STATS_PAD_X, STATS_HOT_H),
+        )
+    };
+    let centered = |group_w: f32| -> Option<Rect> {
+        let r = zone(group_w, center_x);
+        (r.left() >= left_limit && r.right() <= right_limit).then_some(r)
+    };
+    // 1. 有目标：先试「文字 + 墨条」整组居中
+    if wants_bar {
+        let group_w = seg_w + STATS_BAR_GAP + STATS_BAR_W;
+        if let Some(r) = centered(group_w) {
+            return Some((r, true));
+        }
+    }
+    // 2. 只留文字，仍以底栏中心居中（无目标时这是首选；有目标但整组放不下时是第一次降级）
+    if let Some(r) = centered(seg_w) {
+        return Some((r, false));
+    }
+    // 3. 正中心放不下：在左右障碍之间的空带里居中（让位，不越界）
+    let band = right_limit - left_limit;
+    let zw = seg_w + 2.0 * STATS_PAD_X;
+    if band > 0.0 && zw <= band {
+        return Some((zone(seg_w, left_limit + band * 0.5), false));
+    }
+    // 4. 连一段文字都放不下：整段省略
+    None
 }
 
 pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
@@ -193,15 +275,31 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     let left_w = width_of(&left);
     let day = app.stats_today();
 
-    // ---- F-25：写作统计读数（只在工程里显示）----
-    // 「今日 320 / 1000 字」+ 一条 56×3.5pt 的墨条（accent 实心填充 / surface_2 底，无描边）。
-    // 放不下（窄窗 / 文案长）时先去掉墨条只留文字，再去掉整段；绝不吃掉右侧信息或脏点的位置。
+    // ---- F-25 / P3a：写作统计（只在工程里显示；底栏正中的常显可点组）----
+    // 旧实现贴在左串「Markdown」之后；P3a 按 docs/45 §2/§4 用户拍板移到**状态栏水平正中**。
+    // 「今日 320 / 1000 字 ✓」+ 一条 56×3.5pt 墨条（accent 实心填充 / surface_2 底，无描边）。
+    // 排版/降级规则全在 `layout_stats`：整组(文字+墨条)居中 → 只留文字居中 → 只留文字在空带内让位 → 整段省略；
+    // 任何一档都不与左串、右串、脏点相叠。
+    let cy = rect.center().y;
+    let cx = rect.center().x;
+    let left_text_right = rect.left() + 12.0 + left_w;
+
+    // 脏点（UI-36）：仍贴在左串之后（原锚点）。统计居中后它属于左侧「文档状态」，不再跟着统计读数跑；
+    // 统计段给它让出净距（见 `left_limit`）。候选位置先算：放不下就不画（沿用旧规则）。
+    let dot_candidate = if dirty {
+        Some(Rect::from_center_size(egui::pos2(left_text_right + 12.0, cy), egui::vec2(16.0, 16.0)))
+    } else {
+        None
+    };
+    let dot_shown = dot_candidate.filter(|dot| dot.left() >= left_text_right + 2.0 && dot.right() <= right_left - 2.0);
+
     let mut stats_text = String::new();
     let mut stats_a11y = String::new();
+    let mut stats_progress: Option<(String, u32, u32)> = None;
     let mut stats_rect: Option<Rect> = None;
+    let mut stats_zone_rect: Option<Rect> = None;
     let mut stats_bar_rect: Option<Rect> = None;
     let mut stats_fill_rect: Option<Rect> = None;
-    let mut dot_anchor_x = rect.left() + 12.0 + left_w;
     if app.project.is_some() {
         if let Some(st) = app.stats_rt.store.as_ref() {
             let sum = st.summary(&day);
@@ -222,6 +320,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             } else {
                 format!("Today {} words", sum.today_words)
             };
+            // 读屏名字保留 F-25 的今日字数 / 日目标信息（英文界面同一含义）
             stats_a11y = if zh {
                 format!(
                     "写作统计：今日已写 {} 字{}",
@@ -235,34 +334,55 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                     if sum.daily_goal > 0 { format!(", daily goal {} words", sum.daily_goal) } else { String::new() }
                 )
             };
-            let sep_gap = 18.0;
+            // 有日目标时另给读屏一条进度语义（ProgressIndicator + 数值）；名字避开面板里的「今日进度」，两者各归各的。
+            if sum.daily_goal > 0 {
+                let met = sum.daily_met();
+                let name = if zh {
+                    format!(
+                        "写作进度：今日已写 {} 字 / 日目标 {} 字{}",
+                        sum.today_words,
+                        sum.daily_goal,
+                        if met { "，已达成" } else { "" }
+                    )
+                } else {
+                    format!(
+                        "Writing progress: {} of {} words today{}",
+                        sum.today_words,
+                        sum.daily_goal,
+                        if met { ", goal reached" } else { "" }
+                    )
+                };
+                stats_progress = Some((name, sum.today_words, sum.daily_goal));
+            }
             let seg_w = width_of(&seg);
             let wants_bar = sum.daily_goal > 0;
-            let bar_w = 56.0f32;
-            let bar_gap = 10.0f32;
-            let bar_h = 3.5f32;
-            let text_x = rect.left() + 12.0 + left_w + sep_gap;
-            let reserve = if dirty { 22.0 } else { 6.0 };
-            let limit = right_left - reserve;
-            if text_x + seg_w <= limit {
-                stats_text = seg.clone();
+            // 统计热区左右允许到达的最外位置：
+            // 左：左串之后（有脏点且画得出时，让到脏点悬停块 expand(2) 之外）；右：右串之前。各留 STATS_CLEAR 净距。
+            let left_limit = match dot_shown {
+                Some(dot) => dot.right() + 2.0 + STATS_CLEAR,
+                None => left_text_right + STATS_CLEAR,
+            };
+            let right_limit = right_left - STATS_CLEAR;
+            if let Some((zone, with_bar)) = layout_stats(cx, cy, left_limit, right_limit, seg_w, wants_bar) {
+                let group_w = if with_bar { seg_w + STATS_BAR_GAP + STATS_BAR_W } else { seg_w };
+                let group_left = zone.center().x - group_w * 0.5;
+                stats_text = seg;
                 stats_rect = Some(Rect::from_min_size(
-                    egui::pos2(text_x, rect.center().y - 9.0),
-                    egui::Vec2::new(seg_w, 18.0),
+                    egui::pos2(group_left, cy - STATS_TEXT_H * 0.5),
+                    egui::Vec2::new(seg_w, STATS_TEXT_H),
                 ));
-                dot_anchor_x = text_x + seg_w;
-                let bar_x = text_x + seg_w + bar_gap;
-                if wants_bar && bar_x + bar_w <= limit {
+                stats_zone_rect = Some(zone);
+                if with_bar {
+                    let bar_x = group_left + seg_w + STATS_BAR_GAP;
                     let track = Rect::from_min_size(
-                        egui::pos2(bar_x, rect.center().y - bar_h * 0.5),
-                        egui::Vec2::new(bar_w, bar_h),
+                        egui::pos2(bar_x, cy - STATS_BAR_H * 0.5),
+                        egui::Vec2::new(STATS_BAR_W, STATS_BAR_H),
                     );
                     stats_bar_rect = Some(track);
                     if sum.today_words > 0 {
-                        let fw = (bar_w * sum.daily_ratio()).clamp(bar_h, bar_w);
-                        stats_fill_rect = Some(Rect::from_min_size(track.min, egui::Vec2::new(fw, bar_h)));
+                        let fw = (STATS_BAR_W * sum.daily_ratio()).clamp(STATS_BAR_H, STATS_BAR_W);
+                        stats_fill_rect = Some(Rect::from_min_size(track.min, egui::Vec2::new(fw, STATS_BAR_H)));
                     }
-                    dot_anchor_x = bar_x + bar_w;
                 }
             }
         }
@@ -276,6 +396,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
 
     let status_hover = theme::hover();
     let mut hits = StatusHits {
+        bar: rect,
         left_text: Rect::from_min_size(
             egui::pos2(rect.left() + 12.0, rect.center().y - 9.0),
             egui::Vec2::new(left_w, 18.0),
@@ -287,12 +408,13 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         ..Default::default()
     };
     hits.stats = stats_rect;
+    hits.stats_zone = stats_zone_rect;
     hits.stats_bar = stats_bar_rect;
     hits.stats_fill = stats_fill_rect;
 
     // 热区的统一反馈（UI-37）：hover 底色（`theme::hover()`）+ 手型 + 一行提示。
     // 以前四处各写一段，档位/编码/行尾/缩放有的有、有的没有（用户："hover 没反应"）。
-    let mut mark_hover = |hits: &mut StatusHits, id: &'static str, r: Rect, resp: &egui::Response, hint: &'static str| {
+    let mark_hover = |hits: &mut StatusHits, id: &'static str, r: Rect, resp: &egui::Response, hint: &'static str| {
         if resp.hovered() {
             painter.rect_filled(r, egui::Rounding::same(4.0), status_hover);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -453,22 +575,78 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         theme::ink_faint(),
     );
 
-    // F-25：统计读数与墨条（画在左右两串文字之后，不吃它们的悬停底色）
-    if let Some(r) = stats_rect {
+    // ---- F-25 / P3a：正中的统计段（文字 + 墨条），整段一个可点热区 ----
+    // 画在左右两串文字之后，但热区与它们留有净距，不吃它们的悬停底色。
+    // 交互：悬停/按下铺 kit 墨色托底（静止无底，不新增 accent 常驻面积）——
+    //   Hover   = mix(sidebar, ink, 7%) 中性墨浅底 + 字向 ink 加深一档 + 手型 + tooltip；
+    //   Pressed = mix(sidebar, ink, 13%)（不位移不缩放）。
+    // 本控件不占键盘焦点（见下「键盘边界」），所以没有 Focus/Tab 态；accent 只出现在墨条进度填充里。
+    // 最下层的墨条仍是 accent 实心进度 / surface_2 底槽，与状态无关。
+    //
+    // 键盘边界（I1）：状态栏是非模态 L0/L1 家具，不在 `ModalLayer` 列表里，键盘主人是编辑器；
+    // 而 editor.rs 直接读原始事件。若这里用 `Sense::click()`（可取 Tab 焦点），egui 会把聚焦时的
+    // Enter/Space 当 fake click 交给我们，**同一帧编辑器也已经把 Enter 敲成换行 / 把空格打进正文**。
+    // 所以热区用 `click: true, focusable: false`：指针点击与读屏器 Default 动作都生效、有 Button 角色，
+    // 但不占 Tab 焦点，从根上不给正文制造"激活统计却多了一个换行"的泄漏。
+    // 等 I1 把非模态控件的键盘主人门控做好，再在这里接 focusable + Enter/Space。
+    // 激活判定也显式排除键盘 fake click，只认「真指针点击」或「读屏器/辅助技术触发的 Default」。
+    if let (Some(zone), Some(r)) = (stats_zone_rect, stats_rect) {
+        let hint = stats_hint(zh);
+        let sense = egui::Sense { click: true, drag: false, focusable: false };
+        let resp = a11y::interact(ui, zone, egui::Id::new(STATS_ID), sense, Role::Button, stats_a11y.clone());
+        let state = kit::state_of(&resp, false);
+        let on = theme::sidebar(); // 底栏真正的底色（draw 开头 rect_filled 用的就是它）
+        match state {
+            kit::State::Hover | kit::State::Pressed => {
+                painter.rect_filled(zone, egui::Rounding::same(theme::RADIUS_SMALL), kit::tint(on, state));
+            }
+            _ => {}
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            hits.hover = Some("stats");
+            hits.hover_fill = Some(kit::tint(on, state));
+            hits.hover_hint = Some(hint);
+        }
+        // 墨色状态：静止 ink_dim；悬停/按下向 ink 加深一档（A6）
+        let fg = if state == kit::State::Rest { theme::ink_dim() } else { theme::ink() };
         painter.text(
-            egui::pos2(r.left(), rect.center().y),
+            egui::pos2(r.left(), cy),
             Align2::LEFT_CENTER,
             stats_text.clone(),
             egui::FontId::new(12.0, egui::FontFamily::Proportional),
-            theme::ink_dim(),
+            fg,
         );
-        a11y::region(ui, r, egui::Id::new("status_stats"), Role::Label, stats_a11y.clone());
-    }
-    if let Some(track) = stats_bar_rect {
-        let rad = egui::Rounding::same(1.75);
-        painter.rect_filled(track, rad, theme::surface_2());
-        if let Some(fill) = stats_fill_rect {
-            painter.rect_filled(fill, rad, theme::accent());
+        if let Some(track) = stats_bar_rect {
+            let rad = egui::Rounding::same(1.75);
+            painter.rect_filled(track, rad, theme::surface_2());
+            if let Some(fill) = stats_fill_rect {
+                painter.rect_filled(fill, rad, theme::accent());
+            }
+        }
+        // 读屏：有日目标时补一条 ProgressIndicator（念出「今日已写 X / 日目标 Y」+ 数值范围）。
+        // 即使窄窗只留文字没画墨条，进度语义仍在（此时边界用整段热区）。
+        if let Some((name, today, goal)) = stats_progress.take() {
+            let ar = stats_bar_rect.unwrap_or(zone);
+            a11y::region_with(
+                ui,
+                ar,
+                egui::Id::new("status_stats_progress"),
+                Role::ProgressIndicator,
+                name,
+                |b| {
+                    b.set_numeric_value(today as f64);
+                    b.set_min_numeric_value(0.0);
+                    b.set_max_numeric_value(goal as f64);
+                },
+            );
+        }
+        let resp = resp.on_hover_text(hint);
+        let key_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+        let pointer_click = resp.clicked_by(egui::PointerButton::Primary) && !resp.fake_primary_click;
+        let assistive_click = resp.fake_primary_click && !key_pressed;
+        if pointer_click || assistive_click {
+            app.stats_open_panel();
         }
     }
 
@@ -477,30 +655,25 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     // 用户原话："Markdown 右边那个小黑点不知道是什么"。三条一起改：
     // ① 只在 dirty 时出现（干净文档不画）；② 悬停有提示「未保存的改动 · 点击保存」；
     // ③ 位置夹在左串与右串之间——以前写死 `rect.right() - 168`，档位文案一变就压到右边字上。
-    if dirty {
-        let dot = Rect::from_center_size(
-            egui::pos2(dot_anchor_x + 12.0, rect.center().y),
-            egui::vec2(16.0, 16.0),
+    // P3a：统计搬去正中后，脏点回到它原来的锚点——左串「…Markdown」之后（左侧文档状态的一部分）；
+    // 统计排版已按 `dot_shown` 让出悬停块宽度，两者不会相叠。
+    if let Some(dot) = dot_shown {
+        let resp = a11y::interact(
+            ui,
+            dot,
+            egui::Id::new("status_dirty"),
+            egui::Sense::click(),
+            Role::Button,
+            dirty_hint(zh),
         );
-        let fits = dot.left() >= hits.left_text.right() + 2.0 && dot.right() <= hits.right_text.left() - 2.0;
-        if fits {
-            let resp = a11y::interact(
-                ui,
-                dot,
-                egui::Id::new("status_dirty"),
-                egui::Sense::click(),
-                Role::Button,
-                dirty_hint(zh),
-            );
-            mark_hover(&mut hits, "dirty", dot.expand(2.0), &resp, dirty_hint(zh));
-            let resp = resp.on_hover_text(dirty_hint(zh));
-            let col = if resp.hovered() { theme::ink() } else { theme::ink_dim() };
-            painter.circle_filled(dot.center(), 2.5, col);
-            if resp.clicked() {
-                app.run_command(lumen_core::CommandId::DocSave);
-            }
-            hits.dirty = Some(dot);
+        mark_hover(&mut hits, "dirty", dot.expand(2.0), &resp, dirty_hint(zh));
+        let resp = resp.on_hover_text(dirty_hint(zh));
+        let col = if resp.hovered() { theme::ink() } else { theme::ink_dim() };
+        painter.circle_filled(dot.center(), 2.5, col);
+        if resp.clicked() {
+            app.run_command(lumen_core::CommandId::DocSave);
         }
+        hits.dirty = Some(dot);
     }
 
     app.status_hits = hits;
@@ -521,7 +694,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             "eol": r(app.status_hits.eol),
             "zoom": r(app.status_hits.zoom),
             "dirty": r(app.status_hits.dirty),
+            "bar": r(Some(app.status_hits.bar)),
             "stats": r(app.status_hits.stats),
+            "stats_zone": r(app.status_hits.stats_zone),
             "stats_bar": r(app.status_hits.stats_bar),
             "stats_fill": r(app.status_hits.stats_fill),
             "left": r(Some(app.status_hits.left_text)),
