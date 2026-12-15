@@ -1770,6 +1770,22 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         Some(starts[rp.line] + byte_in_line.min(lines[rp.line].len()))
     };
 
+    // F-41：Ctrl+hover 在「真实链接文字」上给手型（轻量反馈；只改光标图标，不排版、不动选区）。
+    // 文档很大时不做逐帧整篇扫描（hover 只是锦上添花，点击打开不受这个上限影响）。
+    let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+    if ctrl_down && app.doc().buffer.len_bytes() <= 2 << 20 {
+        if let Some(hp) = pointer.hover_pos() {
+            let on_scrollbar = hp.x > rect.right() - 14.0;
+            if rect.contains(hp) && !on_scrollbar && on_editor_layer(ui.ctx(), hp) {
+                if let Some(byte) = hit_at(hp) {
+                    if app.editor_link_at(byte).is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                }
+            }
+        }
+    }
+
     // 只在"按下的那一帧"决定选区：之前用 press_origin().is_some() 会持续成立，
     // 双击选完词后下一帧又被打回单击，所以双击/三击看起来"无效"。
     if pointer.primary_pressed() {
@@ -1783,6 +1799,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 crate::ime::cancel_composition();
                 app.ime_preedit.clear();
                 if let Some(byte) = hit_at(pp) {
+                    // F-41：Ctrl+点击真实链接文字 = 工程内跳转/缺失提示；这一下不再当"定位光标"的点击
+                    // （不动光标、不改选区、不计连击）。普通点击/未按 Ctrl/非链接文字完全走原路。
+                    if !(ctrl_down && app.activate_editor_link(byte)) {
                     // 自己数连击：0.35 秒内、同一位置附近算同一次连击序列。
                     let now = ui.input(|i| i.time);
                     // 手抖容忍度从 8px 放到 12px
@@ -1820,6 +1839,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                         app.doc_mut().cursor = byte;
                         app.doc_mut().anchor = Some(byte);
                     }
+                    } // F-41：链接手势已消费 / 或普通点击完成
                 }
             }
         }
@@ -1831,6 +1851,13 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     // ——用户报的"点击工具栏会把从光标到工具栏的所有文字选中"就是这条；
     // 顺带也让"选中一段 → 点 B"变成"点了 B 但格式加在被打乱的选区上"。
     if pointer.primary_down() && !pointer.primary_pressed() {
+        // F-41：按住的是 Ctrl+链接（打开/提示已在按下帧结算）或 Ctrl+链接文字上拖动：不扩选、不动选区。
+        let press_on_link = ctrl_down
+            && pointer
+                .press_origin()
+                .and_then(|o| hit_at(o))
+                .map(|b| app.editor_link_at(b).is_some())
+                .unwrap_or(false);
         if let Some(cur) = pointer.interact_pos() {
             // **指针得真的移动过**才算拖动扩选。
             // 双击/三击的第二次按下只是"按下"，没有位移；以前这一帧照样把
@@ -1840,7 +1867,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 .press_origin()
                 .map(|o| o.distance(cur) > 2.5)
                 .unwrap_or(false);
-            if moved && rect.contains(cur) && on_editor_layer(ui.ctx(), cur) {
+            if moved && !press_on_link && rect.contains(cur) && on_editor_layer(ui.ctx(), cur) {
                 if let Some(byte) = hit_at(cur) {
                     if app.doc().anchor.is_some() {
                         app.doc_mut().cursor = byte;

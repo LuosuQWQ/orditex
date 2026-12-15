@@ -172,6 +172,434 @@ pub fn enclosing_mark(line: &str, at: usize, mark: &str) -> Option<(Range<usize>
     Some(((left.range.end - m)..left.range.end, right.range.start..(right.range.start + m)))
 }
 
+
+// ============================================================ F-41：编辑器内链接识别与工程内目标解析
+
+/// 一行里识别出的行内 Markdown 链接（`[text](dest)` / 图片 `![alt](dest)`）。
+///
+/// 只用于 GUI 的 Ctrl+点击命中：`text` 是**链接可见文字**在行内的源码字节区间
+/// （不含 `[` `]`；图片是 alt 文本），点到括号、URL 部分都不算命中链接文字。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdLink {
+    pub text: Range<usize>,
+    /// 原始目标：已去掉 `<...>` 外壳与可选 title，保留反斜杠与百分号编码原样。
+    pub dest: String,
+    /// `![alt](dest)` 图片（编辑器只对普通链接做 Ctrl+点击打开，图片不跳转）。
+    pub image: bool,
+}
+
+fn link_is_ws(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r'
+}
+
+/// 从 `b[open] == '['` 起解析一个行内链接。成功返回 `(raw_dest, close_bracket, end_after_paren)`。
+///
+/// 口径对齐 `lumen-store::health` 的 F-41 解析：方括号按嵌套深度配对、尊重反斜杠转义与
+/// 行内代码 span；目标支持 `<带 空格 的路径>` 与裸目标（成对括号、反斜杠转义），
+/// 目标后可选 `"title"` / `'title'` / `(title)`，最后必须是 `)`；不完整就返回 None（宁漏不误报）。
+fn parse_inline_link_at(b: &[u8], open: usize) -> Option<(String, usize, usize)> {
+    let len = b.len();
+    if open >= len || b[open] != b'[' {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut j = open + 1;
+    let mut close: Option<usize> = None;
+    while j < len {
+        let c = b[j];
+        if c == b'\\' && j + 1 < len {
+            j += 2;
+            continue;
+        }
+        if c == b'`' {
+            // 链接文字里的行内代码：跳过整段，里面的 `]` 不参与配对
+            let ticks = b[j..].iter().take_while(|x| **x == b'`').count();
+            let mut k = j + ticks;
+            let mut found: Option<usize> = None;
+            while k < len {
+                if b[k] == b'`' {
+                    let run = b[k..].iter().take_while(|x| **x == b'`').count();
+                    if run == ticks {
+                        found = Some(k + run);
+                        break;
+                    }
+                    k += run;
+                } else {
+                    k += 1;
+                }
+            }
+            if let Some(end) = found {
+                j = end;
+                continue;
+            }
+            j += ticks;
+            continue;
+        }
+        if c == b'[' {
+            depth += 1;
+        } else if c == b']' {
+            depth -= 1;
+            if depth == 0 {
+                close = Some(j);
+                break;
+            }
+        }
+        j += 1;
+    }
+    let close = close?;
+    if close + 1 >= len || b[close + 1] != b'(' {
+        return None;
+    }
+    let (dest, end) = parse_link_dest_at(b, close + 2)?;
+    Some((dest, close, end))
+}
+
+fn parse_link_dest_at(b: &[u8], pos: usize) -> Option<(String, usize)> {
+    let len = b.len();
+    let mut k = pos;
+    while k < len && link_is_ws(b[k]) {
+        k += 1;
+    }
+    if k >= len {
+        return None;
+    }
+    let (start, dest_end): (usize, usize);
+    if b[k] == b'<' {
+        k += 1;
+        start = k;
+        let mut found: Option<usize> = None;
+        while k < len {
+            let c = b[k];
+            if c == b'\\' && k + 1 < len {
+                k += 2;
+                continue;
+            }
+            if c == b'\n' || c == b'\r' || c == b'<' {
+                return None;
+            }
+            if c == b'>' {
+                found = Some(k);
+                break;
+            }
+            k += 1;
+        }
+        dest_end = found?;
+        k = dest_end + 1;
+    } else {
+        start = k;
+        let mut paren = 0usize;
+        while k < len {
+            let c = b[k];
+            if c == b'\\' && k + 1 < len && b[k + 1] != b'\n' && b[k + 1] != b'\r' {
+                k += 2;
+                continue;
+            }
+            if c == b'(' {
+                paren += 1;
+                k += 1;
+                continue;
+            }
+            if c == b')' {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+                k += 1;
+                continue;
+            }
+            if link_is_ws(c) {
+                break;
+            }
+            if c < 0x20 {
+                return None;
+            }
+            k += 1;
+        }
+        if paren != 0 {
+            return None;
+        }
+        dest_end = k;
+    }
+    let raw = String::from_utf8_lossy(&b[start..dest_end]).to_string();
+    // 目标之后：可选空白 + 可选 title（"..." / '...' / (...)）+ `)`
+    let mut m = dest_end.max(k);
+    while m < len && link_is_ws(b[m]) {
+        m += 1;
+    }
+    if m < len && (b[m] == b'"' || b[m] == b'\'' || b[m] == b'(') {
+        let close_ch = if b[m] == b'(' { b')' } else { b[m] };
+        m += 1;
+        let mut closed = false;
+        while m < len {
+            let c = b[m];
+            if c == b'\\' && m + 1 < len {
+                m += 2;
+                continue;
+            }
+            if c == close_ch {
+                m += 1;
+                closed = true;
+                break;
+            }
+            m += 1;
+        }
+        if !closed {
+            return None;
+        }
+        while m < len && link_is_ws(b[m]) {
+            m += 1;
+        }
+    }
+    if m < len && b[m] == b')' {
+        Some((raw, m + 1))
+    } else {
+        None
+    }
+}
+
+/// 一行里的全部行内链接（从左到右），跳过反斜杠转义与行内代码 span。
+///
+/// `[![alt](img.png)](target.md)` 外层是普通链接、整个文字区间包含内层图片：
+/// 点 alt 文字会命中外层链接（打开 target.md），不会误把图片当跳转目标。
+pub fn links_in_line(line: &str) -> Vec<MdLink> {
+    let b = line.as_bytes();
+    let len = b.len();
+    let mut out: Vec<MdLink> = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        let c = b[i];
+        if c == b'\\' {
+            if i + 1 < len && b[i + 1].is_ascii_punctuation() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'`' {
+            let ticks = b[i..].iter().take_while(|x| **x == b'`').count();
+            let mut k = i + ticks;
+            let mut found: Option<usize> = None;
+            while k < len {
+                if b[k] == b'`' {
+                    let run = b[k..].iter().take_while(|x| **x == b'`').count();
+                    if run == ticks {
+                        found = Some(k + run);
+                        break;
+                    }
+                    k += run;
+                } else {
+                    k += 1;
+                }
+            }
+            i = found.unwrap_or(i + ticks).max(i + 1);
+            continue;
+        }
+        if c == b'[' || (c == b'!' && i + 1 < len && b[i + 1] == b'[') {
+            let image = c == b'!';
+            let open = if image { i + 1 } else { i };
+            if let Some((dest, close, end)) = parse_inline_link_at(b, open) {
+                if !dest.trim().is_empty() && close > open + 1 {
+                    out.push(MdLink { text: (open + 1)..close, dest, image });
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += line[i..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
+    }
+    out
+}
+
+/// 整篇文档里，源码字节 `byte` 落在哪个「真正的链接文字」上。
+///
+/// 跳过 ``` 围栏代码行（与编辑器 `compute_fences` 同一口径：`trim_start().starts_with("```")`
+/// 翻转围栏状态，围栏标记行本身也不算）和行内代码 / 转义；图片 alt 不算跳转链接。
+/// 返回的 `MdLink.text` 是**行内**字节区间，`dest` 是原始目标。
+pub fn link_at(document: &str, byte: usize) -> Option<MdLink> {
+    let mut start = 0usize;
+    let mut in_fence = false;
+    for chunk in document.split_inclusive('\n') {
+        let end = start + chunk.len();
+        let line = chunk.trim_end_matches('\n').trim_end_matches('\r');
+        let is_fence = line.trim_start().starts_with("```");
+        if byte >= start && byte < end {
+            if is_fence || in_fence {
+                return None;
+            }
+            let local = byte - start;
+            if local >= line.len() {
+                return None;
+            }
+            return links_in_line(line)
+                .into_iter()
+                .find(|l| !l.image && l.text.start <= local && local < l.text.end);
+        }
+        if is_fence {
+            in_fence = !in_fence;
+        }
+        start = end;
+    }
+    None
+}
+
+fn link_has_uri_scheme(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'+' | b'-' | b'.')) {
+        i += 1;
+    }
+    i < b.len() && b[i] == b':'
+}
+
+/// 截掉第一个未被反斜杠转义的 `#`（fragment）或 `?`（query）。
+fn link_cut_fragment_query(raw: &str) -> &str {
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'#' || b[i] == b'?' {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
+fn link_hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn link_percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (link_hex_val(b[i + 1]), link_hex_val(b[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// 反斜杠：整体是 Windows 风格路径时当 `/` 分隔符；否则按 Markdown 反斜杠转义还原。
+fn link_unescape_target(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut win_style = false;
+    for w in chars.windows(2) {
+        if w[0] == '\\' {
+            let n = w[1];
+            if n == '\\' || n == '.' || n == ':' || (!(n.is_ascii_punctuation() || n == ' ')) {
+                win_style = true;
+                break;
+            }
+        }
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            if i + 1 < chars.len() {
+                let n = chars[i + 1];
+                if win_style {
+                    out.push('/');
+                    i += 1;
+                    continue;
+                } else if n.is_ascii_punctuation() || n == ' ' {
+                    out.push(n);
+                } else {
+                    out.push('/');
+                }
+                i += 2;
+                continue;
+            }
+            out.push('/');
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// F-41：把链接的原始目标解析为「工程内规范化的相对路径」（`/` 分隔，无 `.`/`..`）。
+///
+/// `src_rel` 是来源稿相对工程根的路径（如 `第一卷/第一章.md`），相对目标以它所在目录为基准。
+/// 返回 None：空目标、外链 scheme（http/https/mailto/ftp/data/…）、纯 `#锚点`/`?查询`、
+/// 绝对路径（`/x`、`C:\x`、`\\server`）、协议相对 `//`、越出工程根、非法编码等——
+/// 这些一律不打开（安全忽略）。口径对齐 `lumen-store::health` 的 `resolve_link_target`。
+pub fn resolve_project_link(src_rel: &str, raw_dest: &str) -> Option<String> {
+    let raw = raw_dest.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let head = link_cut_fragment_query(raw).trim();
+    if head.is_empty() {
+        return None;
+    }
+    if link_has_uri_scheme(head) || head.starts_with('/') {
+        return None;
+    }
+    let unescaped = link_unescape_target(head);
+    let unescaped = unescaped.trim();
+    if unescaped.is_empty() || unescaped.starts_with('/') || unescaped.starts_with('\\') || unescaped.starts_with("//") {
+        return None;
+    }
+    let decoded = link_percent_decode(unescaped)?;
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+    let decoded_trim = decoded.trim();
+    if decoded_trim.is_empty() || decoded_trim.starts_with('/') || decoded_trim.starts_with('\\') {
+        return None;
+    }
+    if link_has_uri_scheme(decoded_trim) || decoded_trim.starts_with("//") {
+        return None;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    if let Some((dir, _)) = src_rel.rsplit_once('/') {
+        for seg in dir.split('/') {
+            if !seg.is_empty() {
+                stack.push(seg);
+            }
+        }
+    }
+    for seg in decoded_trim.split(|c| c == '/' || c == '\\') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    return None;
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    Some(stack.join("/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

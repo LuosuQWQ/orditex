@@ -4664,6 +4664,120 @@ pub fn default_save_name(doc: &Document) -> String {
         d.dirty = false;
     }
 
+    // ============================================================ F-41：编辑器内 Ctrl+点击相对 Markdown 链接
+
+    /// F-41：源码字节 `byte` 落在「真正的链接文字」上时返回该链接（仅编辑器拥有键盘时）。
+    /// 只读：不打开、不改稿；Ctrl+hover 的手型反馈也用它。
+    pub fn editor_link_at(&self, byte: usize) -> Option<crate::mdmark::MdLink> {
+        if !self.editor_owns_keyboard() {
+            return None;
+        }
+        let d = self.doc();
+        let text = d.buffer.slice(0..d.buffer.len_bytes()).to_string();
+        crate::mdmark::link_at(&text, byte)
+    }
+
+    /// F-41：Ctrl+点击编辑器里的链接。
+    ///
+    /// 返回 `true` = 这一下已经作为链接手势消费（编辑器**不要**再定位光标 / 改选区 / 计连击）；
+    /// `false` = 不是链接文字，或当前不在工程里 / 活动文档不在工程根下 → 按普通点击处理。
+    ///
+    /// 行为：
+    /// - 工程内相对 `.md` / `.markdown` / `.txt` 且目标存在 → 沿用 [`Self::open_file_at`] 打开
+    ///   （已在标签里就切过去），不写盘、不动来源稿正文；符号链接把目标带到工程根外则不打开。
+    /// - 目标不存在 → 编辑器不静默：写入 `last_error`（下一帧变为可见错误 toast），说明原始链接、
+    ///   解析后的工程内路径，并提示可用「工程体检」(Ctrl+Shift+E) 查看断链；若是已归档文档的原路径，
+    ///   额外说明它已归档、可从回收站还原。
+    /// - 外链 scheme（http/https/mailto/…）、纯锚点、绝对路径、越界等 → 安全忽略（不打开、不提示、不改稿）。
+    /// - 目标存在但不是 `md/markdown/txt`（图片/附件）或指向目录 → 不当作稿件打开；目录给可见说明。
+    pub fn activate_editor_link(&mut self, byte: usize) -> bool {
+        let Some(link) = self.editor_link_at(byte) else {
+            return false;
+        };
+        let zh = self.lang == Lang::Zh;
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
+            return false; // 不在工程模式：Ctrl+点击不具备工程内跳转语义，照常定位光标
+        };
+        let Some(doc_path) = self.doc().path.clone() else {
+            return false;
+        };
+        let Ok(src) = doc_path.strip_prefix(&root) else {
+            return false; // 活动文档不在工程根下（比如同时开了工程外的文件）
+        };
+        let src_rel = src.to_string_lossy().replace('\\', "/");
+        let Some(rel) = crate::mdmark::resolve_project_link(&src_rel, &link.dest) else {
+            // 外链 / 纯锚点 / 绝对路径 / 越界 / 非法：安全忽略，不打开、不改稿、不弹错。
+            return true;
+        };
+        // `.lumen/` 是工程元数据与归档区，不作为可打开稿件。
+        if rel == ".lumen" || rel.starts_with(".lumen/") {
+            return true;
+        }
+        let target = rel.split('/').fold(root.clone(), |p, seg| p.join(seg));
+        let raw = link.dest.trim();
+        if !target.exists() {
+            let archived = self
+                .project
+                .as_ref()
+                .map(|p| {
+                    p.archived_docs()
+                        .into_iter()
+                        .filter_map(|a| p.archive_origin(&a))
+                        .any(|o| o.replace('\\', "/") == rel)
+                })
+                .unwrap_or(false);
+            let msg = if archived {
+                if zh {
+                    format!(
+                        "链接目标「{raw}」对应的文档已归档，不在原位置（{rel}）。稿件没有被修改；可在左栏回收站里还原它，或用「工程体检」(Ctrl+Shift+E) 查看断链。"
+                    )
+                } else {
+                    format!(
+                        "The link target \"{raw}\" is archived and no longer at its original path ({rel}). The draft was not changed; restore it from Trash in the left Binder, or run Project health (Ctrl+Shift+E) to review broken links."
+                    )
+                }
+            } else if zh {
+                format!(
+                    "链接目标不存在：「{raw}」→ 工程内路径 {rel}。稿件没有被修改；可在「工程体检」(Ctrl+Shift+E) 查看断链。"
+                )
+            } else {
+                format!(
+                    "Link target not found: \"{raw}\" → project path {rel}. The draft was not changed; run Project health (Ctrl+Shift+E) to review broken links."
+                )
+            };
+            self.last_error = Some(msg);
+            return true;
+        }
+        if target.is_dir() {
+            self.last_error = Some(if zh {
+                format!("链接指向的是文件夹，不是文档：{rel}。没有打开任何文件。")
+            } else {
+                format!("The link points to a folder, not a document: {rel}. Nothing was opened.")
+            });
+            return true;
+        }
+        let ext = target
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "md" | "markdown" | "txt") {
+            // 图片 / 附件等：GUI 的链接跳转只打开工程内 Markdown / 文本稿，安全忽略。
+            return true;
+        }
+        // 目标存在：再校验真实路径仍在工程根内（防符号链接 / 目录联接把目标带到根外）。
+        let inside = match (std::fs::canonicalize(&root), std::fs::canonicalize(&target)) {
+            (Ok(r), Ok(t)) => t.starts_with(&r),
+            _ => false,
+        };
+        if !inside {
+            return true;
+        }
+        // 沿用既有打开入口：已在标签里就切过去，不在就新开；来源稿的 buffer / 磁盘字节都不动。
+        self.open_file_at(target);
+        true
+    }
+
     pub fn open_any(&mut self, path: std::path::PathBuf) {
         // **体积闸门**（PF-02）：`docs/00` S10 写了">200MB 只读、>2GB 拒绝"，
         // 但代码里只有 5MB 切分片——2.1GB 的文件照开，峰值 4.5GB、卡近 10 秒。
