@@ -248,6 +248,8 @@ pub fn global_help() -> String {
     s.push_str("  stats.show [--dir D]      写作统计：今日已写 / 各目标 / 当前章 / 逐章字数表（stats.show --help）\n");
     s.push_str("  stats.goal --daily N ...  设写作目标：--daily / --session / --chapter（0 = 清除；未给的项保持原值）\n");
     s.push_str("  stats.record --rel R --words N   上报一次字数（工具 / 测试用；口径同编辑器增量）\n\n");
+    s.push_str("  saved.list / saved.add / saved.remove / saved.rename / saved.run   保存的搜索（.lumen/saved-searches.json；saved --help）\n");
+    s.push_str("  saved.favorite.list / .add / .remove / .toggle                  收藏文档（.lumen/favorites.json；saved --help）\n\n");
     s.push_str(&format!("命令（{} 条，来自 CommandId::ALL）：\n", CommandId::ALL.len()));
     for id in CommandId::ALL {
         let spec = id.spec();

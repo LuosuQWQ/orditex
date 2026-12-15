@@ -27,6 +27,9 @@ pub const BOOL_FLAGS: &[&str] = &[
     "count-only",
     "include-lumen",
     "strict",
+    // F-30 saved.add：保存搜索的可选布尔旗标（出现即 true；--flag=false 也认）
+    "case-sensitive",
+    "whole-word",
 ];
 
 /// 可带显式 `true|false` 的布尔参数（schema 里 kind=bool）。

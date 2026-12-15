@@ -83,6 +83,11 @@ fn run_inner(argv: Vec<String>) -> Res<i32> {
             out::out(&cmds::health::help(extra));
             return Ok(0);
         }
+        // F-30：`help saved` / `help saved.add` / `help saved.favorite.toggle` 也认
+        if let Some(extra) = args.positional(0).and_then(cmds::saved::canonical) {
+            out::out(&cmds::saved::help(extra));
+            return Ok(0);
+        }
         out::out(&spec::global_help());
         return Ok(0);
     }
@@ -153,6 +158,16 @@ fn run_inner(argv: Vec<String>) -> Res<i32> {
         let (outcome, code) = cmds::health::dispatch(extra, &args)?;
         emit(&outcome, args.json);
         return Ok(code);
+    }
+    // F-30：表外命令 saved.* / saved.favorite.*（保存的搜索与收藏文档），不属于 42 条动作，不进 CommandId 表
+    if let Some(extra) = cmds::saved::canonical(&args.cmd) {
+        if args.help {
+            out::out(&cmds::saved::help(extra));
+            return Ok(0);
+        }
+        let outcome = cmds::saved::dispatch(extra, &args)?;
+        emit(&outcome, args.json);
+        return Ok(0);
     }
 
     let Some(id) = find_command(&args.cmd) else {
