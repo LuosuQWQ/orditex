@@ -626,11 +626,11 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 Vec2::new(18.0, 18.0),
             );
             let name = match icon {
-                super::actions::TailIcon::Archive => {
-                    if app.lang == crate::i18n::Lang::Zh { "归档这份文档" } else { "Archive this doc" }
+                super::actions::TailIcon::Trash => {
+                    if app.lang == crate::i18n::Lang::Zh { "移入回收站" } else { "Move to trash" }
                 }
                 super::actions::TailIcon::Lock => {
-                    if app.lang == crate::i18n::Lang::Zh { "已锁定：不能编辑、不能归档" } else { "Locked" }
+                    if app.lang == crate::i18n::Lang::Zh { "已锁定：不能编辑、不能移入回收站" } else { "Locked: no editing or trashing" }
                 }
             };
             // 锁只做显示（点它不动手）；归档图标是可点的。
@@ -638,7 +638,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             // 命中判定用**原始指针**（按下→松开都在图标里才算一次点击）：
             // 图标是叠在行上面画的，`ui.interact` 的 clicked() 会被下面那一行的
             // `click_and_drag` 抢走（实测按下去图标就 hovered=false，永远点不动）。
-            let tail_resp = if matches!(icon, super::actions::TailIcon::Archive) {
+            let tail_resp = if matches!(icon, super::actions::TailIcon::Trash) {
                 let r = a11y::interact(ui, rect, egui::Id::new(("sbtail", &row.key)), Sense::click(), Role::Button, name);
                 if r.hovered() {
                     painter.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
@@ -676,7 +676,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 theme::ink_dim()
             };
             let btn = match icon {
-                super::actions::TailIcon::Archive => super::actions::FooterBtn::Archive,
+                super::actions::TailIcon::Trash => super::actions::FooterBtn::Delete,
                 super::actions::TailIcon::Lock => super::actions::FooterBtn::Lock,
             };
             super::actions::paint_footer_icon(&painter, rect, btn, color);
@@ -894,11 +894,13 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     if ui.input(|i| i.pointer.any_released()) {
         app.sidebar.tail_pressed = None;
     }
-    // 行尾归档图标：点一下即归档（用户 #6）
+    // 行尾回收站图标：点一下即移入回收站（工程 → .lumen/trash；文件模式 → 系统回收站）。
+    // 命中尾标这一下不再当成行点击打开文档（否则文件模式回收失败时随后的 open_row 会把错误提示清掉）。
+    let tail_fired = tail_clicked.is_some();
     if let Some(k) = tail_clicked {
         let now = ui.input(|i| i.time);
         app.sidebar.selected = Some(k.clone());
-        super::actions::archive_row(app, &k, now);
+        super::actions::delete_row(app, &k, now);
     }
 
     // 右键：工程模式只给「归档」（归档区给「清空归档 / 删除」），文件模式给「删除」
@@ -907,9 +909,11 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         super::actions::open_menu(app, &row, pos);
     }
 
-    if let Some(k) = clicked {
-        app.sidebar.selected = Some(k.clone());
-        open_row(app, &k);
+    if !tail_fired {
+        if let Some(k) = clicked {
+            app.sidebar.selected = Some(k.clone());
+            open_row(app, &k);
+        }
     }
 }
 
@@ -927,15 +931,13 @@ fn row_tail_width(row: &Row, binder_mode: bool, hovered: bool) -> f32 {
 /// - 锁着 → 锁（一直有，用户 #8：锁定状态在行尾显示锁定图标）
 /// - 工程模式 + 可归档的文档 + 悬停 → 归档（用户 #6）
 /// - 归档区里的、非文档的、文件模式的 → 不画
-pub fn tail_icon_for(row: &Row, binder_mode: bool, hovered: bool) -> Option<super::actions::TailIcon> {
-    if !binder_mode {
-        return None;
-    }
+pub fn tail_icon_for(row: &Row, _project_mode: bool, hovered: bool) -> Option<super::actions::TailIcon> {
+    // 锁着 → 一直显示锁（不可点击；锁定禁止移入回收站）。其余文档悬停 → 回收站图标（工程与文件模式都适用）。
     if row.locked && matches!(row.kind, RowKind::Doc | RowKind::Missing | RowKind::External) {
         return Some(super::actions::TailIcon::Lock);
     }
-    if row.kind == RowKind::Doc && !row.archived && hovered {
-        return Some(super::actions::TailIcon::Archive);
+    if matches!(row.kind, RowKind::Doc | RowKind::External) && !row.archived && hovered {
+        return Some(super::actions::TailIcon::Trash);
     }
     None
 }

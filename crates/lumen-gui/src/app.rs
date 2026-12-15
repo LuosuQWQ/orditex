@@ -1317,6 +1317,8 @@ pub struct LumenApp {
     pub board: crate::ui::corkboard::BoardState,
     /// F-23 · P3c：顶栏可见「正文 | 卡片 | 大纲」分段控件本帧热区（由 titlebar 写，用例/截图脚本读）
     pub view_switch_hits: crate::ui::corkboard::ViewSwitchHits,
+    /// 批二：标签栏最左侧的侧栏展开/收起按钮本帧热区（欢迎页不画标签栏时为 NOTHING）。
+    pub sidebar_toggle_hit: egui::Rect,
     /// F-27：人物与设定（提及表）浮层开着没
     pub mentions_open: bool,
     /// F-27：提及表面板状态（词表 / 输入 / 缓存索引 / 回执 / 热区，见 `ui::mentions`）
@@ -2189,6 +2191,7 @@ impl LumenApp {
             board_open: false,
             board: crate::ui::corkboard::BoardState::default(),
             view_switch_hits: crate::ui::corkboard::ViewSwitchHits::default(),
+            sidebar_toggle_hit: egui::Rect::NOTHING,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -2613,6 +2616,7 @@ impl LumenApp {
             board_open: false,
             board: crate::ui::corkboard::BoardState::default(),
             view_switch_hits: crate::ui::corkboard::ViewSwitchHits::default(),
+            sidebar_toggle_hit: egui::Rect::NOTHING,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -6093,11 +6097,8 @@ impl LumenApp {
             // 从正文那一侧（x > sidebar_w）根本够不到。
             crate::ui::sidebar::draw_resize_grip(ctx, self);
         }
-        // 悬浮把手（展开时是 ‹、收起时是 ›）：收起后侧栏**不占布局宽度**，
-        // 正文从窗口左边缘开始，只有鼠标靠过来才浮出把手。
-        if main && !welcome_now {
-            crate::ui::sidebar::draw_handle(ctx, self);
-        }
+        // 批二：去掉浮在侧栏右缘的 hover 把手（会盖住标签尾标/行内容）；展开/收起统一走标签栏最左侧按钮。
+        // 展开时仍保留 sidebar::draw_resize_grip 的边界拖宽热区（不画覆盖按钮）。欢迎页不画标签栏故无按钮。
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(theme::paper()))

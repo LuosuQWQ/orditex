@@ -50,8 +50,8 @@ impl FooterBtn {
             (FooterBtn::Delete, false) => "Delete the selected file or folder",
             (FooterBtn::Archive, true) => "把选中的文档归档到「归档」",
             (FooterBtn::Archive, false) => "Move the selected doc to Archive",
-            (FooterBtn::Lock, true) => "锁定选中的文档：锁上后不能编辑、也不能归档",
-            (FooterBtn::Lock, false) => "Lock the selected doc (no editing, no archiving)",
+            (FooterBtn::Lock, true) => "锁定选中的文档：锁上后不能编辑、也不能移入回收站",
+            (FooterBtn::Lock, false) => "Lock the selected doc (no editing, no trashing)",
             (FooterBtn::Unlock, true) => "解锁选中的文档：解除锁定后可以编辑",
             (FooterBtn::Unlock, false) => "Unlock the selected doc",
         }
@@ -67,10 +67,10 @@ impl FooterBtn {
 pub fn footer_buttons(mode: Mode, locked_selected: bool) -> Vec<FooterBtn> {
     match mode {
         Mode::Files => vec![FooterBtn::NewFile, FooterBtn::NewDir, FooterBtn::Delete],
+        // 产品批二：回收站取代归档——底栏不再提供归档按钮。
         Mode::Binder => vec![
             FooterBtn::NewFile,
             FooterBtn::NewDir,
-            FooterBtn::Archive,
             if locked_selected { FooterBtn::Unlock } else { FooterBtn::Lock },
         ],
         Mode::Toc => Vec::new(),
@@ -80,7 +80,8 @@ pub fn footer_buttons(mode: Mode, locked_selected: bool) -> Vec<FooterBtn> {
 /// 行尾那个小图标是什么（用户 #6 / #8）：归档 = 悬停才出现，锁 = 锁着就一直有。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TailIcon {
-    Archive,
+    /// 悬停时出现：把文档移入回收站（工程 → .lumen/trash；文件模式 → Windows 系统回收站）。
+    Trash,
     Lock,
 }
 
@@ -699,8 +700,7 @@ pub fn delete_row(app: &mut LumenApp, key: &str, now: f64) -> bool {
         });
         return false;
     }
-    // ---- 文件模式（没开工程）：原来的直接删除，行为不变 ----
-    // 先看浏览根（文件模式看到的就是它），再退回"当前文档所在目录/工程根"
+    // ---- 文件模式（非工程节点）：进 Windows 系统回收站，不永久删除；失败可见提示且原文件不动 ----
     let Some(root) = app.sidebar.browse.clone().or_else(|| app.sidebar_root()) else {
         app.last_error = Some(if zh { "还没有打开文件夹".into() } else { "No folder open".to_string() });
         return false;
@@ -711,14 +711,9 @@ pub fn delete_row(app: &mut LumenApp, key: &str, now: f64) -> bool {
     } else {
         root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
     };
-    let res = if path.is_dir() {
-        std::fs::remove_dir_all(&path)
-    } else {
-        std::fs::remove_file(&path)
-    };
-    match res {
+    match crate::sidebar::recycle::recycle_path(&path) {
         Ok(()) => {
-            // 关掉指向它的标签（文件已经没了，留着只会让"保存"写回一个幽灵路径）
+            // 回收站后端成功后原路径不再存在：关掉指向它的标签，刷新列表，给可见回执。
             app.docs.retain(|d| d.path.as_deref() != Some(path.as_path()));
             if app.docs.is_empty() {
                 app.docs.push(crate::app::Document::untitled(app.lang));
@@ -729,11 +724,15 @@ pub fn delete_row(app: &mut LumenApp, key: &str, now: f64) -> bool {
             }
             rescan_project(app);
             app.sidebar.invalidate();
-            toast(app, if zh { "已删除".to_string() } else { "Deleted".to_string() }, now);
+            toast(app, if zh { "已移到系统回收站".to_string() } else { "Moved to Recycle Bin".to_string() }, now);
             true
         }
-        Err(e) => {
-            app.last_error = Some(if zh { format!("删除失败：{e}") } else { format!("Delete failed: {e}") });
+        Err(why) => {
+            app.last_error = Some(if zh {
+                format!("没能移到系统回收站：{why}。文件没有被删除。")
+            } else {
+                format!("Couldn't move it to the Recycle Bin: {why}. The file was not deleted.")
+            });
             false
         }
     }
@@ -809,8 +808,8 @@ impl MenuAction {
             (MenuAction::ClearArchive, false) => "Clear archive",
             (MenuAction::DeleteArchive, true) => "删除",
             (MenuAction::DeleteArchive, false) => "Delete",
-            (MenuAction::Delete, true) => "删除",
-            (MenuAction::Delete, false) => "Delete",
+            (MenuAction::Delete, true) => "移入回收站",
+            (MenuAction::Delete, false) => "Move to trash",
             (MenuAction::RestoreArchive, true) => "还原到原位置",
             (MenuAction::RestoreArchive, false) => "Restore to original location",
         }
@@ -835,19 +834,10 @@ pub struct MenuItem {
 pub fn menu_for(row: &Row, project_mode: bool) -> Vec<MenuItem> {
     if project_mode {
         match row.kind {
-            RowKind::Archive => vec![
-                MenuItem { action: MenuAction::ClearArchive, enabled: true },
-                MenuItem { action: MenuAction::DeleteArchive, enabled: true },
-            ],
-            // F-24：归档区里的文档行给「还原到原位置」（归档文件夹行仍是清空 / 删除）
-            RowKind::Doc if row.archived => vec![MenuItem { action: MenuAction::RestoreArchive, enabled: true }],
-            RowKind::Doc if !row.archived => {
-                if row.locked {
-                    vec![MenuItem { action: MenuAction::Unlock, enabled: true }]
-                } else {
-                    vec![MenuItem { action: MenuAction::Archive, enabled: true }]
-                }
-            }
+            // 产品批二：GUI 不再暴露归档动作/归档区特殊右键；归档旧数据不生成行。
+            RowKind::Doc if row.archived => Vec::new(),
+            RowKind::Doc if row.locked => vec![MenuItem { action: MenuAction::Unlock, enabled: true }],
+            RowKind::Doc => vec![MenuItem { action: MenuAction::Delete, enabled: true }],
             _ => Vec::new(),
         }
     } else if matches!(row.kind, RowKind::Doc | RowKind::Folder | RowKind::External) {
@@ -995,7 +985,7 @@ pub fn ask_confirm(app: &mut LumenApp, kind: ConfirmKind, now: f64) {
         ConfirmKind::DeleteRow(key) => {
             let name = key.rsplit('/').next().unwrap_or(key).to_string();
             if project_trash_rel(app, key).is_some() {
-                // F-24：开着工程时删的是工程里的节点——进回收站，能恢复；文案不能再说「找不回来」
+                // 工程节点 → .lumen/trash，可从 lumen 回收站恢复。
                 (
                     if zh { "移到回收站吗？" } else { "Move to trash?" }.to_string(),
                     if zh {
@@ -1005,12 +995,13 @@ pub fn ask_confirm(app: &mut LumenApp, kind: ConfirmKind, now: f64) {
                     },
                 )
             } else {
+                // 文件模式/非工程节点 → 只进 Windows 系统回收站，不永久删除。
                 (
-                    if zh { "要删除吗？" } else { "Delete?" }.to_string(),
+                    if zh { "移到系统回收站吗？" } else { "Move to Recycle Bin?" }.to_string(),
                     if zh {
-                        format!("「{name}」会被删掉，删了找不回来。")
+                        format!("「{name}」会移进 Windows 系统回收站，需要时可以从系统回收站还原；不会永久删除。")
                     } else {
-                        format!("\"{name}\" will be removed permanently.")
+                        format!("\"{name}\" will move to the Windows Recycle Bin and can be restored from there; it is not permanently deleted.")
                     },
                 )
             }

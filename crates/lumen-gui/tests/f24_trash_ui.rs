@@ -342,7 +342,7 @@ fn project_folder_delete_trashes_subtree_and_closes_tabs_by_prefix() {
 }
 
 #[test]
-fn file_mode_delete_without_project_is_unchanged_and_direct() {
+fn file_mode_delete_without_project_uses_system_recycle_bin_not_dot_lumen() {
     let dir = tmpdir("filemode");
     std::fs::write(dir.join("随手记.md"), "# 随手记\n").unwrap();
     std::fs::write(dir.join("留着.md"), "# 留着\n").unwrap();
@@ -361,10 +361,10 @@ fn file_mode_delete_without_project_is_unchanged_and_direct() {
 
     let ok = actions::delete_row(&mut h.app, "随手记.md", 1.0);
     assert!(ok, "{:?}", h.app.last_error);
-    assert!(!dir.join("随手记.md").exists(), "文件模式仍应直接删掉");
+    assert!(!dir.join("随手记.md").exists(), "文件模式应交给系统回收站移走原路径文件");
     assert!(dir.join("留着.md").exists(), "删错了文件");
-    assert!(!dir.join(".lumen").exists(), "文件模式不该造出 .lumen/trash");
-    assert_eq!(sidebar_toast(&h), "已删除", "文件模式删除的成功文案保持原样");
+    assert!(!dir.join(".lumen").exists(), "文件模式不该造出 .lumen/trash（走系统回收站）");
+    assert_eq!(sidebar_toast(&h), "已移到系统回收站", "文件模式成功文案应说明进了系统回收站");
     rm(&dir);
 }
 
@@ -708,32 +708,23 @@ fn archived_doc_menu_offers_restore_but_archive_folder_does_not() {
         kind: RowKind::Doc,
         ..fake_row(".lumen/archive/第一卷/第一章.md", true, false)
     };
-    let items = actions::menu_for(&archived_doc, true);
-    assert_eq!(items.iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive], "归档文档行的右键菜单应只有「还原到原位置」");
-    assert!(items[0].enabled);
+    // 产品批二：GUI 不再暴露任何归档/还原入口；旧归档行即使从后端构造出来也没有归档右键。
+    assert!(actions::menu_for(&archived_doc, true).is_empty(), "归档文档不再在 GUI 提供右键菜单");
+    let arch_folder = Row { kind: RowKind::Archive, ..fake_row(".lumen/archive", false, false) };
+    assert!(actions::menu_for(&arch_folder, true).is_empty(), "归档特殊箱不再有右键菜单");
+    // 普通文档行：工程模式右键是移入回收站，不再是归档。
+    let plain = fake_row("封面.md", false, false);
+    assert_eq!(actions::menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Delete]);
+    // 锁着的普通文档只能先解锁（禁止移入回收站）。
+    let locked = Row { kind: RowKind::Doc, ..fake_row("封面.md", false, true) };
+    assert_eq!(actions::menu_for(&locked, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Unlock]);
+    // 底层还原 API 仍保留兼容（不删 store 功能），只是 GUI 不再给出入口。
     assert_eq!(MenuAction::RestoreArchive.label(true), "还原到原位置");
     assert_eq!(MenuAction::RestoreArchive.label(false), "Restore to original location");
-    assert!(!MenuAction::RestoreArchive.needs_confirm(), "还原不销毁内容，不需要二次确认");
-    assert!(!has_cjk(MenuAction::RestoreArchive.label(false)));
-
-    // 归档文件夹行：仍然是清空归档 / 删除，没有「还原」
-    let arch_folder = Row { kind: RowKind::Archive, ..fake_row(".lumen/archive", false, false) };
-    let items = actions::menu_for(&arch_folder, true);
-    assert_eq!(items.iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::ClearArchive, MenuAction::DeleteArchive]);
-    assert!(items.iter().all(|i| i.action != MenuAction::RestoreArchive), "归档文件夹行不该有还原");
-
-    // 普通文档行：仍然只有归档（工程模式没有删除）
-    let plain = fake_row("封面.md", false, false);
-    assert_eq!(actions::menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Archive]);
-    // 锁着的归档文档也能还原（还原不是编辑/删除）
-    let locked_arch = Row { kind: RowKind::Doc, ..fake_row(".lumen/archive/封面.md", true, true) };
-    assert_eq!(actions::menu_for(&locked_arch, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive]);
-    // 文件模式下归档文档行不给菜单
-    assert!(actions::menu_for(&archived_doc, false).iter().all(|i| i.action != MenuAction::RestoreArchive), "文件模式不该出现归档还原");
 }
 
 #[test]
-fn restore_archived_row_puts_doc_back_and_reopen_sees_it() {
+fn archived_restore_backend_still_works_for_legacy_data_though_gui_hides_archive() {
     let (dir, mut project) = fixture("archrestore");
     let archived_rel = project.archive("第一卷/第一章.md").unwrap();
     project.save().unwrap();
@@ -748,10 +739,8 @@ fn restore_archived_row_puts_doc_back_and_reopen_sees_it() {
     h.app.sidebar.expanded.insert(".lumen/archive/第一卷".to_string());
     h.app.sidebar.invalidate();
     h.settle(3);
-    let row = h.app.sidebar.rows.iter().find(|r| r.key == archived_rel).expect("侧栏应有归档行").clone();
-    assert!(row.archived, "归档里的文档行 archived 应为真");
-    let items = actions::menu_for(&row, true);
-    assert_eq!(items.iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive]);
+    assert!(h.app.sidebar.rows.iter().all(|r| r.kind != RowKind::Archive && !r.archived && !r.key.starts_with(".lumen/archive")), "产品批二：侧栏不再展示归档箱/归档行，但底层数据仍保留");
+    assert!(archived_abs.exists(), "旧归档文件仍在磁盘，兼容读取不破坏");
 
     // 打开着的归档文档标签：还原后应跟着挪回原路径
     let doc = Document::from_path(archived_abs.clone()).expect("打开归档文档");

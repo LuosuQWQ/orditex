@@ -106,6 +106,10 @@ fn walk_manifest(
 ) {
     let mut prev_key = prev;
     for n in nodes {
+        // 产品简化批二：回收站取代归档——Binder 不再展示归档特殊箱/归档行（底层数据与读取保持兼容）。
+        if n.meta.archived || lumen_store::project::is_archive_path(&n.path) {
+            continue;
+        }
         let has_children = !n.children.is_empty();
         let is_open = expanded.contains(&n.path);
         // 归档区（`.lumen/archive`）是**特殊目录**，不是普通目录（docs/32 §二）
@@ -159,7 +163,7 @@ fn status_filtered_rows(root: &Path, nodes: &[lumen_core::layout::ManifestNode],
             status_filtered_rows(root, &n.children, want, out);
             continue;
         }
-        if n.kind != NodeKind::Doc || n.meta.doc_status() != Some(want) {
+        if n.kind != NodeKind::Doc || n.meta.doc_status() != Some(want) || n.meta.archived {
             continue;
         }
         let missing = !root.join(&n.path).exists();

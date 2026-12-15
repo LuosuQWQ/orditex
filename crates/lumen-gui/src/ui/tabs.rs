@@ -19,8 +19,12 @@ use eframe::egui::{self, Align2, Pos2, Rect, Rounding, Sense, Vec2};
 use crate::app::LumenApp;
 use crate::i18n::Lang;
 use crate::theme;
-use crate::ui::a11y;
+use crate::ui::{a11y, kit};
 use eframe::egui::accesskit::Role;
+
+/// 标签栏最左侧的侧栏展开/收起按钮占位（图标按钮 24×24 + 两侧呼吸）。
+pub const SIDEBAR_TOGGLE_ROOM: f32 = 36.0;
+pub const SIDEBAR_TOGGLE_SIZE: f32 = 24.0;
 
 const R_TOP: f32 = 8.0;
 const BAR_H: f32 = 3.0;
@@ -447,6 +451,34 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     let strip_fill = if app.drag_back_rect.is_some() { theme::accent_wash() } else { theme::tab_strip() };
     painter.rect_filled(rect, Rounding::ZERO, strip_fill);
 
+    // 批二：侧栏展开/收起入口固定在标签栏最左侧（kit 图标幽灵，焦点/hover/a11y 同其它图标按钮）。
+    // 先画按钮，再把后续标签布局的 rect 左侧让出 SIDEBAR_TOGGLE_ROOM，绝不遮住第一个标签。
+    let toggle_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + SIDEBAR_TOGGLE_ROOM * 0.5, rect.center().y),
+        Vec2::splat(SIDEBAR_TOGGLE_SIZE),
+    );
+    let toggle_name = if app.sidebar_open {
+        if app.lang == Lang::Zh { "收起侧栏" } else { "Collapse sidebar" }
+    } else if app.lang == Lang::Zh { "展开侧栏" } else { "Expand sidebar" };
+    let toggle_glyph = if app.sidebar_open { "‹" } else { "›" };
+    let toggle_resp = kit::icon_button(
+        ui,
+        toggle_rect,
+        egui::Id::new("tabs_sidebar_toggle"),
+        toggle_glyph,
+        egui::FontId::new(18.0, egui::FontFamily::Proportional),
+        strip_fill,
+        true,
+        toggle_name,
+    );
+    let toggle_resp = toggle_resp.on_hover_text(toggle_name);
+    if kit::activated(ui, &toggle_resp) {
+        app.sidebar_open = !app.sidebar_open;
+    }
+    app.sidebar_toggle_hit = toggle_rect;
+    // 标签条内容区：按钮右侧到右缘；下面沿用原有 rect 全部算法（标签/加号/拖拽都自动避开按钮）。
+    let rect = Rect::from_min_max(Pos2::new(rect.left() + SIDEBAR_TOGGLE_ROOM, rect.top()), rect.max);
+
     let font = egui::FontId::new(13.5, egui::FontFamily::Proportional);
     let tab_h = rect.height();
 
@@ -462,7 +494,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     let sidebar_w = app.sidebar_w.clamp(theme::SIDEBAR_MIN, theme::SIDEBAR_MAX);
     let mut w = (texts.iter().cloned().fold(0.0_f32, f32::max) + 72.0).max(sidebar_w);
     w = w.clamp(MIN_TAB_W, MAX_TAB_W);
-    if n > 1 && n as f32 * (w + TAB_GAP) - TAB_GAP > avail {
+    // 批二：即使只有一个标签，也要给左侧侧栏按钮让位后按可用宽度收缩（不再固定顶到最大宽越窗）。
+    if n > 0 && n as f32 * (w + TAB_GAP) - TAB_GAP > avail {
         w = ((avail - (n as f32 - 1.0) * TAB_GAP) / n as f32).max(MIN_TAB_W);
     }
 

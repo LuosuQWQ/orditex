@@ -17,6 +17,7 @@ use crate::theme;
 
 pub mod actions;
 pub mod build;
+pub mod recycle;
 pub mod view;
 
 /// 侧栏当前看的是什么
