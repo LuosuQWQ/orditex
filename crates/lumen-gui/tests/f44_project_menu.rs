@@ -656,23 +656,22 @@ fn new_project_entry_sits_atop_file_menu_and_creates_a_binder_project_from_file_
     assert_eq!(menu_items(&h.app, 1)[1].3, MenuAction::OpenProject);
     assert_eq!(palette::all_items_for_test().iter().find(|(id, ..)| *id == "project.open").unwrap().2, "Open project…");
     h.app.lang = Lang::Zh;
-    let target = loc.join("My Novel.lumen");
-    // 批 B：原生 Save File 返回目标路径（不存在才新建）；未带后缀也会补，这里直接给带后缀规范名。
-    // 注入结果走与真实 rfd poll 完全相同落点。
-    h.app.native_dialog_test = Some((Kind::NewProjectSave { zh: true }, Some(target.clone())));
+    let target = loc.join("未命名工程.lumen");
+    // 批 C：原生 pick_folder 返回父目录 loc；应用自动命名默认工程，注入走同一业务落点。
+    h.app.native_dialog_test = Some((Kind::NewProjectParent { zh: true }, Some(loc.clone())));
     h.click_menu_item(1, "新建工程…");
     let _ = h.settle(4);
     assert!(!h.app.new_project_dlg.open, "不再打开旧自绘 L4");
-    assert!(h.app.native_dialog_test.is_none(), "已请求原生新建工程 Save File 选择");
+    assert!(h.app.native_dialog_test.is_none(), "已请求原生新建工程父目录选择");
     assert!(h.app.last_error.is_none(), "新建工程不该报错：{:?}", h.app.last_error);
     assert!(h.app.pending_dialog.is_none());
     let p = h.app.project.as_ref().expect("选中目录后应自动建/开工程");
     assert_eq!(p.root(), target.as_path());
-    assert_eq!(p.manifest().title, "My Novel", "工程标题取所选文件夹名");
+    assert_eq!(p.manifest().title, "未命名工程", "默认工程标题");
     assert_eq!(h.app.sidebar.mode(), Mode::Binder, "建完应切到工程 Binder");
     assert!(h.app.sidebar_open, "新建后 Binder 默认展开");
     assert!(target.join(".lumen").join("project.json").is_file(), "manifest 应真实落盘");
-    assert_eq!(Project::open(&target).unwrap().manifest().title, "My Novel", "重开工程标题仍正确");
+    assert_eq!(Project::open(&target).unwrap().manifest().title, "未命名工程", "重开工程标题仍正确");
     assert!(!h.app.doc().show_welcome && { use lumen_core::TextBuffer; h.app.doc().buffer.len_bytes() == 0 }, "给可写空白稿不是自绘对话框");
     let out = h.settle(2);
     assert!(!tray_empty(&h.app.view_switch_hits), "新建工程成功后顶栏工作视图立即出现");
@@ -693,13 +692,13 @@ fn palette_project_new_works_in_file_mode_and_reopens_existing_manifest_without_
     std::fs::create_dir_all(&loc).unwrap();
     let mut h = H::new(1280.0, 800.0);
     assert!(h.app.project.is_none());
-    let target = loc.join("Palette Novel.lumen");
+    let target = loc.join("未命名工程.lumen");
     h.chord(ctrl(), Key::K);
     assert!(h.app.palette_open);
     h.type_text("新建工程");
     let out = h.idle();
     assert!(painted_text(&out).contains("project.new"), "命令面板应列出 project.new：\n{}", painted_text(&out));
-    h.app.native_dialog_test = Some((Kind::NewProjectSave { zh: true }, Some(target.clone())));
+    h.app.native_dialog_test = Some((Kind::NewProjectParent { zh: true }, Some(loc.clone())));
     h.tap(Key::Enter);
     let _ = h.settle(4);
     assert!(!h.app.palette_open, "执行后命令面板应收起");
@@ -708,13 +707,13 @@ fn palette_project_new_works_in_file_mode_and_reopens_existing_manifest_without_
     assert!(h.app.last_error.is_none(), "{:?}", h.app.last_error);
     let p = h.app.project.as_ref().expect("palette project.new 选中目录后应自动建工程");
     assert_eq!(p.root(), target.as_path());
-    assert_eq!(p.manifest().title, "Palette Novel");
+    assert_eq!(p.manifest().title, "未命名工程");
     assert_eq!(h.app.sidebar.mode(), Mode::Binder);
     assert!(target.join(".lumen").join("project.json").is_file());
     assert!(!tray_empty(&h.app.view_switch_hits), "建成功后顶栏出现");
     assert_eq!(menu_items(&h.app, PROJECT_MENU_SLOT).len(), PROJECT_ONLY.len());
 
-    // 批 B：Save File 指向已有 manifest 的工程目录 → 明确「已存在」错误，不打开/不覆盖/不改 manifest/旧稿（打开已有请走打开工程）。
+    // 批 C：父目录本身是已有工程根 → 校验「位置在工程内部」拒绝，不打开/不覆盖/不改 manifest/旧稿。
     let existing = loc.join("Existing Novel.lumen");
     std::fs::create_dir_all(&existing).unwrap();
     std::fs::write(existing.join("旧稿.md"), "# 旧稿\n\n原有内容\n").unwrap();
@@ -722,14 +721,14 @@ fn palette_project_new_works_in_file_mode_and_reopens_existing_manifest_without_
     let manifest_path = existing.join(".lumen").join("project.json");
     let manifest_before = std::fs::read(&manifest_path).unwrap();
     let mut h2 = H::new(1280.0, 800.0);
-    h2.app.native_dialog_test = Some((Kind::NewProjectSave { zh: true }, Some(existing.clone())));
+    h2.app.native_dialog_test = Some((Kind::NewProjectParent { zh: true }, Some(existing.clone())));
     h2.chord(ctrl(), Key::K);
     h2.type_text("新建工程");
     h2.tap(Key::Enter);
     let _ = h2.settle(4);
     assert!(h2.app.project.is_none(), "已有 manifest 不得暗地打开/覆盖：{:?}", h2.app.last_error);
     let errs: Vec<String> = h2.app.toasts.iter().filter(|t| t.error).map(|t| t.text.clone()).collect();
-    assert!(errs.iter().any(|m| m.contains("已经是一个 Lumen 工程") && m.contains("不会覆盖")), "应明确报已有工程：{errs:?}");
+    assert!(errs.iter().any(|m| m.contains("已经在工程") && m.contains("不能把工程根")), "应明确报位置在工程内部：{errs:?}");
     assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_before, "不改已有 manifest 任何字节");
     assert_eq!(std::fs::read_to_string(existing.join("旧稿.md")).unwrap(), "# 旧稿\n\n原有内容\n");
     let _ = std::fs::remove_dir_all(&base);

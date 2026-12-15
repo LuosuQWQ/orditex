@@ -99,13 +99,7 @@ fn x_button(ui: &mut egui::Ui, name: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
     a11y::region_with(ui, rect, resp.id, Role::Button, name, a11y::clickable);
     let color = if resp.hovered() { theme::ink() } else { theme::ink_faint() };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "×",
-        egui::FontId::new(17.0, egui::FontFamily::Proportional),
-        color,
-    );
+    crate::ui::kit::paint_close_x(ui.painter(), rect.center(), 4.6, egui::Stroke::new(1.5_f32, color));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

@@ -329,8 +329,13 @@ pub fn icon_button(
     } else {
         motion::color(ui.ctx(), id.with("ki_fg"), fg_target, motion::TICK)
     };
-    let g = p.layout_no_wrap(glyph.to_string(), font, fg);
-    p.galley(rect.center() - g.size() * 0.5, g, fg);
+    if matches!(glyph, "×" | "✕" | "✖") {
+        // 批 C：所有走 kit 图标幽灵的关闭/清除键统一矢量圆头 ×（字体缺字不再出豆腐框）；hit/a11y/焦点/hover 状态原样。
+        paint_close_x(&p, rect.center(), (rect.height() * 0.20).clamp(4.2, 5.0), egui::Stroke::new(1.5_f32, fg));
+    } else {
+        let g = p.layout_no_wrap(glyph.to_string(), font, fg);
+        p.galley(rect.center() - g.size() * 0.5, g, fg);
+    }
     if live && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -809,4 +814,20 @@ pub fn solid_scroll<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         add(ui)
     })
     .inner
+}
+// ============================================================ 批 C：统一矢量关闭 ×（不用字体 ✕/×，避免缺字豆腐框）
+/// 两条对称的 × 线段的端点（中心、半边长）；供 tabs / toast / 可安全统一的浮层关闭共用，也供几何 probe。
+pub fn close_x_segments(center: egui::Pos2, half: f32) -> [(egui::Pos2, egui::Pos2); 2] {
+    [(egui::pos2(center.x - half, center.y - half), egui::pos2(center.x + half, center.y + half)),
+     (egui::pos2(center.x + half, center.y - half), egui::pos2(center.x - half, center.y + half))]
+}
+
+/// 画清晰、抗锯齿的矢量关闭 ×：两条等长对角线段 + 端点圆帽（半径=线宽一半，圆头）。
+pub fn paint_close_x(painter: &egui::Painter, center: egui::Pos2, half: f32, stroke: egui::Stroke) {
+    for (a, b) in close_x_segments(center, half) {
+        painter.line_segment([a, b], stroke);
+        let r = stroke.width * 0.5;
+        painter.circle_filled(a, r, stroke.color);
+        painter.circle_filled(b, r, stroke.color);
+    }
 }

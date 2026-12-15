@@ -17,10 +17,8 @@ use crate::app::{CloseIntent, Document, LumenApp};
 use crate::i18n::Lang;
 use crate::theme;
 
-/// 原生新建工程 Save File 的默认文件名（真实 rfd 与测试共用唯一真相）。
-pub fn new_project_default_file_name(zh: bool) -> &'static str { if zh { "未命名工程.lumen" } else { "Untitled project.lumen" } }
-/// 原生新建工程扩展过滤（只筛选可见文件，规范化仍由业务层补 `.lumen`）。
-pub const NEW_PROJECT_FILTER_EXT: &[&str] = &["lumen"];
+/// 批 C：原生新建工程只选父目录，由应用自动命名/处理同名确认。默认工程 basename（含 .lumen）。
+pub fn new_project_default_basename(zh: bool) -> &'static str { if zh { "未命名工程.lumen" } else { "Untitled project.lumen" } }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
@@ -38,8 +36,8 @@ pub enum Kind {
     SaveAs,
     /// 「保存为项目」：先选一个目录
     SaveProjectFolder,
-    /// 原生「新建工程」：直接选一个文件夹，选中后在该目录新建/打开工程（不再走自绘 L4）。
-    NewProjectSave { zh: bool },
+    /// 原生「新建工程」：只选父目录；应用自动命名与同名确认，不再用 Save File 误入同名目录。
+    NewProjectParent { zh: bool },
     /// 原生「打开工程」：选已有工程文件夹，必须含 `.lumen/project.json`，否则明确提示不是工程。
     OpenProjectFolder { zh: bool },
 }
@@ -157,11 +155,9 @@ pub fn spawn(kind: Kind, ctx: egui::Context) {
                 .pick_file(),
             Kind::OpenFolder => file_dialog().pick_folder(),
             Kind::SaveProjectFolder => file_dialog().pick_folder(),
-            Kind::NewProjectSave { zh } => file_dialog()
-                .set_title(if zh { "新建 Lumen 工程" } else { "New Lumen project" })
-                .add_filter("Lumen project (*.lumen)", NEW_PROJECT_FILTER_EXT)
-                .set_file_name(new_project_default_file_name(zh))
-                .save_file(),
+            Kind::NewProjectParent { zh } => file_dialog()
+                .set_title(if zh { "选择新工程保存位置" } else { "Choose where to save the new project" })
+                .pick_folder(),
             Kind::OpenProjectFolder { zh } => file_dialog()
                 .set_title(if zh { "选择已有 Lumen 工程文件夹" } else { "Choose an existing Lumen project folder" })
                 .pick_folder(),
@@ -295,13 +291,7 @@ pub fn draw_close_confirm(ctx: &egui::Context, app: &mut LumenApp) {
                 egui::Vec2::new(24.0, 24.0),
             );
             let close_resp = ui.interact(close_box, egui::Id::new("close_confirm_x"), egui::Sense::click());
-            p.text(
-                close_box.center(),
-                egui::Align2::CENTER_CENTER,
-                "×",
-                egui::FontId::new(17.0, egui::FontFamily::Proportional),
-                if close_resp.hovered() { theme::ink() } else { theme::ink_faint() },
-            );
+            crate::ui::kit::paint_close_x(p, close_box.center(), 4.8, egui::Stroke::new(1.5_f32, if close_resp.hovered() { theme::ink() } else { theme::ink_faint() }));
             if close_resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }

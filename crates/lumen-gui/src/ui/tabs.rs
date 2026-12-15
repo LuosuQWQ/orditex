@@ -813,14 +813,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             Role::Button,
             format!("{}：{}", if zh { "关闭标签" } else { "Close tab" }, app.docs[i].title),
         );
-        if mark_resp.hovered() || (resp.hovered() && !dirty) {
-            painter.text(
-                mark_draw.center(),
-                Align2::CENTER_CENTER,
-                "✕",
-                egui::FontId::new(9.0, egui::FontFamily::Proportional),
-                theme::ink_faint(),
-            );
+        // 批 C：关闭键是两条圆头矢量线段的自绘 ×（旧字体 ✕ 缺字显示豆腐框）；脏稿未 hover 仍显示莫兰迪小圆点。
+        let close_hovered = mark_resp.hovered() || (resp.hovered() && !dirty);
+        if close_hovered {
+            painter.circle_filled(mark_draw.center(), 8.0, theme::hover());
+            crate::ui::kit::paint_close_x(&painter, mark_draw.center(), 4.4, egui::Stroke::new(1.4_f32, theme::ink_dim()));
         } else if dirty {
             painter.circle_filled(mark_draw.center(), 2.5, theme::morandi(i));
         }

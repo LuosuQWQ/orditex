@@ -2017,22 +2017,22 @@ fn topbar_views_work_from_empty_project_and_return_to_editor_without_writing() {
         d.title = "未命名.md".to_string();
         d.dirty = false;
     }
+    let out = hw.settle(3);
+    // 批 C：欢迎态（show_welcome && buffer空 && 无面板）隐藏「正文|卡片」，不占位、无 hits、不出现在文本输出。
+    let sw = hw.app.view_switch_hits.clone();
+    assert_eq!((sw.editor, sw.cards), (Rect::NOTHING, Rect::NOTHING), "欢迎态顶栏视图切换不画不占位");
+    assert_eq!(sw.outline, Rect::NOTHING);
+    let top_txt = texts_in(&out, Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, theme::TITLE_BAR_H))).join("|");
+    assert!(!top_txt.contains("正文") && !top_txt.contains("卡片") && !top_txt.contains("Editor") && !top_txt.contains("Corkboard"), "欢迎态顶栏不得残留正文/卡片：{top_txt}");
+    // 进入正常编辑（欢迎旗标落下）后视图切换立即恢复，空稿不被写入。
+    hw.app.doc_mut().show_welcome = false;
     let _ = hw.settle(3);
     let sw = hw.app.view_switch_hits.clone();
-    assert!(sw.editor.width() > 0.0, "稿纸态也应有常显的顶栏视图切换");
+    assert!(sw.editor.width() > 0.0 && sw.cards.width() > 0.0, "进入正常编辑后顶栏视图切换恢复");
     assert_eq!(sw.outline, Rect::NOTHING);
     let _ = hw.fresh_click_at(sw.cards.center());
     let _ = hw.settle(4);
-    assert_eq!(hw.app.main_view(), MainView::Corkboard, "稿纸态点顶栏卡片应切到工作室中栏卡片视图");
-    assert!(hw.app.board_open && hw.app.board.hits.panel.width() > 600.0);
-    assert_eq!(hw.app.doc().buffer.len_bytes(), 0, "从稿纸态切视图不该往空白稿里写东西");
-    let sw = hw.app.view_switch_hits.clone();
-    let _ = hw.fresh_click_at(sw.editor.center());
-    let _ = hw.settle(4);
-    assert_eq!(hw.app.main_view(), MainView::Editor);
-    assert!(hw.app.doc().show_welcome && hw.app.doc().buffer.len_bytes() == 0, "切回正文应还是那张空白起页");
-    let sw = hw.app.view_switch_hits.clone();
-    let out = hw.idle();
-    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.editor && *c == theme::accent_sel()), "回稿纸态顶栏正文段仍选中");
+    assert_eq!(hw.app.main_view(), MainView::Corkboard);
+    assert_eq!(hw.app.doc().buffer.len_bytes(), 0, "切视图不该往空稿写东西");
     rm(&wdir);
 }

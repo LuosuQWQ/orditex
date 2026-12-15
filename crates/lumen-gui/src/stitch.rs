@@ -1235,7 +1235,7 @@ pub fn draw_confirm(ctx: &egui::Context, app: &mut LumenApp) {
             hits.close = close_box;
             let close_name = if zh { "取消并留在预览" } else { "Cancel and stay in preview" };
             let close_resp = crate::ui::a11y::interact(ui, close_box, egui::Id::new("stitch_confirm_x"), egui::Sense::click(), egui::accesskit::Role::Button, close_name);
-            p.text(close_box.center(), Align2::CENTER_CENTER, "×", egui::FontId::new(17.0, egui::FontFamily::Proportional), if close_resp.hovered() { theme::ink() } else { theme::ink_faint() });
+            crate::ui::kit::paint_close_x(p, close_box.center(), 4.8, egui::Stroke::new(1.5_f32, if close_resp.hovered() { theme::ink() } else { theme::ink_faint() }));
             if close_resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }

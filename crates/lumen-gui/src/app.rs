@@ -1420,6 +1420,10 @@ pub struct LumenApp {
     pub suppress_drag_until_release: bool,
     /// 自绘最大化按钮/双击刚发出 Maximized 命令后的短暂宽限帧：别用尚未更新的旧视口状态覆盖乐观值。
     pub maximize_cmd_grace: u8,
+    /// 批 C：Snap/最大化拖动确认后的纯状态机（Tracking→Waiting真实视口→Sent有限重试）。
+    pub snap_drag: crate::ui::snap_drag::SnapDrag,
+    /// 标题栏 egui `drag_started()` 兜底信号，帧首泵消费一次。
+    pub snap_drag_hint: bool,
     /// F-27：人物与设定（提及表）浮层开着没
     pub mentions_open: bool,
     /// F-27：提及表面板状态（词表 / 输入 / 缓存索引 / 回执 / 热区，见 `ui::mentions`）
@@ -1537,6 +1541,8 @@ pub struct LumenApp {
     pub pending_dialog: Option<crate::dialog::Kind>,
     /// L4 自绘「新建工程」对话框状态（默认名未命名工程.lumen / 默认位置真实文档目录 / 可改名改路径）。
     pub new_project_dlg: crate::ui::new_project::NewProjectState,
+    /// 批 C：原生选父目录后遇到默认/候选同名占用的 L4 确认状态；None=无待确认。
+    pub new_project_confirm: Option<crate::ui::new_project::NewProjectConfirm>,
     /// 关闭确认：`Some(..)` 时 UI 上有一张"要不要保存"的窗
     pub close_confirm: Option<CloseIntent>,
     /// 这次确认涉及哪些标签（关闭延后到用户答完）
@@ -2318,6 +2324,8 @@ impl LumenApp {
             pending_drag_after_fullscreen: false,
             suppress_drag_until_release: false,
             maximize_cmd_grace: 0,
+            snap_drag: crate::ui::snap_drag::SnapDrag::default(),
+            snap_drag_hint: false,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -2368,6 +2376,7 @@ impl LumenApp {
             session_saved_at: 0.0,
             pending_dialog: None,
             new_project_dlg: crate::ui::new_project::NewProjectState::default(),
+            new_project_confirm: None,
             close_confirm: None,
             close_victims: Vec::new(),
             save_queue: Vec::new(),
@@ -2774,6 +2783,8 @@ impl LumenApp {
             pending_drag_after_fullscreen: false,
             suppress_drag_until_release: false,
             maximize_cmd_grace: 0,
+            snap_drag: crate::ui::snap_drag::SnapDrag::default(),
+            snap_drag_hint: false,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -2824,6 +2835,7 @@ impl LumenApp {
             session_saved_at: 0.0,
             pending_dialog: None,
             new_project_dlg: crate::ui::new_project::NewProjectState::default(),
+            new_project_confirm: None,
             close_confirm: None,
             close_victims: Vec::new(),
             save_queue: Vec::new(),
@@ -3674,8 +3686,8 @@ pub fn default_save_name(doc: &Document) -> String {
             if k == kind {
                 // 注入结果直接走与 poll 相同的业务落点；不写进程全局 SLOT，避免同进程并行测试互相串结果。
                 match &kind {
-                    crate::dialog::Kind::NewProjectSave { .. } => {
-                        if let Some(path) = picked { self.new_project_at(&path); }
+                    crate::dialog::Kind::NewProjectParent { .. } => {
+                        if let Some(parent) = picked { self.begin_new_project_in_parent(&parent); }
                         return;
                     }
                     crate::dialog::Kind::OpenProjectFolder { .. } => {
@@ -3694,7 +3706,7 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 原自绘 L4 `open_new_project_dialog` 仅保留兼容旧用例，不再是任何产品入口。
     pub fn new_project(&mut self, ctx: &egui::Context) {
         let zh = self.lang == Lang::Zh;
-        self.launch_native_dialog(crate::dialog::Kind::NewProjectSave { zh }, ctx);
+        self.launch_native_dialog(crate::dialog::Kind::NewProjectParent { zh }, ctx);
     }
 
     /// 打开已有工程：原生选文件夹。必须真的含 `.lumen/project.json`；否则明确提示不是工程，绝不走 create、不碰磁盘。
@@ -3763,6 +3775,100 @@ pub fn default_save_name(doc: &Document) -> String {
             self.ensure_blank_editing_doc();
         }
         self.touch_recent();
+    }
+
+    /// 批 C：原生 pick_folder 返回父目录 P 后的入口。只校验父目录，自动命名/冲突确认均由应用处理，零误入旧目录。
+    pub fn begin_new_project_in_parent(&mut self, parent: &std::path::Path) {
+        let zh = self.lang == Lang::Zh;
+        if !parent.is_dir() {
+            self.last_error = Some(if zh { format!("保存位置不存在或不是文件夹：{}。没有创建任何文件。", parent.display()) } else { format!("The save location doesn't exist or isn't a folder: {}. Nothing was created.", parent.display()) });
+            return;
+        }
+        if has_lumen_metadata_component(parent) {
+            self.last_error = Some(if zh { format!("不能在 .lumen 元数据目录里新建工程：{}。没有创建或改动任何文件。", parent.display()) } else { format!("Can't create a project inside a .lumen metadata folder: {}. Nothing was created or changed.", parent.display()) });
+            return;
+        }
+        let enclosing = if lumen_store::project::manifest_path(parent).exists() { Some(parent.to_path_buf()) } else { enclosing_project_root_for_target(parent) };
+        if let Some(root) = enclosing {
+            self.last_error = Some(if zh { format!("所选位置已经在工程 {} 内部（不能把工程根或它的子目录当成新工程保存位置）。请选工程外的文件夹。", root.display()) } else { format!("The chosen location is already inside the project {} (neither its root nor a subfolder can hold a new project). Choose a folder outside it.", root.display()) });
+            return;
+        }
+        let default_name = crate::dialog::new_project_default_basename(zh).to_string();
+        let direct = parent.join(&default_name);
+        if std::fs::symlink_metadata(&direct).is_err() {
+            match self.create_named_project_in(parent, &default_name) {
+                Ok(true) => { self.new_project_confirm = None; return; }
+                Ok(false) => {} // 竞争：刚被占用，进入冲突确认
+                Err(e) => { self.last_error = Some(e); return; }
+            }
+        }
+        self.offer_new_project_collision(parent, &default_name);
+    }
+
+    /// 第一个可用编号候选：中文（1）（2）…全角，英文 (1)(2)… 半角；文件或目录占用都跳过。
+    fn next_numbered_project_candidate(parent: &std::path::Path, zh: bool) -> Option<String> {
+        for n in 1..=9999u32 {
+            let name = crate::ui::new_project::numbered_project_basename(zh, n);
+            if std::fs::symlink_metadata(parent.join(&name)).is_err() { return Some(name); }
+        }
+        None
+    }
+
+    fn offer_new_project_collision(&mut self, parent: &std::path::Path, blocked: &str) {
+        let zh = self.lang == Lang::Zh;
+        let Some(candidate) = Self::next_numbered_project_candidate(parent, zh) else {
+            self.last_error = Some(if zh { "同名工程太多，找不到可用编号。没有创建任何文件。".into() } else { "Too many same-named projects; no free numbered name was found. Nothing was created.".to_string() });
+            return;
+        };
+        self.new_project_confirm = Some(crate::ui::new_project::NewProjectConfirm { parent: parent.to_path_buf(), blocked_name: blocked.to_string(), candidate_name: candidate, notice: None, panel: egui::Rect::NOTHING, ok_hit: egui::Rect::NOTHING, cancel_hit: egui::Rect::NOTHING, x_hit: egui::Rect::NOTHING });
+    }
+
+    /// 原子 reservation：create_dir Ok 才 Project::create 并 attach；Ok(false)=候选刚被占用（竞争），Err=可见错误且清掉半截空目录。
+    fn create_named_project_in(&mut self, parent: &std::path::Path, name: &str) -> Result<bool, String> {
+        let zh = self.lang == Lang::Zh;
+        let path = parent.join(name);
+        match std::fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => {
+                // 可能是父目录在确认期间消失/只读：明确报错零文件残留（create_dir 失败本身没建东西）。
+                return Err(if zh { format!("新建工程失败：{}", if path.parent().map(|p| p.is_dir()).unwrap_or(false) { format!("{e}") } else { "所选文件夹已不存在".into() }) } else { format!("Could not create project: {e}") });
+            }
+        }
+        let title = project_title_from_folder(&path);
+        let title = if title.is_empty() { if zh { "未命名工程".into() } else { "Untitled project".into() } } else { title };
+        match lumen_store::Project::create(&path, &title) {
+            Ok(p) => { self.attach_opened_project(p); Ok(true) }
+            Err(e) => { let _ = std::fs::remove_dir(&path); Err(if zh { format!("新建工程失败：{e}") } else { format!("Could not create project: {e}") }) }
+        }
+    }
+
+    /// L4 确认「新建为 候选」：重新检查占用；如果候选刚被占，不覆盖，更新为下一个编号并让用户再次确认。
+    pub fn confirm_new_project_candidate(&mut self) {
+        let zh = self.lang == Lang::Zh;
+        let Some(mut st) = self.new_project_confirm.clone() else { return };
+        let Some(cand) = Self::next_numbered_project_candidate(&st.parent, zh) else {
+            self.new_project_confirm = None;
+            self.last_error = Some(if zh { "同名工程太多，找不到可用编号。没有新建任何工程。".into() } else { "Too many same-named projects; no free numbered name was found. Nothing was created.".to_string() });
+            return;
+        };
+        if cand != st.candidate_name {
+            st.notice = Some(if zh { format!("刚才建议的名称刚被占用，已更新为 {cand}；旧工程和文件夹没有被改动，请再次确认。") } else { format!("The suggested name was just taken. Updated to {cand}; the existing folder was left untouched. Please confirm again.") });
+            st.candidate_name = cand;
+            self.new_project_confirm = Some(st);
+            return;
+        }
+        match self.create_named_project_in(&st.parent, &cand) {
+            Ok(true) => { self.new_project_confirm = None; }
+            Ok(false) => {
+                // 计算与 create_dir 之间被抢：立即更新下一个候选，保持确认框不覆盖。
+                let Some(next) = Self::next_numbered_project_candidate(&st.parent, zh) else { self.new_project_confirm = None; self.last_error = Some(if zh { "候选名称刚被占用，且找不到下一个可用编号。没有新建任何工程。".into() } else { "The candidate was just taken and no next free name exists. Nothing was created.".to_string() }); return; };
+                st.notice = Some(if zh { format!("刚才建议的名称刚被占用，已更新为 {next}；旧工程和文件夹没有被改动，请再次确认。") } else { format!("The suggested name was just taken. Updated to {next}; the existing folder was left untouched. Please confirm again.") });
+                st.candidate_name = next;
+                self.new_project_confirm = Some(st);
+            }
+            Err(e) => { self.new_project_confirm = None; self.last_error = Some(e); }
+        }
     }
 
     /// 新建工程底层落点（原生 Save File 返回值经 `normalize_new_project_target` 后进来）：
@@ -4527,6 +4633,7 @@ pub fn default_save_name(doc: &Document) -> String {
         self.fullscreen_restore = None;
         self.pending_drag_after_fullscreen = false;
         self.suppress_drag_until_release = false;
+        self.snap_drag.cancel();
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
     }
 
@@ -4546,6 +4653,7 @@ pub fn default_save_name(doc: &Document) -> String {
         self.pending_drag_after_fullscreen = true;
         self.suppress_drag_until_release = true;
         self.maximize_cmd_grace = 4;
+        self.snap_drag.enter_waiting(crate::ui::snap_drag::DragKind::Fullscreen);
     }
 
     /// 自绘最大化按钮/双击：统一发命令并给 OS 状态同步留短暂宽限，避免旧视口值把图标闪回。
@@ -4564,12 +4672,15 @@ pub fn default_save_name(doc: &Document) -> String {
         self.pending_drag_after_fullscreen = true;
         self.suppress_drag_until_release = true;
         self.maximize_cmd_grace = 4;
+        self.snap_drag.enter_waiting(crate::ui::snap_drag::DragKind::Maximized);
     }
 
     /// 读取真实 OS/viewport 最大化状态（系统 Snap、Win+Up、Aero Snap 等），不只信自绘按钮；宽限帧后接受系统真相。
     fn sync_viewport_maximized(&mut self, ctx: &egui::Context) {
         // 仅生产窗口有真实 winit 视口；new_for_test 的合成 RawInput 不应覆盖测试手动设定的最大化状态。
         if !self.motion_runtime { return; }
+        // 批 C：恢复等待/StartDrag 重试期间，真实视口可能还缓存旧的 maximized=true；绝不回写覆盖已还原的 app 状态。
+        if self.snap_drag.is_busy() { return; }
         let real = ctx.input(|i| i.viewport().maximized);
         self.apply_viewport_maximized(real);
     }
@@ -4583,22 +4694,29 @@ pub fn default_save_name(doc: &Document) -> String {
         if let Some(m) = real { self.maximized = m; }
     }
 
-    /// 每帧开头处理拖动后续（全屏/OS 最大化共用）：仍按住 → 发一次 StartDrag；已松开/取消 → 清 pending/suppress，不残留。
+    /// 每帧开头共用可靠泵：驱动 SnapDrag 纯状态机。
+    /// Tracking：按住且位移>4.5pt（或 drag_started 兜底）→只发 Maximized(false) 进入 Waiting；
+    /// Waiting：等真实 viewport 报告不再 maximized（或有限帧超时）且仍按住，才发首次 StartDrag；
+    /// Sent：同一次按住最多再重试2次、间隔2帧，已进入系统移动循环不会再收到帧故不重复；松键/取消立即 Idle 并清 suppress。
     fn pump_fullscreen_drag(&mut self, ctx: &egui::Context) {
-        let (down, any) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.any_down()));
-        if self.pending_drag_after_fullscreen {
-            self.pending_drag_after_fullscreen = false;
-            if down {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            } else {
-                self.suppress_drag_until_release = false;
+        use crate::ui::snap_drag::{SnapAction, SnapFrame};
+        let (down, any, pos, real_max) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.any_down(), i.pointer.interact_pos(), i.viewport().maximized));
+        let f = SnapFrame { pointer_down: down, pointer_pos: pos, drag_started: std::mem::take(&mut self.snap_drag_hint), viewport_maximized: if self.motion_runtime { real_max } else { None } };
+        let actions = self.snap_drag.step(f);
+        for a in actions {
+            match a {
+                SnapAction::RestoreMaximized => {
+                    self.maximized = false;
+                    self.maximize_cmd_grace = 4;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                }
+                SnapAction::StartDrag => { ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag); }
             }
         }
-        if self.suppress_drag_until_release && !any {
-            self.suppress_drag_until_release = false;
-        }
+        if !any && self.snap_drag.is_busy() { self.snap_drag.cancel(); }
+        self.pending_drag_after_fullscreen = self.snap_drag.is_waiting();
+        self.suppress_drag_until_release = self.snap_drag.is_busy();
     }
-
 
     /// F-04：整理当前文档的中文排版（菜单 / 命令面板入口）。反馈走 toast。
     pub fn tidy_typography(&mut self) {
@@ -6200,7 +6318,7 @@ pub fn default_save_name(doc: &Document) -> String {
         add(self.health_open, ModalLayer::Health);
         add(self.project_open, ModalLayer::ProjectSearch);
         add(self.palette_open, ModalLayer::Palette);
-        add(self.new_project_dlg.open, ModalLayer::NewProject);
+        add(self.new_project_dlg.open || self.new_project_confirm.is_some(), ModalLayer::NewProject);
         add(
             self.docs.get(self.active).map(|d| d.conflict).unwrap_or(false),
             ModalLayer::ConflictConfirm,
@@ -6795,6 +6913,7 @@ impl LumenApp {
             // F-28：工程体检 / 备份 / 导入浮层（扫描报告 / 安全修复 / 备份 zip / 导入工程）
             crate::ui::health::draw(ctx, self);
             crate::ui::new_project::draw(ctx, self);
+            crate::ui::new_project::draw_parent_confirm(ctx, self);
             let now = ctx.input(|i| i.time);
             let lang = self.lang;
             crate::ui::toast::draw(ctx, &mut self.toasts, now, lang);
@@ -7642,7 +7761,7 @@ impl LumenApp {
                         }
                     }
                     crate::dialog::Kind::SaveProjectFolder => self.save_into_project(&path),
-                    crate::dialog::Kind::NewProjectSave { .. } => self.new_project_at(&path),
+                    crate::dialog::Kind::NewProjectParent { .. } => self.begin_new_project_in_parent(&path),
                     crate::dialog::Kind::OpenProjectFolder { .. } => { self.open_existing_project_at(&path); }
                     crate::dialog::Kind::ExportWord => {
                         self.export_to(lumen_convert::Target::Docx, &path)

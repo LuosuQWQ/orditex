@@ -193,7 +193,7 @@ fn welcome_is_minimal_two_actions_without_templates_or_furniture_and_buttons_wor
 
     // 批 A：点「新建工程…」走原生文件夹选择器（注入取消走同 poll 路径）；旧自绘 L4 不再出现。
     let mut b = H::new();
-    b.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectSave { zh: true }, None));
+    b.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectParent { zh: true }, None));
     let r = b.app.welcome.new_project_hit;
     let _ = b.click_at(r.center());
     let _ = b.settle(3);
@@ -275,7 +275,7 @@ fn startup_modes_apply_to_real_app_state_welcome_file_project_recent_and_dialog_
 
     // Project：没有可用最近工程 → 直接请求原生新建工程文件夹选择（注入取消）；不打开旧自绘 L4。
     let mut p = H::new();
-    p.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectSave { zh: true }, None));
+    p.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectParent { zh: true }, None));
     p.app.config.set_startup(StartupMode::Project);
     p.app.recent = vec![];
     p.app.apply_startup_mode_with_ctx(&p.ctx);
@@ -310,7 +310,7 @@ fn startup_modes_apply_to_real_app_state_welcome_file_project_recent_and_dialog_
 
     // 最近记录只有死链 → 视作没有可用最近工程，落回新建工程对话框。
     let mut dead = H::new();
-    dead.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectSave { zh: true }, None));
+    dead.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectParent { zh: true }, None));
     dead.app.config.set_startup(StartupMode::Project);
     dead.app.recent = vec![lumen_gui::session::RecentProject { path: "Z:\\definitely-missing-lumen-dir".into(), title: "不在".into(), opened_at: 1, tabs: 0 }];
     dead.app.apply_startup_mode_with_ctx(&dead.ctx);
@@ -327,14 +327,14 @@ fn new_project_success_opens_blank_editable_active_doc_and_ctrl_s_saves_inside_p
     std::fs::create_dir_all(&loc).unwrap();
     let mut h = H::new(); // 欢迎起页
     assert!(h.app.doc().show_welcome);
-    // 批 B：原生 Save File 返回「父目录/我的新书.lumen」→ 新建该目录式工程并给空白稿（无需自绘名称/位置）。
-    let root_dir = loc.join("我的新书.lumen");
-    h.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectSave { zh: true }, Some(root_dir.clone())));
+    // 批 C：原生 pick_folder 返回父目录 loc → 应用自动建「未命名工程.lumen」并给空白稿（无需自绘名称/位置）。
+    let root_dir = loc.join("未命名工程.lumen");
+    h.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectParent { zh: true }, Some(loc.clone())));
     h.app.new_project(&h.ctx);
     let _ = h.settle(4);
     let out = h.settle(2);
     assert!(h.app.project.as_ref().map(|p| p.root() == root_dir.as_path()).unwrap_or(false), "工程应建好：{:?}", h.app.last_error);
-    assert_eq!(h.app.project.as_ref().unwrap().manifest().title, "我的新书", "标题去 .lumen 后缀");
+    assert_eq!(h.app.project.as_ref().unwrap().manifest().title, "未命名工程", "默认 basename 去 .lumen 后缀");
     assert!(!h.app.new_project_dlg.open && h.app.native_dialog_test.is_none(), "走原生选择路径，未打开旧 L4");
     // 直接是空白未命名编辑稿，不是欢迎页，也不是旧草稿。
     let d = h.app.doc();

@@ -312,17 +312,15 @@ fn project_mode_is_fixed_binder_single_workspace_while_file_mode_keeps_sidebar_t
 // ============================================================ 1. 新建工程 Save 规范化/守卫：自动补后缀、标题去后缀、已存在普通目录/工程、工程内、.lumen 元数据均拒绝零副作用；英文错误
 #[test]
 fn new_project_save_normalizes_and_rejects_existing_nested_and_metadata_targets() {
-    use lumen_gui::dialog::{new_project_default_file_name, Kind, NEW_PROJECT_FILTER_EXT};
+    use lumen_gui::dialog::new_project_default_basename;
     use lumen_gui::sidebar::Mode;
-    assert_eq!(new_project_default_file_name(true), "未命名工程.lumen");
-    assert_eq!(new_project_default_file_name(false), "Untitled project.lumen");
-    assert_eq!(NEW_PROJECT_FILTER_EXT, &["lumen"]);
+    assert_eq!(new_project_default_basename(true), "未命名工程.lumen");
+    assert_eq!(new_project_default_basename(false), "Untitled project.lumen");
     let base = root("save-guards");
     // 无后缀 → 自动补；默认 Save 名字实际返回带后缀也接受。
     let selected = base.join("自动补名");
     let mut h = H::new_editing();
-    h.app.native_dialog_test = Some((Kind::NewProjectSave { zh: true }, Some(selected.clone())));
-    h.app.new_project(&h.ctx);
+    h.app.new_project_at(&selected);
     let _ = h.settle(4);
     let made = base.join("自动补名.lumen");
     assert!(made.join(".lumen/project.json").is_file() && !selected.exists(), "未带后缀补 .lumen 并只建目标目录：{:?}", h.app.last_error);
@@ -333,8 +331,7 @@ fn new_project_save_normalizes_and_rejects_existing_nested_and_metadata_targets(
     // 已带后缀：不双写。
     let with_ext = base.join("已带后缀.LUMEN");
     let mut w = H::new_editing();
-    w.app.native_dialog_test = Some((Kind::NewProjectSave { zh: true }, Some(with_ext.clone())));
-    w.app.new_project(&w.ctx);
+    w.app.new_project_at(&with_ext);
     let _ = w.settle(4);
     assert!(w.app.project.as_ref().map(|p| p.root() == with_ext.as_path()).unwrap_or(false), "大小写 .LUMEN 也识别不重复追加：{:?}", w.app.last_error);
     assert!(!base.join("已带后缀.LUMEN.lumen").exists());
@@ -345,8 +342,7 @@ fn new_project_save_normalizes_and_rejects_existing_nested_and_metadata_targets(
     std::fs::create_dir_all(&plain).unwrap();
     std::fs::write(plain.join("keep.txt"), "keep").unwrap();
     let mut p = H::new_editing();
-    p.app.native_dialog_test = Some((Kind::NewProjectSave { zh: true }, Some(plain.clone())));
-    p.app.new_project(&p.ctx);
+    p.app.new_project_at(&plain);
     let _ = p.settle(3);
     assert!(p.app.project.is_none() && !plain.join(".lumen").exists(), "普通目录同名不得暗地转换");
     assert_eq!(std::fs::read_to_string(plain.join("keep.txt")).unwrap(), "keep");
@@ -359,8 +355,7 @@ fn new_project_save_normalizes_and_rejects_existing_nested_and_metadata_targets(
     let mf = existing.join(".lumen/project.json");
     let before = std::fs::read(&mf).unwrap();
     let mut e = H::new_editing();
-    e.app.native_dialog_test = Some((Kind::NewProjectSave { zh: true }, Some(existing.clone())));
-    e.app.new_project(&e.ctx);
+    e.app.new_project_at(&existing);
     let _ = e.settle(3);
     assert!(e.app.project.is_none(), "不得暗地打开已有工程");
     assert_eq!(std::fs::read(&mf).unwrap(), before);
@@ -376,8 +371,7 @@ fn new_project_save_normalizes_and_rejects_existing_nested_and_metadata_targets(
     for lang in [lumen_gui::i18n::Lang::Zh, lumen_gui::i18n::Lang::En] {
         let mut n = H::new_editing();
         n.app.lang = lang;
-        n.app.native_dialog_test = Some((Kind::NewProjectSave { zh: lang == lumen_gui::i18n::Lang::Zh }, Some(nested.clone())));
-        n.app.new_project(&n.ctx);
+        n.app.new_project_at(&nested);
         let _ = n.settle(3);
         assert!(n.app.project.is_none() && !outer.join("内层.lumen").exists(), "工程内不得嵌套新建");
         if lang == lumen_gui::i18n::Lang::Zh { assert!(n.app.toasts.iter().any(|t| t.error && t.text.contains("已经在工程") && t.text.contains("内部")), "{:?}", n.app.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()); }
@@ -391,8 +385,7 @@ fn new_project_save_normalizes_and_rejects_existing_nested_and_metadata_targets(
     let before_meta: Vec<_> = std::fs::read_dir(&weird).unwrap().flatten().map(|e| e.file_name()).collect();
     for target in [weird.clone(), weird.join("Evil"), weird.join("nested.lumen")] {
         let mut m = H::new_editing();
-        m.app.native_dialog_test = Some((Kind::NewProjectSave { zh: true }, Some(target.clone())));
-        m.app.new_project(&m.ctx);
+        m.app.new_project_at(&target);
         let _ = m.settle(3);
         assert!(m.app.project.is_none(), "元数据路径不能当新工程：{target:?}");
         assert!(m.app.toasts.iter().any(|t| t.error && t.text.contains(".lumen 元数据目录")), "应明确元数据目录错误：{:?}", m.app.toasts.iter().map(|t| &t.text).collect::<Vec<_>>());
@@ -438,10 +431,11 @@ fn opened_project_never_lists_metadata_as_documents() {
 fn welcome_placeholder_never_becomes_ghost_tab_for_new_open_recent_or_empty_project() {
     let base = root("ghost-tabs");
     // (a) 欢迎占位 + 原生 Save 新建工程。
-    let newp = base.join("新工程.lumen");
+    let new_parent = base.join("new-parent"); std::fs::create_dir_all(&new_parent).unwrap();
+    let newp = new_parent.join("未命名工程.lumen");
     let mut a = H::new();
     assert!(a.app.doc().show_welcome && a.app.doc().path.is_none() && a.app.docs.len() == 1);
-    a.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectSave { zh: true }, Some(newp.clone())));
+    a.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectParent { zh: true }, Some(new_parent.clone())));
     a.app.new_project(&a.ctx);
     let _ = a.settle(5);
     assert_eq!(a.app.docs.len(), 1, "新建成功只应有一个真实工程标签");
@@ -501,12 +495,13 @@ fn welcome_placeholder_never_becomes_ghost_tab_for_new_open_recent_or_empty_proj
     assert_eq!(sess.tabs.len(), 1); assert_eq!(sess.tabs[0].path, edpath.to_string_lossy()); assert!(!sess.tabs[0].path.is_empty());
 
     // 安全：purge 只清空白干净无路径占位，不误删真正有内容的未保存草稿；已保存未命名稿(path Some)更不动。
-    let keep = base.join("保留.lumen");
+    let keep_parent = base.join("keep-parent"); std::fs::create_dir_all(&keep_parent).unwrap();
+    let keep = keep_parent.join("未命名工程.lumen");
     let mut k = H::new();
     {
         let d = k.app.doc_mut(); d.show_welcome = false; d.dirty = true; d.buffer = DocBuffer::from_text("绝不能丢的正文".into());
     }
-    k.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectSave { zh: true }, Some(keep.clone())));
+    k.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectParent { zh: true }, Some(keep_parent.clone())));
     k.app.new_project(&k.ctx);
     let _ = k.settle(5);
     let kept = k.app.docs.iter().find(|d| d.path.is_none() && d.buffer.slice(0..d.buffer.len_bytes()).to_string().contains("绝不能丢的正文"));

@@ -21,6 +21,7 @@ pub mod replace;
 pub mod saved;
 pub mod scroll;
 pub mod sidebar;
+pub mod snap_drag;
 pub mod stats;
 pub mod statusbar;
 pub mod tabs;

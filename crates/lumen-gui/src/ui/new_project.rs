@@ -525,3 +525,122 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
         attempt_create(app, ctx);
     }
 }
+// ============================================================ 批 C：原生选父目录后的同名冲突确认（克制 L4，不恢复旧新建表单）
+
+/// 父目录下默认工程名已被占用时的待确认状态：应用内确认后才创建第一个可用编号；旧项只读不改。
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewProjectConfirm {
+    pub parent: PathBuf,
+    /// 占用默认名字的工程/文件夹（默认 basename 或当前阻塞名）。
+    pub blocked_name: String,
+    /// 当前建议的唯一候选 basename（含 .lumen），随竞争条件重算更新。
+    pub candidate_name: String,
+    pub notice: Option<String>,
+    pub panel: Rect,
+    pub ok_hit: Rect,
+    pub cancel_hit: Rect,
+    pub x_hit: Rect,
+}
+
+/// 纯函数：给定默认 basename 与序号，生成带编号的工程 basename（中文全角括号，英文半角）。
+pub fn numbered_project_basename(zh: bool, n: u32) -> String {
+    if zh { format!("未命名工程（{n}）.lumen") } else { format!("Untitled project ({n}).lumen") }
+}
+
+/// L4 同名确认：paper 卡片 + scrim，与新建工程旧 L4 一致的 CALM 淡入；Esc 取消 / Enter 确认；I1 由 ModalLayer::NewProject replay。
+pub fn draw_parent_confirm(ctx: &egui::Context, app: &mut LumenApp) {
+    use crate::ui::motion;
+    let mid = egui::Id::new("new_project_confirm_enter");
+    let Some(mut st) = app.new_project_confirm.clone() else {
+        motion::reset_enter(ctx, mid);
+        return;
+    };
+    app.replay_keys_for(ModalLayer::NewProject, ctx);
+    let zh = app.lang == Lang::Zh;
+    let composing = app.ime_is_composing() || !app.ime_preedit_egui.is_empty();
+    let now = ctx.input(|i| i.time);
+    let esc = !composing && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let enter = !composing && ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !app.ime_commit_enter_pending(now);
+    let alpha = motion::enter(ctx, mid, true, motion::CALM);
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("new_project_confirm_scrim"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.set_opacity(alpha);
+            ui.painter().rect_filled(r, Rounding::ZERO, theme::scrim());
+        });
+    let mut act_ok = false;
+    let mut act_cancel = false;
+    let title = if zh { "新建工程" } else { "New project" };
+    let candidate = st.candidate_name.clone();
+    let blocked = st.blocked_name.clone();
+    let notice = st.notice.clone();
+    let mut ok_hit = Rect::NOTHING;
+    let mut cancel_hit = Rect::NOTHING;
+    let mut x_hit = Rect::NOTHING;
+    let area = egui::Area::new(egui::Id::new("new_project_confirm_area"))
+        .order(egui::Order::Tooltip)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_opacity(alpha);
+            egui::Frame::none()
+                .fill(theme::surface())
+                .rounding(Rounding::same(theme::RADIUS_CARD))
+                .inner_margin(Margin::same(24.0))
+                .show(ui, |ui| {
+                    let w = (screen.width() - 80.0).clamp(360.0, 580.0);
+                    ui.set_width(w);
+                    a11y::region(ui, ui.max_rect(), egui::Id::new("new_project_confirm_region"), Role::Dialog, title);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).size(15.0).strong().color(theme::ink()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (xr, xa) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
+                            let x_name = if zh { "关闭确认" } else { "Close confirmation" };
+                            let xr_resp = kit::icon_button(ui, xr, xa.id, "×", FontId::new(17.0, FontFamily::Proportional), theme::surface(), true, x_name);
+                            x_hit = xr;
+                            if kit::activated(ui, &xr_resp) { act_cancel = true; }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(if zh { format!("已存在同名工程或文件夹：{blocked}") } else { format!("A project or folder with that name already exists: {blocked}") }).size(13.0).color(theme::ink_dim()));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(if zh { format!("是否新建为 {candidate}？") } else { format!("Create the new project as {candidate}?") }).size(13.5).strong().color(theme::ink()));
+                    if let Some(n) = notice.as_deref() {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(n).size(12.0).color(theme::alert()));
+                    }
+                    ui.add_space(18.0);
+                    let ok_label = if zh { format!("新建为 {candidate}") } else { format!("Create as {candidate}") };
+                    let cancel_label = if zh { "取消" } else { "Cancel" };
+                    let font = FontId::new(13.0, FontFamily::Proportional);
+                    let ok_w = (ui.painter().layout_no_wrap(ok_label.clone(), font.clone(), theme::paper()).size().x + 34.0).max(128.0);
+                    let cancel_w = (ui.painter().layout_no_wrap(cancel_label.to_string(), font.clone(), theme::ink()).size().x + 34.0).max(76.0);
+                    ui.horizontal(|ui| {
+                        let (ok_rect, _) = ui.allocate_exact_size(Vec2::new(ok_w, 32.0), Sense::hover());
+                        let ok_resp = kit::button(ui, ok_rect, kit::Button { id: egui::Id::new("new_project_confirm_ok"), label: &ok_label, kind: kit::ButtonKind::Primary, on: theme::surface(), enabled: true, busy: None, a11y: &ok_label, font: font.clone() });
+                        ok_hit = ok_rect;
+                        if kit::activated(ui, &ok_resp) { act_ok = true; }
+                        ui.add_space(8.0);
+                        let (cancel_rect, _) = ui.allocate_exact_size(Vec2::new(cancel_w, 32.0), Sense::hover());
+                        let cancel_resp = kit::button(ui, cancel_rect, kit::Button { id: egui::Id::new("new_project_confirm_cancel"), label: cancel_label, kind: kit::ButtonKind::Secondary, on: theme::surface(), enabled: true, busy: None, a11y: cancel_label, font });
+                        cancel_hit = cancel_rect;
+                        if kit::activated(ui, &cancel_resp) { act_cancel = true; }
+                    });
+                });
+        });
+    st.panel = area.response.rect;
+    st.ok_hit = ok_hit;
+    st.cancel_hit = cancel_hit;
+    st.x_hit = x_hit;
+    app.new_project_confirm = Some(st);
+    if act_cancel || esc {
+        app.new_project_confirm = None;
+        motion::reset_enter(ctx, mid);
+        return;
+    }
+    if act_ok || enter {
+        app.confirm_new_project_candidate();
+    }
+}

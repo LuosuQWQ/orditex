@@ -63,8 +63,11 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp, detached: bool) {
                 } else {
                     theme::ink_dim()
                 };
-                ui.painter()
-                    .text(rect.center(), Align2::CENTER_CENTER, glyph, label_font.clone(), color);
+                if glyph == "×" {
+                    crate::ui::kit::paint_close_x(ui.painter(), rect.center(), 4.6, egui::Stroke::new(1.5_f32, color));
+                } else {
+                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, label_font.clone(), color);
+                }
                 resp.clicked()
             };
 
@@ -155,7 +158,13 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp, detached: bool) {
             // 当前项 = accent_sel + accent 点（kit capsule RadioButton）；点一下直接把中栏切成对应 L2 视图。
             // 实机反馈：工作室的「文件模式」（无工程）里板式三态不可选，就不画；工程打开/切回才有。
             // 不画时不占位、不进标题拖动区抠洞（整段照旧可拖）；detached 单文档窗同样不画。
-            let switch_tray = if detached || app.project.is_none() {
+            // 批 C：欢迎态与 draw_window 的 welcome_now 同条件（show_welcome && buffer空 && !palette_open && !board_open）；detached 不画。
+            // 工程关闭最后一个标签退回欢迎页时，顶栏不能还挂着「正文/卡片」，也不占位，拖动区恢复整段。
+            let welcome_now = {
+                use lumen_core::TextBuffer;
+                app.doc().show_welcome && app.doc().buffer.len_bytes() == 0 && !app.palette_open && !app.board_open
+            };
+            let switch_tray = if detached || app.project.is_none() || welcome_now {
                 app.view_switch_hits = crate::ui::corkboard::ViewSwitchHits::default();
                 None
             } else {
@@ -219,22 +228,32 @@ fn drag_region(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut LumenApp, drag:
     // 按下沿立即发 StartDrag；drag_started 保留为兜底。双击仍由 release 后的 double_clicked 切换最大化。
     // 批 A：全屏时按下标题栏空白不再是普通 StartDrag（会卡在全屏不可拖）——先退出全屏、恢复可移动小窗，
     // 下一帧由 app.pump_fullscreen_drag 在仍按住时发一次 StartDrag。suppress 防同一按住周期重复发命令。
-    if app.suppress_drag_until_release {
+    // 批 C：SnapDrag 状态机忙（Tracking/Waiting/Sent）时不重复启动；egui drag_started 只作兜底提示交下一帧泵消费。
+    if app.snap_drag.is_busy() {
+        if resp.drag_started() { app.snap_drag_hint = true; }
         return;
     }
     let pressed_here = resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed());
     if pressed_here || resp.drag_started() {
         if app.fullscreen {
             app.leave_fullscreen_for_drag(ctx);
+            return;
         } else if app.maximized {
-            // OS 最大化窗口：先等真正的拖动阈值（保留单击/双击标题栏切换），
-            // 拖动成立才 Maximized(false) 回普通窗；pump 下一帧发一次 StartDrag。
-            if resp.drag_started() { app.leave_maximized_for_drag(ctx); }
+            // 最大化：只记录按住起点，不立即恢复；泵在仍按住且位移>约4.5pt（或 drag_started 兜底）才先发 Maximized(false)。
+            if pressed_here {
+                let origin = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.press_origin())).unwrap_or_else(|| resp.rect.center());
+                app.snap_drag.begin_tracking(origin, crate::ui::snap_drag::DragKind::Maximized);
+            }
+            if resp.drag_started() { app.snap_drag_hint = true; }
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
     }
     if resp.double_clicked() && !app.fullscreen {
+        // 双击不拖：清掉跟踪态（若存在），正常切换最大化/还原。
+        app.snap_drag.cancel();
+        app.suppress_drag_until_release = false;
+        app.snap_drag_hint = false;
         app.set_maximized(ctx, !app.maximized);
     }
 }

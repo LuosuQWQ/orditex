@@ -1230,13 +1230,7 @@ pub fn draw_sidebar(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                         paint_focus_ring(&painter, btn_rect.shrink(1.0), &rbtn);
                         hand(ui, &rbtn);
                         let rbtn = rbtn.on_hover_text(rname);
-                        painter.text(
-                            btn_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "×",
-                            egui::FontId::new(13.0, egui::FontFamily::Proportional),
-                            if rbtn.hovered() { theme::ink() } else { theme::ink_faint() },
-                        );
+                        crate::ui::kit::paint_close_x(&painter, btn_rect.center(), 4.0, egui::Stroke::new(1.35_f32, if rbtn.hovered() { theme::ink() } else { theme::ink_faint() }));
                         app.saved_rt.hits.push(SavedHit { kind: SavedHitKind::FavRemove, id: fav.id.clone(), rect: btn_rect });
                         focus_ids.push(rid);
                         if row_activate(&rbtn, activate_key) {
@@ -1476,13 +1470,7 @@ pub fn draw_sidebar(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                         paint_focus_ring(&painter, del_rect.shrink(1.0), &db);
                         hand(ui, &db);
                         let db = db.on_hover_text(dlname);
-                        painter.text(
-                            del_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "×",
-                            egui::FontId::new(13.0, egui::FontFamily::Proportional),
-                            if db.hovered() || db.has_focus() { theme::ink() } else { theme::ink_faint() },
-                        );
+                        crate::ui::kit::paint_close_x(&painter, del_rect.center(), 4.0, egui::Stroke::new(1.35_f32, if db.hovered() || db.has_focus() { theme::ink() } else { theme::ink_faint() }));
                         app.saved_rt.hits.push(SavedHit { kind: SavedHitKind::SearchDelete, id: s.id.clone(), rect: del_rect });
                         focus_ids.push(dlid);
                         if row_activate(&db, activate_key) {

@@ -388,6 +388,13 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, chan
         *changed = true;
     }
 }
+/// 批 C：报告/快捷键/崩溃日志等浮层的关闭键统一为矢量圆头 ×（kit 图标幽灵，22×22，hover/focus/a11y 保留）。
+fn prefs_close_button(ui: &mut egui::Ui, name: &str) -> bool {
+    let (rect, allocated) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+    let resp = crate::ui::kit::icon_button(ui, rect, allocated.id, "×", egui::FontId::new(17.0, egui::FontFamily::Proportional), theme::surface(), true, name);
+    crate::ui::kit::activated(ui, &resp)
+}
+
 /// 导入降级报告：告诉用户"哪一段丢了什么"
 pub fn draw_import_report(ctx: &egui::Context, app: &mut LumenApp) {
     let Some((title, summary, detail)) = app.import_report.clone() else { return };
@@ -416,7 +423,7 @@ pub fn draw_import_report(ctx: &egui::Context, app: &mut LumenApp) {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(if zh { "导入报告" } else { "Import report" }).size(14.0).color(theme::ink()));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("×").clicked() {
+                            if prefs_close_button(ui, if zh { "关闭" } else { "Close" }) {
                                 open = false;
                             }
                         });
@@ -493,7 +500,7 @@ pub fn draw_shortcuts(ctx: &egui::Context, app: &mut LumenApp) {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(if zh { "快捷键" } else { "Shortcuts" }).size(14.0).color(theme::ink()));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("×").clicked() {
+                            if prefs_close_button(ui, if zh { "关闭" } else { "Close" }) {
                                 open = false;
                             }
                         });
@@ -591,7 +598,7 @@ pub fn draw_crash(ctx: &egui::Context, app: &mut LumenApp) {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(if zh { "崩溃日志" } else { "Crash log" }).size(14.0).color(theme::ink()));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("×").clicked() {
+                            if prefs_close_button(ui, if zh { "关闭" } else { "Close" }) {
                                 open = false;
                             }
                         });
