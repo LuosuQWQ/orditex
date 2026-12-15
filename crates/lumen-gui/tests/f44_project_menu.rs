@@ -583,13 +583,13 @@ fn closing_or_switching_project_hides_then_restores_project_only_entries() {
     let _ = std::fs::remove_dir_all(&b);
 }
 
-// ============================================================ 5. 新建工程入口：文件菜单顶部 + palette project.new；两模式都在
+// ============================================================ 5. 新建工程入口：文件菜单顶部 + palette project.new；走 L4 自绘对话框
 
 #[test]
 fn new_project_entry_sits_atop_file_menu_and_creates_a_binder_project_from_file_mode() {
     let base = root("new-via-menu");
-    let target = base.join("My Novel");
-    std::fs::create_dir_all(&target).unwrap();
+    let loc = base.join("documents-like");
+    std::fs::create_dir_all(&loc).unwrap();
     let mut h = H::new(1280.0, 800.0);
     assert!(h.app.project.is_none());
     // 文件菜单第一项；无快捷键但可见；两种语言都命名清楚。
@@ -609,27 +609,34 @@ fn new_project_entry_sits_atop_file_menu_and_creates_a_binder_project_from_file_
     h.app.lang = Lang::Zh;
     let _ = h.idle();
 
-    // 真点文件菜单顶部「新建工程…」：注入选择的文件夹 → 走 app.new_project → new_project_at 自动建工程。
-    h.app.new_project_pick_override = Some(target.clone());
+    // 真点文件菜单顶部「新建工程…」：打开 lumen 自绘 L4 对话框，不弹原生 picker、不碰待弹 dialog。
     h.click_menu_item(1, "新建工程…");
     let _ = h.settle(4);
-    assert!(h.app.new_project_pick_override.is_none(), "一次选择只消费一次");
+    assert!(h.app.new_project_dlg.open, "应打开自绘新建工程对话框");
+    assert!(h.app.project.is_none(), "对话框确认前不该先建工程");
+    assert!(h.app.pending_dialog.is_none(), "不再走原生文件夹选择框");
+    assert_eq!(h.app.new_project_dlg.name, "未命名工程.lumen");
+    // 默认焦点+全选：直接键入新名替换默认名；位置文本改到测试专用目录（不写真实文档目录）。
+    h.type_text("My Novel");
+    assert_eq!(h.app.new_project_dlg.name, "My Novel", "默认全选后键入应替换默认名");
+    h.app.new_project_dlg.location = loc.to_string_lossy().into_owned();
+    h.tap(Key::Enter);
+    let _ = h.settle(4);
+    assert!(!h.app.new_project_dlg.open, "创建成功后对话框应关闭");
     assert!(h.app.last_error.is_none(), "新建工程不该报错：{:?}", h.app.last_error);
-    assert!(h.app.pending_dialog.is_none(), "不应留下待弹对话框");
-    let p = h.app.project.as_ref().expect("点新建工程后应打开工程");
+    assert!(h.app.pending_dialog.is_none());
+    let target = loc.join("My Novel.lumen");
+    let p = h.app.project.as_ref().expect("点新建工程并确认后应打开工程");
     assert_eq!(p.root(), target.as_path());
-    assert_eq!(p.manifest().title, "My Novel", "工程标题应取所选文件夹名，不是未命名工程");
-    assert_ne!(p.manifest().title, "未命名工程");
+    assert_eq!(p.manifest().title, "My Novel", "工程标题应取去掉 .lumen 后缀的显示名");
     assert_eq!(h.app.sidebar.mode(), Mode::Binder, "建完应切到工程 Binder");
     assert!(target.join(".lumen").join("project.json").is_file(), "manifest 应真实落盘");
     assert_eq!(Project::open(&target).unwrap().manifest().title, "My Novel", "重开工程标题仍正确");
-    let _ = h.idle();
-    let out = h.idle();
+    let out = h.settle(2);
     assert!(!tray_empty(&h.app.view_switch_hits), "新建工程成功后顶栏三态立即出现");
     let top = title_text(&out, 1280.0).join("|");
     assert!(top.contains("工程") && top.contains("正文"), "新建工程后的标题栏：{top}");
     assert_eq!(menu_items(&h.app, PROJECT_MENU_SLOT).len(), PROJECT_ONLY.len());
-    // 工程模式下文件菜单顶部仍是新建工程（可再选另一个文件夹）；palette 也仍可达。
     assert_eq!(menu_items(&h.app, 1)[0].3, MenuAction::NewProject);
     let ids = palette_ids(&h);
     assert!(ids.contains(&"project.new") && ids.contains(&"view.board"));
@@ -639,11 +646,10 @@ fn new_project_entry_sits_atop_file_menu_and_creates_a_binder_project_from_file_
 #[test]
 fn palette_project_new_works_in_file_mode_and_reopens_existing_manifest_without_overwriting() {
     let base = root("new-via-palette");
-    let target = base.join("Palette Novel");
-    std::fs::create_dir_all(&target).unwrap();
+    let loc = base.join("documents-like");
+    std::fs::create_dir_all(&loc).unwrap();
     let mut h = H::new(1280.0, 800.0);
     assert!(h.app.project.is_none());
-    h.app.new_project_pick_override = Some(target.clone());
     h.chord(ctrl(), Key::K);
     assert!(h.app.palette_open);
     h.type_text("新建工程");
@@ -652,7 +658,16 @@ fn palette_project_new_works_in_file_mode_and_reopens_existing_manifest_without_
     h.tap(Key::Enter);
     let _ = h.settle(4);
     assert!(!h.app.palette_open, "执行后命令面板应收起");
+    assert!(h.app.new_project_dlg.open, "project.new 应打开同一个自绘对话框");
+    assert!(h.app.project.is_none(), "确认前不建工程");
+    h.type_text("Palette Novel");
+    assert_eq!(h.app.new_project_dlg.name, "Palette Novel");
+    h.app.new_project_dlg.location = loc.to_string_lossy().into_owned();
+    h.tap(Key::Enter);
+    let _ = h.settle(4);
+    assert!(!h.app.new_project_dlg.open);
     assert!(h.app.last_error.is_none(), "{:?}", h.app.last_error);
+    let target = loc.join("Palette Novel.lumen");
     let p = h.app.project.as_ref().expect("palette project.new 应建出工程");
     assert_eq!(p.root(), target.as_path());
     assert_eq!(p.manifest().title, "Palette Novel");
@@ -661,23 +676,37 @@ fn palette_project_new_works_in_file_mode_and_reopens_existing_manifest_without_
     assert!(!tray_empty(&h.app.view_switch_hits), "建成功后顶栏三态出现");
     assert_eq!(menu_items(&h.app, PROJECT_MENU_SLOT).len(), PROJECT_ONLY.len());
 
-    // 已有 manifest：再走一次「新建工程」选到它 → 打开已有工程，保留原标题/顺序/内容，不报错也不覆盖。
-    let existing = base.join("Existing Novel");
+    // 已有 manifest：对话框同名冲突只给内联提示和「直接打开已有工程」按钮；不覆盖、不自动打开；点按钮才打开且保留原标题/内容。
+    let existing = loc.join("Existing Novel.lumen");
     std::fs::create_dir_all(&existing).unwrap();
     std::fs::write(existing.join("旧稿.md"), "# 旧稿\n\n原有内容\n").unwrap();
     let _seed = Project::create(&existing, "已有标题").unwrap();
     let manifest_path = existing.join(".lumen").join("project.json");
     let manifest_before = std::fs::read(&manifest_path).unwrap();
     let mut h2 = H::new(1280.0, 800.0);
-    h2.app.new_project_pick_override = Some(existing.clone());
     h2.chord(ctrl(), Key::K);
     h2.type_text("新建工程");
     h2.tap(Key::Enter);
     let _ = h2.settle(4);
+    assert!(h2.app.new_project_dlg.open);
+    h2.type_text("Existing Novel");
+    h2.app.new_project_dlg.location = loc.to_string_lossy().into_owned();
+    h2.tap(Key::Enter);
+    let _ = h2.settle(3);
+    assert!(h2.app.new_project_dlg.open, "已有工程冲突应留在对话框内提示");
+    assert!(h2.app.project.is_none(), "冲突时不能自动覆盖或替用户切工程");
+    assert_eq!(h2.app.new_project_dlg.existing_project.as_deref(), Some(existing.as_path()));
+    assert!(h2.app.new_project_dlg.error.as_deref().unwrap_or("").contains("已有") || h2.app.new_project_dlg.error.as_deref().unwrap_or("").contains("工程"));
+    assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_before, "冲突不得重写已有 manifest");
+    let open_btn = h2.app.new_project_dlg.hits.open_existing;
+    assert!(open_btn.width() > 0.0, "提示里应出现直接打开已有工程按钮");
+    let _ = h2.fresh_click_at(open_btn.center());
+    let _ = h2.settle(4);
+    assert!(!h2.app.new_project_dlg.open, "打开已有工程后对话框关闭");
     assert!(h2.app.last_error.is_none(), "已有 manifest 应打开而不是报错：{:?}", h2.app.last_error);
     let p2 = h2.app.project.as_ref().expect("已有工程应被打开");
     assert_eq!(p2.root(), existing.as_path());
-    assert_eq!(p2.manifest().title, "已有标题", "打开已有工程应保留原标题，不能改成文件夹名或未命名工程");
+    assert_eq!(p2.manifest().title, "已有标题", "打开已有工程应保留原标题");
     assert_eq!(h2.app.sidebar.mode(), Mode::Binder);
     assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_before, "打开已有工程不应重写/覆盖 manifest");
     assert_eq!(std::fs::read_to_string(existing.join("旧稿.md")).unwrap(), "# 旧稿\n\n原有内容\n");

@@ -1199,6 +1199,8 @@ pub enum ModalLayer {
     ProjectSearch,
     /// 命令面板
     Palette,
+    /// L4 自绘「新建工程」对话框（名称/位置/校验/创建；不调用原生文件夹选择器）
+    NewProject,
     /// 磁盘冲突三选一（保存时发现文件被外部改过）：必须明确选择，Esc 不关
     ConflictConfirm,
     /// 「全部替换」确认：Esc = 取消（停留在查找条）
@@ -1209,7 +1211,7 @@ pub enum ModalLayer {
 
 impl ModalLayer {
     /// 从低到高的全部层（与声明顺序一致；诊断与回归用）。
-    pub const ORDER: [ModalLayer; 21] = [
+    pub const ORDER: [ModalLayer; 22] = [
         ModalLayer::About,
         ModalLayer::SidebarRename,
         ModalLayer::Findbar,
@@ -1228,6 +1230,7 @@ impl ModalLayer {
         ModalLayer::Health,
         ModalLayer::ProjectSearch,
         ModalLayer::Palette,
+        ModalLayer::NewProject,
         ModalLayer::ConflictConfirm,
         ModalLayer::ReplaceAllConfirm,
         ModalLayer::CloseConfirm,
@@ -1428,9 +1431,8 @@ pub struct LumenApp {
     pub session_saved_at: f64,
     /// 待弹出的原生对话框（`run_command` 里拿不到 ctx，先记下来，`ui()` 统一弹）
     pub pending_dialog: Option<crate::dialog::Kind>,
-    /// Test-only injection for native folder pickers: when Some(dir), the next New project action
-    /// behaves as if dir had been chosen in the picker (calls new_project_at, no dialog thread).
-    pub new_project_pick_override: Option<std::path::PathBuf>,
+    /// L4 自绘「新建工程」对话框状态（默认名未命名工程.lumen / 默认位置真实文档目录 / 可改名改路径）。
+    pub new_project_dlg: crate::ui::new_project::NewProjectState,
     /// 关闭确认：`Some(..)` 时 UI 上有一张"要不要保存"的窗
     pub close_confirm: Option<CloseIntent>,
     /// 这次确认涉及哪些标签（关闭延后到用户答完）
@@ -2228,7 +2230,7 @@ impl LumenApp {
             hot_exit: std::env::var("LUMEN_NO_HOT_EXIT").is_err(),
             session_saved_at: 0.0,
             pending_dialog: None,
-            new_project_pick_override: None,
+            new_project_dlg: crate::ui::new_project::NewProjectState::default(),
             close_confirm: None,
             close_victims: Vec::new(),
             save_queue: Vec::new(),
@@ -2648,7 +2650,7 @@ impl LumenApp {
             hot_exit: false,
             session_saved_at: 0.0,
             pending_dialog: None,
-            new_project_pick_override: None,
+            new_project_dlg: crate::ui::new_project::NewProjectState::default(),
             close_confirm: None,
             close_victims: Vec::new(),
             save_queue: Vec::new(),
@@ -3227,13 +3229,9 @@ pub fn default_save_name(doc: &Document) -> String {
         self.touch_recent();
     }
 
-    /// 新建工程（弹框，后台线程）
-    pub fn new_project(&mut self, ctx: &egui::Context) {
-        if let Some(dir) = self.new_project_pick_override.take() {
-            self.new_project_at(&dir);
-            return;
-        }
-        crate::dialog::spawn(crate::dialog::Kind::OpenFolder, ctx.clone());
+    /// 新建工程：打开 lumen 自绘 L4 对话框（不再调用 Windows 原生选文件夹框，不会触发桌面权限框）。
+    pub fn new_project(&mut self, _ctx: &egui::Context) {
+        self.open_new_project_dialog();
     }
 
     /// 在指定目录建工程（「新建工程…」选完目录后的落点；无头/CLI 也直接调这里）。
@@ -5463,6 +5461,7 @@ pub fn default_save_name(doc: &Document) -> String {
         add(self.health_open, ModalLayer::Health);
         add(self.project_open, ModalLayer::ProjectSearch);
         add(self.palette_open, ModalLayer::Palette);
+        add(self.new_project_dlg.open, ModalLayer::NewProject);
         add(
             self.docs.get(self.active).map(|d| d.conflict).unwrap_or(false),
             ModalLayer::ConflictConfirm,
@@ -6060,6 +6059,7 @@ impl LumenApp {
             crate::ui::stats::draw(ctx, self);
             // F-28：工程体检 / 备份 / 导入浮层（扫描报告 / 安全修复 / 备份 zip / 导入工程）
             crate::ui::health::draw(ctx, self);
+            crate::ui::new_project::draw(ctx, self);
             let now = ctx.input(|i| i.time);
             let lang = self.lang;
             crate::ui::toast::draw(ctx, &mut self.toasts, now, lang);
