@@ -139,3 +139,22 @@ fn restoring_project_session_drops_old_welcome_placeholder_tab() {
     assert_eq!(app.doc().path.as_deref(), Some(std::path::Path::new(&real1)), "活动标签要映射到原来那份真实文档");
     let _ = std::fs::remove_dir_all(&b);
 }
+
+#[test]
+fn startup_recent_project_with_existing_md_has_no_ghost_placeholder() {
+    // 实机主路径：启动模式=工程，最近工程里有现成的 未命名.md。以前 open_folder_path 直接在
+    // 欢迎占位稿旁边追加真实文件，形成两个同名标签；点第一个就回欢迎页。
+    let b = base("startup-ghost");
+    let root = project(&b, "StartupGhost", "未命名.md");
+    let mut app = LumenApp::new_for_test();
+    assert!(app.doc().show_welcome && app.doc().path.is_none());
+    app.config.set_startup(lumen_gui::config::StartupMode::Project);
+    app.recent = vec![lumen_gui::session::RecentProject { path: root.to_string_lossy().into_owned(), title: "StartupGhost".into(), opened_at: 1, tabs: 0 }];
+    app.apply_startup_mode();
+    assert_eq!(app.project.as_ref().map(|p| p.root().to_path_buf()), Some(root.clone()));
+    assert_eq!(app.docs.len(), 1, "只应有真实的 未命名.md 一个标签，不能残留欢迎占位稿");
+    assert_eq!(app.doc().path.as_deref(), Some(root.join("未命名.md").as_path()));
+    assert!(!app.doc().show_welcome);
+    assert!(app.docs.iter().all(|d| d.path.is_some() && !d.show_welcome));
+    let _ = std::fs::remove_dir_all(&b);
+}

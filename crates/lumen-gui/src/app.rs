@@ -3420,6 +3420,11 @@ pub fn default_save_name(doc: &Document) -> String {
             }
         }
         self.project = project;
+        if self.project.is_some() {
+            // 工程主页从最近工程启动时会先带着欢迎占位稿进来：打开真实工程文档前把内存占位稿清掉，
+            // 否则会是「幽灵未命名.md + 真实文件」两个同名标签。
+            self.purge_empty_untitled_placeholders();
+        }
         self.sidebar.mode = Some(if self.project.is_some() {
             crate::sidebar::Mode::Binder
         } else {
