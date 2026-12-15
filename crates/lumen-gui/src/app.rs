@@ -3729,9 +3729,13 @@ pub fn default_save_name(doc: &Document) -> String {
         }
         let mut docs: Vec<Document> = Vec::new();
         let mut restored_drafts = 0usize;
+        let ghosts_up_to = sess.tabs.iter().take(sess.active + 1).filter(|t| t.path.is_empty()).count();
+        let active_was_ghost = sess.tabs.get(sess.active).map(|t| t.path.is_empty()).unwrap_or(false);
         for t in &sess.tabs {
             let path = std::path::PathBuf::from(&t.path);
-            let mut doc = if t.path.is_empty() {
+            // 旧会话可能保存了空的欢迎占位稿：工程恢复时跳过，避免同名幽灵标签回到欢迎页。
+            if t.path.is_empty() { continue; }
+            let mut doc = if false {
                 Document::untitled(self.lang)
             } else {
                 match Document::from_path(path.clone()) {
@@ -3795,7 +3799,9 @@ pub fn default_save_name(doc: &Document) -> String {
         }
         let n = docs.len();
         self.docs = docs;
-        self.active = sess.active.min(n - 1);
+        let ghosts_before = ghosts_up_to.saturating_sub(usize::from(active_was_ghost));
+        let mapped = if active_was_ghost { sess.active.saturating_sub(ghosts_up_to) } else { sess.active.saturating_sub(ghosts_before) };
+        self.active = mapped.min(n - 1);
         if restored_drafts > 0 {
             self.last_error = Some(if self.lang == crate::i18n::Lang::Zh {
                 format!("已恢复 {restored_drafts} 个标签的未保存草稿（Ctrl+Z 可撤销、Ctrl+S 覆盖磁盘）")

@@ -117,3 +117,25 @@ fn opening_markdown_routes_by_current_mode_and_project_membership() {
     assert_eq!(pf.spawned_mode_windows, vec![(Some(bproj.clone()), canonical(&bproj.join("b.md")))]);
     let _ = std::fs::remove_dir_all(&b);
 }
+
+#[test]
+fn restoring_project_session_drops_old_welcome_placeholder_tab() {
+    use lumen_gui::session::{Session, TabSnapshot};
+    let b = base("session-ghost");
+    let root = project(&b, "Old", "甲.md");
+    std::fs::write(root.join("乙.md"), "# 乙\n").unwrap();
+    let _p = Project::open(&root).unwrap();
+    let snap = |p: &str, title: &str| TabSnapshot { path: p.into(), title: title.into(), cursor: 0, scroll: 0.0, dirty: false, draft: None, base_hash: None };
+    let real1 = root.join("甲.md").to_string_lossy().into_owned();
+    let real2 = root.join("乙.md").to_string_lossy().into_owned();
+    let sess = Session { tabs: vec![snap("", "未命名.md"), snap(&real1, "甲.md"), snap(&real2, "乙.md")], active: 1, detached_geom: None, version: 1 };
+    lumen_gui::session::save(&root, std::process::id(), &sess, true).unwrap();
+    let mut app = LumenApp::new_for_test();
+    app.project = Some(Project::open(&root).unwrap());
+    let n = app.restore_session(&root);
+    assert_eq!(n, 2, "旧会话的空占位稿不能恢复成标签");
+    assert_eq!(app.docs.len(), 2);
+    assert!(app.docs.iter().all(|d| d.path.is_some() && !d.show_welcome), "不能留下点开回欢迎页的幽灵标签");
+    assert_eq!(app.doc().path.as_deref(), Some(std::path::Path::new(&real1)), "活动标签要映射到原来那份真实文档");
+    let _ = std::fs::remove_dir_all(&b);
+}
