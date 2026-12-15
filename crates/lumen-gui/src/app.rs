@@ -1337,6 +1337,10 @@ pub struct LumenApp {
     pub sidebar_toggle_hit: egui::Rect,
     /// 最新方向：文件模式普通删除后的应用内撤销一次（Ctrl+Z / 编辑菜单撤销；工程删除不登记）。
     pub deleted_file_undo: Option<DeletedFileUndo>,
+    /// motion 落地：生产构造器为 true（ui 每帧按配置/系统刷新策略）；new_for_test 为 false 默认 Off。
+    pub motion_runtime: bool,
+    /// 仅测试/截图 harness：显式指定 Policy（Some(Gentle) 才播动画；None 时 new_for_test 一律 Off）。
+    pub motion_override: Option<crate::ui::motion::Policy>,
     /// F-27：人物与设定（提及表）浮层开着没
     pub mentions_open: bool,
     /// F-27：提及表面板状态（词表 / 输入 / 缓存索引 / 回执 / 热区，见 `ui::mentions`）
@@ -2216,6 +2220,8 @@ impl LumenApp {
             view_switch_hits: crate::ui::corkboard::ViewSwitchHits::default(),
             sidebar_toggle_hit: egui::Rect::NOTHING,
             deleted_file_undo: None,
+            motion_runtime: true,
+            motion_override: None,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -2652,6 +2658,8 @@ impl LumenApp {
             view_switch_hits: crate::ui::corkboard::ViewSwitchHits::default(),
             sidebar_toggle_hit: egui::Rect::NOTHING,
             deleted_file_undo: None,
+            motion_runtime: false,
+            motion_override: None,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -6812,6 +6820,14 @@ impl LumenApp {
     /// 真正的每帧逻辑。抽出来是为了能在测试里用合成输入直接跑，不需要真的开窗口。
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.ui_now = ctx.input(|i| i.time);
+        // 动效策略：生产读配置+Windows 显示动画；无头测试/new_for_test 默认 Off 直接终态，显式 override 才播。
+        if let Some(p) = self.motion_override {
+            crate::ui::motion::install_policy(ctx, p);
+        } else if self.motion_runtime {
+            crate::ui::motion::refresh(ctx, self.config.motion);
+        } else {
+            crate::ui::motion::install_policy(ctx, crate::ui::motion::Policy::Off);
+        }
         // Deferred open for project search from menu/palette (opening click belongs to the menu, not outside).
         if self.pending_project_search_open {
             self.pending_project_search_open = false;

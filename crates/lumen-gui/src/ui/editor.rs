@@ -2644,10 +2644,14 @@ fn draw_editor_menu(ctx: &egui::Context, app: &mut LumenApp) {
         at.y = screen.bottom() - h - 4.0;
     }
     let mut action: Option<u8> = None;
+    // L3 编辑器右键：120ms settle 淡入，不缩放；Area/命中在最终 at，键盘/Esc 行为不经过动画。
+    let mid = egui::Id::new(("editor_menu_enter", at.x.to_bits(), at.y.to_bits()));
+    let alpha = crate::ui::motion::enter(ctx, mid, true, crate::ui::motion::QUICK);
     egui::Area::new(Id::new("editor_menu"))
         .order(Order::Tooltip)
         .fixed_pos(at)
         .show(ctx, |ui| {
+            ui.set_opacity(alpha);
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))

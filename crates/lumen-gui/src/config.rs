@@ -65,6 +65,22 @@ impl Default for HotExit {
     }
 }
 
+/// UI 动效偏好（motion 落地）：旧配置缺字段时默认跟随系统；关闭/系统减少动画即时终态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionPref {
+    /// 跟随系统「显示动画」：系统关闭时即时终态，否则轻柔动效。
+    System,
+    /// 始终轻柔动效（仍受 LUMEN_NO_ANIM / 截图模式强制终态约束）。
+    Gentle,
+    /// 关闭：全部即时终态，状态色/焦点仍保留。
+    Off,
+}
+
+impl Default for MotionPref {
+    fn default() -> Self { MotionPref::System }
+}
+
 /// 启动时先看到什么：欢迎页（极简双入口）/ 默认文件模式（直接空白未命名文档）/ 默认工程模式（最近工程，否则新建工程对话框）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -116,6 +132,8 @@ pub struct Config {
     ///
     /// 为什么要存：用户切到「隐藏标记」之后，下次启动又回到全显示，等于白切。
     pub render_mode: String,
+    /// 动效偏好：`system`（默认，跟随 Windows 显示动画）/ `gentle`（始终轻柔）/ `off`（关闭即时）。旧配置缺省=跟随系统。
+    pub motion: MotionPref,
 }
 
 impl Default for Config {
@@ -136,6 +154,7 @@ impl Default for Config {
             typewriter: false,
             focus_mode: false,
             render_mode: String::new(),
+            motion: MotionPref::System,
         }
     }
 }

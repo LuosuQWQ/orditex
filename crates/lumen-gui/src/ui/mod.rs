@@ -12,6 +12,7 @@ pub mod imageblock;
 pub mod inspector;
 pub mod kit;
 pub mod mentions;
+pub mod motion;
 pub mod new_project;
 pub mod palette;
 pub mod prefs;

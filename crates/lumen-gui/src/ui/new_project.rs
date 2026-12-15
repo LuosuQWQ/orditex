@@ -343,7 +343,8 @@ fn open_existing(app: &mut LumenApp, ctx: &egui::Context, target: &Path) {
 }
 /// L4 overlay draw: call every frame (returns immediately when closed). Replays stashed keyboard events for this layer.
 pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
-    if !app.new_project_dlg.open { return; }
+    let mid = egui::Id::new("new_project_dialog_enter");
+    if !app.new_project_dlg.open { crate::ui::motion::reset_enter(ctx, mid); return; }
     app.replay_keys_for(ModalLayer::NewProject, ctx);
     let now = ctx.input(|i| i.time);
     let composing = app.ime_is_composing() || !app.ime_preedit_egui.is_empty();
@@ -354,6 +355,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     let screen = ctx.screen_rect();
     let width_outer = 540.0_f32.min((screen.width() - 32.0).max(300.0));
     let inner_w = width_outer - 40.0;
+    // L4 新建工程：纸面与遮罩同时 220ms settle 淡入；不缩放不位移，字段/按钮/确认框从首帧就在最终位置可交互。
+    let dlg_alpha = crate::ui::motion::enter(ctx, mid, true, crate::ui::motion::CALM);
     let name_id = name_input_id();
     let loc_id = location_input_id();
 
@@ -363,6 +366,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.set_opacity(dlg_alpha);
             ui.painter().rect_filled(r, Rounding::ZERO, theme::scrim());
         });
 
@@ -375,6 +379,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
         .order(egui::Order::Tooltip)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
+            ui.set_opacity(dlg_alpha);
             egui::Frame::none()
                 .fill(theme::paper())
                 .rounding(Rounding::same(theme::RADIUS_CARD))

@@ -22,7 +22,9 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut LumenApp) {
             let _ = writeln!(f, "draw_prefs called open={}", app.prefs_open);
         }
     }
+    let mid = egui::Id::new("prefs_dialog_enter");
     if !app.prefs_open {
+        crate::ui::motion::reset_enter(ctx, mid);
         return;
     }
     // docs/44 I1：键盘事件只交给最上层（这里是它）。
@@ -46,10 +48,13 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut LumenApp) {
     let top = ((screen.height() - max_h) * 0.5).max(4.0);
     let inner_w = w - 32.0;
     let mut page: u8 = ctx.data(|d| d.get_temp::<u8>(page_id).unwrap_or(0)).min(3);
+    // L4 设置：与新建工程同族，220ms settle 纯透明度淡入，不缩放/不位移，控件首帧即可命中。
+    let dlg_alpha = crate::ui::motion::enter(ctx, mid, true, crate::ui::motion::CALM);
     egui::Area::new(egui::Id::new("prefs"))
         .order(egui::Order::Tooltip)
         .fixed_pos(egui::pos2(screen.center().x - w * 0.5, screen.top() + top))
         .show(ctx, |ui| {
+            ui.set_opacity(dlg_alpha);
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
@@ -303,6 +308,31 @@ fn prefs_page_language_startup(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, 
     });
     ui.add_space(4.0);
     ui.label(egui::RichText::new(if zh { "下次启动生效。" } else { "Takes effect on next launch." }).size(11.0).color(theme::ink_faint()));
+    ui.add_space(16.0);
+    ui.label(egui::RichText::new(if zh { "界面动效" } else { "Motion" }).size(12.0).color(theme::ink_dim()));
+    use crate::config::MotionPref;
+    let cur_m = app.config.motion;
+    let opts = [
+        (MotionPref::System, if zh { "跟随系统" } else { "Follow Windows" }),
+        (MotionPref::Gentle, if zh { "轻柔" } else { "Gentle" }),
+        (MotionPref::Off, if zh { "关闭" } else { "Off" }),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        for (m, label) in opts {
+            if ui.selectable_label(cur_m == m, label).clicked() && cur_m != m {
+                app.config.motion = m;
+                // 即时生效：本帧就刷新 ctx 策略，不等重启也不等保存。
+                crate::ui::motion::refresh(ui.ctx(), m);
+                *changed = true;
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(if zh {
+        "轻柔：轻微淡入与落位，不移动正文；跟随系统时遵守 Windows「显示动画」；关闭后全部即时显示。"
+    } else {
+        "Gentle: brief fades and tiny settling, never moving document text. Follow Windows obeys the system animation switch; Off shows everything instantly."
+    }).size(11.0).color(theme::ink_faint()));
 }
 
 /// 「保存与恢复」页：关闭时会话三态 + 自动保存间隔。

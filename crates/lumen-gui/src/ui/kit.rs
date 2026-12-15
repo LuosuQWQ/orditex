@@ -24,6 +24,7 @@ use eframe::egui::{
 
 use crate::theme;
 use crate::ui::a11y;
+use crate::ui::motion;
 
 // ==================================================================== 常量（全局唯一刻度）
 
@@ -137,6 +138,15 @@ pub fn state_tint_sel(base: Color32, resp: &Response, selected: bool) -> Color32
     tint(base, state_of(resp, selected))
 }
 
+/// kit 色过渡统一入口：hover/press/selected 用 tick 90ms；focus / disabled（以及错误）必须即时可见，直接落到目标并重置记忆。
+fn motion_fill(ui: &Ui, id: Id, target: Color32, state: State) -> Color32 {
+    if matches!(state, State::Focus | State::Disabled) {
+        motion::snap_color(ui.ctx(), id, target)
+    } else {
+        motion::color(ui.ctx(), id, target, motion::TICK)
+    }
+}
+
 /// 按钮前景（文字/图标）色，对应 §1.2 表：
 /// 主按钮恒 `paper`；次按钮禁用 `ink_faint` 否则 `ink`；幽灵静止 `ink_dim`、悬停/焦点 `ink`、禁用 `ink_faint`。
 pub fn button_fg(kind: ButtonKind, state: State) -> Color32 {
@@ -245,26 +255,25 @@ pub fn button(ui: &mut Ui, rect: Rect, b: Button<'_>) -> Response {
         );
     }
 
-    match b.kind {
-        ButtonKind::Primary => {
-            p.rect_filled(rect, rounding, tint(theme::ink(), state));
+    // 所有按钮都画一块会 tween 的底色：静止/禁用 Ghost 的目标色就是它所在底面 on，因此视觉上仍是「无底」；
+    // hover 进入与离开都在 90ms 内完成墨色浓淡，focus 整块强调底色则同帧到位。
+    let base_fill = match b.kind {
+        ButtonKind::Primary => theme::ink(),
+        ButtonKind::Secondary => theme::surface_2(),
+        ButtonKind::Ghost => b.on,
+    };
+    // 静止也必须走一次 motion_fill：记下底面颜色作为 hover 渐变的起点（画底面本色不可见）。
+    {
+        // Ghost 的静止/禁用/选中目标就是底面本色：只喂给 tween 记起点，不额外画一块底（hover 离开时中间色仍会继续淡出）。
+        let ghost_plain = b.kind == ButtonKind::Ghost && matches!(state, State::Rest | State::Disabled | State::Selected);
+        let target = if ghost_plain { base_fill } else { tint(base_fill, state) };
+        let fill = motion_fill(ui, b.id.with("kb_fill"), target, state);
+        if !(ghost_plain && fill == base_fill) {
+            p.rect_filled(rect, rounding, fill);
         }
-        ButtonKind::Secondary => {
-            p.rect_filled(rect, rounding, tint(theme::surface_2(), state));
-            if state == State::Focus {
-                focus_bar(&p, rect);
-            }
+        if matches!(b.kind, ButtonKind::Secondary | ButtonKind::Ghost) && state == State::Focus {
+            focus_bar(&p, rect);
         }
-        ButtonKind::Ghost => match state {
-            State::Hover | State::Pressed | State::Focus => {
-                p.rect_filled(rect, rounding, tint(b.on, state));
-                if state == State::Focus {
-                    focus_bar(&p, rect);
-                }
-            }
-            // 静止/禁用：无底，只剩字。
-            State::Rest | State::Disabled | State::Selected => {}
-        },
     }
 
     let fg = button_fg(b.kind, state);
@@ -300,18 +309,25 @@ pub fn icon_button(
     let state = state_of(&resp, false);
     let p = ui.painter().clone();
     let rounding = Rounding::same(theme::RADIUS_SMALL);
-    match state {
-        State::Hover | State::Pressed | State::Focus => {
-            p.rect_filled(rect, rounding, tint(on, state));
-            if state == State::Focus {
-                focus_bar(&p, rect);
-            }
+    // hover/pressed 墨块淡入淡出 90ms；静止底色=on（不可见）；focus 同帧 accent_wash+左条；disabled 无底。
+    if state != State::Disabled {
+        // Rest 目标=底面 on：仅记 tween 起点不画底；hover 进入/离开的中间色才绘制，focus 同帧实底。
+        let fill = motion_fill(ui, id.with("ki_fill"), tint(on, state), state);
+        if state != State::Rest || fill != on {
+            p.rect_filled(rect, rounding, fill);
         }
-        _ => {}
+        if state == State::Focus {
+            focus_bar(&p, rect);
+        }
     }
-    let fg = match state {
+    let fg_target = match state {
         State::Rest | State::Disabled => theme::ink_faint(),
         _ => theme::ink(),
+    };
+    let fg = if matches!(state, State::Focus | State::Disabled) {
+        motion::snap_color(ui.ctx(), id.with("ki_fg"), fg_target)
+    } else {
+        motion::color(ui.ctx(), id.with("ki_fg"), fg_target, motion::TICK)
     };
     let g = p.layout_no_wrap(glyph.to_string(), font, fg);
     p.galley(rect.center() - g.size() * 0.5, g, fg);
@@ -364,7 +380,7 @@ pub fn ink_pool(ui: &mut Ui, rect: Rect, value: &mut String, p: Pool<'_>) -> Res
     let resp = ui.put(inner, edit);
 
     let pointer_over = ui.rect_contains_pointer(rect);
-    let fill = if !p.enabled {
+    let fill_target = if !p.enabled {
         theme::mix(theme::surface_2(), theme::paper(), FADE_T)
     } else if p.invalid {
         theme::alert_wash()
@@ -374,6 +390,12 @@ pub fn ink_pool(ui: &mut Ui, rect: Rect, value: &mut String, p: Pool<'_>) -> Res
         theme::mix(theme::surface_2(), theme::ink(), POOL_HOVER_T)
     } else {
         theme::surface_2()
+    };
+    // hover 墨池 90ms 渐变；focus / error / disabled 即时到位（错误/焦点不能淡入慢半拍）。
+    let fill = if !p.enabled || p.invalid || resp.has_focus() {
+        motion::snap_color(ui.ctx(), p.id.with("kp_fill"), fill_target)
+    } else {
+        motion::color(ui.ctx(), p.id.with("kp_fill"), fill_target, motion::TICK)
     };
     ui.painter().set(
         bg,
@@ -420,7 +442,8 @@ pub enum Check {
 ///   hover 保持 accent（深色主题里不再把亮 accent 变亮而压掉深色勾），pressed 向 ink 12%，disabled 退纸 55%；
 /// - 半选：`accent_wash` 块 + accent 短横；
 /// - `row_state == Focus` 时框体保持未选浅面（整行托底 accent_wash 由 [`checkbox`] 负责；这里只画框）。
-fn paint_check_block(p: &Painter, chk: Rect, checked: Check, row_state: State, enabled: bool) {
+fn paint_check_block(ui: &Ui, id: Id, p: &Painter, chk: Rect, checked: Check, row_state: State, enabled: bool) {
+    let cid = id.with("kc_block");
     let rounding = Rounding::same(3.0);
     let pressed = enabled && row_state == State::Pressed;
     let hovered = enabled && matches!(row_state, State::Hover | State::Pressed);
@@ -435,6 +458,7 @@ fn paint_check_block(p: &Painter, chk: Rect, checked: Check, row_state: State, e
             } else {
                 accent
             };
+            let fill = if !enabled { motion::snap_color(ui.ctx(), cid, fill) } else { motion::color(ui.ctx(), cid, fill, motion::TICK) };
             p.rect_filled(chk, rounding, fill);
             let w = chk.width();
             let tick = Stroke::new(1.8_f32, paper);
@@ -446,6 +470,7 @@ fn paint_check_block(p: &Painter, chk: Rect, checked: Check, row_state: State, e
         }
         Check::Mixed => {
             let wash = if enabled { theme::accent_wash() } else { theme::mix(theme::accent_wash(), paper, FADE_T) };
+            let wash = if enabled { motion::color(ui.ctx(), cid, wash, motion::TICK) } else { motion::snap_color(ui.ctx(), cid, wash) };
             p.rect_filled(chk, rounding, wash);
             let dash_color = if enabled { accent } else { theme::mix(accent, paper, FADE_T) };
             let dash = Rect::from_center_size(chk.center(), Vec2::new(chk.width() * 0.5, 2.0));
@@ -460,6 +485,7 @@ fn paint_check_block(p: &Painter, chk: Rect, checked: Check, row_state: State, e
             } else {
                 theme::surface_2()
             };
+            let fill = if enabled { motion::color(ui.ctx(), cid, fill, motion::TICK) } else { motion::snap_color(ui.ctx(), cid, fill) };
             p.rect_filled(chk, rounding, fill);
         }
     }
@@ -495,22 +521,22 @@ pub fn checkbox(
     let state = if enabled { state_of(&resp, false) } else { State::Disabled };
     let p = ui.painter().clone();
     let rounding = Rounding::same(theme::RADIUS_SMALL);
-    // 整行托底：focus → accent_wash + 左条；hover/pressed → 中性墨色（假定所处面为 surface）。
-    match state {
-        State::Focus => {
-            p.rect_filled(rect, rounding, theme::accent_wash());
-            focus_bar(&p, rect);
-        }
-        State::Hover | State::Pressed => {
-            p.rect_filled(rect, rounding, tint(theme::surface(), state));
-        }
-        _ => {}
+    // 整行托底：focus 同帧 accent_wash+左条；hover/pressed 中性墨色 90ms 淡入淡出（rest/disabled 底色=surface 不可见）。
+    let row_target = match state {
+        State::Focus => theme::accent_wash(),
+        State::Hover | State::Pressed => tint(theme::surface(), state),
+        _ => theme::surface(),
+    };
+    let row_fill = motion_fill(ui, id.with("kc_row"), row_target, state);
+    if state == State::Focus || state == State::Hover || state == State::Pressed || row_fill != theme::surface() {
+        p.rect_filled(rect, rounding, row_fill);
     }
+    if state == State::Focus { focus_bar(&p, rect); }
     let chk = Rect::from_min_size(
         egui::pos2(rect.left() + 4.0, rect.center().y - CHECK_SIZE * 0.5),
         Vec2::splat(CHECK_SIZE),
     );
-    paint_check_block(&p, chk, checked, state, enabled);
+    paint_check_block(ui, id, &p, chk, checked, state, enabled);
     let fg = if !enabled {
         theme::ink_faint()
     } else if checked != Check::Off || matches!(state, State::Hover | State::Pressed | State::Focus) {
@@ -576,6 +602,7 @@ pub fn switch(ui: &mut Ui, rect: Rect, id: Id, on: bool, enabled: bool, a11y: &s
     } else {
         tint(theme::surface_2(), fill_state)
     };
+    let track_fill = motion_fill(ui, id.with("ks_track"), track_fill, state);
     p.rect_filled(track, rounding, track_fill);
     let knob_size = 12.0;
     let knob_x = if on { track.right() - 3.0 - knob_size } else { track.left() + 3.0 };
@@ -634,18 +661,20 @@ pub fn capsule(
     let state = state_of(&resp, selected);
     let p = ui.painter().clone();
     let rounding = Rounding::same(theme::RADIUS_SMALL);
-    match state {
-        State::Selected => {
-            p.rect_filled(rect, rounding, theme::accent_sel());
-        }
-        State::Hover | State::Pressed => {
-            p.rect_filled(rect, rounding, tint(on, state));
-        }
-        State::Focus => {
-            p.rect_filled(rect, rounding, theme::accent_wash());
-            focus_bar(&p, rect);
-        }
-        State::Rest | State::Disabled => {}
+    // 选中胶囊/活动标签：底色 90ms 过渡（手起→选中），hover/pressed 墨色渐变；focus 同帧强调底色+2pt 墨条。
+    let fill_target = match state {
+        State::Selected => theme::accent_sel(),
+        State::Hover | State::Pressed => tint(on, state),
+        State::Focus => theme::accent_wash(),
+        State::Rest | State::Disabled => on,
+    };
+    let fill = motion_fill(ui, id.with("kp_capsule"), fill_target, state);
+    if state != State::Rest || fill != fill_target || selected || on != fill_target {
+        // Rest 且已淡回底面本色时不画额外底（保持旧行为：未选无底）；hover/选中/淡出中间帧照常绘制。
+        if fill != on || matches!(state, State::Selected | State::Focus) { p.rect_filled(rect, rounding, fill); }
+    }
+    if state == State::Focus {
+        focus_bar(&p, rect);
     }
     let font = FontId::new(CAPSULE_FONT_PX, egui::FontFamily::Proportional);
     let fg = if !enabled {

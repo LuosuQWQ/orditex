@@ -498,11 +498,15 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
     let w = 220.0;
     let mut close = false;
     let mut action: Option<(lumen_core::CommandId, MenuAction)> = None;
+    // L3 顶栏下拉：120ms settle 淡入（纯绘制透明度，命中/关闭逻辑仍即时且按最终矩形）。
+    let mid = egui::Id::new(("titlebar_menu_enter", which, at.x.to_bits(), at.y.to_bits()));
+    let alpha = crate::ui::motion::enter(ctx, mid, true, crate::ui::motion::QUICK);
 
     egui::Area::new(egui::Id::new(("menu_area", which)))
         .order(egui::Order::Foreground)
         .fixed_pos(at)
         .show(ctx, |ui| {
+            ui.set_opacity(alpha);
             egui::Frame::none()
                 .fill(theme::paper())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))

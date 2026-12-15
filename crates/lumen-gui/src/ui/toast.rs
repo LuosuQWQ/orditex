@@ -11,14 +11,16 @@ pub struct Toast {
     pub text: String,
     pub until: f64,
     pub error: bool,
+    /// 创建时刻：只用于入场渐显/上浮 160ms 的稳定动画 id，不改变停留/过期逻辑。
+    pub born: f64,
 }
 
 impl Toast {
     pub fn error(text: impl Into<String>, now: f64) -> Self {
-        Self { text: text.into(), until: now + 8.0, error: true }
+        Self { text: text.into(), until: now + 8.0, error: true, born: now }
     }
     pub fn info(text: impl Into<String>, now: f64) -> Self {
-        Self { text: text.into(), until: now + 3.5, error: false }
+        Self { text: text.into(), until: now + 3.5, error: false, born: now }
     }
 }
 
@@ -44,6 +46,12 @@ pub fn draw(ctx: &egui::Context, toasts: &mut Vec<Toast>, now: f64, lang: crate:
             .order(egui::Order::Tooltip)
             .fixed_pos(rect.min);
         area.show(ctx, |ui| {
+            // L5：同帧入模型/可关闭，仅绘制层淡入并从下 +6pt 落定 160ms；关闭/过期仍即时，不拦截点击。
+            let mid = egui::Id::new(("toast_enter", t.born.to_bits(), t.text.as_str()));
+            let alpha = crate::ui::motion::enter(ctx, mid, true, crate::ui::motion::BASE);
+            let dy = crate::ui::motion::slide_in(ctx, mid, true, crate::ui::motion::BASE, crate::ui::motion::SLIDE_TOAST);
+            ui.set_opacity(alpha);
+            let rect = rect.translate(egui::vec2(0.0, dy));
             let p = ui.painter();
             let bg = if t.error { theme::danger_soft() } else { theme::surface_2() };
             p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_CARD), bg);
@@ -54,8 +62,10 @@ pub fn draw(ctx: &egui::Context, toasts: &mut Vec<Toast>, now: f64, lang: crate:
                 egui::FontId::new(12.5, egui::FontFamily::Proportional),
                 if t.error { egui::Color32::WHITE } else { theme::ink() },
             );
+            // 命中区永远用最终矩形（不随入场 dy 移动）。
+            let final_rect = egui::Rect::from_min_size(egui::pos2(screen.center().x - w * 0.5, y - 34.0), egui::vec2(w, 30.0));
             let x = egui::Rect::from_center_size(
-                egui::pos2(rect.right() - 14.0, rect.center().y),
+                egui::pos2(final_rect.right() - 14.0, final_rect.center().y),
                 egui::vec2(18.0, 18.0),
             );
             let resp = ui.interact(x, egui::Id::new(("toast_x", i)), egui::Sense::click());

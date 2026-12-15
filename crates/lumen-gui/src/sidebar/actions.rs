@@ -980,22 +980,29 @@ pub fn menu_rect(state: &MenuState, screen: Rect) -> Rect {
 
 /// 画右键菜单；返回被点中的动作。
 pub fn draw_menu(ctx: &egui::Context, app: &mut LumenApp) -> Option<(String, MenuAction)> {
-    let state = app.sidebar.menu.clone()?;
+    let Some(state) = app.sidebar.menu.clone() else {
+        crate::ui::motion::reset_enter(ctx, egui::Id::new("sb_menu_enter"));
+        return None;
+    };
     let screen = ctx.screen_rect();
     let rect = menu_rect(&state, screen);
     let mut picked: Option<MenuAction> = None;
     let zh = app.lang == crate::i18n::Lang::Zh;
     let mut closed = false;
+    // L3 菜单：页面/命中始终用最终 rect；仅绘制层 opacity + ≤4pt 落位，120ms QUICK settle。
+    let mid = egui::Id::new("sb_menu_enter");
+    let alpha = crate::ui::motion::enter(ctx, mid, true, crate::ui::motion::QUICK);
+    let dy = crate::ui::motion::slide_in(ctx, mid, true, crate::ui::motion::QUICK, crate::ui::motion::SLIDE_POPOVER);
+    let paint_rect = rect.translate(egui::vec2(0.0, dy));
     egui::Area::new(egui::Id::new("sb_ctx_menu"))
         .order(egui::Order::Foreground)
-        // egui 的 Area 默认带 83ms 淡入：菜单/确认这种"点了就该立刻看清"的东西不要淡入
-        // （截图里也会拍到半透明的一张，看着像 bug）
         .fade_in(false)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
+            ui.set_opacity(alpha);
             let p = ui.painter();
-            // 无框线（和标题栏菜单/关闭确认一个画风）：靠 surface 底色和阴影区分层
-            p.rect_filled(rect, egui::Rounding::same(8.0), theme::surface());
+            // 无框线（和标题栏菜单/关闭确认一个画风）：靠 surface 底色区分层；视觉层可滑入，命中层不动。
+            p.rect_filled(paint_rect, egui::Rounding::same(8.0), theme::surface());
             // 吃掉菜单上的点击，别让它穿到下面的行
             let _ = ui.interact(rect, egui::Id::new("sb_ctx_menu_panel"), Sense::click());
             // 命中判定直接吃**原始指针**：菜单是自绘的、叠在侧栏行上面，
@@ -1008,13 +1015,14 @@ pub fn draw_menu(ctx: &egui::Context, app: &mut LumenApp) -> Option<(String, Men
                     egui::pos2(rect.left() + 4.0, y),
                     Vec2::new(rect.width() - 8.0, MENU_ROW_H),
                 );
+                let vrow = row.translate(egui::vec2(0.0, dy));
                 let hovered = item.enabled && ptr.map(|q| row.contains(q)).unwrap_or(false);
                 if hovered {
-                    p.rect_filled(row, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
+                    p.rect_filled(vrow, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 p.text(
-                    egui::pos2(row.left() + 10.0, row.center().y),
+                    egui::pos2(vrow.left() + 10.0, vrow.center().y),
                     Align2::LEFT_CENTER,
                     item.action.label(zh),
                     egui::FontId::new(12.5, egui::FontFamily::Proportional),
@@ -1151,11 +1159,15 @@ pub fn draw_confirm(ctx: &egui::Context, app: &mut LumenApp) {
         action = Some(false);
     }
     let pad = 24.0;
+    // L4 危险确认：220ms settle 淡入；层级/命中/焦点/Esc 仍按最终 rect 与同帧逻辑，不缩放、不延迟确认。
+    let mid = egui::Id::new(("sb_confirm_enter", state.title.as_str(), state.body.as_str()));
+    let alpha = crate::ui::motion::enter(ctx, mid, true, crate::ui::motion::CALM);
     egui::Area::new(egui::Id::new("sb_confirm"))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
+            ui.set_opacity(alpha);
             let _ = ui.interact(rect, egui::Id::new("sb_confirm_panel"), Sense::click());
             if ui
                 .ctx()

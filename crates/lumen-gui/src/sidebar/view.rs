@@ -432,16 +432,23 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             .unwrap_or(false);
         let row_hovered = resp.hovered() || pointer_in_row;
 
-        // 底色
-        if selected {
-            painter.rect_filled(row_rect.shrink2(Vec2::new(6.0, 1.0)), egui::Rounding::same(theme::RADIUS_SMALL), theme::row_active());
+        // 底色：hover 墨色 90ms 淡入淡出；selected 色块 90ms 过渡；左侧 4pt 墨条随选中在行内纵向生长（不占布局）。
+        let bg_target = if selected { theme::row_active() } else if row_hovered { theme::hover() } else { theme::sidebar() };
+        let bg = crate::ui::motion::color(ui.ctx(), egui::Id::new(("sb_row_bg", &row.key)), bg_target, crate::ui::motion::TICK);
+        painter.rect_filled(row_rect.shrink2(Vec2::new(6.0, 1.0)), egui::Rounding::same(theme::RADIUS_SMALL), bg);
+        let bar_p = if selected {
+            crate::ui::motion::t(ui.ctx(), egui::Id::new(("sb_row_bar", &row.key)), true, crate::ui::motion::TICK)
+        } else {
+            crate::ui::motion::t(ui.ctx(), egui::Id::new(("sb_row_bar", &row.key)), false, crate::ui::motion::TICK)
+        };
+        if bar_p > 0.001 {
+            let full = ROW_H - 14.0;
+            let h = (full * bar_p).max(2.0);
             painter.rect_filled(
-                Rect::from_min_size(egui::pos2(row_rect.left() + 8.0, row_rect.center().y - (ROW_H - 14.0) * 0.5), Vec2::new(4.0, ROW_H - 14.0)),
+                Rect::from_min_size(egui::pos2(row_rect.left() + 8.0, row_rect.center().y - h * 0.5), Vec2::new(4.0, h)),
                 egui::Rounding::same(theme::RADIUS_SMALL),
                 theme::morandi(0),
             );
-        } else if resp.hovered() {
-            painter.rect_filled(row_rect.shrink2(Vec2::new(6.0, 1.0)), egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
         }
 
         let indent = row.depth as f32 * INDENT;
@@ -1333,10 +1340,15 @@ pub fn toast(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         app.sidebar.toast = None;
         return;
     }
-    let painter = ui.painter_at(rect);
+    // L5 侧栏内回执：160ms settle 淡入并自下 +6pt 落定；模型 at/过期逻辑完全不变，动画只作用绘制层。
+    let mid = egui::Id::new(("sb_toast_enter", at.to_bits(), msg.as_str()));
+    let alpha = crate::ui::motion::enter(ui.ctx(), mid, true, crate::ui::motion::BASE);
+    let dy = crate::ui::motion::slide_in(ui.ctx(), mid, true, crate::ui::motion::BASE, crate::ui::motion::SLIDE_TOAST);
+    let mut painter = ui.painter_at(rect);
+    painter.multiply_opacity(alpha);
     let galley = painter.layout_no_wrap(msg.clone(), egui::FontId::new(11.5, egui::FontFamily::Proportional), theme::ink());
     let r = Rect::from_min_size(
-        egui::pos2(rect.left() + 8.0, rect.bottom() - galley.size().y - 16.0),
+        egui::pos2(rect.left() + 8.0, rect.bottom() - galley.size().y - 16.0 + dy),
         Vec2::new((galley.size().x + 16.0).min(rect.width() - 16.0), galley.size().y + 8.0),
     );
     painter.rect_filled(r, egui::Rounding::same(theme::RADIUS_SMALL), theme::surface_2());

@@ -76,6 +76,21 @@ fn tab_with_bar(p: &egui::Painter, rect: Rect, round_left: bool, fill: egui::Col
     fill_tab(p, inner, round_left, (R_TOP - BAR_H).max(0.0), fill);
 }
 
+/// 活动标签的顶部墨条：轻柔模式下从中心向两端生长 120ms（只在标签自身顶部绘制，文字/内容不动）；
+/// 完成（或 Off/Reduced 立即 progress=1）后走原 `tab_with_bar` 形状，截图/命中/标签宽度完全不变。
+fn tab_with_bar_progress(p: &egui::Painter, rect: Rect, round_left: bool, fill: egui::Color32, bar: egui::Color32, progress: f32) {
+    if progress >= 0.999 {
+        tab_with_bar(p, rect, round_left, fill, bar);
+        return;
+    }
+    fill_tab(p, rect, round_left, R_TOP, fill);
+    if progress > 0.001 {
+        let w = (rect.width() * progress).max(2.0);
+        let br = Rect::from_min_size(Pos2::new(rect.center().x - w * 0.5, rect.top()), Vec2::new(w, BAR_H));
+        p.rect_filled(br, Rounding::same(BAR_H * 0.5), bar);
+    }
+}
+
 // ------------------------------------------------------------------ 拖拽排序
 
 /// 把「旧下标排列」算成新顺序：返回的 `order[k]` = 新位置 k 上应当放**原来**的哪个下标。
@@ -734,6 +749,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         let draw_rect = Rect::from_min_size(Pos2::new(left, tab.top()), tab.size());
         drawn.push(draw_rect);
 
+        let doc_serial = app.docs[i].serial;
+        let bar_mark = egui::Id::new(("tab_active_bar", doc_serial));
+        if !active && !dragging { crate::ui::motion::reset_enter(ui.ctx(), bar_mark); }
         if dragging {
             // 「抬起来」：先抹平条底（压住底下的邻位标签），再垫 2px 阴影，最后铺面
             fill_tab(&painter, draw_rect.expand(2.0), *round_left, R_TOP, theme::tab_strip());
@@ -745,7 +763,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             );
             tab_with_bar(&painter, lift, *round_left, theme::surface(), theme::morandi(i));
         } else if active {
-            tab_with_bar(&painter, draw_rect, *round_left, theme::paper(), theme::morandi(i));
+            // 120ms quicksettle：新活动标签的墨条在自身顶部从中心生长；Off/Reduced 直接原形状。（不移动文字/宽度）
+            let bar_p = crate::ui::motion::enter(ui.ctx(), bar_mark, true, crate::ui::motion::QUICK);
+            tab_with_bar_progress(&painter, draw_rect, *round_left, theme::paper(), theme::morandi(i), bar_p);
         } else if resp.hovered() {
             fill_tab(&painter, draw_rect, *round_left, R_TOP, theme::tab_hover());
         }
