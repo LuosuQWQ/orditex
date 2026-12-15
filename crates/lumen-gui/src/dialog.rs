@@ -38,6 +38,8 @@ pub enum Kind {
 static SLOT: Mutex<Option<(Kind, Option<PathBuf>)>> = Mutex::new(None);
 /// 「另存为」的默认文件名（新建的临时文档没有名字，得给它一个 `.md` 的默认名）
 static SAVE_AS_NAME: Mutex<Option<String>> = Mutex::new(None);
+/// 另存为的默认起始目录（当前文件所在目录 / 工程根）。只影响起始位置，不限制用户改选别处。
+static SAVE_AS_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static BUSY: Mutex<bool> = Mutex::new(false);
 
 /// 主窗口句柄：原生对话框的 **owner**（UI-GAP-4 / H-01）。
@@ -105,6 +107,13 @@ impl Drop for BusyGuard {
     }
 }
 
+/// 设置下一次「另存为」的默认目录（不存在就忽略，退回系统默认）。
+pub fn set_save_as_dir(dir: Option<PathBuf>) {
+    if let Ok(mut d) = SAVE_AS_DIR.lock() {
+        *d = dir;
+    }
+}
+
 /// 「另存为」并指定默认文件名（不含路径）。`name` 为空则用 "未命名.md"。
 pub fn spawn_save_as(ctx: egui::Context, name: Option<String>) {
     if let Ok(mut n) = SAVE_AS_NAME.lock() {
@@ -155,10 +164,15 @@ pub fn spawn(kind: Kind, ctx: egui::Context) {
                     .ok()
                     .and_then(|mut n| n.take())
                     .unwrap_or_else(|| "未命名.md".to_string());
-                file_dialog()
+                let mut d = file_dialog()
                     .add_filter("Markdown", &["md", "markdown", "txt"])
-                    .set_file_name(&name)
-                    .save_file()
+                    .set_file_name(&name);
+                if let Some(dir) = SAVE_AS_DIR.lock().ok().and_then(|mut g| g.take()) {
+                    if dir.is_dir() {
+                        d = d.set_directory(dir);
+                    }
+                }
+                d.save_file()
             }
         };
         *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some((kind, picked));

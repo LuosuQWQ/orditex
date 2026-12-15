@@ -4264,12 +4264,35 @@ pub fn default_save_name(doc: &Document) -> String {
     pub fn run_command(&mut self, id: CommandId) {
         match id {
             CommandId::DocSave => {
-                let ok = self.doc_mut().save();
-                if !ok {
-                    self.pending_dialog = Some(crate::dialog::Kind::SaveAs);
+                if self.doc().path.is_none() {
+                    // 工程里新建的草稿：Ctrl+S 应直接落进工程根目录，而不是弹系统另存为
+                    // （用户实机反馈：另存为默认落在运行账户目录，选别处还报没权限）。
+                    if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
+                        let path = self.untitled_project_path(&root);
+                        self.save_as_to(path);
+                    } else {
+                        self.arm_save_as();
+                        self.pending_dialog = Some(crate::dialog::Kind::SaveAs);
+                    }
+                } else if !self.doc_mut().save() {
+                    // 已有路径写失败（只读/被占用/磁盘等）：保留原文件并显示带路径的错误，
+                    // 不再自动弹另存为；需要换位置时用户可显式「另存为…」。
+                    if self.last_error.is_none() {
+                        if let Some(e) = self.doc().save_error.clone() {
+                            let zh = self.lang == Lang::Zh;
+                            let hint = if e.contains("permission_denied") || e.contains("只读") || e.contains("拒绝") {
+                                if zh { "\n请检查文件/目录是否只读或被占用；可用「另存为…」改存到「文档」或工程目录。" }
+                                else { "\nCheck whether the file/folder is read-only or locked; use Save As to write to Documents or the project folder." }
+                            } else { "" };
+                            self.last_error = Some(format!("{e}{hint}"));
+                        }
+                    }
                 }
             }
-            CommandId::DocSaveAs => self.pending_dialog = Some(crate::dialog::Kind::SaveAs),
+            CommandId::DocSaveAs => {
+                self.arm_save_as();
+                self.pending_dialog = Some(crate::dialog::Kind::SaveAs);
+            }
             CommandId::DocClose => self.close_active(),
             CommandId::FmtBold => {
                 if self.format_guarded() {
@@ -4302,9 +4325,49 @@ pub fn default_save_name(doc: &Document) -> String {
         }
     }
 
+    /// 另存为的起始目录：当前文件所在目录 → 工程根。优先把用户带回能写的地方，而不是管理员账户主目录。
+    fn save_dialog_dir(&self) -> Option<std::path::PathBuf> {
+        self.doc()
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .filter(|d| d.is_dir())
+            .or_else(|| self.project.as_ref().map(|p| p.root().to_path_buf()).filter(|d| d.is_dir()))
+    }
+
+    fn arm_save_as(&mut self) {
+        let dir = self.save_dialog_dir();
+        crate::dialog::set_save_as_dir(dir);
+    }
+
     fn save_as(&mut self, ctx: &egui::Context) {
         let name = Self::default_save_name(self.doc());
+        self.arm_save_as();
         crate::dialog::spawn_save_as(ctx.clone(), Some(name));
+    }
+
+    /// 工程内未落盘草稿的默认保存路径：工程根 + 文档标题（.md），重名自动加 -2/-3，绝不覆盖。
+    fn untitled_project_path(&self, root: &std::path::Path) -> std::path::PathBuf {
+        let raw = Self::default_save_name(self.doc());
+        let clean: String = raw
+            .chars()
+            .map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c })
+            .collect();
+        let name = if clean.trim().is_empty() { "未命名.md".to_string() } else { clean };
+        let first = root.join(&name);
+        if !first.exists() {
+            return first;
+        }
+        let p = std::path::Path::new(&name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("未命名");
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("md");
+        for n in 2..10_000u32 {
+            let cand = root.join(format!("{stem}-{n}.{ext}"));
+            if !cand.exists() {
+                return cand;
+            }
+        }
+        root.join(format!("{stem}-new.{ext}"))
     }
 
     fn save_as_to(&mut self, path: std::path::PathBuf) {
@@ -4324,7 +4387,22 @@ pub fn default_save_name(doc: &Document) -> String {
                     doc.io.refresh_stamp(&path);
                     saved_ok = true;
                 }
-                Err(e) => self.last_error = Some(e.to_string()),
+                Err(e) => {
+                    let hint = if e.code == lumen_core::ErrCode::PermissionDenied {
+                        if self.lang == Lang::Zh {
+                            "\n没有权限写入这个位置：请改存到「文档」或工程目录（菜单：另存为…），或检查文件是否只读。"
+                        } else {
+                            "\nNo permission to write here. Choose Documents or the project folder via Save As, or check whether the file is read-only."
+                        }
+                    } else {
+                        ""
+                    };
+                    self.last_error = Some(format!(
+                        "{}保存失败（{}）：{e}{hint}",
+                        if self.lang == Lang::Zh { "" } else { "Save failed: " },
+                        path.display()
+                    ));
+                }
             }
         }
         // 这是「关闭确认」里排队的保存：成功了就把队列推进一格，
@@ -6650,6 +6728,13 @@ impl LumenApp {
         }
         // ---- 原生对话框：全部在后台线程弹，这里只取结果（不然 UI 线程会被冻住）----
         if let Some(kind) = self.pending_dialog.take() {
+            if kind == crate::dialog::Kind::SaveAs && !crate::dialog::busy() {
+                // 直接塞 pending_dialog 的路径（菜单另存为/冲突三选）也应有正确起始目录。
+                // 已经 busy 时 spawn 会忽略，不动静态目录以免覆盖后台那次。
+                if self.awaiting_save.is_none() && self.detached_save_wait.is_none() {
+                    self.arm_save_as();
+                }
+            }
             crate::dialog::spawn(kind, ctx.clone());
         }
         if let Some((kind, picked)) = crate::dialog::poll() {
