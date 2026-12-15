@@ -2694,7 +2694,7 @@ fn draw_editor_menu(ctx: &egui::Context, app: &mut LumenApp) {
     match action {
         Some(10) => { app.doc_mut().undo(); app.editor_menu = None; }
         Some(11) => { app.doc_mut().redo(); app.editor_menu = None; }
-        Some(12) => { app.find_open = true; app.find_replace_mode = false; app.editor_menu = None; }
+        Some(12) => { app.pending_find_mode = Some(false); app.editor_menu = None; }
         Some(1) => {
             let text = app.doc().selection_text(false);
             if !text.is_empty() {

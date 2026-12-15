@@ -1401,6 +1401,7 @@ pub struct LumenApp {
     /// Menu/palette opening click must not immediately count as an outside click for project search:
     /// dispatch sets this and the next frame (before drawing) actually opens the panel.
     pub pending_project_search_open: bool,
+    pub pending_find_mode: Option<bool>,
     pub project_query: String,
     pub project_regex: bool,
     pub project_case: bool,
@@ -2248,6 +2249,7 @@ impl LumenApp {
             find_compiled: None,
             project_open: false,
             pending_project_search_open: false,
+            pending_find_mode: None,
             project_query: String::new(),
             project_regex: false,
             project_case: false,
@@ -2686,6 +2688,7 @@ impl LumenApp {
             find_compiled: None,
             project_open: false,
             pending_project_search_open: false,
+            pending_find_mode: None,
             project_query: String::new(),
             project_regex: false,
             project_case: false,
@@ -6827,6 +6830,18 @@ impl LumenApp {
             crate::ui::motion::refresh(ctx, self.config.motion);
         } else {
             crate::ui::motion::install_policy(ctx, crate::ui::motion::Policy::Off);
+        }
+        if let Some(replace) = self.pending_find_mode.take() {
+            self.find_origin = self.doc().cursor;
+            self.find_open = true;
+            self.find_replace_mode = replace;
+            self.find_focus_pending = true;
+            self.find_query.clear();
+            self.find_replace.clear();
+            self.find_hits.clear();
+            self.find_index = 0;
+            self.find_capped = false;
+            self.find_error = None;
         }
         // Deferred open for project search from menu/palette (opening click belongs to the menu, not outside).
         if self.pending_project_search_open {

@@ -596,14 +596,8 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
                 }
             }
             MenuAction::Shortcuts => app.shortcuts_open = true,
-            MenuAction::Find => {
-                app.find_open = true;
-                app.find_replace_mode = false;
-            }
-            MenuAction::Replace => {
-                app.find_open = true;
-                app.find_replace_mode = true;
-            }
+            MenuAction::Find => { app.pending_find_mode = Some(false); }
+            MenuAction::Replace => { app.pending_find_mode = Some(true); }
             MenuAction::SaveAsProject => {
                 app.pending_dialog = Some(crate::dialog::Kind::SaveProjectFolder);
             }
