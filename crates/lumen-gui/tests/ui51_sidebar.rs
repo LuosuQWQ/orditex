@@ -318,10 +318,9 @@ fn footer_uses_icons_and_tooltips_without_click_hints() {
 
     // 工程模式：新建 / 新建 / 归档 / 锁定 —— **没有删除**（用户 #4）
     let ids = h.app.sidebar.footer_hits.ids();
-    assert_eq!(ids, vec!["new_file", "new_dir", "lock"], "工程模式底栏按钮不对：{ids:?}");
+    assert_eq!(ids, vec!["new_file", "new_dir", "archive", "lock"], "工程模式底栏按钮不对：{ids:?}");
     assert!(!ids.contains(&"refresh"), "「刷新」应该已经被删除按钮替代（用户 #3）");
     assert!(!ids.contains(&"delete"), "工程模式底栏不许有删除（用户 #4）");
-    assert!(!ids.contains(&"archive"), "产品批二：底栏不再提供归档按钮");
 
     // 每个按钮：悬停有提示、提示里没有「点击切换」这类废话、格子里确实画了矢量图标
     for id in ids.clone() {
@@ -367,7 +366,7 @@ fn footer_button_table_is_pure() {
     );
     assert_eq!(
         actions::footer_buttons(Mode::Binder, false),
-        vec![FooterBtn::NewFile, FooterBtn::NewDir, FooterBtn::Lock]
+        vec![FooterBtn::NewFile, FooterBtn::NewDir, FooterBtn::Archive, FooterBtn::Lock]
     );
     // 选中的文档已经锁着 → 第 4 个按钮变「解锁」
     assert_eq!(actions::footer_buttons(Mode::Binder, true).last().copied(), Some(FooterBtn::Unlock));
@@ -466,36 +465,52 @@ fn old_manifest_without_new_fields_still_loads() {
     rm(&dir);
 }
 
-/// 批二：文档行悬停尾标是移入回收站（工程与文件模式都有）；锁定时只显示锁不可点。
+/// 归档图标：**只有**工程模式 + 普通文档 + 悬停时才出现在行尾（用户 #6）。
 #[test]
 fn archive_icon_shows_on_row_hover_in_project_mode_only() {
     let (dir, project) = fixture("hover");
     let mut h = H::new(1280.0, 800.0);
     with_project(&mut h, project);
     let row = h.row("第一卷/第一章.md");
-    assert!(h.app.sidebar.tail_hits.is_empty(), "没悬停不该有尾标：{:?}", h.app.sidebar.tail_hits);
+    // 没悬停：没有行尾图标
+    assert!(h.app.sidebar.tail_hits.is_empty(), "没悬停就冒出图标了：{:?}", h.app.sidebar.tail_hits);
+    // 悬停：冒归档图标，且在行的右端
     h.hover(row.center());
-    let hit = h.app.sidebar.tail_hits.iter().find(|t| t.key == "第一卷/第一章.md").cloned().expect("悬停后行尾应有回收站图标");
-    assert_eq!(hit.icon, TailIcon::Trash, "尾标应从归档改为回收站");
-    assert!(hit.rect.right() <= row.right() && hit.rect.left() > row.center().x);
-    let hit_rect = hit.rect;
-    h.click_at(hit_rect.center());
+    let hit = h
+        .app
+        .sidebar
+        .tail_hits
+        .iter()
+        .find(|t| t.key == "第一卷/第一章.md")
+        .cloned()
+        .expect("悬停后行尾应该有归档图标");
+    assert_eq!(hit.icon, TailIcon::Archive);
+    assert!(hit.rect.right() <= row.right(), "行尾图标跑到行外面了");
+    assert!(hit.rect.left() > row.center().x, "归档图标要在行尾（右半边），实际 {:?}", hit.rect);
+    // 点它 = 直接归档（用户 #6 的原话）
+    h.click_at(hit.rect.center());
     h.idle();
-    assert!(h.app.project.as_ref().unwrap().node("第一卷/第一章.md").is_none(), "点尾标应从工程正文移走");
-    assert!(!dir.join("第一卷/第一章.md").exists(), "原位置不再有该文件");
-    assert!(dir.join(".lumen/trash").is_dir(), "工程文档应进 .lumen/trash");
+    assert!(
+        h.app.project.as_ref().unwrap().archived_docs().contains(&".lumen/archive/第一卷/第一章.md".to_string()),
+        "点行尾归档图标没归档：{:?}",
+        h.app.project.as_ref().unwrap().archived_docs()
+    );
+    // 文件模式：不画行尾图标（归档是工程语义）
     h.app.project = None;
     h.app.sidebar.mode = Some(Mode::Files);
     h.app.sidebar.browse = Some(dir.clone());
     h.app.sidebar.invalidate();
+    // 文件模式的行是**后台线程**走的目录（`build::rows_async` 每帧最多等 20ms）：
+    // 并行跑用例时一帧不一定建得完，多给几帧，别把"还没建完"当成"行没了"。
     for _ in 0..40 {
         h.idle();
-        if h.app.sidebar.row_hits.iter().any(|(k, _)| k == "封面.md") { break; }
+        if h.app.sidebar.row_hits.iter().any(|(k, _)| k == "封面.md") {
+            break;
+        }
     }
     let row = h.row("封面.md");
     h.hover(row.center());
-    let hit = h.app.sidebar.tail_hits.iter().find(|t| t.key == "封面.md").cloned().expect("文件模式悬停也应有回收站尾标");
-    assert_eq!(hit.icon, TailIcon::Trash);
+    assert!(h.app.sidebar.tail_hits.is_empty(), "文件模式不该有归档图标");
     rm(&dir);
 }
 
@@ -547,8 +562,7 @@ fn locked_file_cannot_be_edited_or_archived() {
     // 锁着的时候不给归档图标（禁止归档）
     assert_eq!(tail_icon_for(&fake_row(rel, false, true), true, true), Some(TailIcon::Lock));
     // 没锁的普通文档悬停才给归档图标
-    assert_eq!(tail_icon_for(&fake_row(rel, false, false), true, true), Some(TailIcon::Trash));
-    assert_eq!(tail_icon_for(&fake_row(rel, false, false), false, true), Some(TailIcon::Trash), "文件模式也应有回收站尾标");
+    assert_eq!(tail_icon_for(&fake_row(rel, false, false), true, true), Some(TailIcon::Archive));
     assert_eq!(tail_icon_for(&fake_row(rel, false, false), true, false), None);
     rm(&dir);
 }
@@ -603,26 +617,92 @@ fn footer_lock_button_locks_the_selected_doc() {
 
 #[test]
 fn archive_folder_context_menu_has_clear_and_delete_with_confirm() {
-    let archive_row = lumen_gui::sidebar::Row { kind: RowKind::Archive, ..fake_row(".lumen/archive", false, false) };
-    assert!(actions::menu_for(&archive_row, true).is_empty(), "归档特殊箱不再有右键菜单");
+    // ---- ① 菜单内容（纯函数）----
+    let archive_row = lumen_gui::sidebar::Row {
+        kind: RowKind::Archive,
+        ..fake_row(".lumen/archive", false, false)
+    };
+    let items = actions::menu_for(&archive_row, true);
+    let names: Vec<MenuAction> = items.iter().map(|i| i.action).collect();
+    assert_eq!(names, vec![MenuAction::ClearArchive, MenuAction::DeleteArchive], "归档区右键菜单不对：{names:?}");
+    assert_eq!(MenuAction::ClearArchive.label(true), "清空归档");
+    assert_eq!(MenuAction::DeleteArchive.label(true), "删除");
+    // 两个都要二次确认
+    assert!(MenuAction::ClearArchive.needs_confirm());
+    assert!(MenuAction::DeleteArchive.needs_confirm());
+    // 工程模式的普通文档：只给归档，**没有删除**（用户 #4）
     let doc_menu = actions::menu_for(&fake_row("封面.md", false, false), true);
-    assert_eq!(doc_menu.iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Delete]);
-    assert_eq!(MenuAction::Delete.label(true), "移入回收站");
-    assert_eq!(actions::menu_for(&fake_row("封面.md", false, true), true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Unlock]);
+    assert_eq!(doc_menu.iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Archive]);
+    assert!(
+        !doc_menu.iter().any(|i| matches!(i.action, MenuAction::Delete)),
+        "工程模式右键不许有删除（用户 #4）"
+    );
+    // 锁着 → 只给解锁（它是归档的出路）
+    assert_eq!(
+        actions::menu_for(&fake_row("封面.md", false, true), true)
+            .iter()
+            .map(|i| i.action)
+            .collect::<Vec<_>>(),
+        vec![MenuAction::Unlock]
+    );
+
+    // ---- ② 点「清空归档」→ 弹确认卡片；点「取消」什么都不删 ----
     let (dir, mut project) = fixture("menu");
     project.archive("第一卷/第一章.md").unwrap();
     project.save().unwrap();
     let archived = dir.join(".lumen/archive/第一卷/第一章.md");
-    assert!(archived.exists(), "底层归档数据仍兼容保留");
+    assert!(archived.exists());
     let mut h = H::new(1280.0, 800.0);
     with_project(&mut h, project);
-    for _ in 0..4 { h.idle(); }
-    assert!(!h.app.sidebar.rows.iter().any(|r| r.kind == RowKind::Archive || r.key.starts_with(".lumen/archive") || r.archived), "Binder 不展示归档箱/归档行");
-    assert_eq!(h.app.sidebar.footer_hits.ids(), vec!["new_file", "new_dir", "lock"]);
-    assert!(h.app.sidebar.footer_hits.get("archive").is_none());
+    let row = h.row(".lumen/archive");
+    h.right_click_at(row.center());
+    h.idle();
+    let menu_rect = h.app.sidebar.menu_hits.expect("右键没弹出菜单");
+    assert!(h.app.sidebar.menu.is_some(), "菜单状态没记下");
+    let m = h.app.sidebar.menu.clone().unwrap();
+    assert_eq!(m.items.len(), 2, "归档区菜单应该是两项");
+    // 点第一项（清空归档）
+    let first = Rect::from_min_size(
+        egui::pos2(menu_rect.left() + 4.0, menu_rect.top() + 4.0),
+        Vec2::new(actions::MENU_W - 8.0, actions::MENU_ROW_H),
+    );
+    h.click_at(first.center());
+    h.idle();
+    let confirm = h.app.sidebar.confirm.clone().expect("「清空归档」要二次确认");
+    assert_eq!(confirm.kind, ConfirmKind::ClearArchive);
+    let hits = h.app.sidebar.confirm_hits.expect("确认卡片没画出来");
+    // 取消：文件必须还在
+    h.click_at(hits.cancel.center());
+    h.idle();
+    assert!(h.app.sidebar.confirm.is_none(), "点取消之后卡片要关掉");
+    assert!(archived.exists(), "点了取消却把归档删了");
+    // 再来一次，这次点确认
+    h.right_click_at(row.center());
+    h.idle();
+    let menu_rect = h.app.sidebar.menu_hits.expect("右键没弹出菜单");
+    let first = Rect::from_min_size(
+        egui::pos2(menu_rect.left() + 4.0, menu_rect.top() + 4.0),
+        Vec2::new(actions::MENU_W - 8.0, actions::MENU_ROW_H),
+    );
+    h.click_at(first.center());
+    h.idle();
+    let hits = h.app.sidebar.confirm_hits.expect("确认卡片没画出来");
+    h.click_at(hits.ok.center());
+    h.idle();
+    assert!(!archived.exists(), "确认之后归档区里的文件应该被删掉");
+    assert!(
+        h.app.project.as_ref().unwrap().archived_docs().is_empty(),
+        "清空归档之后 manifest 里不该还留着归档件"
+    );
+    // 归档文件夹本身保留（用户 #7 的「清空」只清内容）
+    assert!(dir.join(".lumen/archive").is_dir(), "「清空归档」不该把文件夹也删了");
+    // 清空之后底栏/侧栏仍然能用（没有 panic、没有半截状态）
+    h.idle();
+    assert_eq!(h.app.sidebar.footer_hits.ids(), vec!["new_file", "new_dir", "archive", "lock"]);
     rm(&dir);
 }
 
+/// 「删除」归档文件夹：连文件夹一起删，manifest 节点也摘掉。
 #[test]
 fn delete_archive_folder_removes_dir_and_node() {
     let (dir, mut project) = fixture("delarch");
@@ -630,10 +710,24 @@ fn delete_archive_folder_removes_dir_and_node() {
     project.save().unwrap();
     let mut h = H::new(1280.0, 800.0);
     with_project(&mut h, project);
-    for _ in 0..4 { h.idle(); }
-    assert!(!h.app.sidebar.rows.iter().any(|r| r.key == ".lumen/archive"), "归档特殊箱不再出现在侧栏");
-    assert_eq!(h.app.sidebar.footer_hits.ids(), vec!["new_file", "new_dir", "lock"]);
-    assert!(dir.join(".lumen/archive/封面.md").exists(), "GUI 隐藏归档入口不改动底层已有归档数据");
+    let row = h.row(".lumen/archive");
+    h.right_click_at(row.center());
+    h.idle();
+    let menu_rect = h.app.sidebar.menu_hits.expect("右键没弹出菜单");
+    // 第二项 = 删除
+    let second = Rect::from_min_size(
+        egui::pos2(menu_rect.left() + 4.0, menu_rect.top() + 4.0 + actions::MENU_ROW_H),
+        Vec2::new(actions::MENU_W - 8.0, actions::MENU_ROW_H),
+    );
+    h.click_at(second.center());
+    h.idle();
+    let confirm = h.app.sidebar.confirm.clone().expect("「删除」也要二次确认");
+    assert_eq!(confirm.kind, ConfirmKind::DeleteArchive);
+    let hits = h.app.sidebar.confirm_hits.expect("确认卡片没画出来");
+    h.click_at(hits.ok.center());
+    h.idle();
+    assert!(!dir.join(".lumen/archive").exists(), "归档文件夹应该被删掉");
+    assert!(h.app.project.as_ref().unwrap().node(".lumen/archive").is_none(), "manifest 里还留着归档区节点");
     rm(&dir);
 }
 
@@ -672,22 +766,12 @@ fn archived_rows_do_not_take_part_in_drag_and_drop() {
     rm(&dir);
 }
 
-static RECYCLED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-fn fake_recycler(path: &std::path::Path) -> Result<(), String> {
-    let res = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
-    res.map_err(|e| e.to_string())?;
-    RECYCLED.lock().unwrap().push(path.to_path_buf());
-    Ok(())
-}
-
 /// 文件模式的底栏「删除」（用户 #3：原来的刷新）：先问一次，确认才删，取消不删。
 #[test]
 fn file_mode_footer_delete_asks_then_deletes() {
     let dir = tmpdir("filedel");
     std::fs::write(dir.join("要删的.md"), "# 要删\n").unwrap();
     std::fs::write(dir.join("留着.md"), "# 留着\n").unwrap();
-    lumen_gui::sidebar::recycle::set_test_recycler(Some(fake_recycler));
-    RECYCLED.lock().unwrap().clear();
     let mut h = H::new(1280.0, 800.0);
     h.app.project = None;
     h.app.sidebar.mode = Some(Mode::Files);
@@ -724,11 +808,8 @@ fn file_mode_footer_delete_asks_then_deletes() {
     let hits = h.app.sidebar.confirm_hits.expect("删除要先弹确认卡片");
     h.click_at(hits.ok.center());
     h.idle();
-    assert!(!dir.join("要删的.md").exists(), "确认之后文件应交给回收站后端移走");
-    assert_eq!(RECYCLED.lock().unwrap().len(), 1, "只应调用一次回收站后端（取消不调用）");
-    assert!(RECYCLED.lock().unwrap()[0].ends_with("要删的.md"));
+    assert!(!dir.join("要删的.md").exists(), "确认之后文件没被删");
     assert!(dir.join("留着.md").exists(), "删错了文件");
-    lumen_gui::sidebar::recycle::set_test_recycler(None);
     rm(&dir);
 }
 

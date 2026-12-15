@@ -65,6 +65,7 @@ impl H {
         let mut app = LumenApp::new_for_test();
         app.lang = Lang::Zh;
         app.project = Some(Project::open(&dir).unwrap());
+        app.sidebar.mode = Some(lumen_gui::sidebar::Mode::Binder);
         {
             let d = app.doc_mut();
             d.path = Some(dir.join("第一章.md"));
@@ -191,7 +192,6 @@ impl H {
             ModalLayer::Inspector => self.app.inspector_open_panel(),
             ModalLayer::Collection => self.app.collection_open_panel(),
             ModalLayer::Corkboard => self.app.board_open_panel(),
-            ModalLayer::Mentions => self.app.mentions_open_panel(),
             ModalLayer::Replace => self.app.replace_open_panel(),
             ModalLayer::Stats => self.app.stats_open_panel(),
             ModalLayer::ProjectSearch => self.chord(ctrl_shift(), Key::F),
@@ -237,13 +237,12 @@ const OLDER_PANELS: [ModalLayer; 3] = [
     ModalLayer::Collection,
 ];
 
-const NEW_LAYERS: [ModalLayer; 12] = [
+const NEW_LAYERS: [ModalLayer; 11] = [
     ModalLayer::Palette,
     ModalLayer::Findbar,
     ModalLayer::ProjectSearch,
     ModalLayer::Replace,
     ModalLayer::Stats,
-    ModalLayer::Mentions,
     ModalLayer::Corkboard,
     ModalLayer::About,
     ModalLayer::Prefs,
@@ -279,7 +278,7 @@ fn older_panels_gate_editor_and_return_focus() {
     }
 }
 
-/// 2) 全部新层（命令面板/查找条/工程搜索/替换/统计/提及/卡片大纲/五个对话框）：
+/// 2) 全部新层（命令面板/查找条/工程搜索/替换/统计/卡片/五个对话框；人物与设定已撤，不在此列也不入栈）：
 ///    打开后编辑输入与快捷键不落到编辑器，面板自身仍活着；Esc 关闭后键入回到编辑器。
 #[test]
 fn new_layers_gate_editor_and_return_focus() {
@@ -491,7 +490,6 @@ fn input_layers_take_focus_and_return_it_to_editor() {
         ModalLayer::Findbar,
         ModalLayer::ProjectSearch,
         ModalLayer::Replace,
-        ModalLayer::Mentions,
     ] {
         let mut h = H::fresh(&format!("focus-{layer:?}"));
         h.open(layer);
@@ -525,6 +523,7 @@ fn input_layers_take_focus_and_return_it_to_editor() {
 ///    - 进入两段式永久删除确认：才暂由 Trash 层困住编辑输入（文档逐字节不变）；IME 组合期 Esc 不误退；
 ///    - Esc 只退确认（节点仍开、磁盘不动），下一帧键盘回编辑器，键入照常落到正文。
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/两段确认 UI 不再露出；底层 trash API 保留"]
 fn trash_furniture_is_l1_confirm_is_gated_and_escape_returns_keyboard() {
     use lumen_gui::sidebar::actions;
     use lumen_gui::ui::trash::TrashConfirm;

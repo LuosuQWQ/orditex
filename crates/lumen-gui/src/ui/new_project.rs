@@ -137,6 +137,8 @@ pub struct NewProjectHits {
     pub panel: Rect,
     pub name: Rect,
     pub location: Rect,
+    /// 可视化「选择文件夹…」按钮热区。
+    pub pick_folder: Rect,
     pub create: Rect,
     pub cancel: Rect,
     pub open_existing: Rect,
@@ -145,7 +147,7 @@ pub struct NewProjectHits {
 
 impl Default for NewProjectHits {
     fn default() -> Self {
-        Self { panel: Rect::NOTHING, name: Rect::NOTHING, location: Rect::NOTHING, create: Rect::NOTHING, cancel: Rect::NOTHING, open_existing: Rect::NOTHING, error: Rect::NOTHING }
+        Self { panel: Rect::NOTHING, name: Rect::NOTHING, location: Rect::NOTHING, pick_folder: Rect::NOTHING, create: Rect::NOTHING, cancel: Rect::NOTHING, open_existing: Rect::NOTHING, error: Rect::NOTHING }
     }
 }
 
@@ -154,8 +156,10 @@ pub struct NewProjectState {
     pub open: bool,
     /// Name input: full folder name including optional `.lumen` suffix.
     pub name: String,
-    /// Editable parent directory text (no native picker).
+    /// Editable parent directory text；可视化「选择文件夹…」选中后也回填到这里。
     pub location: String,
+    /// 无头测试注入：Some(None)=模拟取消选择器；Some(Some(dir))=模拟选中该目录；None=真实 rfd 文件夹选择框。
+    pub pick_folder_override: Option<Option<PathBuf>>,
     /// Human-readable inline error / prompt in current UI language.
     pub error: Option<String>,
     /// Set when target dir already has a manifest: offers "Open existing project" without overwriting.
@@ -172,6 +176,7 @@ pub fn location_input_id() -> egui::Id { egui::Id::new("new_project_location") }
 fn create_id() -> egui::Id { egui::Id::new("new_project_create") }
 fn cancel_id() -> egui::Id { egui::Id::new("new_project_cancel") }
 fn open_existing_id() -> egui::Id { egui::Id::new("new_project_open_existing") }
+fn pick_folder_id() -> egui::Id { egui::Id::new("new_project_pick_folder") }
 impl LumenApp {
     /// 打开 L4 自绘新建工程对话框：默认名 `未命名工程.lumen`，默认位置真实文档目录，名称聚焦并全选。
     pub(crate) fn open_new_project_dialog(&mut self) {
@@ -364,6 +369,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     let mut act_create = false;
     let mut act_cancel = false;
     let mut act_open = false;
+    let mut act_pick = false;
     let title = if zh { "新建工程" } else { "New project" };
     let area = egui::Area::new(egui::Id::new("new_project_dialog_area"))
         .order(egui::Order::Tooltip)
@@ -420,6 +426,16 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     st.hits.location = loc_frame.response.rect;
                     a11y::name_input(ctx, loc_id, if zh { "保存位置" } else { "Location" });
                     if loc_frame.inner.changed() { changed = true; }
+                    // 可视化选择保存文件夹（原生 rfd 选择框；取消不改输入，选中回填上面的路径文本框）。
+                    ui.add_space(6.0);
+                    let pick_label = if zh { "选择文件夹…" } else { "Choose folder…" };
+                    let pfont = FontId::new(12.5, FontFamily::Proportional);
+                    let pw = (ui.painter().layout_no_wrap(pick_label.to_string(), pfont.clone(), theme::ink()).size().x + 30.0).max(112.0);
+                    let (prow, _) = ui.allocate_exact_size(Vec2::new(inner_w, 28.0), Sense::hover());
+                    let pick_rect = Rect::from_min_size(prow.left_top(), Vec2::new(pw, 28.0));
+                    st.hits.pick_folder = pick_rect;
+                    let presp = kit::button(ui, pick_rect, kit::Button { id: pick_folder_id(), label: pick_label, kind: kit::ButtonKind::Secondary, on: theme::surface(), enabled: true, busy: None, a11y: pick_label, font: pfont });
+                    if kit::activated(ui, &presp) { act_pick = true; }
                     if changed {
                         st.error = None;
                         st.existing_project = None;
@@ -464,6 +480,26 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                 });
         });
     app.new_project_dlg.hits.panel = area.response.rect;
+
+    if act_pick {
+        let picked = if let Some(v) = app.new_project_dlg.pick_folder_override.take() {
+            v
+        } else {
+            let cur = std::path::PathBuf::from(app.new_project_dlg.location.trim().trim_matches('"'));
+            let mut dlg = rfd::FileDialog::new().set_title(if zh { "选择工程保存位置" } else { "Choose project location" });
+            if cur.is_dir() { dlg = dlg.set_directory(&cur); }
+            dlg.pick_folder()
+        };
+        if let Some(dir) = picked {
+            let st = &mut app.new_project_dlg;
+            st.location = dir.to_string_lossy().into_owned();
+            st.error = None;
+            st.existing_project = None;
+            st.pending_parent = None;
+            ctx.memory_mut(|m| m.request_focus(loc_id));
+        }
+        // 取消（None）不改变 location 与任何已填输入。
+    }
 
     if esc_early && !composing {
         close_dialog(app, ctx);

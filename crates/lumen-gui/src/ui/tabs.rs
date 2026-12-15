@@ -451,33 +451,37 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     let strip_fill = if app.drag_back_rect.is_some() { theme::accent_wash() } else { theme::tab_strip() };
     painter.rect_filled(rect, Rounding::ZERO, strip_fill);
 
-    // 批二：侧栏展开/收起入口固定在标签栏最左侧（kit 图标幽灵，焦点/hover/a11y 同其它图标按钮）。
-    // 先画按钮，再把后续标签布局的 rect 左侧让出 SIDEBAR_TOGGLE_ROOM，绝不遮住第一个标签。
-    let toggle_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + SIDEBAR_TOGGLE_ROOM * 0.5, rect.center().y),
-        Vec2::splat(SIDEBAR_TOGGLE_SIZE),
-    );
-    let toggle_name = if app.sidebar_open {
-        if app.lang == Lang::Zh { "收起侧栏" } else { "Collapse sidebar" }
-    } else if app.lang == Lang::Zh { "展开侧栏" } else { "Expand sidebar" };
-    let toggle_glyph = if app.sidebar_open { "‹" } else { "›" };
-    let toggle_resp = kit::icon_button(
-        ui,
-        toggle_rect,
-        egui::Id::new("tabs_sidebar_toggle"),
-        toggle_glyph,
-        egui::FontId::new(18.0, egui::FontFamily::Proportional),
-        strip_fill,
-        true,
-        toggle_name,
-    );
-    let toggle_resp = toggle_resp.on_hover_text(toggle_name);
-    if kit::activated(ui, &toggle_resp) {
-        app.sidebar_open = !app.sidebar_open;
-    }
-    app.sidebar_toggle_hit = toggle_rect;
-    // 标签条内容区：按钮右侧到右缘；下面沿用原有 rect 全部算法（标签/加号/拖拽都自动避开按钮）。
-    let rect = Rect::from_min_max(Pos2::new(rect.left() + SIDEBAR_TOGGLE_ROOM, rect.top()), rect.max);
+    // 最新方向：工程模式固定 Binder 单栏工作区，不再提供收起/展开/双栏切换，标签直接从条左缘排。
+    // 文件模式保留标签栏最左侧的侧栏收起/展开 kit 图标按钮；欢迎页不画标签栏故无按钮。
+    let rect = if app.project.is_some() {
+        app.sidebar_toggle_hit = Rect::NOTHING;
+        rect
+    } else {
+        let toggle_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + SIDEBAR_TOGGLE_ROOM * 0.5, rect.center().y),
+            Vec2::splat(SIDEBAR_TOGGLE_SIZE),
+        );
+        let toggle_name = if app.sidebar_open {
+            if app.lang == Lang::Zh { "收起侧栏" } else { "Collapse sidebar" }
+        } else if app.lang == Lang::Zh { "展开侧栏" } else { "Expand sidebar" };
+        let toggle_glyph = if app.sidebar_open { "‹" } else { "›" };
+        let toggle_resp = kit::icon_button(
+            ui,
+            toggle_rect,
+            egui::Id::new("tabs_sidebar_toggle"),
+            toggle_glyph,
+            egui::FontId::new(18.0, egui::FontFamily::Proportional),
+            strip_fill,
+            true,
+            toggle_name,
+        );
+        let toggle_resp = toggle_resp.on_hover_text(toggle_name);
+        if kit::activated(ui, &toggle_resp) {
+            app.sidebar_open = !app.sidebar_open;
+        }
+        app.sidebar_toggle_hit = toggle_rect;
+        Rect::from_min_max(Pos2::new(rect.left() + SIDEBAR_TOGGLE_ROOM, rect.top()), rect.max)
+    };
 
     let font = egui::FontId::new(13.5, egui::FontFamily::Proportional);
     let tab_h = rect.height();

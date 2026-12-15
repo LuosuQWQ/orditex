@@ -136,7 +136,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp, detached: bool) {
 
             // 中英切换徽章已去掉（用户要求）：语言设置进了「首选项」。
 
-            // P3c：顶栏中部常显的工作视图分段控件「正文 | 卡片 | 大纲」（拆出去的单文档窗口不画）。
+            // 顶栏中部常显的工作视图分段控件「正文 | 卡片」（大纲已撤；拆出去的单文档窗口不画）。
             // 当前项 = accent_sel + accent 点（kit capsule RadioButton）；点一下直接把中栏切成对应 L2 视图。
             // 实机反馈：工作室的「文件模式」（无工程）里板式三态不可选，就不画；工程打开/切回才有。
             // 不画时不占位、不进标题拖动区抠洞（整段照旧可拖）；detached 单文档窗同样不画。
@@ -212,8 +212,8 @@ fn drag_region(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut LumenApp, drag:
     }
 }
 
-/// 顶栏可见的「正文 | 卡片 | 大纲」分段控件。返回托盘矩形（没画/放不下返回 None）。
-/// 宽裕时用全称（英文 Editor / Corkboard / Outliner），窄窗自动退到短标签（Write / Cards / Outline）并收紧内距；
+/// 顶栏可见的「正文 | 卡片」两态分段控件。返回托盘矩形（没画/放不下返回 None）。
+/// 宽裕时用全称（英文 Editor / Corkboard），窄窗自动退到短标签（Write / Cards）并收紧内距；
 /// 放在菜单右侧到窗口按钮左侧的可用空间里居中（空间不够时左靠可容纳处），不遮菜单/窗口键。
 fn draw_view_switch(ui: &mut egui::Ui, app: &mut LumenApp, menus_end: f32, min_left: f32, zh: bool) -> Option<Rect> {
     use crate::ui::corkboard::MainView;
@@ -404,7 +404,7 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
                 MenuAction::ToggleTheme,
             ),
         ],
-        // 4 = 工程（仅 `app.project.is_some()`）：项目搜索/全库替换 + 版本/回收站/检查器/连续预览/提及/统计/卡片大纲/体检。
+        // 4 = 工程（仅 `app.project.is_some()`）：项目搜索/全库替换 + 版本/回收站/检查器/连续预览/统计/卡片/体检。
         4 if app.project.is_some() => vec![
             (t("在工程中查找…", "Search in project…"), crate::shortcuts::hint("nav.project_search"), None, MenuAction::ProjectSearch),
             (t("项目内替换…", "Replace in project…"), crate::shortcuts::hint("edit.project_replace"), None, MenuAction::ShowReplace),
@@ -412,9 +412,8 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
             (t("回收站…", "Trash…"), "", None, MenuAction::ShowTrash),
             (t("检查器…", "Inspector…"), crate::shortcuts::hint("view.inspector"), None, MenuAction::ShowInspector),
             (t("连续预览…", "Continuous preview…"), crate::shortcuts::hint("view.collection"), None, MenuAction::ShowCollection),
-            (t("人物与设定…", "People & places…"), crate::shortcuts::hint("view.mentions"), None, MenuAction::ShowMentions),
             (t("写作统计…", "Writing stats…"), crate::shortcuts::hint("view.stats"), None, MenuAction::ShowStats),
-            (t("卡片与大纲…", "Corkboard & Outliner…"), crate::shortcuts::hint("view.board"), None, MenuAction::ShowBoard),
+            (t("卡片", "Corkboard"), crate::shortcuts::hint("view.board"), None, MenuAction::ShowBoard),
             (t("工程体检 / 备份…", "Project health & backup…"), crate::shortcuts::hint("view.health"), None, MenuAction::ShowHealth),
         ],
         _ => Vec::new(),
@@ -433,17 +432,15 @@ pub enum MenuAction {
     ShowHistory,
     /// F-24：回收站（恢复 / 永久删除 / 清空）
     ShowTrash,
-    /// F-22：检查器（文档元数据：摘要 / 状态 / 标签 / 关键词）
+    /// F-22：检查器（文档元数据：摘要 / 标签 / 关键词）
     ShowInspector,
     /// F-29：合集连续预览（只读）
     ShowCollection,
     /// F-26：项目内替换（全库替换：预览 / 勾选 / 先快照后事务写盘）
     ShowReplace,
-    /// F-27：人物与设定（提及表：用户指定的名字/词 → 次数与位置，点一条跳转）
-    ShowMentions,
     /// F-25：写作统计（今日 / 本次 / 章节目标 + 逐章字数表）
     ShowStats,
-    /// F-23 · P3c：卡片与大纲（卡片墙 + 大纲表）——中栏 L2 工作视图；菜单/快捷键切换，与顶栏可见分段控件同一真相源
+    /// F-23：卡片墙（正文预览 / 拖拽排序）——中栏 L2 工作视图；菜单/快捷键切换，与顶栏可见分段控件同一真相源
     ShowBoard,
     /// F-28：工程体检 / 备份 / 导入（L3 浮层：扫描报告、安全修复、备份 zip、导入工程）
     ShowHealth,
@@ -580,12 +577,12 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
                     );
                 }
             }
-            MenuAction::Undo => app.doc_mut().undo(),
+            MenuAction::Undo => app.undo_last(),
             MenuAction::Redo => app.doc_mut().redo(),
             MenuAction::CycleMode => app.cycle_render_mode(),
             MenuAction::ToggleToolbar => app.toolbar_open = !app.toolbar_open,
             MenuAction::ToggleLineNumbers => app.line_numbers = !app.line_numbers,
-            MenuAction::ToggleSidebar => app.sidebar_open = !app.sidebar_open,
+            MenuAction::ToggleSidebar => { if app.project.is_none() { app.sidebar_open = !app.sidebar_open; } },
             MenuAction::ToggleSpell => {
                 app.spell_on = !app.spell_on;
                 if !app.spell_on {
@@ -622,8 +619,7 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
             MenuAction::ShowInspector => app.inspector_open_panel(),
             MenuAction::ShowCollection => app.collection_open_panel(),
             MenuAction::ShowReplace => app.replace_open_panel(),
-            MenuAction::ShowMentions => app.mentions_open_panel(),
-            MenuAction::ShowBoard => app.board_toggle(),
+            MenuAction::ShowBoard => app.main_view_set(crate::ui::corkboard::MainView::Corkboard),
     MenuAction::ShowStats => app.stats_open_panel(),
             MenuAction::ShowHealth => app.health_open_panel(ctx),
             MenuAction::InsertImage => app.pending_dialog = Some(crate::dialog::Kind::InsertImage),

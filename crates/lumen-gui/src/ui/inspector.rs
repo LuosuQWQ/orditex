@@ -57,12 +57,14 @@ pub fn title(zh: bool) -> &'static str {
 
 /// 批注用的琥珀（选中下划线 / 侧栏筛选下划线）：暖琥珀令牌 `find_edge` 向墨色压一点，
 /// 在纸白与深色两套主题下对 surface / sidebar 都有足够对比。
+#[allow(dead_code)]
 pub fn annot_color() -> Color32 {
     theme::mix(theme::find_edge(), theme::ink(), 0.22)
 }
 
 /// 三态批校记号的墨色：草稿是铅笔灰的空圈，修订是琥珀的半圆，定稿是实心墨点。
 /// 形状本身就能区分（不只靠颜色），颜色全部从 theme 令牌派生。
+#[allow(dead_code)]
 pub fn status_color(s: DocStatus) -> Color32 {
     match s {
         DocStatus::Draft => theme::ink_faint(),
@@ -77,6 +79,7 @@ pub fn status_color(s: DocStatus) -> Color32 {
 /// - 定稿：实心圆点（定了）。
 ///
 /// 侧栏行右侧、检查器状态三选一、快捷键/用例截图共用这一支笔。
+#[allow(dead_code)]
 pub fn paint_status_mark(p: &egui::Painter, center: Pos2, r: f32, s: DocStatus, color: Color32) {
     let stroke_w = (r * 0.32).clamp(1.1, 1.6);
     match s {
@@ -103,6 +106,7 @@ pub fn paint_status_mark(p: &egui::Painter, center: Pos2, r: f32, s: DocStatus, 
 }
 
 /// 悬停提示 / 读屏用的状态词（中英两套）。
+#[allow(dead_code)]
 pub fn status_tip(s: DocStatus, zh: bool) -> String {
     if zh {
         format!("状态：{}", s.label(true))
@@ -200,13 +204,13 @@ pub fn gate_copy(gate: &HistoryGate, zh: bool) -> (String, String) {
             if zh {
                 (
                     "检查器只对工程里的文档生效".to_string(),
-                    "先打开或新建一个工程（文件 → 打开文件夹…），再把这份文档保存进工程，就能记下摘要、状态、标签和关键词。"
+                    "先打开或新建一个工程（文件 → 打开文件夹…），再把这份文档保存进工程，就能记下摘要、标签和关键词。"
                         .to_string(),
                 )
             } else {
                 (
                     "The inspector works on documents in a project".to_string(),
-                    "Open or create a project first (File, then Open folder…), save this document into it, and you can keep a synopsis, status, label and keywords."
+                    "Open or create a project first (File, then Open folder…), save this document into it, and you can keep a synopsis, label and keywords."
                         .to_string(),
                 )
             }
@@ -215,12 +219,12 @@ pub fn gate_copy(gate: &HistoryGate, zh: bool) -> (String, String) {
             if zh {
                 (
                     "这份文档还没有保存到工程里".to_string(),
-                    "先把它保存进工程（文件 → 保存为项目…），再回来写摘要和状态。".to_string(),
+                    "先把它保存进工程（文件 → 保存为项目…），再回来写摘要。".to_string(),
                 )
             } else {
                 (
                     "This document is not saved into a project yet".to_string(),
-                    "Save it into a project first (File, then Save as project…), then come back to add a synopsis and status."
+                    "Save it into a project first (File, then Save as project…), then come back to add a synopsis."
                         .to_string(),
                 )
             }
@@ -370,12 +374,8 @@ impl LumenApp {
         if synopsis != current.synopsis_text() {
             patch = patch.synopsis(synopsis);
         }
-        // 状态：只有选中的和当前不同才写；表单 None 表示「还没选」，不动旧值
-        if self.inspector.status != current.doc_status() {
-            if let Some(st) = self.inspector.status {
-                patch = patch.status(st);
-            }
-        }
+        // 产品简化批三：草稿/修订/定稿的 UI 已撤；保存摘要/标签/关键词时不再发送 status patch，
+        // manifest 里既有的 meta.status 原样保留（底层字段与 serde 继续兼容读取）。
         // 标签：去首尾空白后比较
         let label = self.inspector.label.trim().to_string();
         if label != current.label_text() {
@@ -500,6 +500,7 @@ fn save_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> (bool, Rect) {
 ///
 /// 状态层走 kit：未选 hover = `mix(surface, ink, 7%)`、pressed 13%、键盘 focus = `accent_wash` + 2pt accent 左条
 /// （不再用 accent 描边）；选中持续 `accent_sel` + 墨字 + 底部琥珀批注线（非颜色线索保留）。角色仍 RadioButton。
+#[allow(dead_code)]
 fn status_option(ui: &mut egui::Ui, st: DocStatus, on: bool, zh: bool) -> (bool, Rect) {
     let label = st.label(zh);
     let font = egui::FontId::new(12.5, egui::FontFamily::Proportional);
@@ -609,7 +610,6 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     let mut hits = InspectorHits::default();
     let mut close_clicked = false;
     let mut save_clicked = false;
-    let mut pick_status: Option<DocStatus> = None;
     let mut enter_armed_now = false;
 
     let area = egui::Area::new(egui::Id::new(PANEL_ID))
@@ -705,22 +705,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                                     hits.synopsis = Some(out.rect);
                                     ui.add_space(10.0);
 
-                                    // ---- 状态：三选一（批校记号 + 文字，选中项压琥珀批注线）----
-                                    caption(ui, zh, "状态", "Status");
-                                    ui.add_space(2.0);
-                                    let current_status = app.inspector.status;
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        for st in DocStatus::ALL {
-                                            let (clicked, rect) = status_option(ui, st, current_status == Some(st), zh);
-                                            hits.status_opts.push((st, rect));
-                                            if clicked && current_status != Some(st) {
-                                                pick_status = Some(st);
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(10.0);
-
+                                    // 产品简化批三：草稿 / 修订 / 定稿三选一与清除入口整段撤掉（不再画、不再占热区/焦点）。
                                     // ---- 标签：卷 / 线，单行 ----
                                     caption(ui, zh, "标签", "Label");
                                     ui.add_space(2.0);
@@ -835,10 +820,6 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
 
     // 交互结果在 Area 结束后统一执行（不在绘制闭包里再借一次 app）
     app.inspector.enter_armed = enter_armed_now;
-    if let Some(st) = pick_status {
-        app.inspector.status = Some(st);
-        app.inspector.status_line = None;
-    }
     if save_clicked {
         let _ = app.inspector_save();
     }

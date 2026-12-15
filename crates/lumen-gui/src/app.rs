@@ -1211,7 +1211,7 @@ pub enum ModalLayer {
 
 impl ModalLayer {
     /// 从低到高的全部层（与声明顺序一致；诊断与回归用）。
-    pub const ORDER: [ModalLayer; 22] = [
+    pub const ORDER: [ModalLayer; 21] = [
         ModalLayer::About,
         ModalLayer::SidebarRename,
         ModalLayer::Findbar,
@@ -1224,7 +1224,6 @@ impl ModalLayer {
         ModalLayer::Inspector,
         ModalLayer::Collection,
         ModalLayer::Corkboard,
-        ModalLayer::Mentions,
         ModalLayer::Replace,
         ModalLayer::Stats,
         ModalLayer::Health,
@@ -1246,6 +1245,13 @@ impl ModalLayer {
     pub fn dismissible_on_esc(self) -> bool {
         !matches!(self, ModalLayer::ConflictConfirm)
     }
+}
+
+/// 文件模式普通删除的一次性撤销缓冲：原路径 + 原文件全部字节（纯内存，不创建任何回收站目录）。
+#[derive(Debug, Clone)]
+pub struct DeletedFileUndo {
+    pub path: std::path::PathBuf,
+    pub bytes: Vec<u8>,
 }
 
 pub struct LumenApp {
@@ -1319,6 +1325,8 @@ pub struct LumenApp {
     pub view_switch_hits: crate::ui::corkboard::ViewSwitchHits,
     /// 批二：标签栏最左侧的侧栏展开/收起按钮本帧热区（欢迎页不画标签栏时为 NOTHING）。
     pub sidebar_toggle_hit: egui::Rect,
+    /// 最新方向：文件模式普通删除后的应用内撤销一次（Ctrl+Z / 编辑菜单撤销；工程删除不登记）。
+    pub deleted_file_undo: Option<DeletedFileUndo>,
     /// F-27：人物与设定（提及表）浮层开着没
     pub mentions_open: bool,
     /// F-27：提及表面板状态（词表 / 输入 / 缓存索引 / 回执 / 热区，见 `ui::mentions`）
@@ -2192,6 +2200,7 @@ impl LumenApp {
             board: crate::ui::corkboard::BoardState::default(),
             view_switch_hits: crate::ui::corkboard::ViewSwitchHits::default(),
             sidebar_toggle_hit: egui::Rect::NOTHING,
+            deleted_file_undo: None,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -2617,6 +2626,7 @@ impl LumenApp {
             board: crate::ui::corkboard::BoardState::default(),
             view_switch_hits: crate::ui::corkboard::ViewSwitchHits::default(),
             sidebar_toggle_hit: egui::Rect::NOTHING,
+            deleted_file_undo: None,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -2852,6 +2862,51 @@ pub fn default_save_name(doc: &Document) -> String {
         self.clear_ime();
         self.docs.push(doc);
         self.active = self.docs.len() - 1;
+    }
+
+    /// 编辑菜单 / Ctrl+Z 共用：有文件删除撤销缓冲时先撤销删除，否则撤销当前文稿编辑。
+    pub fn undo_last(&mut self) {
+        if self.deleted_file_undo.is_some() {
+            let _ = self.undo_file_delete();
+        } else {
+            self.doc_mut().undo();
+        }
+    }
+
+    /// 撤销最近一次文件模式普通删除：用原字节在原路径 create_new 写回（绝不覆盖同名新文件），成功后重新打开该文件。
+    /// 失败保留撤销缓冲并给出可见错误；没有撤销缓冲返回 false。
+    pub fn undo_file_delete(&mut self) -> bool {
+        let Some(u) = self.deleted_file_undo.take() else { return false };
+        let zh = self.lang == Lang::Zh;
+        if u.path.exists() {
+            self.last_error = Some(if zh { "无法撤销删除：原位置已经有同名文件，没有覆盖它。".into() } else { "Couldn't undo delete: a file with that name already exists; it was not overwritten.".to_string() });
+            self.deleted_file_undo = Some(u);
+            return false;
+        }
+        let res = (|| -> std::io::Result<()> {
+            if let Some(parent) = u.path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&u.path)?;
+            f.write_all(&u.bytes)?;
+            f.sync_all().ok();
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.last_error = None;
+                self.sidebar.invalidate();
+                self.open_path(u.path.clone());
+                self.sidebar.toast(if zh { "已撤销删除，文件已恢复".to_string() } else { "Delete undone; file restored".to_string() }, self.ui_now);
+                true
+            }
+            Err(e) => {
+                self.last_error = Some(if zh { format!("撤销删除失败：{e}") } else { format!("Couldn't undo delete: {e}") });
+                self.deleted_file_undo = Some(u);
+                false
+            }
+        }
     }
 
     /// 让当前活动文档成为可直接书写的空白未命名稿（清欢迎页）：新建工程成功 / 打开无文档工程后调用。
@@ -5558,7 +5613,7 @@ pub fn default_save_name(doc: &Document) -> String {
         add(self.inspector_open, ModalLayer::Inspector);
         add(self.collection_open, ModalLayer::Collection);
         add(self.board_open, ModalLayer::Corkboard);
-        add(self.mentions_open, ModalLayer::Mentions);
+        // 产品简化批三：人物与设定（提及表）UI 已撤，永不进入模态栈。
         add(self.replace_open, ModalLayer::Replace);
         add(self.stats_open, ModalLayer::Stats);
         add(self.health_open, ModalLayer::Health);
@@ -5814,14 +5869,11 @@ pub fn default_save_name(doc: &Document) -> String {
             let m = crate::theme::mode().toggled();
             self.set_theme(m, ctx);
         }
-        // F-27：Ctrl+Shift+M 人物与设定（提及表）。必须排在 Ctrl+M（显示档位）之前消费：
-        // 后者只看 command 按下 + M（不区分 shift），不先拿走 Ctrl+Shift+M 会一次触发两件事。
-        let mentions_key = ctx.input_mut(|i| {
+        // 产品简化批三：人物与设定（提及表）已撤，Ctrl+Shift+M 不再打开任何面板。
+        // 仍先吞掉这个组合：下面的 Ctrl+M 显示档位只看 command+M（不区分 shift），不吞会误触发换档。
+        let _ = ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::M)
         });
-        if mentions_key && !self.palette_open {
-            self.mentions_open_panel();
-        }
         // F-28：Ctrl+Shift+E 工程体检 / 备份（浮层关着时打开；开着时由 Health 层自己收起）。
         // 不与其他全局组合冲突（E 未被任何既有快捷键/菜单占用）。
         let health_key = ctx.input_mut(|i| {
@@ -5974,7 +6026,8 @@ pub fn default_save_name(doc: &Document) -> String {
             self.palette_just_opened = self.palette_open;
             self.palette_armed = false;
         }
-        if ctrl_b {
+        if ctrl_b && self.project.is_none() {
+            // 工程模式固定 Binder 单栏工程工作区，不再收起/展开；文件模式保留 Ctrl+B。
             self.sidebar_open = !self.sidebar_open;
         }
         // 注意：Ctrl+B 已经绑定"折叠侧栏"，加粗必须用别的键，否则一次按键两件事
@@ -6009,7 +6062,11 @@ pub fn default_save_name(doc: &Document) -> String {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
         }
         if undo_key && !self.palette_open {
-            self.doc_mut().undo();
+            if self.deleted_file_undo.is_some() {
+                self.undo_last();
+            } else {
+                self.doc_mut().undo();
+            }
         }
         if redo_key && !self.palette_open {
             self.doc_mut().redo();
@@ -6075,6 +6132,10 @@ impl LumenApp {
             use lumen_core::TextBuffer;
             main && self.doc().show_welcome && self.doc().buffer.len_bytes() == 0 && !self.palette_open && !self.board_open
         };
+        // 最新方向：工程模式固定 Binder 常显单栏工程工作区（欢迎页仍无家具）；文件模式保留侧栏开关。
+        if main && self.project.is_some() && !welcome_now {
+            self.sidebar_open = true;
+        }
         if main && self.sidebar_open && !welcome_now {
             // 可拖拽改宽度：**不能**用 `exact_width`（它会覆盖拖拽结果），
             // 用 default_width + width_range，拖完把新宽度记回 `sidebar_w`
@@ -6161,7 +6222,6 @@ impl LumenApp {
             crate::ui::collection::draw(ctx, self);
             // P3c：卡片墙 / 大纲表已归位中栏 L2（见 draw_window → corkboard::draw_in），不再在浮层区画居中 Area。
             // F-27：人物与设定（提及表）浮层（只读；点命中跳转并关闭，把键盘交还正文）
-            crate::ui::mentions::draw(ctx, self);
             // F-26：项目内替换浮层（预览 / 勾选 / 先快照后事务写盘）
             crate::ui::replace::draw(ctx, self);
             // F-25：写作统计浮层（今日 / 本次 / 章节目标 + 逐章字数表 + 目标设置）

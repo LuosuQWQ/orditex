@@ -230,9 +230,8 @@ const PROJECT_ONLY: &[Entry] = &[
     Entry { menu_zh: "回收站…", menu_en: "Trash…", pal_id: "view.trash", pal_zh: "回收站", pal_en: "Trash", shortcut: None, action: titlebar::MenuAction::ShowTrash },
     Entry { menu_zh: "检查器…", menu_en: "Inspector…", pal_id: "view.inspector", pal_zh: "检查器（文档元数据）", pal_en: "Inspector (document metadata)", shortcut: Some("view.inspector"), action: titlebar::MenuAction::ShowInspector },
     Entry { menu_zh: "连续预览…", menu_en: "Continuous preview…", pal_id: "view.collection", pal_zh: "连续预览", pal_en: "Continuous preview", shortcut: Some("view.collection"), action: titlebar::MenuAction::ShowCollection },
-    Entry { menu_zh: "人物与设定…", menu_en: "People & places…", pal_id: "view.mentions", pal_zh: "人物与设定", pal_en: "People & places", shortcut: Some("view.mentions"), action: titlebar::MenuAction::ShowMentions },
     Entry { menu_zh: "写作统计…", menu_en: "Writing stats…", pal_id: "view.stats", pal_zh: "写作统计", pal_en: "Writing stats", shortcut: None, action: titlebar::MenuAction::ShowStats },
-    Entry { menu_zh: "卡片与大纲…", menu_en: "Corkboard & Outliner…", pal_id: "view.board", pal_zh: "卡片与大纲", pal_en: "Corkboard & Outliner", shortcut: Some("view.board"), action: titlebar::MenuAction::ShowBoard },
+    Entry { menu_zh: "卡片", menu_en: "Corkboard", pal_id: "view.board", pal_zh: "卡片", pal_en: "Corkboard", shortcut: Some("view.board"), action: titlebar::MenuAction::ShowBoard },
     Entry { menu_zh: "工程体检 / 备份…", menu_en: "Project health & backup…", pal_id: "view.health", pal_zh: "工程体检 / 备份（体检、修复、备份 zip、导入）", pal_en: "Project health & backup (check, fix, backup zip, import)", shortcut: Some("view.health"), action: titlebar::MenuAction::ShowHealth },
 ];
 
@@ -271,6 +270,9 @@ impl H {
 
 fn palette_ids(h: &H) -> Vec<&'static str> {
     palette::visible_items_for_test(&h.app).into_iter().map(|(id, _, _)| id).collect()
+}
+fn zh_menu_names(app: &LumenApp) -> Vec<String> {
+    menu_items(app, PROJECT_MENU_SLOT).into_iter().map(|i| i.0.to_string()).collect()
 }
 // ============================================================ 1. 文件模式（无工程）：一切工程专属入口都不出现、搜不到、点不中
 
@@ -317,6 +319,14 @@ fn file_mode_hides_switch_project_menu_and_scoped_palette() {
     let all_schema = palette::all_items_for_test();
     assert!(all_schema.iter().any(|(id, ..)| *id == "project.new"));
     assert!(all_schema.iter().any(|(id, ..)| *id == "view.board"), "完整命令表仍供模式/文档测试检查");
+    // 产品简化批三：人物与设定、收藏/保存的搜索、大纲都不再有命令面板入口（连全量表也没有）。
+    for gone in ["view.mentions", "view.favorites", "view.saved_searches", "view.outline", "ui.favorite", "project.favorite"] {
+        assert!(!all_schema.iter().any(|(id, ..)| *id == gone), "已撤功能不该留在命令表：{gone}");
+    }
+    assert!(!shortcuts::ALL.iter().any(|s| s.id == "view.mentions" || s.keys == "Ctrl+Shift+M"), "Ctrl+Shift+M 人物与设定快捷键已撤（Ctrl+M 换档仍保留）");
+    assert!(shortcuts::ALL.iter().any(|s| s.id == "view.board" && s.keys == "Ctrl+Shift+O"), "卡片快捷键保留");
+    let board_item = all_schema.iter().find(|(id, ..)| *id == "view.board").unwrap();
+    assert_eq!((board_item.1, board_item.2), ("卡片", "Corkboard"), "命令面板只留卡片，不再叫卡片与大纲");
 
     // 真实打开面板逐条搜工程专属名字：候选里一个都不列出；Enter 也不会执行。
     h.chord(ctrl(), Key::K);
@@ -365,22 +375,41 @@ fn file_mode_hides_switch_project_menu_and_scoped_palette() {
 // ============================================================ 2. 工程模式：工程菜单出现、10 项归位且中英/键位/三入口名字一致；顶栏三态可见可点
 
 #[test]
-fn project_mode_menu_contains_all_ten_items_with_consistent_names_keys_and_a11y() {
+fn project_mode_menu_items_have_consistent_names_keys_and_two_state_view_switch() {
     let dir = fixture("project-visible");
     let mut h = H::new(1280.0, 800.0);
     h.attach(&dir);
     let out = h.idle();
     let sw = h.app.view_switch_hits.clone();
-    assert!(!tray_empty(&sw), "工程模式顶栏三态应真实画出：{sw:?}");
-    assert!(sw.tray.width() >= 150.0 && sw.tray.bottom() <= theme::TITLE_BAR_H);
+    assert!(!tray_empty(&sw), "工程模式顶栏两态应真实画出：{sw:?}");
+    assert!(sw.tray.width() >= 100.0 && sw.tray.bottom() <= theme::TITLE_BAR_H, "两态托盘应紧凑但仍可点：{sw:?}");
+    assert_eq!(sw.outline, Rect::NOTHING, "大纲已撤：不应有 outline 热区");
     let top = title_text(&out, 1280.0).join("|");
-    for w in ["lumen", "文件", "编辑", "视图", "工程", "正文", "卡片", "大纲"] {
+    for w in ["lumen", "文件", "编辑", "视图", "工程", "正文", "卡片"] {
         assert!(top.contains(w), "中文工程模式标题栏缺「{w}」：{top}");
     }
+    for banned in ["大纲", "人物与设定", "收藏", "保存的搜索"] {
+        assert!(!top.contains(banned), "工程模式标题栏不该再画「{banned}」：{top}");
+    }
     let tray_texts = texts_in(&out, sw.tray).join("|");
-    for w in ["正文", "卡片", "大纲"] {
+    for w in ["正文", "卡片"] {
         assert!(tray_texts.contains(w), "顶栏托盘应画出「{w}」：{tray_texts}");
     }
+    assert!(!tray_texts.contains("大纲") && !tray_texts.contains("Outline"), "顶栏不再有第三态：{tray_texts}");
+    // 人物与设定：菜单、命令面板、快捷键、模态栈里都不存在；Ctrl+Shift+M 不再开面板，也不误触发 Ctrl+M 换档。
+    for gone in ["人物与设定", "People & places"] {
+        assert!(!menu_items(&h.app, 3).iter().any(|i| i.0.contains(gone)) && !menu_items(&h.app, 2).iter().any(|i| i.0.contains(gone)), "视图/编辑菜单不该有 {gone}");
+    }
+    assert!(!zh_menu_names(&h.app).iter().any(|n| n.contains("人物与设定") || n.contains("大纲")), "工程菜单不应再有人物与设定/大纲");
+    assert!(!palette_ids(&h).iter().any(|id| *id == "view.mentions"), "命令面板不应有人物与设定");
+    let mode_before = h.app.render_mode;
+    let cmd_shift = Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE };
+    h.chord(cmd_shift, Key::M);
+    assert!(!h.app.mentions_open, "Ctrl+Shift+M 不应打开人物与设定");
+    assert_eq!(h.app.render_mode, mode_before, "已撤的 Ctrl+Shift+M 也不该落进 Ctrl+M 去换显示档位");
+    assert!(!h.app.modal_stack().contains(&lumen_gui::app::ModalLayer::Mentions), "Mentions 不再进入模态栈");
+    assert!(!lumen_gui::app::ModalLayer::ORDER.contains(&lumen_gui::app::ModalLayer::Mentions), "ORDER 已移除 Mentions");
+    let _ = h.settle(2);
 
     // 三个动作的归位：工程菜单恰好 10 项，顺序即表；视图/编辑只剩通用项。
     let zh_menu = menu_items(&h.app, PROJECT_MENU_SLOT);
@@ -424,10 +453,11 @@ fn project_mode_menu_contains_all_ten_items_with_consistent_names_keys_and_a11y(
     // 中文 a11y：工程菜单节点 + 顶栏三枚 RadioButton 及选中态。
     let nodes = collect_a11y(&mut h, 6);
     assert!(find_node(&nodes, "MenuItem", "工程").is_some(), "中文工程模式 a11y 缺「工程」菜单：{nodes:?}");
-    for (name, sel) in [("正文视图", true), ("卡片视图", false), ("大纲视图", false)] {
+    for (name, sel) in [("正文视图", true), ("卡片视图", false)] {
         let n = find_node(&nodes, "RadioButton", name).unwrap_or_else(|| panic!("中文 a11y 缺顶栏 {name}：{nodes:?}"));
         assert_eq!(n.selected, Some(sel), "{name} 选中态");
     }
+    assert!(find_node(&nodes, "RadioButton", "大纲视图").is_none(), "中文 a11y 不该再有大纲视图");
 
     // 英文工程模式：Project 菜单、菜单 10 项全英文且无中文；顶栏三态全称可见（1280 宽余量足）。
     h.app.lang = Lang::En;
@@ -436,9 +466,10 @@ fn project_mode_menu_contains_all_ten_items_with_consistent_names_keys_and_a11y(
     for w in ["lumen", "File", "Edit", "View", "Project"] {
         assert!(top.contains(w), "英文工程模式标题栏缺 {w}：{top}");
     }
-    for w in ["Editor", "Corkboard", "Outliner"] {
-        assert!(top.contains(w), "英文工程模式顶栏缺三态全称 {w}：{top}");
+    for w in ["Editor", "Corkboard"] {
+        assert!(top.contains(w), "英文工程模式顶栏缺两态全称 {w}：{top}");
     }
+    assert!(!top.contains("Outliner") && !top.contains("Outline"), "英文顶栏不该再有大纲/短标签：{top}");
     assert!(!has_cjk(&top), "英文工程模式标题栏夹了中文：{top}");
     let en_menu = menu_items(&h.app, PROJECT_MENU_SLOT);
     assert_eq!(en_menu.len(), PROJECT_ONLY.len());
@@ -449,11 +480,13 @@ fn project_mode_menu_contains_all_ten_items_with_consistent_names_keys_and_a11y(
     }
     let nodes = collect_a11y(&mut h, 6);
     assert!(find_node(&nodes, "MenuItem", "Project").is_some(), "英文 a11y 缺 Project 菜单：{nodes:?}");
-    for (name, sel) in [("Editor view", true), ("Corkboard view", false), ("Outliner view", false)] {
+    for (name, sel) in [("Editor view", true), ("Corkboard view", false)] {
         let n = find_node(&nodes, "RadioButton", name).unwrap_or_else(|| panic!("英文 a11y 缺顶栏 {name}：{nodes:?}"));
         assert_eq!(n.selected, Some(sel), "{name} selected");
         assert!(!has_cjk(name));
     }
+    assert!(find_node(&nodes, "RadioButton", "Outliner view").is_none(), "英文 a11y 不该再有大纲视图");
+    assert!(!find_node(&nodes, "RadioButton", "Corkboard view").unwrap().name.contains("Outliner"));
     // 返回中文，真点顶栏「卡片」→ 中栏进入 Corkboard；工程菜单仍在。
     h.app.lang = Lang::Zh;
     let _ = h.settle(3);
@@ -501,16 +534,13 @@ fn every_project_menu_item_clicks_and_reaches_its_real_action() {
                 assert!(h.app.collection_open, "连续预览… 应打开连续预览");
                 h.app.collection_open = false;
             }
-            MenuAction::ShowMentions => {
-                assert!(h.app.mentions_open, "人物与设定… 应打开提及表");
-                h.app.mentions_open = false;
-            }
             MenuAction::ShowStats => {
                 assert!(h.app.stats_open, "写作统计… 应打开写作统计");
                 h.app.stats_open = false;
             }
             MenuAction::ShowBoard => {
-                assert!(h.app.board_open && h.app.main_view() == MainView::Corkboard, "卡片与大纲… 应切到中栏卡片墙");
+                assert!(h.app.board_open && h.app.main_view() == MainView::Corkboard, "卡片 应切到中栏卡片墙");
+                assert_eq!(h.app.board.view, lumen_gui::ui::corkboard::BoardView::Corkboard, "只可能是卡片墙，不再有大纲");
                 h.app.board_close();
             }
             MenuAction::ShowHealth => {
@@ -573,12 +603,29 @@ fn closing_or_switching_project_hides_then_restores_project_only_entries() {
     assert_eq!(menu_items(&h.app, PROJECT_MENU_SLOT).len(), PROJECT_ONLY.len());
     assert!(palette_ids(&h).contains(&"view.board"));
     assert_eq!(h.app.project.as_ref().unwrap().root(), b.as_path());
-    // 顶栏三态在 B 上真实可点：大纲 → 中栏 Outliner。
+    // 顶栏两态在 B 上真实可点：卡片 → 中栏卡片墙；没有 outline 热区、大纲不可进入/无绘制。
     let sw = h.app.view_switch_hits.clone();
-    let _ = h.fresh_click_at(sw.outline.center());
+    assert_eq!(sw.outline, Rect::NOTHING, "顶栏不再有 outline 热区");
+    let _ = h.fresh_click_at(sw.cards.center());
     let _ = h.settle(4);
-    assert_eq!(h.app.main_view(), MainView::Outliner);
+    assert_eq!(h.app.main_view(), MainView::Corkboard);
     assert!(h.app.board_open);
+    let out = h.settle(2);
+    let btxt = painted_text(&out);
+    assert!(!btxt.contains("大纲") && !btxt.contains("Outliner") && !btxt.contains("状态"), "卡片视图不再画大纲子页签/状态装饰：\n{btxt}");
+    assert_eq!(h.app.board.hits.tab_outline, Rect::NOTHING, "旧大纲子页签热区必须为空");
+    // 只保留两态：点顶栏「正文」回编辑器；强行调用兼容枚举 Outliner 也只落卡片墙，不绘制大纲。
+    let sw = h.app.view_switch_hits.clone();
+    let _ = h.fresh_click_at(sw.editor.center());
+    let _ = h.settle(4);
+    assert_eq!(h.app.main_view(), MainView::Editor);
+    assert!(!h.app.board_open);
+    h.app.main_view_set(MainView::Outliner);
+    let _ = h.settle(3);
+    assert_eq!(h.app.main_view(), MainView::Corkboard, "Outliner 只是兼容枚举，不成为可到达视图");
+    assert_eq!(h.app.board.view, lumen_gui::ui::corkboard::BoardView::Corkboard);
+    let _ = h.settle(2);
+    assert!(h.app.board.hits.rows.is_empty(), "不再绘制大纲行");
     let _ = std::fs::remove_dir_all(&a);
     let _ = std::fs::remove_dir_all(&b);
 }

@@ -320,24 +320,15 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 app.sidebar.renaming.as_ref().map(|(k, _)| k.clone()), app.sidebar.selected);
         }
     }
-    // F-22：工程视图（Binder + 有工程）在列表上方留一小行状态筛选（全部 / 草稿 / 修订 / 定稿）。
-    // 只影响侧栏显示哪几行：不改 manifest、不删数据、不动展开集合。
-    let show_filter = app.sidebar.mode() == Mode::Binder && app.project.is_some();
-    if show_filter {
-        let fr = Rect::from_min_size(
-            egui::pos2(rect.left(), rect.top() + theme::TAB_BAR_H + 2.0),
-            Vec2::new(rect.width(), FILTER_H - 2.0),
-        );
-        status_filter_row(ui, fr, app);
-    } else {
-        app.sidebar.filter_hits.clear();
-    }
-    let top = rect.top() + theme::TAB_BAR_H + 6.0 + if show_filter { FILTER_H } else { 0.0 };
+    // 产品简化批三：草稿/修订/定稿状态筛选控件整行撤掉。列表直接从标题栏下方开始（不再预留 FILTER_H）。
+    app.sidebar.filter_hits.clear();
+    let top = rect.top() + theme::TAB_BAR_H + 6.0;
     let area = Rect::from_min_max(egui::pos2(rect.left(), top), rect.max);
 
     // P3b：回收站是工程 Binder 树里的最后一个文件夹样式节点（不是独立浮层/固定区）。
     // 先量出它这一帧的高度（展开时同时按需从磁盘读条目），再接在普通行之后一起滚。
-    let show_trash = app.sidebar.mode() == Mode::Binder && app.project.is_some();
+    // 最新方向：工程侧只保留一个归档特殊文件夹；回收站旧节点/代码保留兼容但产品上不再露出。
+    let show_trash = false;
     let trash_plan = if show_trash {
         Some(crate::ui::trash::plan(ui, app, area.width()))
     } else {
@@ -352,12 +343,6 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         app.sidebar.row_hits.clear();
         app.sidebar.tail_hits.clear();
         if trash_h <= 0.0 {
-            if show_filter {
-                if let MetaFilter::Status(want) = app.sidebar.filter {
-                    filtered_empty_state(ui, area, want, app);
-                    return;
-                }
-            }
             empty_state(ui, area, app);
             return;
         }
@@ -403,14 +388,8 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     let painter = ui.painter_at(area);
     painter.rect_filled(area, egui::Rounding::ZERO, theme::sidebar());
     if rows_empty && trash_h > 0.0 {
-        // 空工程/筛选无命中：空态照旧画在整个列表区（文案与按钮位置不变）；回收站节点排在它下面（见 trash_top_rel）。
-        if show_filter {
-            if let MetaFilter::Status(want) = app.sidebar.filter {
-                filtered_empty_state(ui, area, want, app);
-            }
-        } else {
-            empty_state(ui, area, app);
-        }
+        // 空工程：空态照旧画在整个列表区；回收站节点排在它下面（见 trash_top_rel）。
+        empty_state(ui, area, app);
     }
 
     let mut clicked: Option<String> = None;
@@ -433,34 +412,17 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         }
         let selected = app.sidebar.selected.as_deref() == Some(row.key.as_str());
         app.sidebar.row_hits.push((row.key.clone(), row_rect));
-        // 文件行 = ListItem：名字用文件名，选中态交给读屏器念"已选中"
-        // F-22：这一行是不是带三态状态的文档行（旧文档没状态 → None：名字不变、什么都不多画）。
-        let row_st = row_doc_status(&row);
-        let zh_lang = app.lang == crate::i18n::Lang::Zh;
-        let row_name = match row_st {
-            Some(st) => {
-                if zh_lang {
-                    format!("{}，状态：{}", row.title, st.label(true))
-                } else {
-                    format!("{}, status: {}", row.title, st.label(false))
-                }
-            }
-            None => row.title.clone(),
-        };
+        // 文件行 = ListItem：名字只有文件名，选中态交给读屏器念"已选中"。
+        // 产品简化批三：不再把草稿/修订/定稿塞进读屏名字，也没有行悬停状态提示。
         let resp = a11y::interact_with(
             ui,
             row_rect,
             egui::Id::new(("sbrow", &row.key)),
             Sense::click_and_drag(),
             Role::ListItem,
-            row_name,
+            row.title.clone(),
             |b| b.set_selected(selected),
         );
-        // 悬停整行时说明状态词（记号本身只有 8px，不另做一个小热区去抢行的点击）
-        let resp = match row_st {
-            Some(st) => resp.on_hover_text(crate::ui::inspector::status_tip(st, zh_lang)),
-            None => resp,
-        };
         // 行的"悬停"按**指针位置**算，不用 `resp.hovered()`：
         // 行尾的归档图标一冒出来就成了那一层最上面的控件，行的 `hovered()` 立刻变 false，
         // 于是图标在自己出现的下一帧就消失、点不到（表现为"悬停有图标，一点就没了"）。
@@ -544,20 +506,16 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             text_x += 12.0;
         }
 
-        // ---- F-22：行右侧的「页边」——从右往左依次是 状态批校记号 / 字数 / 卷线小签 ----
+        // ---- 行右侧的「页边」——从右往左只有 字数 / 卷线小签 ----
+        // 产品简化批三：状态批校记号与旧 status 自由文本都不再显示（manifest 的 meta.status 仍兼容读取，只是不上屏）。
         //
         // 行尾要放图标（归档 / 锁定）时，字要给它们让位——不然字压在图标的圈里，
         // 两个都看不清。让位宽度 = 图标 18 + 两侧留白。
         let tail_w = row_tail_width(&row, binder_mode, row_hovered);
         let cy = row_rect.center().y;
         let small_font = egui::FontId::new(10.5, egui::FontFamily::Proportional);
-        // 记号槽：只有认得的三态才占位；没有状态的旧文档 / 认不出的自由文本 → 不画记号、不多占地方。
-        let mark_slot = if row_st.is_some() { MARK_R * 2.0 + 6.0 } else { 0.0 };
-        let mut margin_left = row_rect.right() - 12.0 - tail_w - mark_slot;
-        // 字数：有字数给数字；没字数时，认不出的旧 status 自由文本仍按老样子写在右边
-        // （三态的文本已经由记号表达，不再把存储串 draft / final 原样写出来）。
-        let legacy_status = if row_st.is_some() { String::new() } else { row.status.clone().unwrap_or_default() };
-        let right_text = if row.words > 0 { format!("{}", row.words) } else { legacy_status };
+        let mut margin_left = row_rect.right() - 12.0 - tail_w;
+        let right_text = if row.words > 0 { format!("{}", row.words) } else { String::new() };
         let right_w = if right_text.is_empty() {
             0.0
         } else {
@@ -605,13 +563,9 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             }
         }
 
-        // 页边：字数 → 批校记号（最右，贴着行尾图标）
+        // 页边：只有字数（没有状态记号）
         if right_w > 0.0 {
             painter.text(egui::pos2(words_right, cy), Align2::RIGHT_CENTER, right_text, small_font.clone(), theme::ink_faint());
-        }
-        if let Some(st) = row_st {
-            let center = egui::pos2(row_rect.right() - 12.0 - tail_w - MARK_R, cy);
-            crate::ui::inspector::paint_status_mark(&painter, center, MARK_R, st, crate::ui::inspector::status_color(st));
         }
 
         // ---- 行尾图标（用户 #6 / #8）----
@@ -626,11 +580,11 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 Vec2::new(18.0, 18.0),
             );
             let name = match icon {
-                super::actions::TailIcon::Trash => {
-                    if app.lang == crate::i18n::Lang::Zh { "移入回收站" } else { "Move to trash" }
+                super::actions::TailIcon::Archive => {
+                    if app.lang == crate::i18n::Lang::Zh { "归档这份文档" } else { "Archive this doc" }
                 }
                 super::actions::TailIcon::Lock => {
-                    if app.lang == crate::i18n::Lang::Zh { "已锁定：不能编辑、不能移入回收站" } else { "Locked: no editing or trashing" }
+                    if app.lang == crate::i18n::Lang::Zh { "已锁定：不能编辑、不能归档" } else { "Locked: no editing or archiving" }
                 }
             };
             // 锁只做显示（点它不动手）；归档图标是可点的。
@@ -638,7 +592,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             // 命中判定用**原始指针**（按下→松开都在图标里才算一次点击）：
             // 图标是叠在行上面画的，`ui.interact` 的 clicked() 会被下面那一行的
             // `click_and_drag` 抢走（实测按下去图标就 hovered=false，永远点不动）。
-            let tail_resp = if matches!(icon, super::actions::TailIcon::Trash) {
+            let tail_resp = if matches!(icon, super::actions::TailIcon::Archive) {
                 let r = a11y::interact(ui, rect, egui::Id::new(("sbtail", &row.key)), Sense::click(), Role::Button, name);
                 if r.hovered() {
                     painter.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
@@ -676,7 +630,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 theme::ink_dim()
             };
             let btn = match icon {
-                super::actions::TailIcon::Trash => super::actions::FooterBtn::Delete,
+                super::actions::TailIcon::Archive => super::actions::FooterBtn::Archive,
                 super::actions::TailIcon::Lock => super::actions::FooterBtn::Lock,
             };
             super::actions::paint_footer_icon(&painter, rect, btn, color);
@@ -894,13 +848,13 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     if ui.input(|i| i.pointer.any_released()) {
         app.sidebar.tail_pressed = None;
     }
-    // 行尾回收站图标：点一下即移入回收站（工程 → .lumen/trash；文件模式 → 系统回收站）。
-    // 命中尾标这一下不再当成行点击打开文档（否则文件模式回收失败时随后的 open_row 会把错误提示清掉）。
+    // 行尾归档图标：工程模式点一下即归档进 .lumen/archive（文档保留在归档特殊箱里）。
+    // 命中尾标这一下不再当成行点击打开文档。
     let tail_fired = tail_clicked.is_some();
     if let Some(k) = tail_clicked {
         let now = ui.input(|i| i.time);
         app.sidebar.selected = Some(k.clone());
-        super::actions::delete_row(app, &k, now);
+        super::actions::archive_row(app, &k, now);
     }
 
     // 右键：工程模式只给「归档」（归档区给「清空归档 / 删除」），文件模式给「删除」
@@ -931,13 +885,16 @@ fn row_tail_width(row: &Row, binder_mode: bool, hovered: bool) -> f32 {
 /// - 锁着 → 锁（一直有，用户 #8：锁定状态在行尾显示锁定图标）
 /// - 工程模式 + 可归档的文档 + 悬停 → 归档（用户 #6）
 /// - 归档区里的、非文档的、文件模式的 → 不画
-pub fn tail_icon_for(row: &Row, _project_mode: bool, hovered: bool) -> Option<super::actions::TailIcon> {
-    // 锁着 → 一直显示锁（不可点击；锁定禁止移入回收站）。其余文档悬停 → 回收站图标（工程与文件模式都适用）。
+pub fn tail_icon_for(row: &Row, project_mode: bool, hovered: bool) -> Option<super::actions::TailIcon> {
+    // 最新方向：工程模式普通文档悬停显示归档图标；锁定一直显示锁且不可点；文件模式不画尾标（右键删除即可）。
+    if !project_mode {
+        return None;
+    }
     if row.locked && matches!(row.kind, RowKind::Doc | RowKind::Missing | RowKind::External) {
         return Some(super::actions::TailIcon::Lock);
     }
-    if matches!(row.kind, RowKind::Doc | RowKind::External) && !row.archived && hovered {
-        return Some(super::actions::TailIcon::Trash);
+    if row.kind == RowKind::Doc && !row.archived && hovered {
+        return Some(super::actions::TailIcon::Archive);
     }
     None
 }
@@ -1344,6 +1301,7 @@ pub const MARK_R: f32 = 4.0;
 ///
 /// 只有文档（含磁盘缺失的文档行）才画；没有状态、或状态是认不出的旧自由文本 → `None`（不打扰）。
 /// 文件夹 / 归档区 / 外部资源 / 目录章节行一律不画。
+#[allow(dead_code)]
 pub fn row_doc_status(row: &Row) -> Option<DocStatus> {
     match row.kind {
         RowKind::Doc | RowKind::Missing => row.status.as_deref().and_then(DocStatus::parse),
@@ -1358,6 +1316,7 @@ pub fn is_color_label(label: &str) -> bool {
 }
 
 /// F-22：筛选后一行都没有时的两行文案（短句，不折行；和 `empty_copy` 同样的宽度约束）。
+#[allow(dead_code)]
 pub fn filtered_empty_copy(want: DocStatus, zh: bool) -> (&'static str, &'static str) {
     match (want, zh) {
         (DocStatus::Draft, true) => ("没有「草稿」的文档", "切回「全部」就能看到所有稿子"),
@@ -1375,6 +1334,7 @@ pub fn filtered_empty_copy(want: DocStatus, zh: bool) -> (&'static str, &'static
 /// 文字页签的形制和顶栏模式页签一致：选中 = 墨色字 + 底部一条琥珀批注线（不只靠颜色）+ 读屏「已选中」；
 /// 未选中是 ink_faint；悬停 ink_dim + 手型光标。每个页签的 a11y 名字是「筛选：草稿」。
 /// 本帧四个页签的矩形记在 `app.sidebar.filter_hits`（用例 / 截图脚本按它点）。
+#[allow(dead_code)]
 fn status_filter_row(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     let zh = app.lang == crate::i18n::Lang::Zh;
     let painter = ui.painter_at(rect);
@@ -1431,6 +1391,7 @@ fn status_filter_row(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
 
 /// F-22：筛选后空态 —— 说清是「这一档一稿都没有」，并给下一步：
 /// 一个「显示全部文档」按钮（上面的「全部」页签也点得回去）。
+#[allow(dead_code)]
 fn filtered_empty_state(ui: &mut egui::Ui, area: Rect, want: DocStatus, app: &mut LumenApp) {
     let painter = ui.painter_at(area);
     let zh = app.lang == crate::i18n::Lang::Zh;

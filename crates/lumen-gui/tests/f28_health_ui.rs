@@ -1023,6 +1023,7 @@ fn palette_menu_shortcut_and_layer_order_are_consistent() {
 
     // I1 层级：Health 在 Stats 之上、在命令面板与确认框之下；Esc 可关
     let order = ModalLayer::ORDER;
+    assert!(!order.contains(&ModalLayer::Mentions), "批三撤人物与设定后 Mentions 不再进入 ORDER");
     let pos = |l: ModalLayer| order.iter().position(|x| *x == l).unwrap_or_else(|| panic!("ORDER 缺 {l:?}"));
     assert!(pos(ModalLayer::Stats) < pos(ModalLayer::Health));
     assert!(pos(ModalLayer::Health) < pos(ModalLayer::Palette));
@@ -1030,7 +1031,7 @@ fn palette_menu_shortcut_and_layer_order_are_consistent() {
     assert!(pos(ModalLayer::Health) < pos(ModalLayer::CloseConfirm));
     assert!(ModalLayer::Health.dismissible_on_esc());
     assert!(ModalLayer::Health.blocks_editor());
-    assert_eq!(order.len(), 22, "ModalLayer::ORDER 应含新层（含 L4 NewProject）且与枚举一致");
+    assert_eq!(order.len(), 21, "ModalLayer::ORDER 应含新层（含 L4 NewProject；批三撤 Mentions 后 21 层）且与枚举一致");
 
     // 真实命令面板激活：Ctrl+K → 键入「体检」→ Enter → 体检面板打开并自动扫描
     let mut h = H::open_clean("palette-open");

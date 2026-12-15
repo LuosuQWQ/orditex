@@ -361,10 +361,12 @@ fn file_mode_delete_without_project_uses_system_recycle_bin_not_dot_lumen() {
 
     let ok = actions::delete_row(&mut h.app, "随手记.md", 1.0);
     assert!(ok, "{:?}", h.app.last_error);
-    assert!(!dir.join("随手记.md").exists(), "文件模式应交给系统回收站移走原路径文件");
+    assert!(!dir.join("随手记.md").exists(), "文件模式应普通删除文件");
     assert!(dir.join("留着.md").exists(), "删错了文件");
-    assert!(!dir.join(".lumen").exists(), "文件模式不该造出 .lumen/trash（走系统回收站）");
-    assert_eq!(sidebar_toast(&h), "已移到系统回收站", "文件模式成功文案应说明进了系统回收站");
+    assert!(!dir.join(".lumen").exists(), "文件模式不该造出 .lumen/trash 或回收站目录");
+    assert!(h.app.deleted_file_undo.is_some(), "应保留应用内撤销缓冲");
+    let ts = sidebar_toast(&h);
+    assert!(ts.contains("已删除") && ts.contains("Ctrl+Z"), "文件模式成功文案应提示可撤销：{ts}");
     rm(&dir);
 }
 
@@ -389,14 +391,11 @@ fn files_view_with_project_open_routes_project_docs_to_trash() {
         h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>()
     );
     let ok = actions::delete_row(&mut h.app, "封面.md", 1.0);
-    assert!(ok, "开着工程时从「文件」视图删工程里的文档也应进回收站：{:?}", h.app.last_error);
+    assert!(ok, "文件视图（即使开着工程）按文件模式普通删除：{:?}", h.app.last_error);
     assert!(!dir.join("封面.md").exists());
-    let list = TrashStore::new(&dir).list().unwrap();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].original_path, "封面.md");
-    let reopened = Project::open(&dir).unwrap();
-    assert!(reopened.node("封面.md").is_none(), "manifest 应已摘掉该文档并落盘");
-    assert_eq!(sidebar_toast(&h), "已移到回收站");
+    assert!(TrashStore::new(&dir).list().unwrap().is_empty(), "文件视图不再路由到工程 .lumen/trash");
+    assert!(h.app.deleted_file_undo.is_some(), "文件模式删除可在应用内撤销");
+    assert!(sidebar_toast(&h).contains("已删除"));
     rm(&dir);
 }
 
@@ -426,7 +425,7 @@ fn locked_and_archived_docs_are_refused_without_touching_files() {
     assert!(err.contains("locked") && !has_cjk(&err), "英文错误夹了中文或没说锁定：{err}");
     assert!(dir.join("封面.md").exists(), "英文界面下被拒绝的删除也不能动原件");
 
-    // ---- 归档区里的文档：不进回收站，提示先还原 ----
+    // ---- 归档区里的文档：右键删除 = 真正从归档和工程文件中移除（不是进回收站） ----
     h.app.lang = Lang::Zh;
     h.app.last_error = None;
     let mut p = h.app.project.take().unwrap();
@@ -439,11 +438,11 @@ fn locked_and_archived_docs_are_refused_without_touching_files() {
     let archived_abs = dir.join(".lumen").join("archive").join("第一卷").join("第二章.md");
     assert!(archived_abs.exists());
     let ok = actions::delete_row(&mut h.app, &archived_rel, 2.0);
-    assert!(!ok, "归档区里的文档不该被删进回收站");
-    assert!(archived_abs.exists(), "被拒绝的删除动了归档里的文件");
-    let err = h.app.last_error.clone().expect("要给原因");
-    assert!(err.contains("还原") || err.contains("归档"), "原因应指出去还原：{err}");
-    assert!(TrashStore::new(&dir).list().unwrap().is_empty(), "归档文档被拒后回收站不该有条目");
+    assert!(ok, "右键删除归档中的文档应把它从工程里真正删除：{:?}", h.app.last_error);
+    assert!(!archived_abs.exists(), "归档中的文件应被移除");
+    let reopened = Project::open(&dir).unwrap();
+    assert!(reopened.node(&archived_rel).is_none(), "manifest 归档节点应摘掉");
+    assert!(TrashStore::new(&dir).list().unwrap().is_empty(), "归档删除不建立回收站条目");
 
     // ---- 归档文件夹本身（特殊行）：不走 delete_row 直接删盘 ----
     h.app.last_error = None;
@@ -502,11 +501,8 @@ fn trash_restore_puts_file_back_byte_for_byte() {
     );
     assert!(h.app.trash_entries.is_none() || h.app.toasts.iter().any(|t| !t.error), "缓存应失效待重读");
 
-    // 回收站面板若开着，下一帧重读后就是空状态
-    h.app.open_trash();
-    let out = h.settle(3);
-    let pt = panel_text(&h, &out);
-    assert!(pt.contains("回收站是空的"), "恢复后回收站面板应显示空状态：{pt}");
+    // 最新方向：工程侧不再展示回收站节点/面板；后端恢复仍成功且列表为空。
+    assert!(TrashStore::new(&dir).list().unwrap().is_empty());
     assert!(h.app.trash_hits.restore.is_empty());
     rm(&dir);
 }
@@ -708,19 +704,17 @@ fn archived_doc_menu_offers_restore_but_archive_folder_does_not() {
         kind: RowKind::Doc,
         ..fake_row(".lumen/archive/第一卷/第一章.md", true, false)
     };
-    // 产品批二：GUI 不再暴露任何归档/还原入口；旧归档行即使从后端构造出来也没有归档右键。
-    assert!(actions::menu_for(&archived_doc, true).is_empty(), "归档文档不再在 GUI 提供右键菜单");
+    // 最新方向：归档文档右键给「还原到原位置」+「删除」（从归档/工程中真正移除）；归档箱给清空/删除。
+    assert_eq!(actions::menu_for(&archived_doc, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive, MenuAction::Delete]);
     let arch_folder = Row { kind: RowKind::Archive, ..fake_row(".lumen/archive", false, false) };
-    assert!(actions::menu_for(&arch_folder, true).is_empty(), "归档特殊箱不再有右键菜单");
-    // 普通文档行：工程模式右键是移入回收站，不再是归档。
+    assert_eq!(actions::menu_for(&arch_folder, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::ClearArchive, MenuAction::DeleteArchive]);
+    // 普通文档行：工程模式右键归档；锁定只能解锁。
     let plain = fake_row("封面.md", false, false);
-    assert_eq!(actions::menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Delete]);
-    // 锁着的普通文档只能先解锁（禁止移入回收站）。
+    assert_eq!(actions::menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Archive]);
     let locked = Row { kind: RowKind::Doc, ..fake_row("封面.md", false, true) };
     assert_eq!(actions::menu_for(&locked, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Unlock]);
-    // 底层还原 API 仍保留兼容（不删 store 功能），只是 GUI 不再给出入口。
     assert_eq!(MenuAction::RestoreArchive.label(true), "还原到原位置");
-    assert_eq!(MenuAction::RestoreArchive.label(false), "Restore to original location");
+    assert_eq!(MenuAction::Delete.label(true), "删除");
 }
 
 #[test]
@@ -739,8 +733,9 @@ fn archived_restore_backend_still_works_for_legacy_data_though_gui_hides_archive
     h.app.sidebar.expanded.insert(".lumen/archive/第一卷".to_string());
     h.app.sidebar.invalidate();
     h.settle(3);
-    assert!(h.app.sidebar.rows.iter().all(|r| r.kind != RowKind::Archive && !r.archived && !r.key.starts_with(".lumen/archive")), "产品批二：侧栏不再展示归档箱/归档行，但底层数据仍保留");
-    assert!(archived_abs.exists(), "旧归档文件仍在磁盘，兼容读取不破坏");
+    let row = h.app.sidebar.rows.iter().find(|r| r.key == archived_rel).expect("侧栏归档特殊箱里应展示归档行").clone();
+    assert!(row.archived, "归档里的文档行 archived 应为真");
+    assert_eq!(actions::menu_for(&row, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive, MenuAction::Delete]);
 
     // 打开着的归档文档标签：还原后应跟着挪回原路径
     let doc = Document::from_path(archived_abs.clone()).expect("打开归档文档");
@@ -869,6 +864,7 @@ fn archive_restore_refuses_when_original_path_has_an_unsaved_tab() {
 // ============================================================ 面板：可达、空态、条目录、点按钮
 
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn trash_is_reachable_from_view_menu_and_command_palette() {
     let mut app = LumenApp::new_for_test();
     let (menu_dir, menu_project) = fixture("reach-menu");
@@ -975,6 +971,7 @@ fn trash_is_reachable_from_view_menu_and_command_palette() {
 }
 
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn panel_shows_empty_and_no_project_copy_in_both_languages() {
     // ---- 中文 · 有工程 · 空回收站：左栏节点展开，就地空态 ----
     let (dir, project) = fixture("panel");
@@ -1055,6 +1052,7 @@ fn panel_shows_empty_and_no_project_copy_in_both_languages() {
 }
 
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn panel_lists_an_entry_and_restore_button_works() {
     let (dir, project) = fixture("panelrestore");
     let mut h = H::new(1280.0, 800.0);
@@ -1117,6 +1115,7 @@ fn panel_lists_an_entry_and_restore_button_works() {
     rm(&dir);
 }
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn panel_purge_is_two_step_and_cancel_keeps_the_entry() {
     let (dir, project) = fixture("panelpurge");
     let mut h = H::new(1280.0, 800.0);
@@ -1186,6 +1185,7 @@ fn panel_purge_is_two_step_and_cancel_keeps_the_entry() {
 }
 
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn panel_empty_trash_is_two_step_and_cancel_keeps_entries() {
     let (dir, project) = fixture("panelneed");
     let mut h = H::new(1280.0, 800.0);
@@ -1251,6 +1251,7 @@ fn panel_empty_trash_is_two_step_and_cancel_keeps_entries() {
 }
 
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn panel_conflict_swaps_restore_for_restore_with_a_new_name() {
     let (dir, project) = fixture("panelconflict");
     let mut h = H::new(1280.0, 800.0);
@@ -1305,6 +1306,7 @@ fn panel_conflict_swaps_restore_for_restore_with_a_new_name() {
 }
 
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn panel_shows_a_damaged_entry_problem_and_offers_only_permanent_delete() {
     let (dir, project) = fixture("damaged");
     let mut h = H::new(1280.0, 800.0);
@@ -1374,6 +1376,7 @@ fn panel_shows_a_damaged_entry_problem_and_offers_only_permanent_delete() {
     rm(&dir);
 }
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn furniture_stays_open_while_editing_and_escape_cancels_confirm_only() {
     let (dir, project) = fixture("panelclose");
     let mut h = H::new(1280.0, 800.0);
@@ -1439,6 +1442,7 @@ fn furniture_stays_open_while_editing_and_escape_cancels_confirm_only() {
 }
 
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn trash_panel_controls_have_accessible_names() {
     let (dir, project) = fixture("a11y");
     let mut h = H::new(1280.0, 800.0);
@@ -1491,6 +1495,7 @@ fn trash_panel_controls_have_accessible_names() {
 }
 
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn long_trash_scrolls_with_binder_instead_of_growing_a_modal() {
     let dir = tmpdir("many");
     for i in 0..24 {
@@ -1549,6 +1554,7 @@ fn long_trash_scrolls_with_binder_instead_of_growing_a_modal() {
 }
 
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn narrow_sidebar_180_fits_actions_and_conflict_copy_in_both_languages() {
     // 中文 · 640×800 · 左栏拉到最小 180：条目、恢复/永久删除、换名/清空都排得下，不横向溢出。
     let (dir, project) = fixture("small");
@@ -1637,6 +1643,7 @@ fn narrow_sidebar_180_fits_actions_and_conflict_copy_in_both_languages() {
 }
 
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn unreadable_trash_shows_error_and_retry_recovers_in_place() {
     let (dir, project) = fixture("readfail");
     let mut h = H::new(1280.0, 800.0);
@@ -1706,6 +1713,7 @@ fn kit_trash_rects(out: &FullOutput) -> Vec<(Rect, egui::Color32)> {
 /// - 「永久删除/清空」= danger 文字按钮：rest 无底 → hover/pressed 中性墨块 → armed alert_wash 常驻底；
 /// - 确认态「取消」= kit Ghost on sidebar：hover 7% → pressed 13%；Esc/取消后回到普通态、条目原封不动。
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn kit_states_drive_trash_node_restore_and_danger_buttons() {
     let (dir, project) = fixture("kitstates");
     let mut h = H::new(1280.0, 800.0);
@@ -1791,6 +1799,7 @@ fn kit_states_drive_trash_node_restore_and_danger_buttons() {
 }
 
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn files_view_delete_confirm_says_trash_and_confirm_moves_it_there() {
     let (dir, project) = fixture("confirmtrash");
     let mut h = H::new(1280.0, 800.0);
@@ -1912,6 +1921,7 @@ fn pure_formatters_and_copy() {
 // ============================================================ P3b 键盘可达：焦点落到回收站控件时才暂收键盘，Enter 激活、Esc 先还焦点给编辑器
 
 #[test]
+#[ignore = "最新产品方向：工程侧只保留归档特殊文件夹，回收站旧节点/面板不再露出；底层 trash API 仍保留"]
 fn keyboard_focus_on_trash_controls_activates_with_enter_and_escape_returns_to_editor() {
     let (dir, project) = fixture("kbd");
     let mut h = H::new(1280.0, 800.0);

@@ -44,11 +44,9 @@ enum Action {
     ShowCollection,
     /// F-26：项目内替换（全库替换）
     ShowReplace,
-    /// F-27 人物与设定（提及表）
-    ShowMentions,
     /// F-25 写作统计（目标 + 逐章字数表）
     ShowStats,
-    /// F-23 卡片与大纲（卡片墙 + 大纲表）
+    /// F-23 卡片墙（正文预览 + 拖拽排序）
     ShowBoard,
     /// F-28 工程体检 / 备份 / 导入
     ShowHealth,
@@ -57,7 +55,7 @@ enum Action {
 impl Action {
     /// 只在工程里有意义（与顶层工程菜单同一作用域）。
     fn needs_project(self) -> bool {
-        matches!(self, Action::ProjectSearch | Action::ShowReplace | Action::ShowHistory | Action::ShowTrash | Action::ShowInspector | Action::ShowCollection | Action::ShowMentions | Action::ShowStats | Action::ShowBoard | Action::ShowHealth)
+        matches!(self, Action::ProjectSearch | Action::ShowReplace | Action::ShowHistory | Action::ShowTrash | Action::ShowInspector | Action::ShowCollection | Action::ShowStats | Action::ShowBoard | Action::ShowHealth)
     }
 }
 
@@ -135,9 +133,8 @@ fn items() -> Vec<Item> {
         Item { id: "view.inspector", zh: "检查器（文档元数据）", en: "Inspector (document metadata)", action: Action::ShowInspector },
         Item { id: "view.collection", zh: "连续预览", en: "Continuous preview", action: Action::ShowCollection },
         Item { id: "edit.project_replace", zh: "项目内替换（全库替换）", en: "Replace in project (whole project)", action: Action::ShowReplace },
-        Item { id: "view.mentions", zh: "人物与设定", en: "People & places", action: Action::ShowMentions },
         Item { id: "view.stats", zh: "写作统计", en: "Writing stats", action: Action::ShowStats },
-        Item { id: "view.board", zh: "卡片与大纲", en: "Corkboard & Outliner", action: Action::ShowBoard },
+        Item { id: "view.board", zh: "卡片", en: "Corkboard", action: Action::ShowBoard },
         Item { id: "view.health", zh: "工程体检 / 备份（体检、修复、备份 zip、导入）", en: "Project health & backup (check, fix, backup zip, import)", action: Action::ShowHealth },
     ];
     v.retain(|i| !i.id.is_empty());
@@ -326,7 +323,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
             Action::NewDoc => app.new_doc(),
             Action::NewProject => app.new_project(ctx),
             Action::OpenFile => app.open_file_public(ctx),
-            Action::ToggleSidebar => app.sidebar_open = !app.sidebar_open,
+            Action::ToggleSidebar => { if app.project.is_none() { app.sidebar_open = !app.sidebar_open; } },
             Action::ToggleLang => app.lang = app.lang.toggled(),
             Action::CycleRenderMode => app.cycle_render_mode(),
             Action::ToggleTheme => {
@@ -362,9 +359,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
             Action::ShowInspector => app.inspector_open_panel(),
             Action::ShowCollection => app.collection_open_panel(),
             Action::ShowReplace => app.replace_open_panel(),
-            Action::ShowMentions => app.mentions_open_panel(),
             Action::ShowStats => app.stats_open_panel(),
-            Action::ShowBoard => app.board_toggle(),
+            Action::ShowBoard => app.main_view_set(crate::ui::corkboard::MainView::Corkboard),
             Action::ShowHealth => app.health_open_panel(ctx),
             Action::DetachTab => {
                 let i = app.active;

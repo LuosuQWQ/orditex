@@ -64,13 +64,7 @@ fn binder_rows(app: &mut LumenApp) -> Vec<Row> {
         return Vec::new();
     };
     let root = project.root().to_path_buf();
-    // F-22：按状态筛选时走「只看匹配文档」的视图：平铺在整个工程里找（不管文件夹展没展开），
-    // 只读 manifest 里的 status，不改任何节点、不动展开集合。
-    if let MetaFilter::Status(want) = app.sidebar.filter {
-        let mut out = Vec::new();
-        status_filtered_rows(&root, &project.manifest().roots, want, &mut out);
-        return out;
-    }
+    // 产品简化批三：草稿/修订/定稿状态筛选 UI 已撤；Binder 始终按 manifest 正常树形展示（Row.status 仅作兼容读取，不参与显示/过滤）。
     let mut out = Vec::new();
     let expanded = app.sidebar.expanded.clone();
     walk_manifest(&root, &project.manifest().roots, 0, &expanded, &mut out, None);
@@ -106,10 +100,6 @@ fn walk_manifest(
 ) {
     let mut prev_key = prev;
     for n in nodes {
-        // 产品简化批二：回收站取代归档——Binder 不再展示归档特殊箱/归档行（底层数据与读取保持兼容）。
-        if n.meta.archived || lumen_store::project::is_archive_path(&n.path) {
-            continue;
-        }
         let has_children = !n.children.is_empty();
         let is_open = expanded.contains(&n.path);
         // 归档区（`.lumen/archive`）是**特殊目录**，不是普通目录（docs/32 §二）
@@ -156,6 +146,7 @@ fn walk_manifest(
 /// - 行一律 `depth = 0`、`has_children = false`：这是一张按状态取出的清单，不是树；
 /// - `status` 原样带进 `Row`，侧栏行右侧照常画同一枚批校记号；
 /// - 磁盘上找不到的文档也显示（`RowKind::Missing`），不静默藏起来。
+#[allow(dead_code)]
 fn status_filtered_rows(root: &Path, nodes: &[lumen_core::layout::ManifestNode], want: lumen_core::layout::DocStatus, out: &mut Vec<Row>) {
     use lumen_core::layout::NodeKind;
     for n in nodes {

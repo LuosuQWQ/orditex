@@ -105,9 +105,12 @@ const OUTLINE_TITLE_X: f32 = 30.0;
 const OUTLINE_TITLE_GAP: f32 = 12.0;
 const OUTLINE_RIGHT_PAD: f32 = 10.0;
 
-/// manifest 摘要最多取这么多字符；正文回退取这么多（卡片上再按 3 行省略）。
+/// manifest 摘要最多取这么多字符；旧版正文回退取这么多（兼容保留：synopsis / synopsis_from_body 不再上屏）。
 pub const MANIFEST_SYNOPSIS_MAX: usize = 160;
 pub const BODY_SYNOPSIS_MAX: usize = 110;
+/// 产品简化批三：卡片正文预览最多取这么多字符 / 这么多行（卡片上再按 3 行排版并截断）。
+pub const BODY_PREVIEW_MAX_CHARS: usize = 128;
+pub const BODY_PREVIEW_MAX_LINES: usize = 3;
 
 /// 修改时间按 UTC+8 近似本地时间显示（与版本历史 / 回收站同一约定；不引时区库）。
 pub const LOCAL_OFFSET_SECS: i64 = 8 * 3600;
@@ -150,7 +153,8 @@ pub enum MainView {
 }
 
 impl MainView {
-    pub const ALL: [MainView; 3] = [MainView::Editor, MainView::Corkboard, MainView::Outliner];
+    /// 产品简化批三：大纲已撤，顶栏只有「正文 | 卡片」两态。（`Outliner` 变体仅为源码兼容保留，不在 ALL、无 UI 进入。）
+    pub const ALL: [MainView; 2] = [MainView::Editor, MainView::Corkboard];
     /// 顶栏可见分段控件的短标签（中英）。
     pub fn label(self, zh: bool, compact: bool) -> &'static str {
         match (self, zh, compact) {
@@ -181,10 +185,10 @@ impl MainView {
         match (self, zh) {
             (MainView::Editor, true) => "切回正文：继续编辑当前稿子（不丢字、不写盘）",
             (MainView::Editor, false) => "Back to the editor to keep writing (nothing is lost or saved)",
-            (MainView::Corkboard, true) => "切到卡片墙：像索引卡一样看各章的摘要与状态",
-            (MainView::Corkboard, false) => "Switch to the corkboard: chapters as index cards",
-            (MainView::Outliner, true) => "切到大纲：按四列表查看并重排章节",
-            (MainView::Outliner, false) => "Switch to the outliner: a four-column table of chapters",
+            (MainView::Corkboard, true) => "切到卡片：每张卡预览各章正文开头，可拖拽排序",
+            (MainView::Corkboard, false) => "Switch to the corkboard: each card previews the start of its document body",
+            (MainView::Outliner, true) => "卡片视图（大纲已撤）",
+            (MainView::Outliner, false) => "Corkboard view (the outliner was removed)",
         }
     }
 }
@@ -224,10 +228,16 @@ pub struct BoardDoc {
     pub parent: String,
     /// 所属顶层文件夹的卷名（根级文档为 `""`）
     pub volume: String,
-    /// 卡片上的摘要：manifest 的 synopsis 优先，没有就回退到正文首段
+    /// 旧版卡片摘要：manifest 的 synopsis 优先，没有就回退到正文首段。
+    /// 产品简化批三起不再上屏（卡片改为显示下面的 `body_preview`）；字段保留供兼容读取与旧用例。
     pub synopsis: String,
-    /// 摘要是否来自正文回退
+    /// 摘要是否来自正文回退（旧版兼容）
     pub synopsis_from_body: bool,
+    /// 产品简化批三：**实际文档正文**的开头摘录（保留多行；优先于且独立于 synopsis/元数据）。
+    /// 缺失 / 超过 4 MiB 未读取 / 读失败时为空，配合 `body_loaded` 区分「空文档」与「没读到」。
+    pub body_preview: String,
+    /// 正文是否成功读取（文件存在且 ≤ `COUNT_WORDS_LIMIT`，与计字同口径）。空文档也是 true。
+    pub body_loaded: bool,
     pub status: Option<DocStatus>,
     /// 字数：读得到正文时是现场 count_words 的结果；读不到（缺失 / 超大文件）退到 manifest 缓存
     pub words: u32,
@@ -729,6 +739,136 @@ pub fn synopsis_from_body(body: &str, title: &str, max_chars: usize) -> String {
     truncate_chars(&collapsed, max_chars)
 }
 
+/// 产品简化批三：从**实际正文**提取卡片预览（多行开头摘录）。
+///
+/// 与旧 `synopsis_from_body`（压成一行、给元数据当回退）不同：这里保留文本自身的换行，
+/// 最多取 [`BODY_PREVIEW_MAX_LINES`] 个非空文本行、最多 [`BODY_PREVIEW_MAX_CHARS`] 个字符；
+/// 超出任一项都在末尾补 `…`。只做最小排版清理：跳过 YAML front matter、代码围栏、分隔线；
+/// 去掉标题 `#` / 引用 `>` / 列表记号；与文档标题相同的标题行不重复进预览。
+/// 清理后没有任何正文 → 返回空串（卡片显示空文档空态）。这是卡片唯一显示的摘录来源，绝不再优先 manifest synopsis。
+pub fn body_preview_from_body(body: &str, title: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let title_t = title.trim();
+    let mut lines: Vec<String> = Vec::new();
+    let mut first_line = true;
+    let mut in_front = false;
+    let mut in_code = false;
+    for raw in body.lines() {
+        let mut line = raw.trim();
+        if first_line {
+            first_line = false;
+            if line == "---" {
+                in_front = true;
+                continue;
+            }
+        }
+        if in_front {
+            if line == "---" || line == "..." {
+                in_front = false;
+            }
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        if line.chars().all(|c| matches!(c, '-' | '*' | '_' | '=' | ' ')) {
+            continue;
+        }
+        let mut was_heading = false;
+        let hashes = line.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &line[hashes..];
+            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+                line = rest.trim_start();
+                was_heading = true;
+            }
+        }
+        loop {
+            let before = line;
+            if let Some(r) = line.strip_prefix('>') {
+                line = r.trim_start();
+            }
+            let mut stripped = false;
+            for m in ["- ", "* ", "+ "] {
+                if let Some(r) = line.strip_prefix(m) {
+                    line = r.trim_start();
+                    stripped = true;
+                }
+            }
+            if !stripped {
+                let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
+                if (1..=3).contains(&digits) {
+                    let rest = &line[digits..];
+                    if let Some(r) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+                        line = r.trim_start();
+                    }
+                }
+            }
+            if line == before {
+                break;
+            }
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if was_heading {
+            let heading = line.trim_end_matches(|c: char| c == '#' || c == ' ').trim();
+            if heading == title_t {
+                continue;
+            }
+        }
+        lines.push(line.to_string());
+        // 只留前几行；多收一行就足以知道「后面还有」，不再清理整篇正文。
+        if lines.len() > BODY_PREVIEW_MAX_LINES {
+            break;
+        }
+    }
+    let joined_lines: Vec<&str> = lines.iter().take(BODY_PREVIEW_MAX_LINES).map(|s| s.as_str()).collect();
+    let mut out = joined_lines.join("\n");
+    let more = lines.len() > BODY_PREVIEW_MAX_LINES || out.chars().count() > max_chars;
+    if out.chars().count() > max_chars {
+        out = truncate_chars(&out, max_chars);
+    } else if more {
+        out.push('…');
+    }
+    out
+}
+
+/// 空文档空态（正文读到了，但清理后没有任何可预览的正文）。
+pub fn empty_preview_text(zh: bool) -> &'static str {
+    if zh { "（空文档）" } else { "(Empty document)" }
+}
+
+/// 未能预览正文的说明（文件存在但超过 4 MiB 预览上限 / 读取失败）。
+pub fn unavailable_preview_text(zh: bool) -> &'static str {
+    if zh { "（文档较大，暂不预览正文）" } else { "(Document too large to preview)" }
+}
+
+/// 卡片正文区的占位文案：空文档 → 空态；存在但没读到正文 → 较大未预览；缺失 / 已有正文 → 不占位。
+pub fn preview_placeholder(d: &BoardDoc, zh: bool) -> Option<&'static str> {
+    if !d.exists {
+        return None;
+    }
+    if d.body_loaded {
+        if d.body_preview.is_empty() {
+            Some(empty_preview_text(zh))
+        } else {
+            None
+        }
+    } else {
+        Some(unavailable_preview_text(zh))
+    }
+}
+
 /// 卡片摘要的来源选择：manifest 的 synopsis 优先；没有（或全空白）才看正文回退。
 /// 返回 `(摘要文本, 是否来自正文)`；两处都没有 → `("", false)`。
 pub fn board_synopsis(meta_synopsis: &str, body: Option<&str>, title: &str) -> (String, bool) {
@@ -752,13 +892,10 @@ pub fn missing_text(zh: bool) -> &'static str {
     }
 }
 
-/// 卡片 / 行的读屏名字：标题 + 状态词 + 字数（或缺失）+ 卷名。状态记号不只靠图形/颜色。
+/// 卡片读屏名字：标题 + 字数（或缺失）+ 卷名。产品简化批三：不再念草稿/修订/定稿状态。
 pub fn card_a11y_name(d: &BoardDoc, zh: bool) -> String {
     let sep = if zh { "，" } else { ", " };
     let mut parts: Vec<String> = vec![d.title.clone()];
-    if let Some(s) = d.status {
-        parts.push(inspector::status_tip(s, zh));
-    }
     if d.exists {
         parts.push(words_text(d.words, d.words_measured, zh));
     } else {
@@ -770,13 +907,11 @@ pub fn card_a11y_name(d: &BoardDoc, zh: bool) -> String {
     parts.join(sep)
 }
 
-/// 大纲行的读屏名字：标题 + 状态词 + 字数（或缺失）+ 修改时间。
+/// 旧大纲行的读屏名字（大纲 UI 已撤，仅兼容保留）：标题 + 字数（或缺失）+ 修改时间，不含状态词。
+#[allow(dead_code)]
 pub fn row_a11y_name(d: &BoardDoc, zh: bool) -> String {
     let sep = if zh { "，" } else { ", " };
     let mut parts: Vec<String> = vec![d.title.clone()];
-    if let Some(s) = d.status {
-        parts.push(inspector::status_tip(s, zh));
-    }
     if d.exists {
         parts.push(words_text(d.words, d.words_measured, zh));
         parts.push(if zh {
@@ -794,9 +929,9 @@ pub fn row_a11y_name(d: &BoardDoc, zh: bool) -> String {
 
 pub fn title_text(zh: bool) -> &'static str {
     if zh {
-        "卡片与大纲"
+        "卡片"
     } else {
-        "Corkboard & Outliner"
+        "Corkboard"
     }
 }
 
@@ -851,12 +986,12 @@ pub fn undo_label(zh: bool) -> &'static str {
 pub fn no_project_copy(zh: bool) -> (&'static str, &'static str) {
     if zh {
         (
-            "卡片与大纲只在工程里可用",
+            "卡片只在工程里可用",
             "先从「文件 → 打开文件夹…」打开或新建一个工程；稿子会按 Binder 里的顺序排在这里。",
         )
     } else {
         (
-            "Corkboard & Outliner only work inside a project",
+            "Corkboard only works inside a project",
             "Open or create a project first (File → Open folder…). Your documents will appear here in Binder order.",
         )
     }
@@ -892,18 +1027,19 @@ pub fn all_archived_copy(zh: bool) -> (&'static str, &'static str) {
 
 pub fn all_missing_copy(zh: bool) -> &'static str {
     if zh {
-        "这些稿子都不在磁盘上了：检查工程文件夹是否被移动；把文件放回原处后重新切回卡片或大纲视图。"
+        "这些稿子都不在磁盘上了：检查工程文件夹是否被移动；把文件放回原处后重新切回卡片视图。"
     } else {
-        "None of these documents are on disk. Check whether the project folder was moved, put the files back, then switch back to Cards or Outline."
+        "None of these documents are on disk. Check whether the project folder was moved, put the files back, then switch back to Cards."
     }
 }
 
 pub fn hint_text(view: BoardView, zh: bool) -> &'static str {
     match (view, zh) {
-        (BoardView::Corkboard, true) => "拖动或 Alt+↑↓ 调序（仅同一文件夹）· 方向键选择 · Enter 打开 · Tab 切到大纲 · Esc 回正文",
-        (BoardView::Corkboard, false) => "Drag or Alt+↑/↓ to reorder (same folder only) · Arrows select · Enter opens · Tab switches to Outline · Esc returns to the editor",
-        (BoardView::Outliner, true) => "方向键选择 · Enter 打开 · Alt+↑↓ 调序 · Tab 切到卡片 · Esc 回正文",
-        (BoardView::Outliner, false) => "Arrows select · Enter opens · Alt+↑/↓ reorders · Tab switches to Cards · Esc returns to the editor",
+        (BoardView::Corkboard, true) => "拖动或 Alt+↑↓ 调序（仅同一文件夹）· 方向键选择 · Enter 打开 · Esc 回正文",
+        (BoardView::Corkboard, false) => "Drag or Alt+↑/↓ to reorder (same folder only) · Arrows select · Enter opens · Esc returns to the editor",
+        // 大纲已撤：旧 BoardView::Outliner 仅兼容枚举，不再有 UI；文案与卡片一致（永不绘制）。
+        (BoardView::Outliner, true) => "拖动或 Alt+↑↓ 调序（仅同一文件夹）· 方向键选择 · Enter 打开 · Esc 回正文",
+        (BoardView::Outliner, false) => "Drag or Alt+↑/↓ to reorder (same folder only) · Arrows select · Enter opens · Esc returns to the editor",
     }
 }
 
@@ -1057,6 +1193,12 @@ pub fn collect_docs(project: &Project) -> Vec<BoardDoc> {
                         }
                     }
                     let (synopsis, synopsis_from_body) = board_synopsis(n.meta.synopsis_text(), body.as_deref(), &title);
+                    // 产品简化批三：卡片预览只认**实际正文**（读到的 <=4MiB 文本）；synopsis/元数据不再决定卡片显示什么。
+                    let body_loaded = body.is_some();
+                    let body_preview = body
+                        .as_deref()
+                        .map(|b| body_preview_from_body(b, &title, BODY_PREVIEW_MAX_CHARS))
+                        .unwrap_or_default();
                     let modified = if exists { secs } else { None };
                     out.push(BoardDoc {
                         rel: n.path.clone(),
@@ -1065,6 +1207,8 @@ pub fn collect_docs(project: &Project) -> Vec<BoardDoc> {
                         volume: volume.to_string(),
                         synopsis,
                         synopsis_from_body,
+                        body_preview,
+                        body_loaded,
                         status: n.meta.doc_status(),
                         words,
                         words_measured: words_measured && exists,
@@ -1093,7 +1237,9 @@ pub fn manifest_doc_count(project: &Project) -> usize {
     count(&project.manifest().roots)
 }
 
-/// 清单指纹：根 + 每个节点的结构、标题与展示相关元数据（状态 / 摘要 / 卷线 / 字数 / 归档）。
+/// 缓存指纹：根 + 每个节点的结构、标题与展示相关元数据（状态 / 摘要 / 卷线 / 字数 / 归档）
+/// + **每篇正文文件的长度与修改时间**。批三起卡片预览来自实际正文：稿子在卡片墙开着时被改写/保存，
+/// 指纹变化 → `board_sync(false)` 自动重收摘录（仍只在变化时读盘，平时只做哈希）。
 fn board_signature(project: &Project) -> u64 {
     fn walk(nodes: &[ManifestNode], h: &mut impl Hasher) {
         for n in nodes {
@@ -1116,9 +1262,29 @@ fn board_signature(project: &Project) -> u64 {
             walk(&n.children, h);
         }
     }
+    fn stamps(project: &Project, nodes: &[ManifestNode], h: &mut impl Hasher) {
+        for n in nodes {
+            if n.kind == NodeKind::Doc && !n.meta.archived && !is_skipped_dir(&n.path) {
+                n.path.hash(h);
+                match project.doc_path(&n.path).ok().and_then(|abs| std::fs::metadata(abs).ok()) {
+                    Some(md) if md.is_file() => {
+                        1u8.hash(h);
+                        md.len().hash(h);
+                        match md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
+                            Some(d) => (1u8, d.as_secs(), d.subsec_nanos()).hash(h),
+                            None => 0u8.hash(h),
+                        }
+                    }
+                    _ => 0u8.hash(h),
+                }
+            }
+            stamps(project, &n.children, h);
+        }
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     project.root().hash(&mut h);
     walk(&project.manifest().roots, &mut h);
+    stamps(project, &project.manifest().roots, &mut h);
     h.finish()
 }
 
@@ -1172,6 +1338,8 @@ impl LumenApp {
     pub fn board_open_panel(&mut self) {
         self.board_open = true;
         self.board.was_open = true;
+        // 产品简化批三：只有卡片墙；旧的大纲枚举即使被外部写入也强制落回 Corkboard，绝不绘制大纲。
+        self.board.view = BoardView::Corkboard;
         self.board.drag = None;
         self.board.notice = None;
         self.board.undo_move = None;
@@ -1222,13 +1390,12 @@ impl LumenApp {
         if !self.board_open {
             return MainView::Editor;
         }
-        match self.board.view {
-            BoardView::Corkboard => MainView::Corkboard,
-            BoardView::Outliner => MainView::Outliner,
-        }
+        // 产品简化批三：只有「正文 | 卡片」两态；Outliner 不再作为可到达视图返回。
+        MainView::Corkboard
     }
 
-    /// 切中栏视图（顶栏可见分段控件 / 菜单 / 快捷键共用）：Editor=回正文；Cards/Outliner=进入/切换板式视图。
+    /// 切中栏视图（顶栏可见分段控件 / 菜单 / 快捷键共用）：Editor=回正文；Cards=进入卡片墙。
+    /// 产品简化批三：大纲已撤。`MainView::Outliner` 仅为源码兼容保留，调用它也只落到卡片墙（无大纲可画）。
     /// 只改视图与板式缓存/选中/滚动，不碰任何文档缓冲区、光标、dirty 或磁盘；当前标签与 active 原样保留。
     pub fn main_view_set(&mut self, view: MainView) {
         match view {
@@ -1240,11 +1407,10 @@ impl LumenApp {
                 }
             }
             MainView::Corkboard | MainView::Outliner => {
-                let bv = if view == MainView::Corkboard { BoardView::Corkboard } else { BoardView::Outliner };
+                self.board.view = BoardView::Corkboard;
                 if self.board_open {
-                    self.board_set_view(bv);
+                    self.board_set_view(BoardView::Corkboard);
                 } else {
-                    self.board.view = bv;
                     self.board_open_panel();
                 }
             }
@@ -1342,6 +1508,11 @@ impl LumenApp {
 
     /// 切换卡片 / 大纲视图；迁移前把选中项滚进新视图的视野。
     pub fn board_set_view(&mut self, view: BoardView) {
+        // 产品简化批三：大纲已撤；Outliner 请求被忽略并保持卡片墙，永远不会把视图切到会绘制大纲的状态。
+        let view = match view {
+            BoardView::Corkboard => BoardView::Corkboard,
+            BoardView::Outliner => BoardView::Corkboard,
+        };
         if self.board.view != view {
             self.board.view = view;
             self.board.drag = None;
@@ -1606,10 +1777,7 @@ impl LumenApp {
                     self.board_close();
                     return;
                 }
-                egui::Key::Tab if !ctrl && !alt => {
-                    let other = self.board.view.other();
-                    self.board_set_view(other);
-                }
+                // 产品简化批三：大纲已撤，板内 Tab 不再切换任何子视图。
                 egui::Key::ArrowUp if alt => {
                     self.board_move_selected(-1);
                 }
@@ -1789,14 +1957,9 @@ fn paint_card(p: &egui::Painter, ctx: &egui::Context, doc: &BoardDoc, rect: Rect
     let x0 = rect.left() + CARD_PAD_X;
     let top = rect.top() + CARD_PAD_TOP;
     let inner_w = (rect.width() - CARD_PAD_X * 2.0).max(20.0);
-    let title_x = x0 + CARD_MARK_SLOT;
-    let title_w = (x0 + inner_w - title_x).max(20.0);
-
-    // 批校记号挂在标题左缘的页边槽里：○ 草稿 / ◐ 修订 / ● 定稿；没设状态就留空
-    if let Some(s) = doc.status {
-        let color = if doc.exists { inspector::status_color(s) } else { theme::ink_faint() };
-        inspector::paint_status_mark(p, Pos2::new(x0 + CARD_MARK_R, top + title_row_h * 0.5), CARD_MARK_R, s, color);
-    }
+    // 产品简化批三：没有状态批校记号、没有状态页边槽，标题直接从卡片内边距起排。
+    let title_x = x0;
+    let title_w = inner_w;
     let title_color = if doc.exists { theme::ink() } else { theme::ink_faint() };
     if !doc.title.is_empty() {
         let mut job = LayoutJob::simple(doc.title.clone(), title_font, title_color, title_w);
@@ -1805,13 +1968,22 @@ fn paint_card(p: &egui::Painter, ctx: &egui::Context, doc: &BoardDoc, rect: Rect
         let g = p.layout_job(job);
         p.galley(Pos2::new(title_x, top), g, title_color);
     }
-    if !doc.synopsis.is_empty() {
-        let syn_font = FontId::new(CARD_SYN_PX, FontFamily::Proportional);
+    // 正文预览：只用**实际文档正文**的多行开头摘录（doc.body_preview），不再显示 manifest synopsis / 状态 / 摘要优先装饰。
+    // 空文档 / 太大未预览由 preview_placeholder 给出安静的占位字；缺失稿只留标题灰显与页脚「缺失」。
+    let preview_font = FontId::new(CARD_SYN_PX, FontFamily::Proportional);
+    let preview_top = top + title_row_h + CARD_SYN_GAP;
+    if !doc.body_preview.is_empty() {
         let color = if doc.exists { theme::ink_dim() } else { theme::ink_faint() };
-        let mut job = LayoutJob::simple(doc.synopsis.clone(), syn_font, color, title_w);
+        let mut job = LayoutJob::simple(doc.body_preview.clone(), preview_font.clone(), color, title_w);
         job.wrap.max_rows = CARD_SYN_MAX_ROWS;
         let g = p.layout_job(job);
-        p.galley(Pos2::new(title_x, top + title_row_h + CARD_SYN_GAP), g, color);
+        p.galley(Pos2::new(title_x, preview_top), g, color);
+    } else if let Some(ph) = preview_placeholder(doc, zh) {
+        let color = theme::ink_faint();
+        let mut job = LayoutJob::simple(ph.to_string(), preview_font, color, title_w);
+        job.wrap.max_rows = 1;
+        let g = p.layout_job(job);
+        p.galley(Pos2::new(title_x, preview_top), g, color);
     }
 
     // 页脚：左下字数（缺失 →「缺失」），右下卷名（没有卷就不写）
@@ -2047,8 +2219,13 @@ fn draw_cards(
                     if is_sel {
                         b.set_selected(true);
                     }
-                    if !d.synopsis.is_empty() {
-                        b.set_description(d.synopsis.clone());
+                    let desc = if !d.body_preview.is_empty() {
+                        d.body_preview.clone()
+                    } else {
+                        preview_placeholder(d, zh).unwrap_or("").to_string()
+                    };
+                    if !desc.is_empty() {
+                        b.set_description(desc);
                     }
                 },
             );
@@ -2266,7 +2443,7 @@ fn panel_ui(
     zh: bool,
     inner_w: f32,
     inner_max_h: f32,
-    pending_outline: Option<f32>,
+    _pending_outline: Option<f32>,
     pending_cards: Option<f32>,
     hits: &mut BoardHits,
     acts: &mut BoardActs,
@@ -2309,31 +2486,11 @@ fn panel_ui(
     }
     let docs = &app.board.docs;
 
-    // ---- 第二行：左「卡片 | 大纲」分段切换；右「前移 后移 撤销 [打开文档]」----
+    // ---- 第二行：产品简化批三撤掉「卡片 | 大纲」子页签（大纲整体移除，只此一墙卡片；标题行已写「卡片」）。
+    // 左侧不再画任何页签/TabList，也不登记 tab_cards/tab_outline 热区（保持 NOTHING）；右侧仍是四个操作按钮。
     ui.add_space(8.0);
-    let tabs_font = FontId::new(TAB_PX, FontFamily::Proportional);
     let btn_font = FontId::new(BTN_PX, FontFamily::Proportional);
-    let cards_label = BoardView::Corkboard.label(zh);
-    let outline_label = BoardView::Outliner.label(zh);
-    let w_cards = tab_width(ui, cards_label, &tabs_font);
-    let w_outline = tab_width(ui, outline_label, &tabs_font);
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, TAB_H), Sense::hover());
-    let tab_cards = Rect::from_min_size(Pos2::new(row_rect.left(), row_rect.top()), Vec2::new(w_cards, TAB_H));
-    let tab_outline = Rect::from_min_size(Pos2::new(tab_cards.right() + TAB_GAP, row_rect.top()), Vec2::new(w_outline, TAB_H));
-    hits.tab_cards = tab_cards;
-    hits.tab_outline = tab_outline;
-    let sel_view = app.board.view;
-    if paint_tab(ui, tab_cards, egui::Id::new("f23_board_tab_cards"), cards_label, sel_view == BoardView::Corkboard)
-        && sel_view != BoardView::Corkboard
-    {
-        acts.view = Some(BoardView::Corkboard);
-    }
-    if paint_tab(ui, tab_outline, egui::Id::new("f23_board_tab_outline"), outline_label, sel_view == BoardView::Outliner)
-        && sel_view != BoardView::Outliner
-    {
-        acts.view = Some(BoardView::Outliner);
-    }
-    a11y::region(ui, tab_cards.union(tab_outline), egui::Id::new("f23_board_tabs"), Role::TabList, tab_list_name(zh));
 
     let open_lbl = open_label(zh);
     let up_lbl = move_up_label(zh);
@@ -2388,13 +2545,11 @@ fn panel_ui(
         ui.add_space(8.0);
     }
 
-    // ---- 内容区：卡片墙或大纲，自己滚动 ----
+    // ---- 内容区：只有卡片墙（正文预览 + 拖拽/键盘调序），自己滚动、虚拟化 ----
     let used = (ui.cursor().top() - start_y).max(0.0);
     let content_h = (inner_max_h - used - 44.0).max(120.0);
-    match app.board.view {
-        BoardView::Corkboard => draw_cards(ui, ctx, app, zh, inner_w, content_h, pending_cards, hits, acts, frame),
-        BoardView::Outliner => draw_outline(ui, ctx, app, zh, inner_w, content_h, pending_outline, hits, acts, frame),
-    }
+    let _ = &_pending_outline;
+    draw_cards(ui, ctx, app, zh, inner_w, content_h, pending_cards, hits, acts, frame);
 
     // ---- 页脚：操作提示 / 拖拽提示（跨文件夹时变 alert 色并说清规则）----
     ui.add_space(6.0);
@@ -2405,7 +2560,7 @@ fn panel_ui(
             (drag_hint_text(zh), theme::ink_dim())
         }
     } else {
-        (hint_text(app.board.view, zh), theme::ink_faint())
+        (hint_text(BoardView::Corkboard, zh), theme::ink_faint())
     };
     ui.label(egui::RichText::new(hint).size(HINT_PX).color(color));
 }
@@ -2541,6 +2696,8 @@ mod tests {
             volume: String::new(),
             synopsis: String::new(),
             synopsis_from_body: false,
+            body_preview: String::new(),
+            body_loaded: exists,
             status: None,
             words: 0,
             words_measured: true,
@@ -2911,28 +3068,34 @@ mod tests {
     // ---- 读屏名字 / 中英两套 ----
 
     #[test]
-    fn accessible_names_carry_title_status_words_and_volume() {
+    fn accessible_names_carry_title_words_and_volume_but_never_status() {
         let mut d = sample_doc("第一卷/第一章.md", "第一卷", true);
         d.title = "第一章".into();
         d.volume = "第一卷".into();
+        // 底层 meta.status 仍可能读到旧值；产品简化批三后读屏名字绝不再念草稿/修订/定稿。
         d.status = Some(DocStatus::Revising);
         d.words = 1234;
         d.words_measured = true;
         d.modified_text = "2026-12-15 08:30".into();
         let card = card_a11y_name(&d, true);
-        for want in ["第一章", "状态：修订", "1,234 字", "卷：第一卷"] {
+        for want in ["第一章", "1,234 字", "卷：第一卷"] {
             assert!(card.contains(want), "中文卡片读屏名缺「{want}」：{card}");
         }
-        let row = row_a11y_name(&d, true);
-        for want in ["第一章", "状态：修订", "1,234 字", "修改于 2026-12-15 08:30"] {
-            assert!(row.contains(want), "中文大纲读屏名缺「{want}」：{row}");
+        for banned in ["状态", "草稿", "修订", "定稿"] {
+            assert!(!card.contains(banned), "卡片读屏名不应再有状态词「{banned}」：{card}");
         }
+        let row = row_a11y_name(&d, true);
+        for want in ["第一章", "1,234 字", "修改于 2026-12-15 08:30"] {
+            assert!(row.contains(want), "兼容大纲函数读屏名缺「{want}」：{row}");
+        }
+        assert!(!row.contains("修订") && !row.contains("状态"));
         let mut en = d.clone();
         en.volume = "Volume One".into();
         let en_card = card_a11y_name(&en, false);
-        for want in ["第一章", "Status: Revising", "1,234 words", "Volume: Volume One"] {
+        for want in ["第一章", "1,234 words", "Volume: Volume One"] {
             assert!(en_card.contains(want), "英文卡片读屏名缺「{want}」：{en_card}");
         }
+        assert!(!en_card.contains("Status") && !en_card.contains("Revising"), "{en_card}");
         let en_row = row_a11y_name(&en, false);
         assert!(en_row.contains("Modified 2026-12-15 08:30"), "{en_row}");
         // 没有状态、没有卷、没有字数缓存
@@ -2981,9 +3144,8 @@ mod tests {
             BoardView::Corkboard.label(false).into(),
             BoardView::Outliner.label(false).into(),
             missing_text(false).into(),
-            status_text(Some(DocStatus::Draft), false),
-            status_text(Some(DocStatus::Revising), false),
-            status_text(Some(DocStatus::Final), false),
+            empty_preview_text(false).into(),
+            unavailable_preview_text(false).into(),
             words_text(42, true, false),
         ];
         for s in &en {
@@ -2991,8 +3153,10 @@ mod tests {
             assert!(!s.trim().is_empty());
         }
         // 中文都在，且关键动词两套一致
-        assert_eq!(title_text(true), "卡片与大纲");
-        assert_eq!(title_text(false), "Corkboard & Outliner");
+        assert_eq!(title_text(true), "卡片");
+        assert_eq!(title_text(false), "Corkboard");
+        assert_eq!(MainView::ALL, [MainView::Editor, MainView::Corkboard], "顶栏只有 正文|卡片 两态，大纲不在入口表");
+        assert!(!MainView::ALL.contains(&MainView::Outliner));
         assert_eq!(open_label(true), "打开文档");
         assert_eq!(open_label(false), "Open document");
         assert_eq!(move_up_label(true), "前移");
@@ -3014,5 +3178,46 @@ mod tests {
         assert_eq!(st.outline_painted, 0);
         assert_eq!(st.cards_painted, 0);
         assert!(st.hits.panel == Rect::NOTHING);
+    }
+
+    // ---- 产品简化批三：卡片正文预览（多行 / 截断 / 空态 / 优先实际正文） ----
+
+    #[test]
+    fn body_preview_is_actual_multiline_opening_and_truncates_with_ellipsis() {
+        let body = "# 第一章\n\n雨开始下了。\n第二行仍是正文。\n\n第三段有风声。\n第四段不会被选中。\n";
+        // 标题行与文档标题相同 → 不重复；保留前三行正文的换行，第四行起省略。
+        let p = body_preview_from_body(body, "第一章", BODY_PREVIEW_MAX_CHARS);
+        assert_eq!(p, "雨开始下了。\n第二行仍是正文。\n第三段有风声。…", "多行实际正文预览：{p:?}");
+        assert!(!p.contains("第一章") && !p.contains("第四段"), "不该重复标题或越过三行：{p:?}");
+        // 字符上限：长首行被截断并补省略号，不切坏多字节。
+        let long = "雨".repeat(300);
+        let p2 = body_preview_from_body(&long, "t", 40);
+        assert_eq!(p2.chars().count(), 41, "40 字符 + 省略号：{p2:?}");
+        assert!(p2.ends_with('…'));
+        // 单行短文档：原样多行之外的单行；空白/空文档 → 空串（交给卡片空态）。
+        assert_eq!(body_preview_from_body("只有一行正文。", "标题", BODY_PREVIEW_MAX_CHARS), "只有一行正文。");
+        assert_eq!(body_preview_from_body("", "标题", BODY_PREVIEW_MAX_CHARS), "");
+        assert_eq!(body_preview_from_body("---\na: 1\n---\n\n# 标题\n\n  \n", "标题", BODY_PREVIEW_MAX_CHARS), "");
+        // front matter/围栏/分隔线剥掉，引用与列表去掉记号，正文保留换行。
+        let md = "---\ntitle: x\n---\n> 引用一句\n- 列表一\n2. 列表二\n```\ncode ignored\n```\n---\n末尾\n";
+        let p3 = body_preview_from_body(md, "标题", BODY_PREVIEW_MAX_CHARS);
+        assert_eq!(p3, "引用一句\n列表一\n列表二…", "清理后多行：{p3:?}");
+    }
+
+    #[test]
+    fn preview_placeholder_distinguishes_empty_document_from_unreadable_or_missing() {
+        let mut d = sample_doc("empty.md", "", true);
+        d.body_loaded = true; // 读到了，但正文为空
+        assert_eq!(preview_placeholder(&d, true), Some("（空文档）"));
+        assert_eq!(preview_placeholder(&d, false), Some("(Empty document)"));
+        d.body_loaded = false; // 存在但超过 4MiB 未读取
+        assert_eq!(preview_placeholder(&d, true), Some("（文档较大，暂不预览正文）"));
+        assert_eq!(preview_placeholder(&d, false), Some("(Document too large to preview)"));
+        d.exists = false; // 缺失：页脚已有「缺失」，正文区不重复占位
+        assert_eq!(preview_placeholder(&d, true), None);
+        let mut ok = sample_doc("ok.md", "", true);
+        ok.body_loaded = true;
+        ok.body_preview = "雨开始下了。".into();
+        assert_eq!(preview_placeholder(&ok, true), None, "有正文时不显示占位");
     }
 }

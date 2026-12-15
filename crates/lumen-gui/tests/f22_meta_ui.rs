@@ -448,7 +448,11 @@ fn inspector_entry_is_reachable_from_menu_palette_and_shortcut() {
 
 #[test]
 fn inspector_saves_typed_metadata_to_manifest_and_sidebar_rows_reflect_it() {
-    let (dir, project) = fixture("save");
+    // 产品简化批三：状态三选一/清除不再存在于检查器；保存摘要/标签/关键词时也不发送 status patch。
+    // 旧 manifest 里已存在的 meta.status 兼容读入、原样保留、不上屏、不进侧栏读屏名/记号。
+    let (dir, mut project) = fixture("save");
+    project.set_meta("第一卷/第一章.md", &MetaPatch::new().status(DocStatus::Revising)).unwrap();
+    project.save().unwrap();
     let mut h = H::new(1280.0, 800.0);
     h.app.sidebar_w = 300.0; // 默认 200 宽时小签会按省略号收尾；这里拉宽看全值
     with_project(&mut h, project);
@@ -460,20 +464,19 @@ fn inspector_saves_typed_metadata_to_manifest_and_sidebar_rows_reflect_it() {
     let hits = h.app.inspector.hits.clone();
     assert!(hits.panel.width() > 300.0 && hits.panel.height() > 300.0, "{:?}", hits.panel);
     assert!(hits.panel.width() <= 480.0, "面板是安静的一列，不是满屏仪表盘：{:?}", hits.panel);
-    assert_eq!(hits.status_opts.len(), 3, "状态三选一");
+    assert!(hits.status_opts.is_empty(), "状态三选一 UI 已整段撤掉，不留热区");
     assert!(hits.save.is_some() && hits.save_enabled, "可编辑文档的保存按钮应可点");
     assert!(hits.synopsis.is_some() && hits.label.is_some() && hits.keywords.is_some());
-    // 面板画在侧栏之外（居中浮层）
     assert!(hits.panel.center().x > h.app.sidebar.panel_rect.right(), "检查器不该挤在侧栏里");
 
     let txt = panel_text(&h, &out);
-    for want in ["检查器", "第一章.md", "第一卷/第一章.md", "字数", "字符", "修改于", "摘要", "状态", "标签", "关键词", "保存到工程"] {
+    for want in ["检查器", "第一章.md", "第一卷/第一章.md", "字数", "字符", "修改于", "摘要", "标签", "关键词", "保存到工程"] {
         assert!(txt.contains(want), "检查器面板里缺「{want}」：{txt}");
     }
-    for st in DocStatus::ALL {
-        assert!(txt.contains(st.label(true)), "缺状态 {}", st.label(true));
+    for gone in ["状态", "草稿", "修订", "定稿", "Revising", "Final"] {
+        assert!(!txt.contains(gone), "检查器面板不应再出现状态 UI/文案「{gone}」：{txt}");
     }
-    // 字数 / 字符数和文档一致
+    assert!(!txt.lines().any(|l| l == "Draft"), "检查器面板不应有 Draft 状态选项：{txt}");
     let words = h.app.doc().word_count();
     let chars = h.app.doc().buffer.len_chars();
     let painted = texts_in(&out, hits.panel);
@@ -483,8 +486,8 @@ fn inspector_saves_typed_metadata_to_manifest_and_sidebar_rows_reflect_it() {
         painted.iter().any(|t| t.len() == 16 && t.as_bytes()[4] == b'-' && t.as_bytes()[10] == b' '),
         "面板应显示修改时间 YYYY-MM-DD HH:MM：{painted:?}"
     );
-    // 还没设过状态：没有选中的，表单是空的
-    assert_eq!(h.app.inspector.status, None);
+    // 兼容读取仍在：旧状态读入表单内部字段，但既不上屏也不会被写回。
+    assert_eq!(h.app.inspector.status, Some(DocStatus::Revising));
     assert!(h.app.inspector.synopsis.is_empty());
     assert!(h.app.inspector.label.is_empty() && h.app.inspector.keywords.is_empty());
 
@@ -499,10 +502,6 @@ fn inspector_saves_typed_metadata_to_manifest_and_sidebar_rows_reflect_it() {
     h.type_text("第二行：她没认出他。");
     assert_eq!(h.app.inspector.synopsis, "雨夜重逢。\n第二行：她没认出他。");
 
-    // ---- 状态：点「修订」----
-    let r = status_rect(&h, DocStatus::Revising);
-    h.click_at(r.center());
-    assert_eq!(h.app.inspector.status, Some(DocStatus::Revising), "点「修订」应选中");
     // ---- 标签 ----
     let r = h.app.inspector.hits.label.unwrap();
     h.click_at(r.center());
@@ -517,7 +516,7 @@ fn inspector_saves_typed_metadata_to_manifest_and_sidebar_rows_reflect_it() {
     // 保存之前：磁盘上的 manifest 一个字段都没变（不是边打字边偷偷写）
     let before = Project::open(&dir).unwrap();
     let m0 = &before.node("第一卷/第一章.md").unwrap().meta;
-    assert_eq!(m0.doc_status(), None);
+    assert_eq!(m0.doc_status(), Some(DocStatus::Revising), "旧状态原样还在");
     assert_eq!(m0.synopsis_text(), "");
     assert_eq!(m0.label_text(), "");
     assert!(m0.keywords.is_empty());
@@ -532,32 +531,34 @@ fn inspector_saves_typed_metadata_to_manifest_and_sidebar_rows_reflect_it() {
     let out = h.settle(2);
     assert!(panel_text(&h, &out).contains("已保存到工程"), "保存结果要就地写在面板里：{}", panel_text(&h, &out));
 
-    // ---- 重开工程：四个字段都在磁盘上 ----
+    // ---- 重开工程：摘要/标签/关键词在磁盘上；旧 status 没被清也没被改 ----
     let reopened = Project::open(&dir).unwrap();
     let m = &reopened.node("第一卷/第一章.md").unwrap().meta;
     assert_eq!(m.synopsis_text(), "雨夜重逢。\n第二行：她没认出他。");
-    assert_eq!(m.doc_status(), Some(DocStatus::Revising));
-    assert_eq!(m.status.as_deref(), Some("revising"), "manifest 里是稳定小写串");
+    assert_eq!(m.doc_status(), Some(DocStatus::Revising), "保存其它字段不得顺手改写或清除旧状态");
+    assert_eq!(m.status.as_deref(), Some("revising"), "旧 manifest 的稳定小写串原样保留");
     assert_eq!(m.label_text(), "第一卷 · 主线");
     assert_eq!(m.keywords, vec!["伏笔".to_string(), "雨夜".to_string(), "重逢".to_string(), "主线".to_string()]);
     let raw = manifest_text(&dir);
     assert!(raw.contains("\"status\": \"revising\""), "{raw}");
-    // 别的文档没被波及
     let other = &reopened.node("封面.md").unwrap().meta;
     assert_eq!(other.doc_status(), None);
     assert!(other.keywords.is_empty());
 
-    // ---- 侧栏行：新字段已带进 Row，右侧画了「修订」的批校记号（圈 + 半圆路径）----
+    // ---- 侧栏行：新字段进 Row；旧 status 仍兼容读入 Row，但不画记号、不念状态词、不显示状态文本 ----
     let out = h.settle(3);
     let row = row_of(&h, "第一卷/第一章.md").clone();
-    assert_eq!(row.status.as_deref(), Some("revising"), "Row 要带上规范化后的状态");
+    assert_eq!(row.status.as_deref(), Some("revising"), "Row 仍兼容携带状态供底层读取");
+    assert_eq!(row_doc_status(&row), Some(DocStatus::Revising), "纯解析函数兼容保留");
     assert_eq!(row.label.as_deref(), Some("第一卷 · 主线"));
-    assert_eq!(row_doc_status(&row), Some(DocStatus::Revising));
     let rr = row_rect(&h, "第一卷/第一章.md");
     let (circles, filled, paths) = marks_in(&out, rr);
-    assert_eq!((circles, filled, paths), (1, 0, 1), "修订 = 空心环 + 右半圆路径");
+    assert_eq!((circles, filled, paths), (0, 0, 0), "侧栏行不再画状态批校记号");
     let stxt = sidebar_text(&h, &out);
     assert!(stxt.contains("第一卷 · 主线"), "侧栏应有卷 / 线小签：{stxt}");
+    for gone in ["状态", "草稿", "修订", "定稿", "revising", "draft", "final"] {
+        assert!(!stxt.contains(gone), "侧栏不应显示状态词/存储串「{gone}」：{stxt}");
+    }
 
     // ---- 再点一次「保存到工程」：没有改动就不白写盘，明确说「没有需要保存的改动」----
     let raw_before = manifest_text(&dir);
@@ -569,19 +570,20 @@ fn inspector_saves_typed_metadata_to_manifest_and_sidebar_rows_reflect_it() {
     assert_eq!(manifest_text(&dir), raw_before, "没有改动时不该重写 manifest");
     assert_eq!(h.app.inspector.synopsis, "雨夜重逢。\n第二行：她没认出他。", "表单保持原样");
 
-    // ---- Esc 关闭；再打开时表单从 manifest 重新载入 ----
+    // ---- Esc 关闭；再打开时表单从 manifest 重新载入（旧状态仍只在底层，不上屏）----
     h.tap(Key::Escape);
     assert!(!h.app.inspector_open);
     h.app.inspector_open_panel();
-    h.settle(2);
+    let out = h.settle(2);
+    assert!(h.app.inspector.hits.status_opts.is_empty());
     assert_eq!(h.app.inspector.synopsis, "雨夜重逢。\n第二行：她没认出他。");
     assert_eq!(h.app.inspector.status, Some(DocStatus::Revising));
     assert_eq!(h.app.inspector.label, "第一卷 · 主线");
     assert_eq!(h.app.inspector.keywords, "伏笔, 雨夜, 重逢, 主线");
+    let txt = panel_text(&h, &out);
+    assert!(!txt.contains("状态") && !txt.contains("修订"), "重新打开检查器也不该出现状态 UI：{txt}");
     rm(&dir);
 }
-
-// ============================================================ × / 点遮罩关闭
 
 #[test]
 fn inspector_closes_on_x_and_scrim_click_but_not_on_panel_clicks() {
@@ -630,7 +632,7 @@ fn locked_doc_fields_are_visible_but_save_is_refused_and_manifest_is_untouched()
     // 字段都在、可看
     let hits = h.app.inspector.hits.clone();
     assert!(hits.synopsis.is_some() && hits.label.is_some() && hits.keywords.is_some(), "锁定的文档字段仍要能看");
-    assert_eq!(hits.status_opts.len(), 3);
+    assert!(hits.status_opts.is_empty(), "状态三选一 UI 已撤，不再占位/热区");
     // 保存按钮禁用 + 就地说明为什么、怎么解锁
     assert!(!hits.save_enabled, "锁定文档的保存按钮应禁用");
     let txt = panel_text(&h, &out);
@@ -758,156 +760,42 @@ fn three_status_project(tag: &str) -> (PathBuf, Project) {
 }
 
 #[test]
-fn status_filter_only_changes_the_sidebar_and_all_restores_it() {
-    let (dir, project) = three_status_project("filter");
+fn status_filter_ui_and_row_marks_are_gone_while_legacy_manifest_stays_readable() {
+    let (dir, project) = three_status_project("nofilterui");
     let raw = manifest_text(&dir);
     let mut h = H::new(1280.0, 800.0);
     with_project(&mut h, project);
-    let out = h.idle();
+    let out = h.settle(2);
 
-    // 筛选行：四个页签按顺序，中英名字
-    let opts: Vec<MetaFilter> = h.app.sidebar.filter_hits.iter().map(|(f, _)| *f).collect();
-    assert_eq!(opts, MetaFilter::ALL.to_vec(), "筛选行应是 全部 / 草稿 / 修订 / 定稿");
-    assert_eq!(MetaFilter::ALL.map(|f| f.label(true)), ["全部", "草稿", "修订", "定稿"]);
-    assert_eq!(MetaFilter::ALL.map(|f| f.label(false)), ["All", "Draft", "Revising", "Final"]);
-    let mut fr = h.app.sidebar.filter_hits[0].1;
-    for (_, r) in &h.app.sidebar.filter_hits {
-        fr = fr.union(*r);
+    // 筛选行整段撤掉：没有热区、没有页签文案；Binder 始终正常树形展示。
+    assert!(h.app.sidebar.filter_hits.is_empty(), "侧栏状态筛选热区应全空：{:?}", h.app.sidebar.filter_hits);
+    assert_eq!(h.app.sidebar.filter, MetaFilter::All);
+    let stxt = sidebar_text(&h, &out);
+    for gone in ["全部", "草稿", "修订", "定稿", "All", "Draft", "Revising", "Final"] {
+        assert!(!stxt.contains(gone), "侧栏不应再画状态筛选/状态词「{gone}」：{stxt}");
     }
-    let ftxt = texts_in(&out, fr).join(" ");
-    for want in ["全部", "草稿", "修订", "定稿"] {
-        assert!(ftxt.contains(want), "筛选行上应有「{want}」：{ftxt}");
+    let keys: Vec<String> = h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect();
+    for want in ["第一卷/第一章.md", "第一卷/第二章.md", "封面.md", "附记.md"] {
+        assert!(keys.contains(&want.to_string()), "无论旧状态是什么都应正常显示 {want}：{keys:?}");
     }
-
-    // 未筛选：四篇文档都在（树按展开状态显示），另有文件夹与归档区
-    let all_keys: Vec<String> = h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect();
-    for want in ["第一卷", "第一卷/第一章.md", "第一卷/第二章.md", "封面.md", "附记.md"] {
-        assert!(all_keys.contains(&want.to_string()), "全部视图里缺 {want}：{all_keys:?}");
-    }
+    // 底层仍兼容读取：Row 与纯解析函数还能看到旧状态；但每一行右侧都不再画任何批校记号。
     assert_eq!(row_doc_status(row_of(&h, "第一卷/第一章.md")), Some(DocStatus::Draft));
     assert_eq!(row_doc_status(row_of(&h, "第一卷/第二章.md")), Some(DocStatus::Revising));
     assert_eq!(row_doc_status(row_of(&h, "封面.md")), Some(DocStatus::Final));
-    assert_eq!(row_doc_status(row_of(&h, "附记.md")), None, "没有状态的文档不画记号");
-    assert_eq!(row_doc_status(row_of(&h, "第一卷")), None, "文件夹不画状态记号");
-    // 三种记号在普通树视图里形状各不相同；没有状态的那一行一个记号形状都没有
-    assert_eq!(marks_in(&out, row_rect(&h, "第一卷/第一章.md")), (1, 0, 0), "草稿 = 空心圈");
-    assert_eq!(marks_in(&out, row_rect(&h, "第一卷/第二章.md")), (1, 0, 1), "修订 = 圈 + 右半圆路径");
-    assert_eq!(marks_in(&out, row_rect(&h, "封面.md")), (1, 1, 0), "定稿 = 实心圆");
-    assert_eq!(marks_in(&out, row_rect(&h, "附记.md")), (0, 0, 0), "旧文档 / 没有状态：不画记号");
-    assert_eq!(marks_in(&out, row_rect(&h, "第一卷")), (0, 0, 0), "文件夹行不画记号");
-    // 三态的行右侧不再把存储串 draft / revising / final 原样画出来（由记号表达）
-    let stxt = sidebar_text(&h, &out);
-    assert!(!stxt.contains("revising") && !stxt.contains("draft") && !stxt.contains("final"), "侧栏不该出现状态存储串：{stxt}");
-
-    // ---- 选「草稿」：侧栏只剩草稿（平铺，不管文件夹展没展开）----
-    let draft = filter_rect(&h, MetaFilter::Status(DocStatus::Draft));
-    h.click_at(draft.center());
-    assert_eq!(h.app.sidebar.filter, MetaFilter::Status(DocStatus::Draft));
-    let out = h.idle();
-    let keys: Vec<String> = h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect();
-    assert_eq!(keys, vec!["第一卷/第一章.md".to_string()], "选「草稿」后只该剩下草稿");
-    let hit_keys: Vec<String> = h.app.sidebar.row_hits.iter().map(|(k, _)| k.clone()).collect();
-    assert_eq!(hit_keys, keys, "画出来的行和 rows 一致");
-    let row = row_of(&h, "第一卷/第一章.md");
-    assert_eq!(row.status.as_deref(), Some("draft"), "Row 带着状态");
-    assert_eq!(row.depth, 0);
-    assert_eq!(marks_in(&out, row_rect(&h, "第一卷/第一章.md")), (1, 0, 0), "筛选视图里草稿记号照画");
-    assert!(sidebar_text(&h, &out).contains("第一章"), "草稿那一行画出来了");
-    assert!(!sidebar_text(&h, &out).contains("第二章") && !sidebar_text(&h, &out).contains("附记"));
-    // 筛选不改 manifest、不丢数据、不动展开集合、不挪节点
-    assert_eq!(manifest_text(&dir), raw, "筛选不该写 manifest");
-    assert!(h.app.sidebar.expanded.contains("第一卷"), "筛选不该改展开集合");
-    let p = h.app.project.as_ref().unwrap();
-    assert!(p.node("封面.md").is_some() && p.node("第一卷/第二章.md").is_some() && p.node("附记.md").is_some(), "筛选不该丢节点");
-
-    // ---- 选「修订」：只剩修订 ----
-    let revising = filter_rect(&h, MetaFilter::Status(DocStatus::Revising));
-    h.click_at(revising.center());
-    let out = h.idle();
-    let keys: Vec<String> = h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect();
-    assert_eq!(keys, vec!["第一卷/第二章.md".to_string()], "选「修订」后只该剩下修订");
-    assert_eq!(marks_in(&out, row_rect(&h, "第一卷/第二章.md")), (1, 0, 1));
-
-    // ---- 选「定稿」：只剩定稿 ----
-    let fin = filter_rect(&h, MetaFilter::Status(DocStatus::Final));
-    h.click_at(fin.center());
-    let out = h.idle();
-    let keys: Vec<String> = h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect();
-    assert_eq!(keys, vec!["封面.md".to_string()], "选「定稿」后只该剩下定稿");
-    assert_eq!(marks_in(&out, row_rect(&h, "封面.md")), (1, 1, 0));
-    assert_eq!(manifest_text(&dir), raw);
-
-    // ---- 选「全部」：原样还原 ----
-    let all = filter_rect(&h, MetaFilter::All);
-    h.click_at(all.center());
-    let out = h.idle();
-    assert_eq!(h.app.sidebar.filter, MetaFilter::All);
-    let keys: Vec<String> = h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect();
-    assert_eq!(keys, all_keys, "切回「全部」应还原成原来的树（顺序一致）");
-    assert_eq!(h.app.sidebar.row_hits.len(), all_keys.len());
-    assert_eq!(marks_in(&out, row_rect(&h, "封面.md")), (1, 1, 0), "还原后记号照旧");
-    assert_eq!(marks_in(&out, row_rect(&h, "附记.md")), (0, 0, 0));
-    assert_eq!(manifest_text(&dir), raw, "筛选来回切多少次都不该动 manifest");
-    rm(&dir);
-}
-
-#[test]
-fn filter_with_no_match_explains_itself_and_can_be_cleared() {
-    let (dir, mut project) = fixture_ascii("emptyfilter", &[("notes.md", "one draft\n")]);
-    project.set_meta("notes.md", &MetaPatch::new().status(DocStatus::Draft)).unwrap();
-    project.save().unwrap();
-    let raw = manifest_text(&dir);
-    let mut h = H::new(1280.0, 800.0);
-    with_project(&mut h, project);
-
-    // 只有一篇草稿，却筛「定稿」：一行都没有
-    let fin = filter_rect(&h, MetaFilter::Status(DocStatus::Final));
-    h.click_at(fin.center());
-    let out = h.idle();
-    assert_eq!(h.app.sidebar.filter, MetaFilter::Status(DocStatus::Final));
-    assert!(h.app.sidebar.rows.is_empty(), "没有定稿文档：rows 应为空");
-    assert!(h.app.sidebar.row_hits.is_empty());
-    assert_eq!(h.app.sidebar.filter_hits.len(), 4, "空态下筛选行仍在，能直接切回去");
-    let stxt = sidebar_text(&h, &out);
-    assert!(stxt.contains("没有「定稿」的文档"), "空态要说清是哪一档没有：{stxt}");
-    assert!(stxt.contains("切回「全部」就能看到所有稿子"), "空态要给下一步：{stxt}");
-    assert!(stxt.contains("显示全部文档"), "空态要有可点的下一步按钮：{stxt}");
-
-    // 英文空态：不夹中文
-    h.app.lang = Lang::En;
-    let out = h.settle(2);
-    let stxt = sidebar_text(&h, &out);
-    assert!(stxt.contains("No final documents yet"), "{stxt}");
-    assert!(stxt.contains("Choose All to see every document"), "{stxt}");
-    assert!(stxt.contains("Show all documents"), "{stxt}");
-    assert!(!has_cjk(&stxt), "英文筛选空态夹了中文：{stxt}");
-
-    // 点空态里的「显示全部文档」按钮：筛选清空、行回来，manifest 一个字节没动
-    let panel = h.app.sidebar.panel_rect;
-    let footer_h = lumen_gui::sidebar::view::footer_h(&h.app);
-    let area_top = panel.top() + theme::TAB_BAR_H + 6.0 + lumen_gui::sidebar::view::FILTER_H;
-    let area_h = (panel.bottom() - footer_h) - area_top;
-    let top = area_top + (area_h * 0.18).clamp(24.0, 96.0);
-    h.click_at(Pos2::new(panel.center().x, top + 50.0));
-    assert_eq!(h.app.sidebar.filter, MetaFilter::All, "点「显示全部文档」应清空筛选");
-    let keys: Vec<String> = h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect();
-    assert!(keys.contains(&"notes.md".to_string()), "清空筛选后全部行恢复：{keys:?}");
-    assert_eq!(manifest_text(&dir), raw, "筛选 / 清空筛选都不写 manifest");
-
-    // 也可以在空态直接点上面的「全部」页签回去
-    h.app.lang = Lang::Zh;
-    let _ = h.settle(2);
-    let fin = filter_rect(&h, MetaFilter::Status(DocStatus::Final));
-    h.click_at(fin.center());
-    let _ = h.idle();
-    assert!(h.app.sidebar.rows.is_empty());
-    let all = filter_rect(&h, MetaFilter::All);
-    h.click_at(all.center());
-    let _ = h.idle();
-    let keys: Vec<String> = h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect();
-    assert!(keys.contains(&"notes.md".to_string()), "切回「全部」后文档行应回来：{keys:?}");
-    assert!(!keys.is_empty());
-    assert_eq!(manifest_text(&dir), raw, "从头到尾筛选都不写 manifest");
+    assert_eq!(row_doc_status(row_of(&h, "附记.md")), None);
+    for key in ["第一卷/第一章.md", "第一卷/第二章.md", "封面.md", "附记.md", "第一卷"] {
+        assert_eq!(marks_in(&out, row_rect(&h, key)), (0, 0, 0), "不应再画状态记号：{key}");
+        let rtxt = texts_in(&out, row_rect(&h, key)).join(" ");
+        for gone in ["草稿", "修订", "定稿", "draft", "revising", "final"] {
+            assert!(!rtxt.contains(gone), "{key} 行里不应出现状态字样「{gone}」：{rtxt}");
+        }
+    }
+    // 只读展示不改 manifest：三个旧状态一个字节都没被清掉。
+    assert_eq!(manifest_text(&dir), raw, "显示/不显示都不该改写 manifest");
+    let p = Project::open(&dir).unwrap();
+    assert_eq!(p.node("第一卷/第一章.md").unwrap().meta.status.as_deref(), Some("draft"));
+    assert_eq!(p.node("第一卷/第二章.md").unwrap().meta.status.as_deref(), Some("revising"));
+    assert_eq!(p.node("封面.md").unwrap().meta.status.as_deref(), Some("final"));
     rm(&dir);
 }
 
@@ -955,26 +843,25 @@ fn old_manifest_without_meta_fields_opens_and_draws_no_status_marks() {
     assert_eq!(h.app.inspector.status, None, "旧文档没有状态：三个选项都不预选");
     assert!(h.app.inspector.synopsis.is_empty() && h.app.inspector.label.is_empty() && h.app.inspector.keywords.is_empty());
     let txt = panel_text(&h, &out);
-    for want in ["old-chapter.md", "摘要", "状态", "标签", "关键词", "保存到工程"] {
+    for want in ["old-chapter.md", "摘要", "标签", "关键词", "保存到工程"] {
         assert!(txt.contains(want), "旧文档的检查器缺「{want}」：{txt}");
     }
+    for gone in ["状态", "草稿", "修订", "定稿"] {
+        assert!(!txt.contains(gone), "旧文档的检查器也不该再出现状态 UI「{gone}」：{txt}");
+    }
+    assert!(hits.status_opts.is_empty(), "旧文档同样没有状态选项");
     let save = hits.save.unwrap();
     h.click_at(save.center());
     assert_eq!(h.app.inspector.status_line.as_ref().map(|n| n.text.clone()), Some("没有需要保存的改动".to_string()));
     assert_eq!(manifest_text(&dir), raw_before, "旧 manifest 没改动就不该被重写");
     h.tap(Key::Escape);
 
-    // 旧文档都没有状态：筛「草稿」一稿都没有，切回「全部」还原
-    let draft = filter_rect(&h, MetaFilter::Status(DocStatus::Draft));
-    h.click_at(draft.center());
+    // 旧文档没有状态：筛选 UI 已撤，两行照常都在；旧 manifest 全程一个字节都没被改。
     let out = h.idle();
-    assert!(h.app.sidebar.rows.is_empty(), "旧文档没有状态，筛「草稿」应为空");
-    assert!(sidebar_text(&h, &out).contains("没有「草稿」的文档"));
-    let all = filter_rect(&h, MetaFilter::All);
-    h.click_at(all.center());
-    let _ = h.idle();
+    assert!(h.app.sidebar.filter_hits.is_empty(), "旧工程也没有状态筛选行");
     let keys: Vec<String> = h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect();
     assert!(keys.contains(&"old-chapter.md".to_string()) && keys.contains(&"second.md".to_string()), "{keys:?}");
+    let _ = out;
     assert_eq!(manifest_text(&dir), raw_before, "旧 manifest 全程一个字节都没被改");
     let _ = rm(&dir);
 }
@@ -1045,36 +932,30 @@ fn inspector_controls_and_sidebar_rows_expose_accessible_names() {
         }
     }
     let has = |needle: &str| nodes.iter().any(|(_, n)| n.contains(needle));
-    for want in ["检查器", "摘要", "状态：草稿", "状态：修订", "状态：定稿", "标签", "关键词", "保存到工程", "关闭检查器"] {
+    for want in ["检查器", "摘要", "标签", "关键词", "保存到工程", "关闭检查器"] {
         assert!(has(want), "a11y 树里找不到「{want}」：{nodes:?}");
     }
     assert!(nodes.iter().any(|(r, n)| r == "Dialog" && n == "检查器"), "面板应是有名字的 Dialog：{nodes:?}");
-    for st in ["草稿", "修订", "定稿"] {
-        assert!(
-            nodes.iter().any(|(r, n)| r == "RadioButton" && n == &format!("状态：{st}")),
-            "状态选项应是带名字的 RadioButton：{nodes:?}"
-        );
-    }
     assert!(nodes.iter().any(|(r, n)| r == "MultilineTextInput" && n == "摘要"), "摘要应是有名字的多行输入框：{nodes:?}");
     for field in ["标签", "关键词"] {
         assert!(nodes.iter().any(|(r, n)| r == "TextInput" && n == field), "输入框 {field} 应是带名字的 TextInput：{nodes:?}");
     }
-    // 侧栏：带状态的行读屏名字里带状态词；筛选页签有名字和 Tab 角色
-    assert!(
-        nodes.iter().any(|(r, n)| r == "ListItem" && n.contains("第一章") && n.contains("状态：修订")),
-        "侧栏行的读屏名字要带状态词：{nodes:?}"
-    );
-    assert!(nodes.iter().any(|(r, n)| r == "Tab" && n == "筛选：草稿"), "筛选页签要有名字和 Tab 角色：{nodes:?}");
-    assert!(nodes.iter().any(|(r, n)| r == "Tab" && n == "筛选：全部"));
-    assert_eq!(status_tip(DocStatus::Revising, true), "状态：修订");
-    assert_eq!(status_tip(DocStatus::Final, false), "Status: Final");
+    // 产品简化批三：状态三选的 RadioButton、筛选页签全部消失；侧栏旧状态不进读屏名字。
+    assert!(nodes.iter().any(|(r, n)| r == "ListItem" && n == "第一章"), "侧栏行仍是有名字的 ListItem：{nodes:?}");
+    for (role, name) in &nodes {
+        assert!(!name.contains("状态：") && !name.contains("Status:"), "读屏树不应再有状态选项/状态词：{role} {name}");
+        assert!(!name.starts_with("筛选：") && !name.starts_with("Filter:"), "读屏树不应再有筛选页签：{role} {name}");
+        if role == "ListItem" && name.contains("第一章") {
+            assert!(!name.contains("修订") && !name.contains("状态"), "侧栏行读屏名字不应带旧状态：{name}");
+        }
+    }
     rm(&dir);
 }
 
 // ============================================================ 英文界面不夹中文；两套主题下记号对比度够
 
 #[test]
-fn english_inspector_and_filter_have_no_chinese_and_marks_are_readable_in_both_themes() {
+fn english_inspector_has_no_chinese_and_no_status_ui() {
     let (dir, mut project) = fixture_ascii("english", &[("notes.md", "hello there\n"), ("draft.md", "another one\n")]);
     project.set_meta("notes.md", &MetaPatch::new().status(DocStatus::Draft).label("Thread A")).unwrap();
     project.save().unwrap();
@@ -1085,64 +966,46 @@ fn english_inspector_and_filter_have_no_chinese_and_marks_are_readable_in_both_t
     h.app.inspector_open_panel();
     let out = h.settle(3);
     let txt = panel_text(&h, &out);
-    for want in ["Inspector", "notes.md", "Words", "Characters", "Modified", "Synopsis", "Status", "Draft", "Revising", "Final", "Label", "Keywords", "Save to project"] {
+    for want in ["Inspector", "notes.md", "Words", "Characters", "Modified", "Synopsis", "Label", "Keywords", "Save to project"] {
         assert!(txt.contains(want), "英文检查器面板缺「{want}」：{txt}");
     }
+    for gone in ["Status", "Revising", "Final", "状态", "草稿", "修订", "定稿"] {
+        assert!(!txt.contains(gone), "英文检查器面板不应再有状态 UI「{gone}」：{txt}");
+    }
+    assert!(!txt.lines().any(|l| l == "Draft"), "英文检查器不应再有 Draft 状态项：{txt}");
     assert!(!has_cjk(&txt), "英文检查器面板夹了中文：{txt}");
-    // 侧栏筛选行：英文四个页签，不夹中文（归档区标题「归档」是 manifest 里的用户数据，不算界面文案）
-    let mut fr = h.app.sidebar.filter_hits[0].1;
-    for (_, r) in &h.app.sidebar.filter_hits {
-        fr = fr.union(*r);
+    // 侧栏筛选行整段撤掉：没有热区、英文界面也不再有 All / Draft / Revising / Final 页签。
+    assert!(h.app.sidebar.filter_hits.is_empty(), "英文界面同样没有状态筛选热区");
+    let stxt = sidebar_text(&h, &out);
+    for gone in ["All", "Draft", "Revising", "Final"] {
+        assert!(!stxt.contains(gone), "英文侧栏不应再有状态筛选/状态词「{gone}」：{stxt}");
     }
-    let ftxt = texts_in(&out, fr).join(" ");
-    for want in ["All", "Draft", "Revising", "Final"] {
-        assert!(ftxt.contains(want), "英文筛选行缺「{want}」：{ftxt}");
-    }
-    assert!(!has_cjk(&ftxt), "英文筛选行夹了中文：{ftxt}");
-    // 侧栏行：卷 / 线小签照常显示；两行英文文档的标题 / 字数 / 小签都不夹中文
+    // 侧栏行：卷 / 线小签照常显示；两行英文文档的标题 / 字数 / 小签都不夹中文，也不带旧状态词。
     let ntxt = texts_in(&out, row_rect(&h, "notes.md")).join(" ");
     assert!(ntxt.contains("notes") && ntxt.contains("Thread A"), "英文侧栏行缺小签：{ntxt}");
+    assert!(!ntxt.contains("Draft") && !ntxt.contains("Status"), "英文行右侧不应显示旧状态：{ntxt}");
     assert!(!has_cjk(&ntxt), "英文文档行夹了中文：{ntxt}");
     let dtxt = texts_in(&out, row_rect(&h, "draft.md")).join(" ");
     assert!(!has_cjk(&dtxt), "英文文档行夹了中文：{dtxt}");
-    // 切回中文：两套都在
+    assert!(!dtxt.contains("Revising") && !dtxt.contains("Final"));
+    // 切回中文：面板/侧栏都不再出现状态文字，小签仍在。
     h.app.lang = Lang::Zh;
     let out = h.settle(2);
     let txt = panel_text(&h, &out);
-    for want in ["检查器", "摘要", "状态", "草稿", "修订", "定稿", "标签", "关键词", "保存到工程"] {
+    for want in ["检查器", "摘要", "标签", "关键词", "保存到工程"] {
         assert!(txt.contains(want), "中文检查器面板缺「{want}」：{txt}");
     }
+    for gone in ["状态", "草稿", "修订", "定稿"] {
+        assert!(!txt.contains(gone), "中文检查器面板不应再有状态 UI「{gone}」：{txt}");
+    }
     let stxt = sidebar_text(&h, &out);
-    for want in ["全部", "草稿", "修订", "定稿", "Thread A"] {
-        assert!(stxt.contains(want), "中文侧栏缺「{want}」：{stxt}");
+    assert!(stxt.contains("Thread A"), "中文侧栏小签仍在：{stxt}");
+    for gone in ["全部", "草稿", "修订", "定稿"] {
+        assert!(!stxt.contains(gone), "中文侧栏不应再有状态筛选/状态词「{gone}」：{stxt}");
     }
     h.tap(Key::Escape);
-
-    // ---- 两套主题下三态记号对侧栏 / 面板底色的对比度 ≥ 3:1（图标级）；批注线也要看得清 ----
-    let prev = theme::mode();
-    for mode in [theme::Mode::Light, theme::Mode::Dark] {
-        theme::set_mode(mode);
-        for st in DocStatus::ALL {
-            let c = status_color(st);
-            let on_side = contrast(c, theme::sidebar());
-            let on_card = contrast(c, theme::surface());
-            assert!(on_side >= 3.0, "{mode:?} {st:?} 记号在侧栏上对比度 {on_side:.2} < 3");
-            assert!(on_card >= 3.0, "{mode:?} {st:?} 记号在面板上对比度 {on_card:.2} < 3");
-        }
-        let a = inspector::annot_color();
-        let on_card = contrast(a, theme::surface());
-        let on_active = contrast(a, theme::row_active());
-        assert!(on_card >= 3.0, "{mode:?} 批注线在面板上对比度 {on_card:.2} < 3");
-        assert!(on_active >= 2.2, "{mode:?} 批注线在选中行上对比度 {on_active:.2} 太低");
-        // 三态的墨色在每套主题里互不相同
-        let cols: Vec<egui::Color32> = DocStatus::ALL.iter().map(|s| status_color(*s)).collect();
-        assert!(cols[0] != cols[1] && cols[1] != cols[2] && cols[0] != cols[2], "{mode:?} 三态颜色应互不相同");
-    }
-    theme::set_mode(prev);
     rm(&dir);
 }
-
-// ============================================================ 纯函数：记号半径 / 记忆点 / InspectorState 默认值
 
 #[test]
 fn inspector_state_and_filter_copy_are_pure_and_sane() {
@@ -1218,7 +1081,7 @@ fn kit_meta_rects(out: &FullOutput) -> Vec<egui::epaint::RectShape> {
 /// - 状态三选一：未选 hover 中性墨 7%（旧 surface_2）、选中持续 accent_sel + 琥珀批注线；focus 改 accent_wash + 左条（无描边）；
 /// - 主按钮「保存到工程」→ kit 墨印：rest ink → hover 向纸 8% → pressed 16%；只读时禁用退纸 55%；全程无 rect_stroke。
 #[test]
-fn kit_states_drive_inspector_pools_status_options_and_save_button() {
+fn kit_states_drive_inspector_pools_and_save_button_without_status_options() {
     let (dir, project) = fixture("kitstates");
     let mut h = H::new(1280.0, 800.0);
     with_project(&mut h, project);
@@ -1226,6 +1089,7 @@ fn kit_states_drive_inspector_pools_status_options_and_save_button() {
     h.app.inspector_open_panel();
     let _ = h.settle(4);
     let hits = h.app.inspector.hits.clone();
+    assert!(hits.status_opts.is_empty(), "状态三选一 UI 已撤（本用例只保留墨池与保存按钮的 kit 验收）");
     let surface = theme::surface();
     let s2 = theme::surface_2();
     let ink = theme::ink();
@@ -1255,42 +1119,6 @@ fn kit_states_drive_inspector_pools_status_options_and_save_button() {
     assert!(has(&out, kw, theme::mix(s2, ink, 0.04)), "关键词墨池 hover = mix(surface_2, ink, 4%)");
     assert!(has(&out, label2, theme::accent_wash()), "别的池 hover 不应抢走标签的焦点底");
     let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
-
-    // 状态三选一：先把焦点给第一个未选项并悬停它 → 中性墨 7%（旧实现 surface_2，且 focus 画 accent 描边）
-    let opts = h.app.inspector.hits.status_opts.clone();
-    let (st0, r0) = opts[0];
-    assert_ne!(h.app.inspector.status, Some(st0), "前提：第一项尚未选中");
-    let _ = h.frame(vec![Event::PointerMoved(r0.center())]);
-    let out = h.idle();
-    assert!(has(&out, r0, theme::mix(surface, ink, 0.07)), "未选状态项 hover = mix(surface, ink, 7%)");
-    assert!(!has(&out, r0, theme::accent_wash()), "仅 hover 不应出现 focus accent_wash");
-    // 真实点它一下 → 选中（同时通常获得键盘焦点）：焦点不再用 rect_stroke 画环（下方断言无描边）
-    let _ = h.click_at(r0.center());
-    let out = h.settle(2);
-    let opts2 = h.app.inspector.hits.status_opts.clone();
-    let (st0b, r0b) = opts2[0];
-    assert_eq!(st0b, st0);
-    assert_eq!(h.app.inspector.status, Some(st0), "点状态项应立即选中");
-    assert_eq!(r0b, r0, "状态项选中前后 rect 不变");
-    assert!(has(&out, r0b, theme::accent_sel()), "选中的状态项 = accent_sel 持续底色");
-    // 琥珀批注线仍在（选中项底部的 2pt 短横）；焦点左条若出现也不会是描边
-    let under = Rect::from_min_size(Pos2::new(r0b.left() + 8.0, r0b.bottom() - 3.5), Vec2::new(r0b.width() - 16.0, 2.0));
-    assert!(kit_meta_rects(&out).iter().any(|r| r.rect == under && r.fill == lumen_gui::ui::inspector::annot_color()), "选中项应保留琥珀批注线");
-    for r in kit_meta_rects(&out) {
-        if [save, r0b].iter().any(|b| r.rect.intersects(*b) && r.rect.width() <= b.width() + 8.0 && r.rect.height() <= b.height() + 8.0) {
-            assert_eq!(r.stroke.width, 0.0, "kit 控件不应再用描边：{r:?}");
-        }
-    }
-    // 悬停已选项：仍是 accent_sel（选中不被 hover 冲掉）
-    let _ = h.frame(vec![Event::PointerMoved(r0.center())]);
-    let out = h.idle();
-    assert!(has(&out, r0, theme::accent_sel()), "已选状态项悬停仍是 accent_sel");
-    // 悬停另一未选项：中性，旧选中项不变
-    let r1 = h.app.inspector.hits.status_opts[1].1;
-    let _ = h.frame(vec![Event::PointerMoved(r1.center())]);
-    let out = h.idle();
-    assert!(has(&out, r1, theme::mix(surface, ink, 0.07)), "另一个未选项 hover 中性 7%");
-    assert!(has(&out, r0, theme::accent_sel()), "hover 别项不冲掉已选项");
 
     // 保存主按钮：hover 向纸 8% → pressed 16%，rect 不变
     let _ = h.frame(vec![Event::PointerMoved(save.center())]);

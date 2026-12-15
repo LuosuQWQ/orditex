@@ -17,7 +17,6 @@ use crate::theme;
 
 pub mod actions;
 pub mod build;
-pub mod recycle;
 pub mod view;
 
 /// 侧栏当前看的是什么
@@ -343,21 +342,9 @@ pub fn draw(ui: &mut egui::Ui, app: &mut LumenApp) {
     if footer_h > 0.0 {
         list_rect.max.y -= footer_h;
     }
-    // F-30：工程 Binder 模式下，列表下方留一块给「收藏」「保存的搜索」虚拟节点
-    // （仍在左栏 L1 内、不是新窗口/新浮层）。其它模式 / 非工程不显示，并清掉它的焦点与热区。
-    let saved_h = crate::ui::saved::sidebar_visible_height(app, list_rect.height());
-    if saved_h > 0.0 {
-        list_rect.max.y -= saved_h;
-        view::list(ui, list_rect, app);
-        let pane = Rect::from_min_max(
-            egui::pos2(rect.left(), list_rect.max.y),
-            egui::pos2(rect.right(), list_rect.max.y + saved_h),
-        );
-        crate::ui::saved::draw_sidebar(ui, pane, app);
-    } else {
-        crate::ui::saved::sidebar_hidden(app);
-        view::list(ui, list_rect, app);
-    }
+    // 产品简化批三：收藏 / 保存的搜索的侧栏虚拟节点整段撤掉（底层 lumen_index::saved 与 CLI 保留，不在此绘制/注册热区/a11y）。
+    crate::ui::saved::sidebar_hidden(app);
+    view::list(ui, list_rect, app);
     actions::footer(ui, rect, footer_h, app);
     view::toast(ui, rect, app);
     // 右键菜单 / 二次确认：画在侧栏之上（Area 自带图层，不会被面板裁掉）

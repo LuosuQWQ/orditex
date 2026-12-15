@@ -640,6 +640,6 @@ fn english_dialog_is_fully_translated_and_exposes_dialog_inputs_buttons_to_a11y(
     let order = ModalLayer::ORDER;
     let pos = |l: ModalLayer| order.iter().position(|x| *x == l).unwrap();
     assert!(pos(ModalLayer::Palette) < pos(ModalLayer::NewProject) && pos(ModalLayer::NewProject) < pos(ModalLayer::ConflictConfirm));
-    assert_eq!(order.len(), 22, "ORDER 含新的 L4 NewProject 层");
+    assert_eq!(order.len(), 21, "ORDER 含 L4 NewProject（批三撤 Mentions 后 21 层）且与枚举一致");
     assert!(ModalLayer::NewProject.blocks_editor() && ModalLayer::NewProject.dismissible_on_esc());
 }
