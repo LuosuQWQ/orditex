@@ -246,6 +246,8 @@ pub struct SidebarState {
     pub stitch_base: Option<String>,
     /// 当前 `stitch_base` 是否被用户显式排除（Ctrl 点已纳入的当前篇）；为 true 时不会自动加回。
     pub stitch_base_excluded: bool,
+    /// R3：本帧实际画出的行尾顺序数字尾标探针（每帧重算；普通文档/未进入拼接时为空）。
+    pub stitch_badges: Vec<crate::stitch::StitchBadge>,
     /// 多选/拼接预览的就地提示（如：预览有未保存修改，暂不能改选；不支持的文档）。同时会进 last_error/toast。
     pub stitch_notice: Option<String>,
     /// F-22：工程（Binder）视图的状态筛选。只影响侧栏显示，不改 manifest、不丢数据。
@@ -295,6 +297,7 @@ impl Default for SidebarState {
             stitch_selected: Vec::new(),
             stitch_base: None,
             stitch_base_excluded: false,
+            stitch_badges: Vec::new(),
             stitch_notice: None,
             filter: MetaFilter::All,
             filter_hits: Vec::new(),

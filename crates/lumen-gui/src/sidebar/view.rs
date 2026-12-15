@@ -370,6 +370,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     if rows_empty {
         app.sidebar.row_hits.clear();
         app.sidebar.tail_hits.clear();
+        app.sidebar.stitch_badges.clear();
         app.sidebar.drag_ghost_rect = None;
         if trash_h <= 0.0 {
             empty_state(ui, area, app);
@@ -445,6 +446,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     // 本帧的行矩形 / 行尾图标热区（用例和截图脚本都按它定位，见 `SidebarState::row_hits`）
     app.sidebar.row_hits.clear();
     app.sidebar.tail_hits.clear();
+        app.sidebar.stitch_badges.clear();
     app.sidebar.drag_ghost_rect = None;
     app.sidebar.row_bar_hit = None;
     app.sidebar.row_icon_hit = None;
@@ -463,11 +465,17 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         let selected = app.sidebar.selected.as_deref() == Some(row.key.as_str());
         // 连续预览多选态：Ctrl+左键选入的文档（与普通活动行 row_active 区分：accent_sel 底 + accent 左条）。
         let stitch_on = app.sidebar.stitch_selected.iter().any(|k| k == &row.key);
+        // R3：当前有效拼接序列里的位置（1-based，含隐式基础；只读查询，不在这里改状态）。
+        let stitch_order = app.stitch_badge_for(&row.key);
         app.sidebar.row_hits.push((row.key.clone(), row_rect));
-        // 文件行 = ListItem：读屏名字是标题；被选入拼接预览时补一句状态说明。
+        // 文件行 = ListItem：读屏名字是标题；显式追加补「已选入」，进入拼接的再补当前顺序位置。
         let mut row_name = row.title.clone();
+        let zh_ui = app.lang == crate::i18n::Lang::Zh;
         if stitch_on {
-            row_name.push_str(if app.lang == crate::i18n::Lang::Zh { "，已选入拼接预览" } else { ", selected for stitched preview" });
+            row_name.push_str(if zh_ui { "，已选入拼接预览" } else { ", selected for stitched preview" });
+        }
+        if let Some(order) = stitch_order {
+            row_name.push_str(&if zh_ui { format!("，拼接顺序第{order}篇") } else { format!(", Position {order} in stitched preview") });
         }
         let resp = a11y::interact_with(
             ui,
@@ -568,7 +576,21 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         let tail_w = row_tail_width(&row, binder_mode, row_hovered);
         let cy = row_rect.center().y;
         let small_font = egui::FontId::new(10.5, egui::FontFamily::Proportional);
+        // R3 顺序数字尾标：吃掉 tail 区自己的宽度（紧贴行右端内边距；有归档/锁图标时让在它左侧且保持间隔），
+        // 后续字数/卷签/标题裁剪都从 badge 左边再留 6px，因此不会盖住或挤压标题正文。
+        let badge_font_size = 10.5_f32;
+        let badge_layout = stitch_order.map(|order| {
+            let text = order.to_string();
+            let galley = painter.layout_no_wrap(text.clone(), egui::FontId::new(badge_font_size, egui::FontFamily::Monospace), theme::accent());
+            let bw = (galley.size().x + 10.0).max(18.0);
+            let content_right = row_rect.right() - 12.0 - tail_w;
+            let rect = Rect::from_min_size(egui::pos2(content_right - bw, cy - 9.0), Vec2::new(bw, 18.0));
+            (order, text, galley, rect)
+        });
         let mut margin_left = row_rect.right() - 12.0 - tail_w;
+        if let Some((_, _, _, rect)) = &badge_layout {
+            margin_left = rect.left() - 6.0;
+        }
         let right_text = if row.words > 0 { format!("{}", row.words) } else { String::new() };
         let right_w = if right_text.is_empty() {
             0.0
@@ -620,6 +642,32 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         // 页边：只有字数（没有状态记号）
         if right_w > 0.0 {
             painter.text(egui::pos2(words_right, cy), Align2::RIGHT_CENTER, right_text, small_font.clone(), theme::ink_faint());
+        }
+
+        // ---- R3：行尾拼接顺序数字尾标（淡墨底小圆/胶囊 + accent 数字/细边，低调纸墨）----
+        if let Some((order, text, galley, rect)) = badge_layout {
+            let round = egui::Rounding::same(rect.height() * 0.5);
+            let fill = theme::accent_wash();
+            let ac = theme::accent();
+            let border = egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 165);
+            let text_color = theme::accent();
+            painter.rect_filled(rect, round, fill);
+            painter.rect_stroke(rect, round, egui::Stroke::new(1.0, border));
+            let gs = galley.size();
+            let text_rect = Rect::from_min_size(egui::pos2(rect.center().x - gs.x * 0.5, rect.center().y - gs.y * 0.5), gs);
+            painter.galley(text_rect.min, galley, text_color);
+            app.sidebar.stitch_badges.push(crate::stitch::StitchBadge {
+                key: row.key.clone(),
+                order,
+                text,
+                rect,
+                text_rect,
+                fill,
+                border,
+                text_color,
+                font_size: badge_font_size,
+                title_clip_right: clip_right,
+            });
         }
 
         // ---- 行尾图标（用户 #6 / #8）----

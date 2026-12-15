@@ -133,14 +133,14 @@ fn row_fill(out: &FullOutput, row: Rect, fill: egui::Color32) -> bool {
 }
 
 #[test]
-fn ctrl_click_multiselects_in_binder_order_with_visible_state_and_skips_unsupported() {
+fn ctrl_click_multiselects_in_click_order_with_visible_state_and_skips_unsupported() {
     let (dir, p) = fixture("select");
     let mut h = H::new(1280.0, 800.0);
     attach(&mut h, p);
     let base_docs = h.app.docs.len();
     let original_active = h.app.active;
 
-    // Ctrl+点 c（后）再 Ctrl+点 a（前）：选择集合按 Binder/manifest 顺序稳定为 [a, c]，不是点击先后。
+    // R3：先 Ctrl+点 c（Binder 较后）再 Ctrl+点 a（Binder 较前）：顺序保持点击先后 [c, a]，不按 Binder 重排。
     let out = ctrl_click_row(&mut h, "c.md");
     assert_eq!(selected(&h), vec!["c.md".to_string()], "第一次 Ctrl 只选入并高亮，等待第二篇");
     assert_eq!(preview_idx(&h), None, "只选一篇不生成预览");
@@ -149,27 +149,28 @@ fn ctrl_click_multiselects_in_binder_order_with_visible_state_and_skips_unsuppor
     assert!(row_fill(&out, row_rect(&h, "c.md"), theme::accent_sel()), "被多选的行应有 accent_sel 托底");
 
     let _ = ctrl_click_row(&mut h, "a.md");
-    assert_eq!(selected(&h), vec!["a.md".to_string(), "c.md".to_string()], "集合按 Binder 顺序而非点击顺序");
+    assert_eq!(selected(&h), vec!["c.md".to_string(), "a.md".to_string()], "选择集合/预览顺序是点击先后 c,a，而非 Binder 的 a,c");
+    assert_eq!(effective(&h), vec!["c.md".to_string(), "a.md".to_string()]);
     let pi = preview_idx(&h).expect("第二篇后应生成拼接预览标签");
     assert_eq!(h.app.active, pi, "预览标签自动激活");
     assert_eq!(h.app.docs.len(), base_docs + 1);
     assert_eq!(h.app.doc().title, "拼接预览（2 篇）");
-    assert_eq!(active_text(&h), format!("{A_TEXT}{STITCH_SEP}{C_TEXT}"), "正文按确定顺序直接拼接，中间仅一个换行分隔");
+    assert_eq!(active_text(&h), format!("{C_TEXT}{STITCH_SEP}{A_TEXT}"), "正文按点击顺序 c,a 直接拼接，中间为合成空白分隔");
     assert!(h.app.doc().path.is_none(), "预览不是磁盘上的新稿");
     assert!(h.app.doc().stitch.is_some());
     assert!(!h.app.doc().dirty);
-    // 第三篇 Ctrl 点：实时刷新为 3 篇，Binder 顺序 a、c、d? d 在 c 后：a,c,d。
+    // 第三篇 Ctrl 点 d：追加到末尾 → 点击顺序 c,a,d（Binder 顺序本应 a,c,d），实时刷新为 3 篇。
     let _ = ctrl_click_row(&mut h, "d.md");
-    assert_eq!(selected(&h), vec!["a.md".to_string(), "c.md".to_string(), "d.md".to_string()]);
+    assert_eq!(selected(&h), vec!["c.md".to_string(), "a.md".to_string(), "d.md".to_string()]);
     assert_eq!(h.app.doc().title, "拼接预览（3 篇）");
-    assert_eq!(active_text(&h), format!("{A_TEXT}{STITCH_SEP}{C_TEXT}{STITCH_SEP}{D_TEXT}"), "新增选择后非脏预览实时刷新");
+    assert_eq!(active_text(&h), format!("{C_TEXT}{STITCH_SEP}{A_TEXT}{STITCH_SEP}{D_TEXT}"), "新增选择追加末尾，非脏预览实时刷新");
     assert_eq!(preview_idx(&h), Some(pi), "仍复用同一个预览标签");
     assert_eq!(h.app.docs.len(), base_docs + 1);
 
-    // Ctrl 点已选中的 a：取消它，仍剩 c,d 两篇 → 预览刷新为 c,d。
+    // Ctrl 点已选中的中间项 a：取消它，其余相对点击顺序不变 c,d → 预览刷新为 c,d。
     let _ = ctrl_click_row(&mut h, "a.md");
     assert_eq!(selected(&h), vec!["c.md".to_string(), "d.md".to_string()]);
-    assert_eq!(active_text(&h), format!("{C_TEXT}{STITCH_SEP}{D_TEXT}"));
+    assert_eq!(active_text(&h), format!("{C_TEXT}{STITCH_SEP}{D_TEXT}"), "取消中间项不重排剩余项");
     assert_eq!(h.app.doc().title, "拼接预览（2 篇）");
     // Ctrl 点 c：只剩 d 一篇 → 关闭预览、保留单选高亮；再 Ctrl 点 d → 清空。
     let _ = ctrl_click_row(&mut h, "c.md");
@@ -784,15 +785,15 @@ fn r2_ctrl_current_base_excludes_without_readding_and_explicit_readd_then_remove
     assert!(!active_text(&h).contains(A_TEXT), "被排除的 a 正文完全不进预览");
     assert_eq!(read_bytes(&dir, "a.md"), a_before, "a 磁盘原样");
 
-    // 用户想重新加入 a：Ctrl 点被排除的 a → 作为显式追加项排进 Binder 顺序 [a,b,c]，并显示多选 accent。
+    // 用户想重新加入 a：Ctrl 点被排除的 a → R3 按这次点击时刻追加到末尾，显式顺序 [b,c,a]（不回到 Binder 首位），并显示多选 accent。
     let out_a = ctrl_click_row(&mut h, "a.md");
-    assert_eq!(selected(&h), vec!["a.md".to_string(), "b.md".to_string(), "c.md".to_string()], "排序后的显式集合");
-    assert_eq!(effective(&h), vec!["a.md".to_string(), "b.md".to_string(), "c.md".to_string()]);
+    assert_eq!(selected(&h), vec!["b.md".to_string(), "c.md".to_string(), "a.md".to_string()], "重新加入排在末尾的显式集合");
+    assert_eq!(effective(&h), vec!["b.md".to_string(), "c.md".to_string(), "a.md".to_string()]);
     let rels: Vec<String> = h.app.doc().stitch.as_ref().unwrap().sources.iter().map(|s| s.rel.clone()).collect();
-    assert_eq!(rels, vec!["a.md", "b.md", "c.md"], "重新加入后按 Binder 顺序回到第一篇");
+    assert_eq!(rels, vec!["b.md", "c.md", "a.md"], "重新加入按点击时刻排末尾而非回第一篇");
     assert_eq!(h.app.doc().title, "拼接预览（3 篇）");
     assert!(row_fill(&out_a, row_rect(&h, "a.md"), theme::accent_sel()), "用户显式重新加入后 a 显示多选 accent");
-    assert_eq!(active_text(&h), format!("{A_TEXT}{STITCH_SEP}{B_TEXT}{STITCH_SEP}{C_TEXT}"));
+    assert_eq!(active_text(&h), format!("{B_TEXT}{STITCH_SEP}{C_TEXT}{STITCH_SEP}{A_TEXT}"));
 
     // 再 Ctrl 点 a：一次点击就移除，且不会因它仍是存储基础而自动加回。
     let _ = ctrl_click_row(&mut h, "a.md");
@@ -1039,4 +1040,300 @@ fn r2_stitch_join_reserves_two_blank_rows_with_or_without_trailing_newline() {
     let no_eol = stitch_join(&["甲".to_string(), "乙\n".to_string()]);
     assert_eq!(no_eol, "甲\n\n\n乙\n");
     assert_eq!(stitch_join(&["甲\n".to_string(), "乙\n".to_string()]), "甲\n\n\n乙\n");
+}
+// ============================================================ R3：点击顺序（追加末尾）+ 三篇乱序编辑写回
+
+#[test]
+fn r3_click_order_appends_to_tail_and_shuffled_three_source_edits_save_correctly() {
+    let (dir, p) = fixture("r3-order-save");
+    let a_before = read_bytes(&dir, "a.md");
+    let b_before = read_bytes(&dir, "b.md");
+    let c_before = read_bytes(&dir, "c.md");
+    let mut h = H::new(1280.0, 800.0);
+    attach(&mut h, p);
+    h.app.open_file_at(dir.join("a.md"));
+    h.settle(5);
+    // 正在 a：a 是隐式基础第 1 篇。先 Ctrl c（Binder 较后）→ [a,c]；再 Ctrl b（Binder 居中）→ [a,c,b]。
+    let _ = ctrl_click_row(&mut h, "c.md");
+    assert_eq!(selected(&h), vec!["c.md".to_string()], "显式首篇 c");
+    assert_eq!(effective(&h), vec!["a.md".to_string(), "c.md".to_string()]);
+    assert_eq!(active_text(&h), format!("{A_TEXT}{STITCH_SEP}{C_TEXT}"), "两篇按点击顺序 a,c");
+    let _ = ctrl_click_row(&mut h, "b.md");
+    assert_eq!(selected(&h), vec!["c.md".to_string(), "b.md".to_string()], "新增 b 追加末尾，不按 Binder 的 b,c 排");
+    assert_eq!(effective(&h), vec!["a.md".to_string(), "c.md".to_string(), "b.md".to_string()], "三篇实际点击顺序 a,c,b");
+    let rels: Vec<String> = h.app.doc().stitch.as_ref().unwrap().sources.iter().map(|s| s.rel.clone()).collect();
+    assert_eq!(rels, vec!["a.md", "c.md", "b.md"], "预览 sources 实际顺序 a,c,b，而非 Binder a,b,c");
+    assert_eq!(h.app.doc().title, "拼接预览（3 篇）");
+    let base_text = format!("{A_TEXT}{STITCH_SEP}{C_TEXT}{STITCH_SEP}{B_TEXT}");
+    assert_eq!(active_text(&h), base_text);
+    let ta = active_text(&h);
+    assert!(ta.find(A_TEXT).unwrap() < ta.find(C_TEXT).unwrap() && ta.find(C_TEXT).unwrap() < ta.find("# B\r\n").unwrap(), "正文顺序 a 在 c 前、c 在 b 前");
+
+    // 在乱序预览里分别真实编辑三篇：a 开头加「甲改」、c 的 Gamma 前加「丙改」、b 的 Beta 前加「乙改」。
+    h.app.doc_mut().cursor = 0;
+    h.app.doc_mut().anchor = None;
+    let _ = h.idle();
+    h.type_text("甲改");
+    let pos_c = active_text(&h).find("Gamma").unwrap();
+    h.app.doc_mut().cursor = pos_c;
+    h.app.doc_mut().anchor = None;
+    let _ = h.idle();
+    h.type_text("丙改");
+    let pos_b = active_text(&h).find("Beta").unwrap();
+    h.app.doc_mut().cursor = pos_b;
+    h.app.doc_mut().anchor = None;
+    let _ = h.idle();
+    h.type_text("乙改");
+    let edited = active_text(&h);
+    assert!(edited.contains("甲改# A") && edited.contains("丙改Gamma") && edited.contains("乙改Beta"), "三篇各自收到真实键入：{edited:?}");
+    assert!(edited.find("甲改# A").unwrap() < edited.find("丙改Gamma").unwrap() && edited.find("丙改Gamma").unwrap() < edited.find("乙改Beta").unwrap());
+    assert!(h.app.doc().dirty);
+    // 保存前磁盘全部原样。
+    assert_eq!(read_bytes(&dir, "a.md"), a_before);
+    assert_eq!(read_bytes(&dir, "b.md"), b_before);
+    assert_eq!(read_bytes(&dir, "c.md"), c_before);
+
+    // Ctrl+S：按实际预览顺序 [a,c,b] 的 ranges 把三处编辑分别写回正确来源文件，互不串错。
+    h.chord(ctrl(), Key::S);
+    assert!(!h.app.doc().dirty, "三篇写回成功后预览清脏");
+    assert!(preview_idx(&h).is_some(), "保存后预览仍在");
+    assert_eq!(String::from_utf8(read_bytes(&dir, "a.md")).unwrap(), format!("甲改{A_TEXT}"), "第一篇 a 收到自己的编辑");
+    assert_eq!(String::from_utf8(read_bytes(&dir, "c.md")).unwrap(), "# C\n\n丙改Gamma one.\n", "第二篇 c 收到自己的编辑");
+    let b_after = read_bytes(&dir, "b.md");
+    assert_eq!(&b_after[..3], &[0xEF, 0xBB, 0xBF], "第三篇 b 仍保留 UTF-8 BOM");
+    assert_eq!(String::from_utf8(b_after[3..].to_vec()).unwrap(), "# B\r\n\r\n乙改Beta one.\r\nBeta two.\r\n", "第三篇 b 收到自己的编辑并保留 CRLF");
+    assert_ne!(read_bytes(&dir, "a.md"), a_before);
+    assert_ne!(read_bytes(&dir, "c.md"), c_before);
+    assert_ne!(read_bytes(&dir, "b.md"), b_before);
+    // 保存后顺序/来源映射仍是 a,c,b，不因写盘回退成 Binder 序。
+    let rels: Vec<String> = h.app.doc().stitch.as_ref().unwrap().sources.iter().map(|s| s.rel.clone()).collect();
+    assert_eq!(rels, vec!["a.md", "c.md", "b.md"]);
+    assert_eq!(active_text(&h), edited, "保存保持当前可见正文");
+    // 数字尾标按实际顺序 a=1,c=2,b=3，保存后保持。
+    assert_eq!(h.app.stitch_badge_for("a.md"), Some(1));
+    assert_eq!(h.app.stitch_badge_for("c.md"), Some(2));
+    assert_eq!(h.app.stitch_badge_for("b.md"), Some(3));
+    rm(&dir);
+}
+#[test]
+fn r3_remove_keeps_relative_order_and_readd_appends_after_remaining_items() {
+    let (dir, p) = fixture("r3-reorder");
+    let mut h = H::new(1280.0, 800.0);
+    attach(&mut h, p);
+    h.app.open_file_at(dir.join("a.md"));
+    h.settle(5);
+    // a 隐式第 1；显式点击 c 再 b → [a,c,b]。
+    let _ = ctrl_click_row(&mut h, "c.md");
+    let _ = ctrl_click_row(&mut h, "b.md");
+    assert_eq!(effective(&h), vec!["a.md", "c.md", "b.md"]);
+    assert_eq!(h.app.stitch_badge_for("a.md"), Some(1));
+    assert_eq!(h.app.stitch_badge_for("c.md"), Some(2));
+    assert_eq!(h.app.stitch_badge_for("b.md"), Some(3));
+
+    // 取消中间项 c：剩余 [a,b] 相对点击顺序不变；c 无尾标序号。
+    let _ = ctrl_click_row(&mut h, "c.md");
+    assert_eq!(selected(&h), vec!["b.md".to_string()]);
+    assert_eq!(effective(&h), vec!["a.md".to_string(), "b.md".to_string()]);
+    assert_eq!(active_text(&h), format!("{A_TEXT}{STITCH_SEP}{B_TEXT}"), "取消 c 后 a,b 保序");
+    assert_eq!(h.app.stitch_badge_for("a.md"), Some(1));
+    assert_eq!(h.app.stitch_badge_for("b.md"), Some(2));
+    assert_eq!(h.app.stitch_badge_for("c.md"), None);
+
+    // 重新 Ctrl 加回 c：追加到末尾 → [a,b,c]（不是原先的 [a,c,b]）；b,c 相对顺序随重新点击时刻变化。
+    let _ = ctrl_click_row(&mut h, "c.md");
+    assert_eq!(selected(&h), vec!["b.md".to_string(), "c.md".to_string()]);
+    assert_eq!(effective(&h), vec!["a.md".to_string(), "b.md".to_string(), "c.md".to_string()]);
+    assert_eq!(active_text(&h), format!("{A_TEXT}{STITCH_SEP}{B_TEXT}{STITCH_SEP}{C_TEXT}"), "重新加回排末尾");
+    assert_eq!(h.app.stitch_badge_for("a.md"), Some(1));
+    assert_eq!(h.app.stitch_badge_for("b.md"), Some(2));
+    assert_eq!(h.app.stitch_badge_for("c.md"), Some(3));
+
+    // 排除隐式基础 a：显式 [b,c] 仍两篇 → 预览保留 [b,c]，编号重排 b=1,c=2，a 无序号。
+    let _ = ctrl_click_row(&mut h, "a.md");
+    assert_eq!(selected(&h), vec!["b.md".to_string(), "c.md".to_string()]);
+    assert_eq!(effective(&h), vec!["b.md".to_string(), "c.md".to_string()]);
+    assert_eq!(active_text(&h), format!("{B_TEXT}{STITCH_SEP}{C_TEXT}"));
+    assert_eq!(h.app.stitch_badge_for("a.md"), None);
+    assert_eq!(h.app.stitch_badge_for("b.md"), Some(1));
+    assert_eq!(h.app.stitch_badge_for("c.md"), Some(2));
+
+    // 重新 Ctrl 加入 a：按这次点击时刻排末尾 → [b,c,a]，b=1,c=2,a=3。
+    let _ = ctrl_click_row(&mut h, "a.md");
+    assert_eq!(selected(&h), vec!["b.md".to_string(), "c.md".to_string(), "a.md".to_string()]);
+    assert_eq!(effective(&h), vec!["b.md".to_string(), "c.md".to_string(), "a.md".to_string()]);
+    assert_eq!(active_text(&h), format!("{B_TEXT}{STITCH_SEP}{C_TEXT}{STITCH_SEP}{A_TEXT}"));
+    assert_eq!(h.app.stitch_badge_for("a.md"), Some(3));
+    assert_eq!(h.app.stitch_badge_for("b.md"), Some(1));
+    assert_eq!(h.app.stitch_badge_for("c.md"), Some(2));
+    let _ = h.settle(8);
+    assert_eq!(effective(&h), vec!["b.md".to_string(), "c.md".to_string(), "a.md".to_string()], "稳定后不回退为 Binder 或首次点击顺序");
+    rm(&dir);
+}
+// ============================================================ R3：侧栏行尾顺序数字尾标（几何/样式/a11y/状态）
+
+fn shape_text_runs(shape: &egui::Shape, out: &mut Vec<(String, Pos2, egui::Color32)>) {
+    match shape {
+        egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos, t.fallback_color)),
+        egui::Shape::Vec(v) => for s in v { shape_text_runs(s, out); },
+        _ => {}
+    }
+}
+fn shape_filled_rects(shape: &egui::Shape, out: &mut Vec<(Rect, egui::Color32)>) {
+    match shape {
+        egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+        egui::Shape::Vec(v) => for s in v { shape_filled_rects(s, out); },
+        _ => {}
+    }
+}
+fn badge_of(h: &H, key: &str) -> Option<lumen_gui::stitch::StitchBadge> {
+    h.app.sidebar.stitch_badges.iter().find(|b| b.key == key).cloned()
+}
+fn point_away_from_sidebar(h: &mut H) -> FullOutput {
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(900.0, 420.0))]);
+    h.settle(3)
+}
+
+#[test]
+fn r3_sidebar_order_badges_visible_only_when_engaged_geometry_style_a11y_and_clear_on_exit() {
+    let (dir, p) = fixture("r3-badges");
+    let c_before = read_bytes(&dir, "c.md");
+    let mut h = H::new(1280.0, 800.0);
+    attach(&mut h, p);
+    h.app.open_file_at(dir.join("a.md"));
+    h.settle(5);
+    let f0 = point_away_from_sidebar(&mut h);
+    // 未 Ctrl 触发：a 只是普通 active 隐式候选，不显示任何数字尾标/探针/读屏顺序。
+    assert!(h.app.sidebar.stitch_badges.is_empty(), "只有普通 active 当前稿、尚未进入拼接时不画数字尾标");
+    assert_eq!(h.app.stitch_badge_for("a.md"), None);
+    assert_eq!(h.app.stitch_badge_for("b.md"), None);
+    let ra = row_rect(&h, "a.md");
+    // 原锁定尾标仍在且锁定稿永不参与顺序尾标。
+    assert!(h.app.sidebar.tail_hits.iter().any(|t| t.key == "locked.md"), "原有锁图标尾标仍保留");
+    assert_eq!(h.app.stitch_badge_for("locked.md"), None);
+
+    // 直接 Ctrl c → 预览 [a,c]：隐式基础 a 普通 active 态 + 数字尾标 1；显式 c 多选 accent + 尾标 2。
+    let _ = ctrl_click_row(&mut h, "c.md");
+    let f = point_away_from_sidebar(&mut h);
+    let rows_snapshot: Vec<(String, Rect)> = [("a.md", row_rect(&h, "a.md")), ("c.md", row_rect(&h, "c.md"))].iter().map(|(k, _)| (k.to_string(), row_rect(&h, k))).collect();
+    let ba = badge_of(&h, "a.md").expect("隐式基础 a 应有数字尾标 1");
+    let bc = badge_of(&h, "c.md").expect("显式 c 应有数字尾标 2");
+    assert_eq!((ba.order, ba.text.as_str()), (1, "1"));
+    assert_eq!((bc.order, bc.text.as_str()), (2, "2"));
+    assert!(badge_of(&h, "b.md").is_none(), "未纳入的 b 无尾标");
+    assert!(h.app.sidebar.stitch_badges.len() == 2, "只画已纳入且可见的两行：{:?}", h.app.sidebar.stitch_badges.iter().map(|b| &b.key).collect::<Vec<_>>());
+    // 隐式基础仍普通 active 背景、不是多选 accent；显式 c 仍是 accent_sel 多选高亮。
+    assert!(!row_fill(&f, ra, theme::accent_sel()), "隐式基础 a 不应变成 accent 多选背景");
+    assert!(row_fill(&f, row_rect(&h, "c.md"), theme::accent_sel()), "显式追加 c 保持多选高亮");
+
+    let mut runs = Vec::new();
+    let mut rects = Vec::new();
+    for cs in &f.shapes { shape_text_runs(&cs.shape, &mut runs); shape_filled_rects(&cs.shape, &mut rects); }
+    for (b, (_, rr)) in [(&ba, &rows_snapshot[0]), (&bc, &rows_snapshot[1])] {
+        assert!((b.rect.right() - (rr.right() - 12.0)).abs() < 0.75, "尾标右对齐到行右端内边距 12px：badge={:?} row={:?}", b.rect, rr);
+        assert!((b.rect.center().y - rr.center().y).abs() < 0.75, "尾标与行垂直居中");
+        assert!(b.rect.left() > rr.center().x, "尾标在行右端 tail 区，不跑左侧标题起点");
+        assert!(b.rect.top() >= rr.top() && b.rect.bottom() <= rr.bottom(), "尾标高度不越出行");
+        assert!((b.rect.height() - 18.0).abs() < 0.01 && b.rect.width() >= 18.0 && b.rect.width() <= 28.0, "小圆/短胶囊约 18px 高：{:?}", b.rect);
+        assert!(b.font_size >= 10.0 && b.font_size <= 11.0, "数字字号约 10–11：{}", b.font_size);
+        assert!(b.text_rect.center().distance(b.rect.center()) < 0.75, "数字在尾标内居中");
+        assert!(b.rect.expand(0.5).contains_rect(b.text_rect), "数字文字完全在尾标内");
+        assert_eq!(b.text_color, theme::accent(), "数字用 accent 墨色");
+        assert_eq!(b.fill, theme::accent_wash(), "尾标用淡墨/淡 accent 底");
+        assert!(b.border.a() > 0 && b.border.a() < 255, "尾标细边为半透明 accent，不抢正文");
+        assert!(b.title_clip_right <= b.rect.left() - 4.0, "标题布局裁剪右界为尾标让出空间，不画到数字下面：clip={} badge_left={}", b.title_clip_right, b.rect.left());
+        assert!(b.title_clip_right > rr.left() + 60.0, "标题仍有正文可用宽度，不是被挤没");
+        // 实际无头输出：确有该数字文字形状（位置/颜色对应）和该圆角底矩形。
+        assert!(runs.iter().any(|(txt, pos, col)| txt == &b.text && (*pos - b.text_rect.min).length() < 0.75 && *col == b.text_color), "实际 painter 文本应含尾标 {}：{:?}", b.text, runs.iter().filter(|(t, _, _)| t == &b.text).collect::<Vec<_>>());
+        assert!(rects.iter().any(|(rect, fill)| *fill == b.fill && (rect.min - b.rect.min).abs().max_elem() < 0.75 && (rect.max - b.rect.max).abs().max_elem() < 0.75), "实际 painter 应画出尾标底色矩形：{:?}", b.rect);
+    }
+    // a11y：隐式基础只有顺序说明，显式 c 保留旧「已选入拼接预览」+ 新顺序说明，旧匹配仍可测。
+    let nodes = a11y_nodes(&mut h, 4);
+    let node_a = nodes.iter().find(|n| n.role == "ListItem" && n.name.starts_with("a")).expect("a row a11y");
+    assert!(node_a.name.contains("拼接顺序第1篇") && !node_a.name.contains("已选入拼接预览"), "隐式基础 a 读屏只报顺序1：{}", node_a.name);
+    let node_c = nodes.iter().find(|n| n.role == "ListItem" && n.name.starts_with("c")).expect("c row a11y");
+    assert!(node_c.name.contains("已选入拼接预览") && node_c.name.contains("拼接顺序第2篇"), "显式 c 保留旧后缀并报顺序2：{}", node_c.name);
+    let _ = h.idle();
+    // 悬停普通可拼行：原归档图标照常出现在最右端，数字尾标让在它左侧留间隔，不替代原尾标。
+    let ar_now = row_rect(&h, "a.md");
+    let _ = h.frame(vec![Event::PointerMoved(ar_now.center())]);
+    let fh = h.settle(4);
+    let ba_hover = badge_of(&h, "a.md").expect("悬停时 a 的尾标 1 仍在");
+    assert_eq!((ba_hover.order, ba_hover.text.as_str()), (1, "1"));
+    let tail_a = h.app.sidebar.tail_hits.iter().find(|t| t.key == "a.md").expect("悬停 a 时原归档尾标仍应出现");
+    assert!(ba_hover.rect.right() <= tail_a.rect.left() - 4.0, "尾标在归档图标左侧并留间隔、不重叠：badge={:?} tail={:?}", ba_hover.rect, tail_a.rect);
+    assert!(ba_hover.rect.left() > ar_now.center().x && ba_hover.title_clip_right < ba_hover.rect.left(), "悬停时仍与标题裁剪隔离");
+    let lock_tail = h.app.sidebar.tail_hits.iter().find(|t| t.key == "locked.md").expect("原锁尾标仍在");
+    assert!(lock_tail.rect.right() > ar_now.right() - 100.0);
+    assert!(badge_of(&h, "locked.md").is_none(), "锁定稿不因原有锁图标而获得数字");
+    let mut runs_h = Vec::new();
+    for cs in &fh.shapes { shape_text_runs(&cs.shape, &mut runs_h); }
+    assert!(runs_h.iter().any(|(txt, pos, _)| txt == "1" && (*pos - ba_hover.text_rect.min).length() < 0.75), "悬停后实际重画尾标文字 1 在新位置");
+
+    // Ctrl 追加第三篇 b（Binder 在 c 前，但点击在 c 后）：顺序 a=1,c=2,b=3；三篇各有低调数字尾标。
+    let _ = ctrl_click_row(&mut h, "b.md");
+    let f3 = point_away_from_sidebar(&mut h);
+    let expect3 = [("a.md", 1usize, "1"), ("c.md", 2, "2"), ("b.md", 3, "3")];
+    let mut runs3 = Vec::new();
+    for cs in &f3.shapes { shape_text_runs(&cs.shape, &mut runs3); }
+    for (k, n, txt) in expect3 {
+        let b = badge_of(&h, k).unwrap_or_else(|| panic!("三篇时 {k} 应有尾标"));
+        assert_eq!((b.order, b.text.as_str()), (n, txt), "尾标数字=当前点击顺序");
+        assert!((b.rect.right() - (row_rect(&h, k).right() - 12.0)).abs() < 0.75);
+        assert!(runs3.iter().any(|(t, pos, col)| t == txt && (*pos - b.text_rect.min).length() < 0.75 && *col == theme::accent()), "实际输出含数字 {txt}");
+    }
+    assert!(h.app.sidebar.stitch_badges.iter().all(|b| b.key != "拼接预览（3 篇）"), "预览标签自身不在侧栏行/不画尾标");
+    assert_eq!(h.app.stitch_badge_for("拼接预览（3 篇）"), None);
+
+    // 排除隐式基础 a：有效选择 [c,b] 仍两篇 → 重排 c=1,b=2；a 的尾标数字消失。
+    let _ = ctrl_click_row(&mut h, "a.md");
+    let f2 = point_away_from_sidebar(&mut h);
+    assert_eq!(effective(&h), vec!["c.md", "b.md"]);
+    assert!(badge_of(&h, "a.md").is_none(), "被排除的 a 无尾标");
+    assert_eq!(badge_of(&h, "c.md").map(|b| (b.order, b.text)), Some((1, "1".into())));
+    assert_eq!(badge_of(&h, "b.md").map(|b| (b.order, b.text)), Some((2, "2".into())));
+    assert!(h.app.sidebar.stitch_badges.len() == 2);
+    assert!(row_fill(&f2, row_rect(&h, "a.md"), theme::accent_sel()) == false, "被排除的 a 既无 accent 也无数字");
+
+    // 重新 Ctrl 加入 a：按这次点击排末尾 → 有效 [c,b,a]：c=1,b=2,a=3；a 此时为显式追加，有多选 accent 和尾标3。
+    let out_readd = ctrl_click_row(&mut h, "a.md");
+    let _ = point_away_from_sidebar(&mut h);
+    assert_eq!(effective(&h), vec!["c.md", "b.md", "a.md"]);
+    assert!(row_fill(&out_readd, row_rect(&h, "a.md"), theme::accent_sel()), "显式重新加入的 a 显示多选 accent");
+    let expect_re = [("c.md", 1usize, "1"), ("b.md", 2, "2"), ("a.md", 3, "3")];
+    for (k, n, txt) in expect_re {
+        let b = badge_of(&h, k).unwrap_or_else(|| panic!("重排后 {k} 应有尾标"));
+        assert_eq!((b.order, b.text.as_str()), (n, txt), "重新加入/排除后编号按当前点击顺序重排");
+    }
+    // a11y 重新加入后 a 同时带旧多选后缀与新顺序位置 3。
+    let nodes_re = a11y_nodes(&mut h, 4);
+    let node_a3 = nodes_re.iter().find(|n| n.role == "ListItem" && n.name.starts_with("a")).expect("a row a11y re");
+    assert!(node_a3.name.contains("已选入拼接预览") && node_a3.name.contains("拼接顺序第3篇"), "重新加入后 a 读屏说明：{}", node_a3.name);
+
+    // 编辑并 Ctrl+S 保存后：状态保持、编号仍 c=1,b=2,a=3（不因保存/语言同步清空或重排）。
+    h.app.doc_mut().cursor = 0;
+    h.app.doc_mut().anchor = None;
+    let _ = h.idle();
+    h.type_text("序");
+    assert!(h.app.doc().dirty);
+    h.chord(ctrl(), Key::S);
+    assert!(!h.app.doc().dirty, "预览保存成功");
+    assert_eq!(String::from_utf8(read_bytes(&dir, "c.md")).unwrap(), format!("序{C_TEXT}"), "当前第一篇 c 收到编辑");
+    assert_ne!(read_bytes(&dir, "c.md"), c_before);
+    let _ = point_away_from_sidebar(&mut h);
+    for (k, n, txt) in expect_re {
+        let b = badge_of(&h, k).unwrap_or_else(|| panic!("保存后 {k} 尾标仍在"));
+        assert_eq!((b.order, b.text.as_str()), (n, txt), "预览保存后仍保持正确重排编号");
+    }
+    assert_eq!(h.app.stitch_badge_for("a.md"), Some(3));
+
+    // 关闭预览标签退出拼接状态：尾标探针与查询全部清空，不再显示数字；来源文件状态不受影响。
+    h.app.close_active();
+    let _ = h.settle(4);
+    let _ = point_away_from_sidebar(&mut h);
+    assert_eq!(preview_idx(&h), None, "干净预览关闭后标签移除");
+    assert!(h.app.sidebar.stitch_badges.is_empty(), "关闭预览退出状态后行尾数字尾标全部清空：{:?}", h.app.sidebar.stitch_badges);
+    for k in ["a.md", "b.md", "c.md", "locked.md"] {
+        assert_eq!(h.app.stitch_badge_for(k), None, "退出后 {k} 无拼接顺序");
+    }
+    rm(&dir);
 }

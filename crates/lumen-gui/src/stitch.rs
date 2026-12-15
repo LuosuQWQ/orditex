@@ -9,7 +9,6 @@
 //! - 分隔换行是合成字符、不属于任何来源：删除/修改分隔符本身不会写进来源；跨篇替换插入的文字归编辑起点所在来源；
 //! - 离开预览（普通点侧栏文档/空白/折叠/切模式/关标签/关窗）若有未保存编辑先弹确认：保存 / 不保存 / 取消。
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use eframe::egui::{self, Align2, Rect, Vec2};
@@ -90,6 +89,26 @@ pub enum StitchPending {
     CloseDocs(Vec<u64>),
     /// 关闭整个窗口（后面可能还有其它脏的普通文档，沿用旧关闭确认）。
     Quit,
+}
+
+/// R3：侧栏行尾顺序数字尾标的实际绘制只读探针（纯视觉，不是正文/不是文件内容）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct StitchBadge {
+    /// 工程 Binder 行 key（相对路径）。
+    pub key: String,
+    /// 当前拼接顺序，1-based；与 `text` 数值一致。
+    pub order: usize,
+    pub text: String,
+    /// 尾标胶囊/小圆的实际几何（在侧栏行右端 tail 区，右对齐留内边距）。
+    pub rect: egui::Rect,
+    /// 数字文字实际占用的小矩形（居中在 rect 内）。
+    pub text_rect: egui::Rect,
+    pub fill: egui::Color32,
+    pub border: egui::Color32,
+    pub text_color: egui::Color32,
+    pub font_size: f32,
+    /// 标题绘制时实际使用的裁剪右界（< rect.left()，证明标题布局为尾标预留了空间、不会画到数字下面）。
+    pub title_clip_right: f32,
 }
 
 /// 保存提示的三个按钮热区（用例/截图脚本按它点）。
@@ -696,11 +715,13 @@ impl LumenApp {
         }
     }
 
-    /// R2 唯一有效选择口径（Ctrl 处理 / 生成刷新 / 测试共用）：
-    /// 显式 Ctrl 选中的行 + 自动纳入的当前普通工程稿（`stitch_base`，未被排除且未被显式重复），
-    /// 去重后按 Binder/manifest 展示顺序排序。只有 1 篇时**不会**生成预览；隐式基础不显示多选 accent。
+    /// R3 唯一有效选择口径（Ctrl 处理 / 生成刷新 / 顺序尾标 / 测试共用）：**点击顺序，不按 Binder 重排**。
+    /// = 隐式基础第 1 篇（若未排除）+ 显式 Ctrl 追加序列（`stitch_selected` 本身保持每次新增 push 到末尾的点击顺序）。
+    /// - 正常自动基础：基础在最前，显式追加按 Ctrl 点击先后排在其后。
+    /// - 先排除基础再重新 Ctrl 加入：`base_excluded` 保持 true，它作为显式项按那次点击时刻排在末尾。
+    /// - 取消中间某篇：仅从显式序列 retain 移除，其余相对点击顺序不变；重新加回 push 到末尾。
+    /// - active 是预览/非普通稿时沿用上次捕获的基础与排除状态；只有 1 篇时不会生成预览。
     pub fn stitch_effective_selection(&self) -> Vec<String> {
-        let mut keys = self.sidebar.stitch_selected.clone();
         // 隐式基础：active 还是普通工程稿时以它为准（同一篇才沿用排除标记；换到别篇则是新基础、不继承旧排除）；
         // active 是拼接预览/非普通稿时沿用上次捕获的基础与排除状态。这与 Ctrl 处理前的 sync 规则一致。
         let active_key = self.stitch_active_project_doc_key();
@@ -709,15 +730,31 @@ impl LumenApp {
             Some(k) => (Some(k), false),
             None => (self.sidebar.stitch_base.clone(), self.sidebar.stitch_base_excluded),
         };
+        let mut keys: Vec<String> = Vec::with_capacity(self.sidebar.stitch_selected.len() + 1);
         if let Some(base) = base {
-            if !suppressed && !keys.contains(&base) {
+            if !suppressed {
                 keys.push(base);
             }
         }
-        let order: HashMap<String, usize> = self.sidebar.rows.iter().enumerate().map(|(i, r)| (r.key.clone(), i)).collect();
-        keys.sort_by_key(|k| order.get(k).copied().unwrap_or(usize::MAX));
-        keys.dedup();
+        for k in &self.sidebar.stitch_selected {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
         keys
+    }
+
+    /// R3 只读查询：某侧栏行当前应显示的顺序数字（1-based），未纳入或尚未进入拼接状态时 None。
+    /// 「进入拼接」= 已生成预览，或用户已做过 Ctrl 选择/排除（有显式项或基础排除标记）；
+    /// 只有普通 active 当前稿、从未 Ctrl 触发时不显示数字尾标。预览/保存/取消重排期间只要状态还在就返回当前位置。
+    pub fn stitch_badge_for(&self, key: &str) -> Option<usize> {
+        let engaged = self.stitch_index().is_some()
+            || !self.sidebar.stitch_selected.is_empty()
+            || self.sidebar.stitch_base_excluded;
+        if !engaged {
+            return None;
+        }
+        self.stitch_effective_selection().iter().position(|k| k == key).map(|i| i + 1)
     }
 
     /// 当前处于拼接流程时把包含隐式基础在内的完整状态存档，失败时原样恢复（不留下半次 toggle）。
@@ -773,8 +810,7 @@ impl LumenApp {
             // 若用户重新 Ctrl 加入被排除的基础：它现在是显式追加项（显示多选 accent），
             // 但 base_excluded 保持为真——以后再 Ctrl 移除它不会又自动变回隐式基础。
         }
-        let order: HashMap<String, usize> = self.sidebar.rows.iter().enumerate().map(|(i, r)| (r.key.clone(), i)).collect();
-        self.sidebar.stitch_selected.sort_by_key(|k| order.get(k).copied().unwrap_or(usize::MAX));
+        // R3：显式追加序列就是 Ctrl 点击先后（新增 push 到末尾、取消 retain 保序、重新加入再 push 到末尾）；绝不按 Binder 重排。
         if self.stitch_effective_selection().len() >= STITCH_MIN_DOCS {
             if let Err(msg) = self.stitch_refresh() {
                 self.stitch_restore_choice(prev);
