@@ -827,6 +827,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     }
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, Rounding::ZERO, theme::paper());
+    // 连续预览 R2：分界装饰探针每帧重算；普通文档/欢迎页/分片路径一律为空。
+    app.stitch_dividers.clear();
 
     // 右键菜单（D1 的可视化格式入口 + B13a 的"连标记复制"都在这儿）
     if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(rect) {
@@ -1423,6 +1425,33 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             row_start,
             row_end,
         });
+    }
+
+    // ---- 连续预览 R2：可编辑拼接标签的段间视觉分界（只画在 painter 上，绝不进 buffer） ----
+    // 位于两篇之间的合成空白行：1px 低对比 hairline + 极小低对比「↑ 上篇 / ↓ 下篇」篇名。
+    // 用当前缓冲映射出的 live ranges 找空白行，所以键入/删除/滚动/缩放/换宽后都随之更新；
+    // 纯 painter 形状，不注册 Sense、不改光标/选区/复制/搜索/保存。
+    {
+        let metrics: Vec<crate::stitch::StitchRowMetrics> = painted
+            .iter()
+            .map(|rp| crate::stitch::StitchRowMetrics {
+                line: rp.line,
+                row_start: rp.row_start,
+                row_end: rp.row_end,
+                row_top: rp.row_top,
+                row_h: rp.row_h,
+            })
+            .collect();
+        let dividers = if let Some(meta) = app.doc().stitch.as_ref() {
+            crate::stitch::stitch_editor_dividers(meta, &metrics, starts, rect, text_x, avail_w, zoom, app.lang == crate::i18n::Lang::Zh)
+        } else {
+            Vec::new()
+        };
+        if !dividers.is_empty() {
+            let clip = Rect::from_min_max(egui::pos2(text_x, rect.top()), egui::pos2(text_x + avail_w, rect.bottom()));
+            crate::stitch::paint_editor_dividers(&painter.with_clip_rect(clip), &dividers, zoom);
+        }
+        app.stitch_dividers = dividers;
     }
 
     // ---- F-11：图片缩放手柄（悬停在图上才出现；拖右下角改宽度） ----

@@ -1693,6 +1693,8 @@ pub struct LumenApp {
     pub stitch_pending: Option<crate::stitch::StitchPending>,
     /// 拼接预览保存提示的按钮热区（用例/截图脚本按它点）。
     pub stitch_confirm_hits: crate::stitch::StitchConfirmHits,
+    /// 连续预览 R2：上一帧实际画出的拼接分界装饰只读探针（hairline + 上下篇名几何；不是正文）。
+    pub stitch_dividers: Vec<crate::stitch::StitchDividerPaint>,
     /// 光标最近一次移动/输入的时刻（秒）。用于「刚动过就先实心显示，再开始闪」
     pub caret_epoch: f64,
     /// 上一帧看到的光标位置，用来检测移动
@@ -2219,6 +2221,7 @@ impl LumenApp {
             saved_rt: crate::ui::saved::SavedRuntime::default(),
         stitch_pending: None,
         stitch_confirm_hits: crate::stitch::StitchConfirmHits::default(),
+        stitch_dividers: Vec::new(),
             // F-28：工程体检 / 备份默认关闭；状态全在 health_ui 里
             health_open: false,
             health_ui: crate::ui::health::HealthUiState::default(),
@@ -2669,6 +2672,7 @@ impl LumenApp {
             saved_rt: crate::ui::saved::SavedRuntime::default(),
         stitch_pending: None,
         stitch_confirm_hits: crate::stitch::StitchConfirmHits::default(),
+        stitch_dividers: Vec::new(),
             // F-28：工程体检 / 备份默认关闭；状态全在 health_ui 里
             health_open: false,
             health_ui: crate::ui::health::HealthUiState::default(),
@@ -3247,7 +3251,7 @@ pub fn default_save_name(doc: &Document) -> String {
                 return;
             }
             self.stitch_remove_doc();
-            self.sidebar.stitch_selected.clear();
+            self.stitch_clear_choice_state();
             let rest: Vec<usize> = others
                 .iter()
                 .filter_map(|s| self.docs.iter().position(|d| d.serial == *s))
@@ -3685,6 +3689,9 @@ pub fn default_save_name(doc: &Document) -> String {
         let root_dir = p.root().to_path_buf();
         let first_doc = p.docs().into_iter().find(|rel| !lumen_store::project::is_archived_path(rel) && root_dir.join(rel).is_file());
         self.project = Some(p);
+        // 从欢迎页/最近工程/原生打开进入工程时，先清掉内存里的空白欢迎占位稿；
+        // 否则打开首个真实文档后会留下「幽灵未命名.md」在第一格（用户反馈复现）。
+        self.purge_empty_untitled_placeholders();
         self.last_error = None;
         self.sidebar.browse = None;
         self.sidebar.forward.clear();
@@ -7126,8 +7133,9 @@ impl LumenApp {
         // F-25：写作统计——把活动文档的实时字数喂给 StatsStore（节流落盘）。
         // （键盘暂存已统一到 `key_frame_begin`：docs/44 I1，不再由 replace / stats 各自收事件。）
         self.stats_ui_frame(ctx);
-        // 连续预览换路径：拼接预览标签标题跟随界面语言（中/英）。
+        // 连续预览换路径：拼接预览标签标题跟随界面语言（中/英）；编辑后刷新分界用 live ranges。
         self.stitch_sync_title();
+        self.stitch_sync_live_ranges();
         // ---- F-15 第二半：缺图占位块的重选请求 → 原生「选图片」对话框 ----
         // 点击发生在上一帧的 `ui::editor::draw` 里（它只记 `image_reselect_request`，不弹任何东西）。
         // 这里在**本帧任何绘制之前**把请求升级成 `pending_dialog`；本帧末尾统一的

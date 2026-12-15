@@ -19,10 +19,30 @@ use crate::app::{CloseIntent, Document, LumenApp};
 use crate::sidebar::{Mode, Row, RowKind};
 use crate::theme;
 
-/// 相邻来源文档之间的分隔换行（合成，不属于任何来源文档）。
-pub const STITCH_SEP: &str = "\n";
+/// 相邻来源文档之间的标准合成分隔（上一篇已以 `\n` 结尾时）：再补两个换行，
+/// 在预览里形成**两行空白**给分界线/上下篇名留位置；合成字符不属于任何来源，不写回文件。
+pub const STITCH_SEP: &str = "\n\n";
+/// 上一篇没有以换行结尾时，需要三个换行才能同样形成两行空白（第一个只结束上一篇末行）。
+pub const STITCH_SEP_NO_EOL: &str = "\n\n\n";
 /// 至少选两篇才生成拼接预览；只选一篇时保留多选高亮、等待第二篇。
 pub const STITCH_MIN_DOCS: usize = 2;
+
+/// 上一篇正文后面该补的合成换行（只取决于上一篇是否已换行；永远保证下一篇前有两行空白）。
+pub fn stitch_sep_for(prev: &str) -> &'static str {
+    if prev.ends_with('\n') { STITCH_SEP } else { STITCH_SEP_NO_EOL }
+}
+
+/// 规范拼接（仅用于重建预览/空篇等回退）：每篇之间按 `stitch_sep_for` 补合成换行。
+pub fn stitch_join(texts: &[String]) -> String {
+    let mut out = String::new();
+    for (i, t) in texts.iter().enumerate() {
+        if i > 0 {
+            out.push_str(stitch_sep_for(&texts[i - 1]));
+        }
+        out.push_str(t);
+    }
+    out
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StitchSource {
@@ -43,6 +63,10 @@ pub struct StitchMeta {
     pub sources: Vec<StitchSource>,
     /// 上次同步/保存时的完整拼接文本；diff 的旧侧。
     pub baseline: String,
+    /// 当前可见缓冲里各来源正文的字节区间（只给绘制分界/探针用；保存分摊仍用 `sources.start/end` 基线区间）。
+    pub live_ranges: Vec<(usize, usize)>,
+    /// `live_ranges` 对应的缓冲 version（编辑器每帧只在版本变了时重算）。
+    pub live_version: u64,
 }
 
 impl StitchMeta {
@@ -89,6 +113,141 @@ pub fn stitch_title(n: usize, zh: bool) -> String {
         format!("拼接预览（{n} 篇）")
     } else {
         format!("Stitched preview ({n})")
+    }
+}
+
+/// 编辑器绘制层喂给分界计算的「本帧已画出的可见行段」只读度量（不是 Document 内容）。
+#[derive(Clone, Copy, Debug)]
+pub struct StitchRowMetrics {
+    pub line: usize,
+    pub row_start: usize,
+    pub row_end: usize,
+    pub row_top: f32,
+    pub row_h: f32,
+}
+
+/// 一处分界装饰的实际绘制探针：纯视觉，不参与 buffer/diff/保存/复制/搜索。
+#[derive(Clone, Debug, PartialEq)]
+pub struct StitchDividerPaint {
+    /// 第 index 条边界：上篇 = sources[index]，下篇 = sources[index+1]。
+    pub index: usize,
+    pub upper_title: String,
+    pub lower_title: String,
+    /// 实际画给用户/探针可读的装饰文字（只画在 painter 上，不进缓冲）。
+    pub upper_label: String,
+    pub lower_label: String,
+    /// 细线：从 (line_x0, line_y) 到 (line_x1, line_y)，正文列内缩、不贯穿整窗。
+    pub line_x0: f32,
+    pub line_x1: f32,
+    pub line_y: f32,
+    /// 上篇名右对齐锚点（在线的上方空白行），下篇名左对齐锚点（在线下方空白行）。
+    pub upper_anchor: egui::Pos2,
+    pub lower_anchor: egui::Pos2,
+    pub upper_label_right_aligned: bool,
+    pub lower_label_left_aligned: bool,
+    /// 两篇之间可见空白行的上下边界（断言分界线落在两段正文之间）。
+    pub gap_top: f32,
+    pub gap_bottom: f32,
+}
+
+/// 在完整文本行起点表 `starts` 里，用当前 live ranges 找到每处相邻来源之间的空白行，
+/// 返回该画的分界装饰几何。找不到可见空白（如边界换行被删/来源为空/滚出视口）就安全跳过这一条。
+/// 纯函数：不改任何状态、不读输入、不注册交互控件。
+pub fn stitch_editor_dividers(
+    meta: &StitchMeta,
+    rows: &[StitchRowMetrics],
+    starts: &[usize],
+    rect: egui::Rect,
+    text_x: f32,
+    content_w: f32,
+    zoom: f32,
+    zh: bool,
+) -> Vec<StitchDividerPaint> {
+    let n = meta.sources.len();
+    if n < 2 || meta.live_ranges.len() != n {
+        return Vec::new();
+    }
+    let font_size = (11.0 * zoom).clamp(9.0, 16.0);
+    let x0 = text_x + 4.0;
+    let x1 = (text_x + content_w - 8.0).max(x0 + 24.0);
+    let mut out = Vec::new();
+    for i in 0..n - 1 {
+        let gap_start = meta.live_ranges[i].1;
+        let gap_end = meta.live_ranges[i + 1].0;
+        if gap_end <= gap_start {
+            continue;
+        }
+        // 本帧画出的、完全落在合成空白区里的空行（全局行起点在 [gap_start, gap_end) 且该行正文为空）。
+        let mut gap_rows: Vec<&StitchRowMetrics> = rows
+            .iter()
+            .filter(|r| {
+                r.row_start == 0
+                    && r.row_end == 0
+                    && starts.get(r.line).map(|&st| st >= gap_start && st < gap_end).unwrap_or(false)
+            })
+            .collect();
+        if gap_rows.is_empty() {
+            continue;
+        }
+        gap_rows.sort_by(|a, b| a.row_top.partial_cmp(&b.row_top).unwrap_or(std::cmp::Ordering::Equal));
+        let top = gap_rows[0].row_top;
+        let bottom = gap_rows[gap_rows.len() - 1].row_top + gap_rows[gap_rows.len() - 1].row_h;
+        if bottom <= top {
+            continue;
+        }
+        let mid = (top + bottom) * 0.5;
+        if mid < rect.top() || mid > rect.bottom() {
+            continue;
+        }
+        let (upper_y, lower_y) = if gap_rows.len() >= 2 {
+            ((top + mid) * 0.5, (mid + bottom) * 0.5)
+        } else {
+            (top + (mid - top) * 0.5, mid + (bottom - mid) * 0.5)
+        };
+        // 标签只放得下一行字体高度：极端缩放/极小行高时仍保持居中不越出空白块。
+        let half = font_size * 0.5 + 1.0;
+        let upper_y = upper_y.clamp(top + half, mid - half * 0.5);
+        let lower_y = lower_y.clamp(mid + half * 0.5, bottom - half);
+        let upper = &meta.sources[i];
+        let lower = &meta.sources[i + 1];
+        let (upper_label, lower_label) = if zh {
+            (format!("↑ 上篇：{}", upper.title), format!("↓ 下篇：{}", lower.title))
+        } else {
+            (format!("↑ Above: {}", upper.title), format!("↓ Below: {}", lower.title))
+        };
+        out.push(StitchDividerPaint {
+            index: i,
+            upper_title: upper.title.clone(),
+            lower_title: lower.title.clone(),
+            upper_label,
+            lower_label,
+            line_x0: x0,
+            line_x1: x1,
+            line_y: mid,
+            upper_anchor: egui::pos2(x1, upper_y),
+            lower_anchor: egui::pos2(x0, lower_y),
+            upper_label_right_aligned: true,
+            lower_label_left_aligned: true,
+            gap_top: top,
+            gap_bottom: bottom,
+        });
+    }
+    out
+}
+
+/// 把已算好的分界装饰画到编辑器 painter 上：1px 低对比 hairline + 极小低对比上下篇名。
+/// 只画形状和文字，不注册任何 Sense/命中区，因此点击、拖动选区、滚轮全部落到原编辑器路径。
+pub fn paint_editor_dividers(painter: &egui::Painter, dividers: &[StitchDividerPaint], zoom: f32) {
+    let hair = egui::Color32::from_rgba_unmultiplied(theme::ink_faint().r(), theme::ink_faint().g(), theme::ink_faint().b(), 118);
+    let label_col = egui::Color32::from_rgba_unmultiplied(theme::ink_faint().r(), theme::ink_faint().g(), theme::ink_faint().b(), 205);
+    let font = egui::FontId::new((11.0 * zoom).clamp(9.0, 16.0), egui::FontFamily::Proportional);
+    for d in dividers {
+        painter.line_segment(
+            [egui::pos2(d.line_x0, d.line_y), egui::pos2(d.line_x1, d.line_y)],
+            egui::Stroke::new(1.0, hair),
+        );
+        painter.text(d.upper_anchor, egui::Align2::RIGHT_CENTER, &d.upper_label, font.clone(), label_col);
+        painter.text(d.lower_anchor, egui::Align2::LEFT_CENTER, &d.lower_label, font.clone(), label_col);
     }
 }
 
@@ -438,9 +597,9 @@ impl LumenApp {
         }
     }
 
-    /// 按当前 `sidebar.stitch_selected` 重建/刷新预览。只应在预览不脏（或不存在）时调用。
+    /// 按有效选择（隐式当前稿 + 显式追加）重建/刷新预览。只应在预览不脏（或不存在）时调用。
     fn stitch_refresh(&mut self) -> Result<(), String> {
-        let selected = self.sidebar.stitch_selected.clone();
+        let selected = self.stitch_effective_selection();
         if selected.len() < STITCH_MIN_DOCS {
             return Err("need at least two documents".into());
         }
@@ -452,7 +611,8 @@ impl LumenApp {
         let mut sources = Vec::new();
         for (i, (rel, (abs, title, text))) in selected.iter().zip(snaps.into_iter()).enumerate() {
             if i > 0 {
-                baseline.push_str(STITCH_SEP);
+                let prev = sources.last().map(|s: &StitchSource| s.original.as_str()).unwrap_or("");
+                baseline.push_str(stitch_sep_for(prev));
             }
             let start = baseline.len();
             baseline.push_str(&text);
@@ -462,11 +622,13 @@ impl LumenApp {
         let n = sources.len();
         let title = stitch_title(n, self.lang == crate::i18n::Lang::Zh);
         let hash = lumen_store::fnv1a64(baseline.as_bytes());
-        let meta = StitchMeta { sources, baseline: baseline.clone() };
+        let live_ranges: Vec<(usize, usize)> = sources.iter().map(|s| (s.start, s.end)).collect();
+        let mut meta = StitchMeta { sources, baseline: baseline.clone(), live_ranges, live_version: 0 };
         if let Some(idx) = self.stitch_index() {
             let d = &mut self.docs[idx];
             d.title = title;
             d.buffer = DocBuffer::from_text(baseline);
+            meta.live_version = d.buffer.version();
             d.dirty = false;
             d.disk_hash = hash;
             d.cursor = d.cursor.min(d.buffer.len_bytes());
@@ -483,6 +645,7 @@ impl LumenApp {
             d.title = title;
             d.show_welcome = false;
             d.buffer = DocBuffer::from_text(baseline);
+            meta.live_version = d.buffer.version();
             d.dirty = false;
             d.disk_hash = hash;
             d.cursor = 0;
@@ -496,8 +659,82 @@ impl LumenApp {
         Ok(())
     }
 
-    /// 侧栏 Binder 行被 Ctrl+左键点击：toggle 选择集合；≥2 篇自动创建/更新预览，<2 关闭预览但保留单个高亮。
-    /// 不打开、不重命名、不改活动单文档。预览有未保存编辑时拒绝改选并给可见提示（不静默覆盖）。
+    /// 清空整个选择状态（显式追加、隐式基础、基础被排除标记）。离开预览上下文/重置时调用。
+    pub(crate) fn stitch_clear_choice_state(&mut self) {
+        self.sidebar.stitch_selected.clear();
+        self.sidebar.stitch_base = None;
+        self.sidebar.stitch_base_excluded = false;
+    }
+
+    /// R2 自动基础：若当前 active 是**工程 Binder 里的普通、未锁、非归档、未缺失**文档，返回其相对路径。
+    /// active 是拼接预览自身 / 欢迎稿 / 无路径草稿 / 文件模式 / 非普通行时返回 None（维持纯显式 Ctrl 多选）。
+    pub fn stitch_active_project_doc_key(&self) -> Option<String> {
+        if !(self.sidebar.mode() == Mode::Binder && self.project.is_some()) {
+            return None;
+        }
+        let d = self.docs.get(self.active)?;
+        if d.stitch.is_some() || d.show_welcome || d.path.is_none() {
+            return None;
+        }
+        let root = self.project.as_ref()?.root();
+        let rel = d.path.as_ref()?.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+        let row = self.sidebar.rows.iter().find(|r| r.key == rel)?;
+        if row.kind != RowKind::Doc || row.locked || row.archived {
+            return None;
+        }
+        Some(rel)
+    }
+
+    /// 只改状态：把隐式基础与当前普通工程稿对齐。当前 active 仍是普通稿且换了人 → 新当前稿作为基础（旧基础若只是隐式则退出）；
+    /// 同一个当前稿则保留「已被 Ctrl 排除」标记，绝不自动加回；active 是预览/非普通稿时保持既有基础。
+    fn stitch_sync_base_with_active(&mut self) {
+        if let Some(k) = self.stitch_active_project_doc_key() {
+            if self.sidebar.stitch_base.as_deref() != Some(k.as_str()) {
+                self.sidebar.stitch_base = Some(k);
+                self.sidebar.stitch_base_excluded = false;
+            }
+        }
+    }
+
+    /// R2 唯一有效选择口径（Ctrl 处理 / 生成刷新 / 测试共用）：
+    /// 显式 Ctrl 选中的行 + 自动纳入的当前普通工程稿（`stitch_base`，未被排除且未被显式重复），
+    /// 去重后按 Binder/manifest 展示顺序排序。只有 1 篇时**不会**生成预览；隐式基础不显示多选 accent。
+    pub fn stitch_effective_selection(&self) -> Vec<String> {
+        let mut keys = self.sidebar.stitch_selected.clone();
+        // 隐式基础：active 还是普通工程稿时以它为准（同一篇才沿用排除标记；换到别篇则是新基础、不继承旧排除）；
+        // active 是拼接预览/非普通稿时沿用上次捕获的基础与排除状态。这与 Ctrl 处理前的 sync 规则一致。
+        let active_key = self.stitch_active_project_doc_key();
+        let (base, suppressed) = match active_key {
+            Some(k) if self.sidebar.stitch_base.as_deref() == Some(k.as_str()) => (Some(k), self.sidebar.stitch_base_excluded),
+            Some(k) => (Some(k), false),
+            None => (self.sidebar.stitch_base.clone(), self.sidebar.stitch_base_excluded),
+        };
+        if let Some(base) = base {
+            if !suppressed && !keys.contains(&base) {
+                keys.push(base);
+            }
+        }
+        let order: HashMap<String, usize> = self.sidebar.rows.iter().enumerate().map(|(i, r)| (r.key.clone(), i)).collect();
+        keys.sort_by_key(|k| order.get(k).copied().unwrap_or(usize::MAX));
+        keys.dedup();
+        keys
+    }
+
+    /// 当前处于拼接流程时把包含隐式基础在内的完整状态存档，失败时原样恢复（不留下半次 toggle）。
+    fn stitch_choice_snapshot(&self) -> (Vec<String>, Option<String>, bool) {
+        (self.sidebar.stitch_selected.clone(), self.sidebar.stitch_base.clone(), self.sidebar.stitch_base_excluded)
+    }
+    fn stitch_restore_choice(&mut self, snap: (Vec<String>, Option<String>, bool)) {
+        self.sidebar.stitch_selected = snap.0;
+        self.sidebar.stitch_base = snap.1;
+        self.sidebar.stitch_base_excluded = snap.2;
+    }
+    /// 侧栏 Binder 行被 Ctrl+左键点击：对**有效选择** toggle。
+    /// - 当前 active 是普通工程稿时自动作为隐式基础第一篇（用户不必再 Ctrl 它一次）；只 Ctrl 另一篇即可拼成两篇。
+    /// - Ctrl 点已纳入的当前基础：仅排除它（记 `stitch_base_excluded`），不加入显式；之后不会自动加回，除非用户再次 Ctrl 加入。
+    /// - Ctrl 点显式追加篇：从显式集合移除；若它恰是当前基础也同时标记排除，确保「再点一次就移除」。
+    /// - 有效选择 ≥2 创建/更新预览；<2 撤预览但保留状态（隐式基础可仍是单篇候选，不给预览）。
+    /// 预览有未保存编辑时拒绝改选并给可见提示（不静默覆盖）。不打开、不重命名、不改 activity。
     pub fn stitch_ctrl_click_row(&mut self, row: &Row) {
         if !(self.sidebar.mode() == Mode::Binder && self.project.is_some()) {
             return;
@@ -511,34 +748,82 @@ impl LumenApp {
             });
             return;
         }
-        let prev = self.sidebar.stitch_selected.clone();
-        let already = prev.iter().any(|k| k == &row.key);
-        if already {
-            self.sidebar.stitch_selected.retain(|k| k != &row.key);
-        } else {
+        let prev = self.stitch_choice_snapshot();
+        // 自动纳入当前普通工程稿（若 active 已是预览/非普通稿则不改既有基础）。
+        self.stitch_sync_base_with_active();
+        let effective = self.stitch_effective_selection();
+        let included = effective.iter().any(|k| k == &row.key);
+        if included {
+            let was_explicit = self.sidebar.stitch_selected.iter().any(|k| k == &row.key);
+            if was_explicit {
+                self.sidebar.stitch_selected.retain(|k| k != &row.key);
+            }
+            if self.sidebar.stitch_base.as_deref() == Some(row.key.as_str()) {
+                // 不管它之前只是隐式，还是既显式又重新加入过：一次 Ctrl 点已纳入项就排除它。
+                self.sidebar.stitch_base_excluded = true;
+            }        } else {
             if let Err(msg) = self.stitch_snapshot(&row.key) {
+                self.stitch_restore_choice(prev);
                 self.stitch_warn(msg);
                 return;
             }
-            self.sidebar.stitch_selected.push(row.key.clone());
+            if !self.sidebar.stitch_selected.iter().any(|k| k == &row.key) {
+                self.sidebar.stitch_selected.push(row.key.clone());
+            }
+            // 若用户重新 Ctrl 加入被排除的基础：它现在是显式追加项（显示多选 accent），
+            // 但 base_excluded 保持为真——以后再 Ctrl 移除它不会又自动变回隐式基础。
         }
-        // 稳定按 Binder 行顺序（manifest 展示顺序），不按点击先后。
         let order: HashMap<String, usize> = self.sidebar.rows.iter().enumerate().map(|(i, r)| (r.key.clone(), i)).collect();
         self.sidebar.stitch_selected.sort_by_key(|k| order.get(k).copied().unwrap_or(usize::MAX));
-        if self.sidebar.stitch_selected.len() >= STITCH_MIN_DOCS {
+        if self.stitch_effective_selection().len() >= STITCH_MIN_DOCS {
             if let Err(msg) = self.stitch_refresh() {
-                self.sidebar.stitch_selected = prev;
+                self.stitch_restore_choice(prev);
                 self.stitch_warn(msg);
                 return;
             }
             self.sidebar.stitch_notice = None;
         } else {
-            // 只剩 0/1 篇：关闭预览（若有），高亮仍保留（若 1 篇）。
+            // 有效选择只剩 0/1 篇：关闭预览（若有）但保留显式/基础状态（单个候选不高亮成多选）。
             self.stitch_remove_doc();
+            // 若刚移除的是预览且当前基础对应标签还开着，回到它，让「当前标签」语义连续。
+            if let Some(base) = self.sidebar.stitch_base.clone() {
+                if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
+                    let abs = root.join(&base);
+                    if let Some(i) = self.docs.iter().position(|d| d.stitch.is_none() && d.path.as_deref() == Some(abs.as_path())) {
+                        self.active = i;
+                        self.sidebar.selected = Some(base);
+                    }
+                }
+            }
             self.sidebar.stitch_notice = None;
         }
     }
 
+    /// R2 编辑后实时映射：缓冲 version 变了才用同一套分摊把各来源在**当前可见缓冲**里的区间重新定位，
+    /// 只更新 `live_ranges`（给分界装饰）；`sources.start/end` 仍是基线坐标，供保存 diff 使用，互不混淆。
+    /// 来源为空/定位不到时清空 live_ranges（装饰安全跳过），下个版本再试；绝不影响保存。
+    pub fn stitch_sync_live_ranges(&mut self) {
+        let Some(idx) = self.stitch_index() else { return };
+        let version = self.docs[idx].buffer.version();
+        let stale = self.docs[idx].stitch.as_ref().map(|m| m.live_version != version).unwrap_or(false);
+        if !stale {
+            return;
+        }
+        let (meta, current) = {
+            let d = &self.docs[idx];
+            (d.stitch.clone().expect("stitch meta"), d.buffer.slice(0..d.buffer.len_bytes()).to_string())
+        };
+        let new_texts = distribute_text(&meta, &current);
+        let located = relocate_sources(&current, &new_texts);
+        let d = &mut self.docs[idx];
+        if let Some(m) = d.stitch.as_mut() {
+            m.live_version = version;
+            match located {
+                Some(ranges) if ranges.len() == m.sources.len() => m.live_ranges = ranges,
+                _ => m.live_ranges.clear(),
+            }
+        }
+    }
     /// 只摘掉预览文档本身（不碰选择集合）。预览此时必不脏。
     pub(crate) fn stitch_remove_doc(&mut self) {
         let Some(idx) = self.stitch_index() else { return };
@@ -560,7 +845,7 @@ impl LumenApp {
         if self.stitch_index().is_some() && !self.stitch_dirty() {
             self.stitch_remove_doc();
         }
-        self.sidebar.stitch_selected.clear();
+        self.stitch_clear_choice_state();
         self.sidebar.stitch_notice = None;
     }
 
@@ -569,7 +854,7 @@ impl LumenApp {
     pub fn stitch_try_leave(&mut self, pending: StitchPending) -> bool {
         match self.stitch_index() {
             None => {
-                self.sidebar.stitch_selected.clear();
+                self.stitch_clear_choice_state();
                 true
             }
             Some(idx) => {
@@ -580,7 +865,7 @@ impl LumenApp {
                     false
                 } else {
                     self.stitch_remove_doc();
-                    self.sidebar.stitch_selected.clear();
+                    self.stitch_clear_choice_state();
                     true
                 }
             }
@@ -605,7 +890,7 @@ impl LumenApp {
         self.close_confirm = None;
         self.stitch_confirm_hits = StitchConfirmHits::default();
         self.stitch_remove_doc();
-        self.sidebar.stitch_selected.clear();
+        self.stitch_clear_choice_state();
         self.stitch_finish_pending(pending, ctx);
     }
 
@@ -627,7 +912,7 @@ impl LumenApp {
         self.stitch_pending = None;
         self.stitch_confirm_hits = StitchConfirmHits::default();
         self.stitch_remove_doc();
-        self.sidebar.stitch_selected.clear();
+        self.stitch_clear_choice_state();
         self.stitch_finish_pending(pending, ctx);
     }
 
@@ -828,28 +1113,33 @@ impl LumenApp {
             s.original = new_texts[i].clone();
         }
         let baseline = if let Some(ranges) = relocate_sources(&current, &new_texts) {
-            for (s, (a, b)) in meta.sources.iter_mut().zip(ranges) {
+            for (s, (a, b)) in meta.sources.iter_mut().zip(ranges.iter().copied()) {
                 s.start = a;
                 s.end = b;
             }
+            meta.live_ranges = ranges;
             current.clone()
         } else {
-            let canon = new_texts.join(STITCH_SEP);
+            let canon = stitch_join(&new_texts);
             let mut mb = 0usize;
+            let mut live = Vec::with_capacity(new_texts.len());
             for (i, s) in meta.sources.iter_mut().enumerate() {
                 if i > 0 {
-                    mb += STITCH_SEP.len();
+                    mb += stitch_sep_for(&new_texts[i - 1]).len();
                 }
                 s.start = mb;
                 mb += new_texts[i].len();
                 s.end = mb;
+                live.push((s.start, s.end));
             }
+            meta.live_ranges = live;
             d.buffer = DocBuffer::from_text(canon.clone());
             d.cursor = d.cursor.min(d.buffer.len_bytes());
             d.anchor = None;
             canon
         };
         meta.baseline = baseline.clone();
+        meta.live_version = d.buffer.version();
         d.stitch = Some(meta);
         d.dirty = false;
         d.disk_hash = lumen_store::fnv1a64(baseline.as_bytes());

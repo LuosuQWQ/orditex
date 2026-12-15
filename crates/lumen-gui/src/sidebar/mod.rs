@@ -236,8 +236,13 @@ pub struct SidebarState {
     pub confirm: Option<actions::ConfirmState>,
     /// 确认卡片本帧的两个按钮矩形
     pub confirm_hits: Option<actions::ConfirmHits>,
-    /// 连续预览换路径：Ctrl+左键多选的有序相对路径（按 Binder/manifest 展示顺序，不按点击先后）。
+    /// 连续预览 R2：**显式** Ctrl+左键选入的有序相对路径（这些行显示 accent 多选态/读屏后缀）。
+    /// 隐式自动纳入的当前活动普通工程稿另存 `stitch_base`，不重复放进这里，因此不会显示成已 Ctrl 选过。
     pub stitch_selected: Vec<String>,
+    /// 自动纳入拼接的当前普通工程稿（工程 Binder 相对路径）；被用户 Ctrl 排除后仍记住是谁被排除。
+    pub stitch_base: Option<String>,
+    /// 当前 `stitch_base` 是否被用户显式排除（Ctrl 点已纳入的当前篇）；为 true 时不会自动加回。
+    pub stitch_base_excluded: bool,
     /// 多选/拼接预览的就地提示（如：预览有未保存修改，暂不能改选；不支持的文档）。同时会进 last_error/toast。
     pub stitch_notice: Option<String>,
     /// F-22：工程（Binder）视图的状态筛选。只影响侧栏显示，不改 manifest、不丢数据。
@@ -283,6 +288,8 @@ impl Default for SidebarState {
             confirm: None,
             confirm_hits: None,
             stitch_selected: Vec::new(),
+            stitch_base: None,
+            stitch_base_excluded: false,
             stitch_notice: None,
             filter: MetaFilter::All,
             filter_hits: Vec::new(),
