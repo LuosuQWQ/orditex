@@ -19,6 +19,7 @@ use crate::app::{Document, LumenApp};
 use crate::i18n::Lang;
 use crate::theme;
 use crate::ui::a11y;
+use crate::ui::kit;
 use crate::ui::toast::Toast;
 
 /// 面板宽（pt）：够放下一行「日期栏 + 标题 + 两个动作」，又不至于变成表格。
@@ -336,21 +337,52 @@ fn text_button(
     a11y_name: &str,
 ) -> bool {
     let resp = a11y::interact(ui, rect, id, Sense::click(), Role::Button, a11y_name);
-    let hot = resp.hovered() || resp.is_pointer_button_down_on();
-    let (color, hover_line) = match tone {
-        Tone::Primary => (theme::ink(), Some(theme::morandi(0))),
-        Tone::Quiet => (if hot { theme::ink() } else { theme::ink_dim() }, Some(theme::morandi(0))),
-        Tone::Danger => (if hot { theme::danger() } else { theme::ink_dim() }, Some(theme::danger())),
-        Tone::DangerArmed => (theme::danger(), Some(theme::danger())),
-    };
+    // 普通语气（恢复 / 取消 / 重试）→ kit Ghost：静止 ink_dim、hover 中性墨 7% + ink、pressed 13%、
+    // focus accent_wash + 2pt accent 左缘条、手型只给可用控件。
+    if matches!(tone, Tone::Primary | Tone::Quiet) {
+        // 用同一个已分配的 rect / id 重新登记成 kit 按钮会撞 id；这里直接沿用 kit 的纯色/状态函数画在原生 Response 上，
+        // 保留原 a11y 节点与命中区（旧登记簿里所有按钮共用一个命中尺寸算法，不改几何）。
+        let state = kit::state_of(&resp, false);
+        let p = ui.painter();
+        let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
+        match state {
+            kit::State::Hover | kit::State::Pressed => {
+                p.rect_filled(rect, rounding, kit::tint(theme::surface(), state));
+            }
+            kit::State::Focus => {
+                p.rect_filled(rect, rounding, theme::accent_wash());
+                kit::focus_bar(p, rect);
+            }
+            _ => {}
+        }
+        let color = match state {
+            kit::State::Rest => theme::ink_dim(),
+            _ => theme::ink(),
+        };
+        let galley = p.layout_no_wrap(label.to_string(), font.clone(), color);
+        let pos = egui::pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5);
+        p.galley(pos, galley, color);
+        if state != kit::State::Rest {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        return kit::activated(ui, &resp);
+    }
+    // 危险语气（永久删除 / 删除确认 / 清空回收站）保持「朱批下划线」这一登记簿特有的警示声部：
+    // 颜色只准用 alert，hover 变朱并加一条 alert 短横，armed 时短横常驻加粗；focus 用 kit 的 accent_wash + 左条。
+    let state = kit::state_of(&resp, false);
+    let hot = matches!(state, kit::State::Hover | kit::State::Pressed | kit::State::Focus);
+    let color = if hot || armed { theme::danger() } else { theme::ink_dim() };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), color);
-    let pos = egui::pos2(
-        rect.center().x - galley.size().x * 0.5,
-        rect.center().y - galley.size().y * 0.5,
-    );
+    let pos = egui::pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5);
     let p = ui.painter();
+    if state == kit::State::Focus {
+        p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::accent_wash());
+        kit::focus_bar(p, rect);
+    } else if state == kit::State::Pressed {
+        p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), kit::tint(theme::surface(), state));
+    }
     p.galley(pos, galley.clone(), color);
-    let line = if armed { Some(theme::danger()) } else if hot { hover_line } else { None };
+    let line = if armed || hot { Some(theme::danger()) } else { None };
     if let Some(lc) = line {
         let thick = if armed { 2.0 } else { 1.5 };
         let ly = pos.y + galley.size().y + 1.0;
@@ -363,42 +395,27 @@ fn text_button(
     if hot {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.clicked()
+    kit::activated(ui, &resp)
 }
 
-/// 右上角 ×（和关于面板同一手法：自绘，悬停变亮 + 手形光标 + 一块很轻的 hover 底）。
 fn x_button(ui: &mut egui::Ui, name: &str) -> (bool, Rect) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, name, a11y::clickable);
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+    let (rect, allocated) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
+    let resp = kit::icon_button(
+        ui,
+        rect,
+        allocated.id,
         "×",
         egui::FontId::new(17.0, egui::FontFamily::Proportional),
-        if resp.hovered() { theme::ink() } else { theme::ink_faint() },
+        theme::surface(),
+        true,
+        name,
     );
-    (resp.clicked(), rect)
+    (kit::activated(ui, &resp), rect)
 }
 
-/// 就地错误条：左边一小截 danger 竖线 + 折行的红字（不自动消失，下一次成功动作或取消才清）。
+/// 就地错误条 → `kit::notice(Tone::Error)`：alert_wash 淡底 + alert 字（哪里不对、怎么改），不自动消失。
 fn draw_error(ui: &mut egui::Ui, text: &str, width: f32) {
-    let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
-    let galley = ui
-        .painter()
-        .layout(text.to_string(), font.clone(), theme::danger(), (width - 12.0).max(80.0));
-    let h = galley.size().y.max(16.0);
-    let (_, rect) = ui.allocate_space(Vec2::new(width, h));
-    let p = ui.painter();
-    p.rect_filled(
-        Rect::from_min_size(rect.min, Vec2::new(2.0, h)),
-        egui::Rounding::same(1.0),
-        theme::danger(),
-    );
-    p.galley(egui::pos2(rect.left() + 10.0, rect.top()), galley, theme::danger());
+    kit::notice(ui, width, text, kit::Tone::Error);
 }
 
 /// 画回收站面板（仅主窗 overlays 时由 `LumenApp::ui` 调用）。
@@ -546,6 +563,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                             let footer_h = 8.0 + BTN_H + 8.0;
                             let list_max = (max_h - PAD * 2.0 - used - footer_h).max(96.0);
                             let mut row_act: Option<PanelAct> = None;
+                            kit::solid_scroll(ui, |ui| {
                             egui::ScrollArea::vertical()
                                 .id_salt(LIST_ID)
                                 // 竖向按内容收缩（只有超过 max_height 才滚动），别把面板撑到满屏
@@ -562,6 +580,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                                         }
                                     }
                                 });
+                            });
                             if let Some(a) = row_act {
                                 acts.push(a);
                             }

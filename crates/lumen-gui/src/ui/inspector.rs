@@ -26,6 +26,7 @@ use crate::app::LumenApp;
 use crate::i18n::Lang;
 use crate::theme;
 use crate::ui::a11y;
+use crate::ui::kit;
 use crate::ui::history::HistoryGate;
 
 /// 面板 Area 的 id（用例 / 截图脚本按它取矩形）
@@ -439,20 +440,19 @@ impl LumenApp {
 // ============================================================ 绘制
 
 fn x_button(ui: &mut egui::Ui, name: &str) -> (bool, Rect) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, name, a11y::clickable);
-    let color = if resp.hovered() { theme::ink() } else { theme::ink_faint() };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+    // 保留检查器原来的 22×22 热区；外观交给 kit 图标幽灵（hover 中性墨、focus accent_wash + 左条）。
+    let (rect, allocated) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
+    let resp = kit::icon_button(
+        ui,
+        rect,
+        allocated.id,
         "×",
         egui::FontId::new(17.0, egui::FontFamily::Proportional),
-        color,
+        theme::surface(),
+        true,
+        name,
     );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    (resp.clicked(), rect)
+    (kit::activated(ui, &resp), rect)
 }
 
 /// 栏目标题：句式大小写、墨色降一档。不加眉标、不加编号。
@@ -472,48 +472,34 @@ fn rule(ui: &mut egui::Ui, w: f32) {
     ui.painter().rect_filled(rect, egui::Rounding::ZERO, theme::line_soft());
 }
 
-/// 主按钮（和版本历史的「保存」同一种分量）：墨色底、纸色字；悬停向 surface 调 14%；禁用退回浅底。
-/// 读屏名字就是按钮上的字；有键盘焦点时画一圈 accent 描边。
+/// 主按钮 → `kit::button(Primary)`：墨印 ink 底 + paper 字；hover 向纸 8%、pressed 16%、
+/// disabled 向纸退 55%、focus 外圈 accent_wash 光环（不再用 accent 描边）。宽仍按标签实宽 `(…+32).max(112)`。
 fn save_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> (bool, Rect) {
     let font = egui::FontId::new(12.5, egui::FontFamily::Proportional);
-    let measured = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    let measured = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), theme::ink());
     let w = (measured.size().x + 32.0).max(112.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, BTN_H), Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, label, |b| {
-        a11y::clickable(b);
-        if !enabled {
-            b.set_disabled();
-        }
-    });
-    let hovered = enabled && resp.hovered();
-    let pressed = hovered && resp.is_pointer_button_down_on();
-    let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-    let (fill, text_color) = if !enabled {
-        (theme::surface_2(), theme::ink_faint())
-    } else if pressed {
-        (theme::ink_dim(), theme::surface())
-    } else if hovered {
-        (theme::mix(theme::ink(), theme::surface(), 0.14), theme::surface())
-    } else {
-        (theme::ink(), theme::surface())
-    };
-    let p = ui.painter();
-    p.rect_filled(rect, rounding, fill);
-    if resp.has_focus() {
-        p.rect_stroke(rect.expand(1.0), rounding, egui::Stroke::new(1.0_f32, theme::accent()));
-    }
-    let galley = p.layout_no_wrap(label.to_owned(), font, text_color);
-    p.galley(rect.center() - galley.size() * 0.5, galley, text_color);
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    (enabled && resp.clicked(), rect)
+    let (rect, allocated) = ui.allocate_exact_size(Vec2::new(w, BTN_H), Sense::hover());
+    let resp = kit::button(
+        ui,
+        rect,
+        kit::Button {
+            id: allocated.id,
+            label,
+            kind: kit::ButtonKind::Primary,
+            on: theme::surface(),
+            enabled,
+            busy: None,
+            a11y: label,
+            font,
+        },
+    );
+    (enabled && kit::activated(ui, &resp), rect)
 }
 
 /// 状态三选一里的一项：`[批校记号] 草稿`。
 ///
-/// 选中态不只靠颜色：底下压一条琥珀批注线 + `accent_sel` 底 + 墨色字，读屏器听到「已选中」；
-/// 未选中是 `ink_dim` 字、透明底，悬停时浅底。角色 RadioButton；键盘焦点有可见环。
+/// 状态层走 kit：未选 hover = `mix(surface, ink, 7%)`、pressed 13%、键盘 focus = `accent_wash` + 2pt accent 左条
+/// （不再用 accent 描边）；选中持续 `accent_sel` + 墨字 + 底部琥珀批注线（非颜色线索保留）。角色仍 RadioButton。
 fn status_option(ui: &mut egui::Ui, st: DocStatus, on: bool, zh: bool) -> (bool, Rect) {
     let label = st.label(zh);
     let font = egui::FontId::new(12.5, egui::FontFamily::Proportional);
@@ -529,20 +515,28 @@ fn status_option(ui: &mut egui::Ui, st: DocStatus, on: bool, zh: bool) -> (bool,
             b.set_selected(true);
         }
     });
+    let state = kit::state_of(&resp, on);
     let p = ui.painter();
     let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-    let hovered = resp.hovered();
-    if on {
-        p.rect_filled(rect, rounding, theme::accent_sel());
-    } else if hovered {
-        p.rect_filled(rect, rounding, theme::surface_2());
+    match state {
+        kit::State::Selected => {
+            p.rect_filled(rect, rounding, kit::tint(theme::surface(), kit::State::Selected));
+        }
+        kit::State::Focus => {
+            p.rect_filled(rect, rounding, kit::tint(theme::surface(), kit::State::Focus));
+        }
+        kit::State::Hover | kit::State::Pressed => {
+            p.rect_filled(rect, rounding, kit::tint(theme::surface(), state));
+        }
+        _ => {}
     }
     if resp.has_focus() {
-        p.rect_stroke(rect.expand(1.0), rounding, egui::Stroke::new(1.0_f32, theme::accent()));
+        kit::focus_bar(p, rect);
     }
+    let hovered = matches!(state, kit::State::Hover | kit::State::Pressed | kit::State::Focus);
     let mark_color = if on { theme::ink() } else { status_color(st) };
     paint_status_mark(p, Pos2::new(rect.left() + 10.0 + 6.0, rect.center().y), 6.0, st, mark_color);
-    let text_color = if on { theme::ink() } else if hovered { theme::ink() } else { theme::ink_dim() };
+    let text_color = if on || hovered { theme::ink() } else { theme::ink_dim() };
     p.text(
         Pos2::new(rect.left() + 10.0 + 12.0 + 7.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -551,7 +545,7 @@ fn status_option(ui: &mut egui::Ui, st: DocStatus, on: bool, zh: bool) -> (bool,
         text_color,
     );
     if on {
-        // 琥珀批注线：选中那项底下一条短线
+        // 琥珀批注线：选中那项底下一条短线（形状线索，非颜色状态）
         p.rect_filled(
             Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.bottom() - 3.5), Vec2::new(rect.width() - 16.0, 2.0)),
             egui::Rounding::same(1.0),
@@ -730,54 +724,72 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                                     // ---- 标签：卷 / 线，单行 ----
                                     caption(ui, zh, "标签", "Label");
                                     ui.add_space(2.0);
-                                    let out = ui.add(
-                                        egui::TextEdit::singleline(&mut app.inspector.label)
-                                            .id_source(ID_LABEL)
-                                            .desired_width(inner_w)
-                                            .font(egui::FontId::new(13.0, egui::FontFamily::Proportional))
-                                            .hint_text(if zh {
+                                    let (label_pool, _) = ui.allocate_exact_size(Vec2::new(inner_w, 30.0), Sense::hover());
+                                    let out = kit::ink_pool(
+                                        ui,
+                                        label_pool,
+                                        &mut app.inspector.label,
+                                        kit::Pool {
+                                            id: egui::Id::new(ID_LABEL),
+                                            hint: if zh {
                                                 "卷或线：第一卷 · 主线 / A 线；可留空"
                                             } else {
                                                 "Volume or thread: Volume I / Thread A; optional"
-                                            }),
+                                            },
+                                            a11y: if zh { "标签" } else { "Label" },
+                                            font: egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                                            enabled: true,
+                                            invalid: false,
+                                            error: None,
+                                        },
                                     );
-                                    a11y::name_input(ctx, out.id, if zh { "标签" } else { "Label" });
                                     let label_focus = out.has_focus();
-                                    hits.label = Some(out.rect);
+                                    hits.label = Some(label_pool);
                                     ui.add_space(10.0);
 
                                     // ---- 关键词：单行，逗号 / 顿号 / 空格分隔 ----
                                     caption(ui, zh, "关键词", "Keywords");
                                     ui.add_space(2.0);
-                                    let out = ui.add(
-                                        egui::TextEdit::singleline(&mut app.inspector.keywords)
-                                            .id_source(ID_KEYWORDS)
-                                            .desired_width(inner_w)
-                                            .font(egui::FontId::new(13.0, egui::FontFamily::Proportional))
-                                            .hint_text(if zh {
+                                    let (kw_pool, _) = ui.allocate_exact_size(Vec2::new(inner_w, 30.0), Sense::hover());
+                                    let out = kit::ink_pool(
+                                        ui,
+                                        kw_pool,
+                                        &mut app.inspector.keywords,
+                                        kit::Pool {
+                                            id: egui::Id::new(ID_KEYWORDS),
+                                            hint: if zh {
                                                 "用逗号或空格分开：伏笔, 雨夜, 重逢"
                                             } else {
                                                 "Separate with commas or spaces: foreshadowing, rain, reunion"
-                                            }),
+                                            },
+                                            a11y: if zh { "关键词" } else { "Keywords" },
+                                            font: egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                                            enabled: true,
+                                            invalid: false,
+                                            error: None,
+                                        },
                                     );
-                                    a11y::name_input(ctx, out.id, if zh { "关键词" } else { "Keywords" });
                                     let kw_focus = out.has_focus();
-                                    hits.keywords = Some(out.rect);
+                                    hits.keywords = Some(kw_pool);
                                     ui.add_space(12.0);
                                     rule(ui, inner_w);
                                     ui.add_space(8.0);
 
                                     // ---- 结果行：成功 / 失败都留在这里，不自动消失 ----
                                     if let Some(note) = &app.inspector.status_line {
-                                        let color = if note.error { theme::danger() } else { theme::ink_dim() };
                                         ui.add_space(2.0);
-                                        let _ = ui.label(egui::RichText::new(note.text.as_str()).size(12.0).color(color));
+                                        kit::notice(
+                                            ui,
+                                            inner_w,
+                                            note.text.as_str(),
+                                            if note.error { kit::Tone::Error } else { kit::Tone::Success },
+                                        );
                                         ui.add_space(4.0);
                                     }
                                     // 锁定 / 只读：按钮禁用，并说清为什么、怎么修
                                     if let Some(why) = &lock_msg {
                                         ui.add_space(2.0);
-                                        let _ = ui.label(egui::RichText::new(why.as_str()).size(12.0).color(theme::danger()));
+                                        kit::notice(ui, inner_w, why.as_str(), kit::Tone::Error);
                                         ui.add_space(4.0);
                                     }
                                     let enabled = lock_msg.is_none();

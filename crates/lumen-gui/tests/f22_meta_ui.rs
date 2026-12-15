@@ -1163,3 +1163,124 @@ fn inspector_state_and_filter_copy_are_pure_and_sane() {
     assert_eq!(MARK_R, inspector::MARK_R);
     assert_eq!(MARK_R, 4.0);
 }
+
+// ============================================================ P2 墨色 kit：检查器旧浮层迁移验收（2026-12-15）
+
+fn kit_meta_rects(out: &FullOutput) -> Vec<egui::epaint::RectShape> {
+    fn walk(shape: &egui::Shape, acc: &mut Vec<egui::epaint::RectShape>) {
+        match shape {
+            egui::Shape::Rect(r) => acc.push(*r),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    walk(s, acc);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut acc = Vec::new();
+    for cs in &out.shapes {
+        walk(&cs.shape, &mut acc);
+    }
+    acc
+}
+
+/// 检查器：
+/// - 单行字段「标签 / 关键词」→ kit 墨池：rest surface_2、焦点 accent_wash；hover 只深 4%；
+/// - 状态三选一：未选 hover 中性墨 7%（旧 surface_2）、选中持续 accent_sel + 琥珀批注线；focus 改 accent_wash + 左条（无描边）；
+/// - 主按钮「保存到工程」→ kit 墨印：rest ink → hover 向纸 8% → pressed 16%；只读时禁用退纸 55%；全程无 rect_stroke。
+#[test]
+fn kit_states_drive_inspector_pools_status_options_and_save_button() {
+    let (dir, project) = fixture("kitstates");
+    let mut h = H::new(1280.0, 800.0);
+    with_project(&mut h, project);
+    open_doc(&mut h, &dir, "第一卷/第一章.md");
+    h.app.inspector_open_panel();
+    let _ = h.settle(4);
+    let hits = h.app.inspector.hits.clone();
+    let surface = theme::surface();
+    let s2 = theme::surface_2();
+    let ink = theme::ink();
+    let paper = theme::paper();
+    let has = |out: &FullOutput, rect: Rect, fill: egui::Color32| kit_meta_rects(out).iter().any(|r| r.rect == rect && r.fill == fill);
+
+    let label = hits.label.expect("标签墨池");
+    let kw = hits.keywords.expect("关键词墨池");
+    let save = hits.save.expect("保存按钮");
+    assert!(label.height() >= 28.0 && kw.height() >= 28.0, "单行字段应保持墨池高度：{label:?} {kw:?}");
+    // 静止：两池 surface_2；保存主按钮可用 = ink
+    let out = h.idle();
+    assert!(has(&out, label, s2), "标签墨池静止 = surface_2");
+    assert!(has(&out, kw, s2), "关键词墨池静止 = surface_2");
+    assert!(has(&out, save, ink), "可编辑文档：保存按钮静止 = ink 实底");
+    assert!(h.app.inspector.hits.save_enabled);
+
+    // 点标签框：墨池变 accent_wash；几何不变
+    let _ = h.click_at(label.center());
+    let out = h.idle();
+    let label2 = h.app.inspector.hits.label.unwrap();
+    assert_eq!(label2, label, "聚焦不应改变墨池 rect");
+    assert!(has(&out, label2, theme::accent_wash()), "聚焦的标签墨池应为 accent_wash");
+    // 悬停关键词（未聚焦）：只深 4%（墨池专用刻度），标签仍保持焦点色
+    let _ = h.frame(vec![Event::PointerMoved(kw.center())]);
+    let out = h.idle();
+    assert!(has(&out, kw, theme::mix(s2, ink, 0.04)), "关键词墨池 hover = mix(surface_2, ink, 4%)");
+    assert!(has(&out, label2, theme::accent_wash()), "别的池 hover 不应抢走标签的焦点底");
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+
+    // 状态三选一：先把焦点给第一个未选项并悬停它 → 中性墨 7%（旧实现 surface_2，且 focus 画 accent 描边）
+    let opts = h.app.inspector.hits.status_opts.clone();
+    let (st0, r0) = opts[0];
+    assert_ne!(h.app.inspector.status, Some(st0), "前提：第一项尚未选中");
+    let _ = h.frame(vec![Event::PointerMoved(r0.center())]);
+    let out = h.idle();
+    assert!(has(&out, r0, theme::mix(surface, ink, 0.07)), "未选状态项 hover = mix(surface, ink, 7%)");
+    assert!(!has(&out, r0, theme::accent_wash()), "仅 hover 不应出现 focus accent_wash");
+    // 真实点它一下 → 选中（同时通常获得键盘焦点）：焦点不再用 rect_stroke 画环（下方断言无描边）
+    let _ = h.click_at(r0.center());
+    let out = h.settle(2);
+    let opts2 = h.app.inspector.hits.status_opts.clone();
+    let (st0b, r0b) = opts2[0];
+    assert_eq!(st0b, st0);
+    assert_eq!(h.app.inspector.status, Some(st0), "点状态项应立即选中");
+    assert_eq!(r0b, r0, "状态项选中前后 rect 不变");
+    assert!(has(&out, r0b, theme::accent_sel()), "选中的状态项 = accent_sel 持续底色");
+    // 琥珀批注线仍在（选中项底部的 2pt 短横）；焦点左条若出现也不会是描边
+    let under = Rect::from_min_size(Pos2::new(r0b.left() + 8.0, r0b.bottom() - 3.5), Vec2::new(r0b.width() - 16.0, 2.0));
+    assert!(kit_meta_rects(&out).iter().any(|r| r.rect == under && r.fill == lumen_gui::ui::inspector::annot_color()), "选中项应保留琥珀批注线");
+    for r in kit_meta_rects(&out) {
+        if [save, r0b].iter().any(|b| r.rect.intersects(*b) && r.rect.width() <= b.width() + 8.0 && r.rect.height() <= b.height() + 8.0) {
+            assert_eq!(r.stroke.width, 0.0, "kit 控件不应再用描边：{r:?}");
+        }
+    }
+    // 悬停已选项：仍是 accent_sel（选中不被 hover 冲掉）
+    let _ = h.frame(vec![Event::PointerMoved(r0.center())]);
+    let out = h.idle();
+    assert!(has(&out, r0, theme::accent_sel()), "已选状态项悬停仍是 accent_sel");
+    // 悬停另一未选项：中性，旧选中项不变
+    let r1 = h.app.inspector.hits.status_opts[1].1;
+    let _ = h.frame(vec![Event::PointerMoved(r1.center())]);
+    let out = h.idle();
+    assert!(has(&out, r1, theme::mix(surface, ink, 0.07)), "另一个未选项 hover 中性 7%");
+    assert!(has(&out, r0, theme::accent_sel()), "hover 别项不冲掉已选项");
+
+    // 保存主按钮：hover 向纸 8% → pressed 16%，rect 不变
+    let _ = h.frame(vec![Event::PointerMoved(save.center())]);
+    let out = h.idle();
+    assert!(has(&out, save, theme::mix(ink, paper, 0.08)), "保存主按钮 hover = mix(ink, paper, 8%)");
+    assert_eq!(h.app.inspector.hits.save, Some(save), "hover 不改按钮 rect");
+    let down = Event::PointerButton { pos: save.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    let out = h.frame(vec![down]);
+    assert!(has(&out, save, theme::mix(ink, paper, 0.16)), "保存主按钮 pressed = mix(ink, paper, 16%)");
+    let up = Event::PointerButton { pos: save.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![up]);
+    let _ = h.settle(3);
+
+    // 只读后：同一个按钮矩形（或重新排版后的保存热区）禁用 = 向纸退 55%，无描边、不可点
+    h.app.doc_mut().readonly = true;
+    let out = h.settle(3);
+    let save_ro = h.app.inspector.hits.save.expect("只读时保存按钮仍在（禁用可见）");
+    assert!(!h.app.inspector.hits.save_enabled);
+    assert!(has(&out, save_ro, theme::mix(ink, paper, 0.55)), "只读时保存按钮禁用 = mix(ink, paper, 55%)");
+    let _ = std::fs::remove_dir_all(&dir);
+}

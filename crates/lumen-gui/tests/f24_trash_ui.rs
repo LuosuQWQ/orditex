@@ -1682,3 +1682,89 @@ fn panel_fits_a_small_window_including_a_wrapped_english_conflict() {
     assert!(TrashStore::new(&dir).list().unwrap().is_empty());
     rm(&dir);
 }
+// ============================================================ P2 墨色 kit：回收站旧浮层迁移验收（2026-12-15）
+
+fn kit_trash_rects(out: &FullOutput) -> Vec<(Rect, egui::Color32)> {
+    fn walk(shape: &egui::Shape, acc: &mut Vec<(Rect, egui::Color32)>) {
+        match shape {
+            egui::Shape::Rect(r) => acc.push((r.rect, r.fill)),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    walk(s, acc);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut acc = Vec::new();
+    for cs in &out.shapes {
+        walk(&cs.shape, &mut acc);
+    }
+    acc
+}
+
+/// 回收站：
+/// - × → kit 图标幽灵：hover 中性墨 7%（旧 theme::hover），尺寸仍 24×24；
+/// - 行内文字按钮（恢复/取消）→ kit Ghost 状态层：hover mix(surface,ink,7%)、pressed 13%；行本身的 theme::hover 高亮保留（旧断言不动）；
+/// - 「清空回收站」危险声部保持 alert 朱批；悬停/按下时按钮自身的 kit 中性底 + 行/页脚几何不变。
+#[test]
+fn kit_states_drive_trash_close_restore_and_footer_buttons() {
+    let (dir, project) = fixture("kitstates");
+    let mut h = H::new(1280.0, 800.0);
+    with_project(&mut h, project);
+    assert!(actions::delete_row(&mut h.app, "封面.md", 1.0));
+    let e = only_entry(&dir);
+    h.app.open_trash();
+    let out = h.settle(4);
+    let surface = theme::surface();
+    let ink = theme::ink();
+    let has = |out: &FullOutput, rect: Rect, fill: egui::Color32| kit_trash_rects(out).iter().any(|(r, c)| *r == rect && *c == fill);
+
+    let restore = h.app.trash_hits.restore_of(&e.id).expect("恢复按钮热区");
+    let purge = h.app.trash_hits.purge_of(&e.id).expect("永久删除按钮热区");
+    let empty = h.app.trash_hits.empty;
+    let close = h.app.trash_hits.close;
+    assert!(empty != Rect::NOTHING && close.width() >= 24.0, "底栏与关闭热区应已画出");
+    // 静止：恢复按钮无底（幽灵）
+    assert!(!kit_trash_rects(&out).iter().any(|(r, _)| *r == restore), "恢复按钮静止不画底（仍是行内文字动作）");
+
+    // × hover：所在 surface 中性墨 7%（不再是 theme::hover 的 paper→ink 10%）
+    let out_c = h.hover_at(close.center());
+    assert!(has(&out_c, close, theme::mix(surface, ink, 0.07)), "× hover = mix(surface, ink, 7%)");
+    assert_eq!(h.app.trash_hits.close, close, "× hover 不改热区 rect");
+
+    // 悬停「恢复」：按钮自身出现 kit 中性底 7%；整行仍有 theme::hover 高亮（旧验收点保持）
+    let out_r = h.hover_at(restore.center());
+    assert!(has(&out_r, restore, theme::mix(surface, ink, 0.07)), "恢复 hover = mix(surface, ink, 7%)");
+    assert!(!kit_trash_rects(&out_r).iter().any(|(r, c)| *r == restore && *c == theme::hover()), "按钮自身不再是旧 theme::hover");
+    assert!(rects_filled_with(&out_r, h.app.trash_hits.panel, theme::hover()) > 0, "整行仍应按旧行为亮起 theme::hover");
+    assert_eq!(h.app.trash_hits.restore_of(&e.id), Some(restore), "hover 不改恢复热区");
+    assert_eq!(h.app.trash_hits.purge_of(&e.id), Some(purge), "hover 不改相邻按钮几何");
+
+    // 危险动作「清空回收站」：悬停仍以 alert 朱批加下划线（不靠底色）；按下时按钮自身是 kit 中性 pressed 13%，抬起后两段式进入确认。
+    let _ = h.hover_at(empty.center());
+    let down = Event::PointerButton { pos: empty.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    let out_p = h.frame(vec![down]);
+    assert!(has(&out_p, empty, theme::mix(surface, ink, 0.13)), "危险文字按钮按下时应有 kit pressed 中性底 13%");
+    let up = Event::PointerButton { pos: empty.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![up]);
+    let _ = h.settle(3);
+    let cancel = h.app.trash_hits.empty_cancel;
+    let confirm = h.app.trash_hits.empty_confirm;
+    assert!(cancel != Rect::NOTHING && confirm != Rect::NOTHING, "确认态应有取消与确认清空按钮：{cancel:?} {confirm:?}");
+    assert_eq!(h.app.trash_hits.close, close, "进入确认态后 × 热区不变");
+    // 取消是普通语气：hover 中性 7%，pressed 13%，抬起后回到非确认态
+    let out_ch = h.hover_at(cancel.center());
+    assert!(has(&out_ch, cancel, theme::mix(surface, ink, 0.07)), "确认态取消 hover = mix(surface, ink, 7%)");
+    let down = Event::PointerButton { pos: cancel.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    let out_cp = h.frame(vec![down]);
+    assert!(has(&out_cp, cancel, theme::mix(surface, ink, 0.13)), "取消 pressed = mix(surface, ink, 13%)");
+    let up = Event::PointerButton { pos: cancel.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![up]);
+    let _ = h.settle(3);
+    assert!(h.app.trash_hits.empty_confirm == Rect::NOTHING && h.app.trash_hits.empty != Rect::NOTHING, "取消后应回到普通态");
+    // 确认按钮是危险强调声部：armed 时以 alert 文字 + 更粗的 alert 下划线示意（不是新的彩色实心块）。
+    assert!(confirm.width() > 0.0, "确认按钮热区存在");
+    assert_eq!(h.app.trash_hits.restore_of(&e.id), Some(restore), "整段交互后条目按钮几何不变");
+    let _ = std::fs::remove_dir_all(&dir);
+}

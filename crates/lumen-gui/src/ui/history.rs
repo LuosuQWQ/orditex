@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::accesskit::Role;
-use eframe::egui::{self, Align2};
+use eframe::egui;
 use lumen_core::layout::SnapshotMeta;
 use lumen_core::TextBuffer;
 use lumen_store::{NewlineStyle, RestoreOutcome, SnapshotStore, RESTORE_LABEL};
@@ -20,6 +20,7 @@ use crate::app::LumenApp;
 use crate::i18n::Lang;
 use crate::theme;
 use crate::ui::a11y;
+use crate::ui::kit;
 
 /// 手动快照的标签（和 CLI 的 `snapshot.create --label` 是同一个字段，落盘原样保存）。
 pub const MANUAL_LABEL: &str = "手动";
@@ -1002,88 +1003,56 @@ fn one_line(text: String, font: egui::FontId, color: egui::Color32, max_w: f32) 
 }
 
 fn x_button(ui: &mut egui::Ui, name: &str) -> (bool, egui::Rect) {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, name, a11y::clickable);
-    let color = if resp.hovered() { theme::ink() } else { theme::ink_faint() };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+    // 几何仍是 22×22（历史浮层原有尺寸）；外观走 kit 图标幽灵：静止 ink_faint、hover 中性墨块、focus accent_wash + 条。
+    let (rect, allocated) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+    let resp = kit::icon_button(
+        ui,
+        rect,
+        allocated.id,
         "×",
         egui::FontId::new(17.0, egui::FontFamily::Proportional),
-        color,
+        theme::surface(),
+        true,
+        name,
     );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    (resp.clicked(), rect)
+    (kit::activated(ui, &resp), rect)
 }
 
 /// 底部动作的两种分量：`Primary` 是这一步真正要承担后果的动作（恢复），
-/// `Secondary` 是随时可做、不改正文的留档（拍快照）。同一套自绘外壳，只换填色与字色。
+/// `Secondary` 是随时可做、不改正文的留档（拍快照）。都交给 `kit::button`：
+/// - Primary：墨印 ink 底 + paper 字，hover 向纸 8%、pressed 16%、disabled 退纸 55%、focus 外圈 accent_wash 光环；
+/// - Secondary：surface_2 底 + ink 字，hover 中性墨 7%、pressed 13%、disabled 退纸 55%、focus accent_wash + 左缘条。
+/// 不再画任何描边（旧 Secondary hover 的 line_soft 细边与 focus 的 accent rect_stroke 一并退役）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ButtonTone {
     Primary,
     Secondary,
 }
 
-/// 自绘动作按钮（不用 `egui::Button`：它的 `.fill()` 会连 hover 底色一起覆盖掉，
-/// 拍快照按钮原来就因此没有悬停反馈）。四态：常态 / 悬停 / 按下 / 禁用，另画键盘焦点环。
-///
-/// - Primary：`ink` 底 + `surface` 字（纸白主题像一枚墨印，深色主题自动反过来），
-///   悬停向 `surface` 调 14% 变柔，按下换 `ink_dim`，禁用退回 `surface_2` + `ink_faint`。
-/// - Secondary：`surface_2` 底 + `ink` 字，悬停换成和「关于」的 pill 一样的
-///   `surface` 底 + `line_soft` 细描边（否则和面板同色会消失），按下用 `accent_sel`。
-///
-/// 颜色全部来自 `theme` 令牌（`mix` 也是令牌派生）；a11y 名字就是按钮上的字。
 fn action_button(ui: &mut egui::Ui, label: &str, tone: ButtonTone, enabled: bool) -> (bool, egui::Rect) {
     let font = egui::FontId::new(BTN_PX, egui::FontFamily::Proportional);
-    // 先用占位色量宽度，真正的字色在确定状态后用 fallback 填。
-    let measured = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), egui::Color32::PLACEHOLDER);
+    let measured = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), theme::ink());
     let w = (measured.size().x + BTN_PAD_X * 2.0).max(BTN_MIN_W);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, BTN_H), egui::Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, label, |b| {
-        a11y::clickable(b);
-        if !enabled {
-            b.set_disabled();
-        }
-    });
-    let hovered = enabled && resp.hovered();
-    let pressed = hovered && resp.is_pointer_button_down_on();
-    let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-    let none = egui::Stroke::NONE;
-    let (fill, stroke, text_color) = match (tone, enabled) {
-        (ButtonTone::Primary, true) => {
-            if pressed {
-                (theme::ink_dim(), none, theme::surface())
-            } else if hovered {
-                (theme::mix(theme::ink(), theme::surface(), 0.14), none, theme::surface())
-            } else {
-                (theme::ink(), none, theme::surface())
-            }
-        }
-        (ButtonTone::Primary, false) => (theme::surface_2(), none, theme::ink_faint()),
-        (ButtonTone::Secondary, true) => {
-            if pressed {
-                (theme::accent_sel(), egui::Stroke::new(1.0_f32, theme::accent_sel()), theme::ink())
-            } else if hovered {
-                (theme::surface(), egui::Stroke::new(1.0_f32, theme::line_soft()), theme::ink())
-            } else {
-                (theme::surface_2(), egui::Stroke::new(1.0_f32, theme::surface_2()), theme::ink())
-            }
-        }
-        (ButtonTone::Secondary, false) => (theme::surface(), none, theme::ink_faint()),
+    let (rect, allocated) = ui.allocate_exact_size(egui::vec2(w, BTN_H), egui::Sense::hover());
+    let kind = match tone {
+        ButtonTone::Primary => kit::ButtonKind::Primary,
+        ButtonTone::Secondary => kit::ButtonKind::Secondary,
     };
-    let p = ui.painter();
-    p.rect(rect, rounding, fill, stroke);
-    if resp.has_focus() {
-        p.rect_stroke(rect.expand(1.0), rounding, egui::Stroke::new(1.0_f32, theme::accent()));
-    }
-    let galley = p.layout_no_wrap(label.to_owned(), font, egui::Color32::PLACEHOLDER);
-    p.galley(rect.center() - galley.size() * 0.5, galley, text_color);
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    (enabled && resp.clicked(), rect)
+    let resp = kit::button(
+        ui,
+        rect,
+        kit::Button {
+            id: allocated.id,
+            label,
+            kind,
+            on: theme::surface(),
+            enabled,
+            busy: None,
+            a11y: label,
+            font,
+        },
+    );
+    (enabled && kit::activated(ui, &resp), rect)
 }
 
 #[derive(Default)]
@@ -1216,6 +1185,7 @@ fn panel_ui(
                         .color(theme::ink_dim()),
                     );
                 } else {
+                    kit::solid_scroll(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("f20_history_list")
                         .auto_shrink([false, false])
@@ -1239,23 +1209,34 @@ fn panel_ui(
                                     b.set_selected(sel);
                                     a11y::clickable(b);
                                 });
-                                let hovered = resp.hovered();
-                                // 选中/悬停时底色变深，ink_faint 在浅色主题的这两块底上只有 ~4.3:1：
+                                // 行状态走 kit：hover 中性墨 7%、pressed 13%；键盘 focus accent_wash + 左缘条；
+                                // 选中 accent_sel 持续留下（hover/focus 不冲掉），再加 accent 左标。
+                                let state = kit::state_of(&resp, sel);
+                                let hovered = matches!(state, kit::State::Hover | kit::State::Pressed | kit::State::Focus);
+                                // 选中/悬停/聚焦时底色变深，ink_faint 在浅色主题的这两块底上只有 ~4.3:1：
                                 // 次要信息这时升一档到 ink_dim（>=5.2:1），正文时间始终 ink。
                                 let meta_color = if sel || hovered { theme::ink_dim() } else { theme::ink_faint() };
                                 let label_color = theme::ink_dim();
                                 let time_color = theme::ink();
                                 let p = ui.painter();
-                                if sel {
-                                    p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::accent_sel());
-                                    // 选中不只靠底色：左侧再加一条竖标（只在当前正在看的这一版上）。
-                                    p.rect_filled(
-                                        egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
-                                        egui::Rounding::same(1.5),
-                                        theme::accent(),
-                                    );
-                                } else if hovered {
-                                    p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
+                                let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
+                                match state {
+                                    kit::State::Selected => {
+                                        p.rect_filled(rect, rounding, kit::tint(theme::surface(), kit::State::Selected));
+                                        // 选中不只靠底色：左侧留一条 accent 竖标（只在当前正在看的这一版上）。
+                                        kit::selected_bar(p, rect);
+                                        if resp.has_focus() {
+                                            kit::focus_bar(p, rect);
+                                        }
+                                    }
+                                    kit::State::Focus => {
+                                        p.rect_filled(rect, rounding, kit::tint(theme::surface(), kit::State::Focus));
+                                        kit::focus_bar(p, rect);
+                                    }
+                                    kit::State::Hover | kit::State::Pressed => {
+                                        p.rect_filled(rect, rounding, kit::tint(theme::surface(), state));
+                                    }
+                                    _ => {}
                                 }
                                 // 行宽是硬的：长标签（用户自定义 / CLI 标签、英文安全快照名）截断加省略号，
                                 // 不越过行右缘；被截了才挂悬停提示给完整值。
@@ -1308,6 +1289,7 @@ fn panel_ui(
                                 ui.add_space(2.0);
                             }
                         });
+                    });
                 }
             },
         );
@@ -1407,6 +1389,7 @@ fn panel_ui(
                     .collect();
                 let max_w = galleys.iter().map(|g| g.size().x).fold(0.0_f32, f32::max);
                 let total_h = (show as f32 * row_h).max(1.0);
+                kit::solid_scroll(ui, |ui| {
                 egui::ScrollArea::both()
                     .id_salt("f20_history_diff")
                     .auto_shrink([false, false])
@@ -1438,6 +1421,7 @@ fn panel_ui(
                             p.galley(egui::pos2(rect.left() + DIFF_GUTTER, y), g.clone(), theme::ink());
                         }
                     });
+                });
                 if hidden > 0 {
                     ui.label(
                         egui::RichText::new(if zh {

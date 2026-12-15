@@ -713,3 +713,102 @@ fn history_diff_view_caps_rows_and_reports_hidden() {
     assert!(!txt.contains("+新行899"), "上限之外的行不该画出来");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ============================================================ P2 墨色 kit：旧浮层迁移后的状态/几何验收（2026-12-15）
+
+/// 版本历史：
+/// - × hover 为 kit 中性墨 `mix(surface,ink,7%)`（旧实现只有变字色，没有底）；
+/// - 列表行 hover 也是中性墨；选中行持续 accent_sel；几何不变；
+/// - 底部「拍一份快照」次按钮 rest surface_2 → hover 中性墨 7% → pressed 13%（旧实现 hover 是 surface+line_soft 描边）；
+/// - 「恢复此快照」在未选中时禁用为向纸退 55% 的墨块，选中后是可用墨印 ink，hover 向纸 8%；不再有任何 rect_stroke。
+#[test]
+fn kit_states_drive_history_rows_and_action_buttons() {
+    let dir = tmp_root("kitstates");
+    let file = dir.join("章.md");
+    let current = "旧文本\n新第二行\n";
+    std::fs::write(&file, current).unwrap();
+    let _ = Project::create(&dir, "F20 kit").unwrap();
+    let store = SnapshotStore::new(&dir);
+    let auto = store.create("章.md", "最初\n", None).unwrap();
+    let manual = store.create("章.md", "旧文本\n第二行\n", Some("手动")).unwrap();
+    let mut h = H::new(1481.0, "");
+    attach(&mut h, &dir, "章.md", current);
+    h.app.history_open_panel();
+    let _ = h.settle(8);
+    let surface = theme::surface();
+    let s2 = theme::surface_2();
+    let ink = theme::ink();
+    let paper = theme::paper();
+    let has = |out: &FullOutput, rect: Rect, fill: egui::Color32| painted_rects(out).iter().any(|r| r.rect == rect && r.fill == fill);
+
+    let (take, restore, close) = (
+        h.app.history.take_rect.expect("拍快照按钮热区"),
+        h.app.history.restore_rect.expect("恢复按钮热区"),
+        h.app.history.close_rect.expect("关闭热区"),
+    );
+    assert_eq!((close.width(), close.height()), (22.0, 22.0), "× 仍保持历史浮层原有 22×22 热区");
+
+    // ×：hover = mix(surface, ink, 7%)（旧实现只换字色不垫底）
+    let _ = h.frame(vec![Event::PointerMoved(close.center())]);
+    let out_c = h.idle();
+    assert!(has(&out_c, close, theme::mix(surface, ink, 0.07)), "× hover 应是所在 surface 上的中性墨 7%");
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    let _ = h.idle();
+
+    // 行 hover：未选中行是中性墨 7%，不是旧 theme::hover()；行 rect 不因 hover 改变。
+    h.app.history.selected = None;
+    let out = h.idle();
+    let _ = out;
+    let row = h.app.history.row_rects.iter().find(|(id, _)| id == &manual.id).expect("手动快照行").1;
+    let _ = h.frame(vec![Event::PointerMoved(row.center())]);
+    let out = h.idle();
+    assert!(has(&out, row, theme::mix(surface, ink, 0.07)), "未选中行 hover = mix(surface, ink, 7%)");
+    assert!(!has(&out, row, theme::accent_sel()), "未选中行 hover 不应是 accent_sel");
+    let row_hover_rect = h.app.history.row_rects.iter().find(|(id, _)| id == &manual.id).unwrap().1;
+    assert_eq!(row_hover_rect, row, "hover 不改变行几何");
+    assert!(h.app.history.selected.is_none(), "hover 不应改变选中");
+
+    // 点选该行：选中底色 accent_sel 持续留下；行 rect 逐像素不变。
+    h.click(row.center());
+    let out = h.settle(4);
+    let row_sel = h.app.history.row_rects.iter().find(|(id, _)| id == &manual.id).expect("选中后仍在").1;
+    assert_eq!(row_sel, row, "选中前后行 rect 必须一致");
+    assert_eq!(h.app.history.selected.as_deref(), Some(manual.id.as_str()));
+    assert!(has(&out, row_sel, theme::accent_sel()), "选中行底 = accent_sel");
+
+    // 恢复按钮：未选中时禁用墨块 → 选中后可用 ink；hover 向纸 8%；按钮热区不变。
+    assert_eq!(h.app.history.restore_rect, Some(restore), "恢复按钮 rect 不随列表状态漂移");
+    let out = h.idle();
+    assert!(has(&out, restore, ink), "选中快照后恢复按钮应为可用墨印 ink");
+    let _ = h.frame(vec![Event::PointerMoved(restore.center())]);
+    let out = h.idle();
+    assert!(has(&out, restore, theme::mix(ink, paper, 0.08)), "恢复主按钮 hover = mix(ink, paper, 8%)");
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    let _ = h.idle();
+    assert_eq!(h.app.history.restore_rect, Some(restore), "hover 不改变按钮几何");
+
+    // 次按钮「拍一份快照」：rest surface_2 → hover 中性 7% → pressed 13%；不再出现描边矩形（stroke 非零）。
+    let out = h.idle();
+    assert!(has(&out, take, s2), "拍快照次按钮静止 = surface_2 实底");
+    let _ = h.frame(vec![Event::PointerMoved(take.center())]);
+    let out = h.idle();
+    assert!(has(&out, take, theme::mix(s2, ink, 0.07)), "次按钮 hover = mix(surface_2, ink, 7%)");
+    let down = Event::PointerButton { pos: take.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    let out = h.frame(vec![down]);
+    assert!(has(&out, take, theme::mix(s2, ink, 0.13)), "次按钮 pressed = mix(surface_2, ink, 13%)");
+    let up = Event::PointerButton { pos: take.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![up]);
+    let _ = h.settle(4);
+    assert!(h.app.history.metas.iter().any(|m| m.label.as_deref() == Some("拍快照") || m.id == auto.id), "已有快照仍在；真实点击行为由既有用例覆盖");
+    // 所有落在 take/restore 两枚按钮上的矩形都不带描边（kit 无 stroke；焦点用色块光环/左条）。
+    let live_out = h.idle();
+    for r in painted_rects(&live_out) {
+        for b in [take, restore] {
+            if r.rect.intersects(b) && r.rect.width() <= b.width() + 8.0 && r.rect.height() <= b.height() + 8.0 {
+                assert_eq!(r.stroke.width, 0.0, "kit 按钮不应再用描边：{r:?}");
+            }
+        }
+    }
+    let _ = manual;
+    let _ = std::fs::remove_dir_all(&dir);
+}

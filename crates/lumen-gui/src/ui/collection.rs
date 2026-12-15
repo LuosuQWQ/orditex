@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::accesskit::{Role, Toggled};
-use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align2, FontFamily, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use lumen_core::layout::{ManifestNode, NodeKind};
 use lumen_store::{count_words, Project};
 
@@ -33,6 +33,7 @@ use crate::app::LumenApp;
 use crate::i18n::Lang;
 use crate::theme;
 use crate::ui::a11y;
+use crate::ui::kit;
 
 // ============================================================ 常量
 
@@ -841,94 +842,63 @@ pub fn reader_region_name(zh: bool) -> &'static str {
 
 /// 右上角 ×（和回收站/关于同一手法：自绘，悬停变亮 + 很轻的 hover 底 + 手形光标）。
 fn x_button(ui: &mut egui::Ui, name: &str) -> (bool, Rect) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, name, a11y::clickable);
-    let hovered = resp.hovered();
-    if hovered {
-        ui.painter().rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+    // 仍占 24×24；kit 图标幽灵：静止 ink_faint、hover 中性墨块、pressed 再深、focus accent_wash + 左条。
+    let (rect, allocated) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
+    let resp = kit::icon_button(
+        ui,
+        rect,
+        allocated.id,
         "×",
         FontId::new(17.0, FontFamily::Proportional),
-        if hovered { theme::ink() } else { theme::ink_faint() },
+        theme::surface(),
+        true,
+        name,
     );
-    (resp.clicked(), rect)
+    (kit::activated(ui, &resp), rect)
 }
 
-/// 文字按钮（全选 / 清空）：平时是墨字，悬停变实并在字下添一道短横线；禁用时退到 ink_faint。
-/// 命中高度 24、左右各留 8 的余量，手形光标、焦点环、a11y 名字齐全。
+/// 文字按钮（全选 / 清空）→ `kit::button(Ghost, on=surface)`：静止无底 ink_dim；hover 中性墨 7% + ink；
+/// pressed 13%；键盘 focus accent_wash 整块 + 2pt accent 左缘条；disabled 只留 ink_faint、不响应。宽/高仍按旧公式。
 fn text_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> (bool, Rect) {
     let font = FontId::new(BTN_PX, FontFamily::Proportional);
-    let measured = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::PLACEHOLDER);
+    let measured = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::ink());
     let w = (measured.size().x + TEXT_BTN_PAD_X * 2.0).max(TEXT_BTN_MIN_W);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, TEXT_BTN_H), Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, label, |b| {
-        a11y::clickable(b);
-        if !enabled {
-            b.set_disabled();
-        }
-    });
-    let hovered = enabled && resp.hovered();
-    let pressed = hovered && resp.is_pointer_button_down_on();
-    let color = if !enabled {
-        theme::ink_faint()
-    } else if hovered || pressed {
-        theme::ink()
-    } else {
-        theme::ink_dim()
-    };
-    let p = ui.painter();
-    let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-    if pressed {
-        p.rect_filled(rect, rounding, theme::accent_sel());
-    }
-    if resp.has_focus() {
-        p.rect_stroke(rect.expand(1.0_f32), rounding, Stroke::new(1.0_f32, theme::accent()));
-    }
-    let g = p.layout_no_wrap(label.to_string(), font, color);
-    let pos = Pos2::new(rect.center().x - g.size().x * 0.5, rect.center().y - g.size().y * 0.5);
-    p.galley(pos, g.clone(), color);
-    if hovered {
-        let ly = pos.y + g.size().y + 1.0;
-        p.rect_filled(
-            Rect::from_min_size(Pos2::new(pos.x, ly), Vec2::new(g.size().x, 1.5)),
-            egui::Rounding::same(0.75),
-            theme::accent(),
-        );
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    (enabled && resp.clicked(), rect)
+    let (rect, allocated) = ui.allocate_exact_size(Vec2::new(w, TEXT_BTN_H), Sense::hover());
+    let resp = kit::button(
+        ui,
+        rect,
+        kit::Button {
+            id: allocated.id,
+            label,
+            kind: kit::ButtonKind::Ghost,
+            on: theme::surface(),
+            enabled,
+            busy: None,
+            a11y: label,
+            font,
+        },
+    );
+    (enabled && kit::activated(ui, &resp), rect)
 }
 
-/// 正文末尾的「载入更多」：和版本历史的次要按钮同一套壳（surface_2 底 + ink 字；
-/// 悬停换成 surface 底 + 细描边，按下 accent_sel）。四态 + 焦点环 + a11y 名字。
+/// 正文末尾的「载入更多」→ `kit::button(Secondary, on=surface)`：surface_2 实底 + ink 字；hover 中性墨 7%；
+/// pressed 13%；focus accent_wash + 左缘条；不再画 line_soft 描边（命中 rect 由阅读区排版给定，这里不分配）。
 fn load_button(ui: &mut egui::Ui, rect: Rect, label: &str) -> bool {
-    let font = FontId::new(BTN_PX, FontFamily::Proportional);
-    let resp = a11y::interact(ui, rect, egui::Id::new("f29_collection_load_more"), Sense::click(), Role::Button, label);
-    let hovered = resp.hovered();
-    let pressed = hovered && resp.is_pointer_button_down_on();
-    let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-    let (fill, stroke, color) = if pressed {
-        (theme::accent_sel(), Stroke::new(1.0_f32, theme::accent_sel()), theme::ink())
-    } else if hovered {
-        (theme::surface(), Stroke::new(1.0_f32, theme::line_soft()), theme::ink())
-    } else {
-        (theme::surface_2(), Stroke::new(1.0_f32, theme::surface_2()), theme::ink())
-    };
-    let p = ui.painter();
-    p.rect(rect, rounding, fill, stroke);
-    if resp.has_focus() {
-        p.rect_stroke(rect.expand(1.0_f32), rounding, Stroke::new(1.0_f32, theme::accent()));
-    }
-    let galley = p.layout_no_wrap(label.to_string(), font, color);
-    p.galley(rect.center() - galley.size() * 0.5, galley, color);
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.clicked()
+    let resp = kit::button(
+        ui,
+        rect,
+        kit::Button {
+            id: egui::Id::new("f29_collection_load_more"),
+            label,
+            kind: kit::ButtonKind::Secondary,
+            on: theme::surface(),
+            enabled: true,
+            busy: None,
+            a11y: label,
+            font: FontId::new(BTN_PX, FontFamily::Proportional),
+        },
+    );
+    kit::activated(ui, &resp)
 }
 
 // ============================================================ 绘制：选章区（目录签）
@@ -1043,20 +1013,26 @@ fn draw_picker(
             }
         });
         hits.chips.push((chip.idx, rect));
-        let hovered = resp.hovered();
-        let pressed = resp.is_pointer_button_down_on();
+        // 状态层走 kit：未选 hover 中性墨 7%、pressed 13%、focus accent_wash + 2pt accent 左条；
+        // 选中 accent_sel 持续留下（hover/focus 不冲掉）。目录签的勾选框保留本项目既有语汇——实心墨块 + surface 勾
+        // （不是 accent 实心块；f29 既有断言也锁定 13×13 ink），未选改为 surface_2 实心浅面（不再画描边）。
+        let state = kit::state_of(&resp, sel);
+        let hovered = matches!(state, kit::State::Hover | kit::State::Pressed | kit::State::Focus);
         let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-        // 选中态不只靠底色：实心墨块里的勾 + accent_sel 底 + 读屏的 toggled/selected。
-        if sel {
-            let fill = if pressed { theme::mix(theme::accent_sel(), theme::ink(), 0.08) } else { theme::accent_sel() };
-            p.rect_filled(rect, rounding, fill);
-        } else if pressed {
-            p.rect_filled(rect, rounding, theme::accent_sel());
-        } else if hovered {
-            p.rect_filled(rect, rounding, theme::hover());
+        match state {
+            kit::State::Selected => {
+                p.rect_filled(rect, rounding, kit::tint(theme::surface(), kit::State::Selected));
+            }
+            kit::State::Focus => {
+                p.rect_filled(rect, rounding, kit::tint(theme::surface(), kit::State::Focus));
+            }
+            kit::State::Hover | kit::State::Pressed => {
+                p.rect_filled(rect, rounding, kit::tint(theme::surface(), state));
+            }
+            _ => {}
         }
         if resp.has_focus() {
-            p.rect_stroke(rect.expand(1.0_f32), rounding, Stroke::new(1.0_f32, theme::accent()));
+            kit::focus_bar(&p, rect);
         }
         let chk = Rect::from_min_size(
             Pos2::new(rect.left() + CHIP_PAD_L, rect.center().y - CHK_W * 0.5),
@@ -1071,12 +1047,11 @@ fn draw_picker(
             p.line_segment([a, b], tick);
             p.line_segment([b, c], tick);
         } else {
-            p.rect(
-                chk,
-                egui::Rounding::same(2.5),
-                Color32::TRANSPARENT,
-                Stroke::new(1.2_f32, if hovered { theme::ink() } else { theme::ink_faint() }),
-            );
+            let fill = match state {
+                kit::State::Hover | kit::State::Pressed => kit::tint(theme::surface_2(), state),
+                _ => theme::surface_2(),
+            };
+            p.rect_filled(chk, egui::Rounding::same(2.5), fill);
         }
         let title_color = if sel || hovered { theme::ink() } else { theme::ink_dim() };
         let tg = p.layout_no_wrap(doc.title.clone(), chip_font.clone(), title_color);
@@ -1179,7 +1154,8 @@ fn draw_reader(ui: &mut egui::Ui, app: &LumenApp, zh: bool, inner_w: f32, read_h
     if st.reset_scroll {
         sa = sa.vertical_scroll_offset(0.0);
     }
-    let out = sa.show_viewport(ui, |ui, viewport| -> ReaderPass {
+    let out = kit::solid_scroll(ui, |ui| {
+    sa.show_viewport(ui, |ui, viewport| -> ReaderPass {
         ui.set_width(scroll_w);
         let p = ui.painter().clone();
         let body_font = FontId::new(BODY_PX, FontFamily::Proportional);
@@ -1326,6 +1302,7 @@ fn draw_reader(ui: &mut egui::Ui, app: &LumenApp, zh: bool, inner_w: f32, read_h
         }
         pass.near_bottom = viewport.max.y >= total_h - AUTOLOAD_MARGIN;
         pass
+    })
     });
     hits.reader = out.inner_rect;
     let pass = out.inner;
@@ -1389,6 +1366,7 @@ fn panel_ui(
     // ---------------- 选章区：目录签（放不下时自己滚，最多占三成高度）
     let picker_max_h = (inner_max_h * 0.30).clamp(64.0, 156.0);
     let picker_w = (inner_w - SCROLL_RESERVE).max(160.0);
+    kit::solid_scroll(ui, |ui| {
     egui::ScrollArea::vertical()
         .id_salt(PICKER_ID)
         .max_height(picker_max_h)
@@ -1396,6 +1374,7 @@ fn panel_ui(
         .show(ui, |ui| {
             draw_picker(ui, &st.docs, &st.selected, zh, picker_w, hits, acts);
         });
+    });
 
     // ---------------- 统计行：已选 N 篇 · 共 M 字（左）… 全选 / 清空（右）
     ui.add_space(6.0);

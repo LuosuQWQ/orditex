@@ -1252,3 +1252,115 @@ fn collection_leaves_archived_documents_out() {
     assert!(h.app.collection.hits.chip_of(1).is_some() && h.app.collection.hits.chip_of(2).is_none(), "只有两枚目录签");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ============================================================ P2 墨色 kit：合集通读旧浮层迁移验收（2026-12-15）
+
+/// 合集连续预览：
+/// - × → kit 图标幽灵：hover mix(surface,ink,7%)；
+/// - 「全选 / 清空」→ kit Ghost：静止无底；可用项 hover 中性墨 7% / pressed 13%；不可用项不画底、不响应；
+/// - 「载入更多」→ kit Secondary：rest surface_2 → hover 中性墨 7% → pressed 13%（不再用 line_soft 描边）；
+/// - 目录签：选中仍 accent_sel + 13×13 实心墨勾（旧视觉/旧断言保留），hover 选中项不冲掉；清空后未选项 hover 中性墨 7%、勾选框是 surface_2 实心浅面（不再画描边）。
+#[test]
+fn kit_states_drive_collection_buttons_and_picker_chips() {
+    let owned: Vec<(String, String)> = (0..6)
+        .map(|i| {
+            let title = format!("Chapter {:02}", i + 1);
+            let rel = if i < 3 { format!("第一卷/{title}.md") } else { format!("{title}.md") };
+            (rel, format!("# {title}\n\n第{}篇正文。\n", i + 1))
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let dir = make_project("kitstates", &refs);
+    let mut h = H::new(1280.0, 1000.0, "draft\n");
+    attach(&mut h, &dir, "第一卷/Chapter 01.md", "draft\n");
+    h.app.collection_open_panel();
+    let _out = h.settle(8);
+    let surface = theme::surface();
+    let s2 = theme::surface_2();
+    let ink = theme::ink();
+    let has = |out: &FullOutput, rect: Rect, fill: egui::Color32| painted_rects(out).iter().any(|r| r.rect == rect && r.fill == fill);
+
+    let hits = h.app.collection.hits.clone();
+    let close = hits.close;
+    let chip0 = hits.chips.iter().find(|(idx, _)| *idx == 0).expect("第 0 章目录签").1;
+    let load = hits.load_more.expect("6 篇工程首批只载入 2 篇，应有载入更多");
+
+    // × hover：中性墨 7%
+    let _ = h.frame(vec![Event::PointerMoved(close.center())]);
+    let out_c = h.idle();
+    assert!(has(&out_c, close, theme::mix(surface, ink, 0.07)), "× hover = mix(surface, ink, 7%)");
+    assert!(!has(&out_c, close, theme::hover()), "× hover 不再是旧 theme::hover");
+    // 目录签：默认全选 → accent_sel 持续；hover 选中项仍是 accent_sel；13×13 实心墨勾仍在
+    let _ = h.frame(vec![Event::PointerMoved(chip0.center())]);
+    let out_chip = h.idle();
+    assert!(has(&out_chip, chip0, theme::accent_sel()), "已选目录签悬停仍是 accent_sel");
+    assert!(!has(&out_chip, chip0, theme::mix(surface, ink, 0.07)), "已选目录签涂 hover 中性底");
+    let chk = Rect::from_min_size(Pos2::new(chip0.left() + 9.0, chip0.center().y - 6.5), Vec2::splat(13.0));
+    let ink_boxes = painted_rects(&out_chip).iter().filter(|r| r.fill == ink && r.rect.center().distance(chip0.center()) < 80.0 && (r.rect.width() - 13.0).abs() < 0.6).count();
+    assert!(ink_boxes >= 1, "目录签的实心墨勾应保留（chip0 附近应至少有 1 个 13×13 ink 块，chk={chk:?}）");
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+
+    // 载入更多（Secondary）：rest surface_2 → hover 中性 7% → pressed 13%；rect 不因状态改变
+    let out = h.idle();
+    assert!(has(&out, load, s2), "载入更多静止 = surface_2 实底");
+    let _ = h.frame(vec![Event::PointerMoved(load.center())]);
+    let out = h.idle();
+    assert!(has(&out, load, theme::mix(s2, ink, 0.07)), "载入更多 hover = mix(surface_2, ink, 7%)");
+    assert_eq!(h.app.collection.hits.load_more, Some(load), "hover 不改按钮 rect");
+    let down = Event::PointerButton { pos: load.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    let out = h.frame(vec![down]);
+    assert!(has(&out, load, theme::mix(s2, ink, 0.13)), "载入更多 pressed = mix(surface_2, ink, 13%)");
+    let up = Event::PointerButton { pos: load.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![up]);
+    let _ = h.settle(5);
+    assert!(h.app.collection.loaded.len() >= 4, "真实点载入更多仍应载入下一批");
+
+    // 全选/清空：默认全选时「全选」禁用（无底），「清空」可用（hover 中性 7%、pressed 13%）
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    let out = h.idle();
+    let hits = h.app.collection.hits.clone();
+    let all0 = hits.select_all;
+    let clear0 = hits.clear_all;
+    assert!(!painted_rects(&out).iter().any(|r| r.rect == all0), "全选禁用时幽灵按钮不应画底");
+    assert!(!has(&out, clear0, s2), "清空是幽灵按钮，静止无底");
+    let _ = h.frame(vec![Event::PointerMoved(clear0.center())]);
+    let out = h.idle();
+    assert!(has(&out, clear0, theme::mix(surface, ink, 0.07)), "清空 hover = mix(surface, ink, 7%)");
+    let down = Event::PointerButton { pos: clear0.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    let out = h.frame(vec![down]);
+    assert!(has(&out, clear0, theme::mix(surface, ink, 0.13)), "清空 pressed = mix(surface, ink, 13%)");
+    let up = Event::PointerButton { pos: clear0.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![up]);
+    let _ = h.settle(5);
+    assert!(h.app.collection.selected.is_empty(), "真实点清空后应无选中");
+
+    // 清空后：清空变禁用（无底不响应），全选变可用（hover 中性 7%）；未选目录签 hover 中性 7%、勾选框为 surface_2 实心浅面（无描边）
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    let out = h.idle();
+    let hits = h.app.collection.hits.clone();
+    let all1 = hits.select_all;
+    let clear1 = hits.clear_all;
+    let chip1 = hits.chips.iter().find(|(idx, _)| *idx == 0).expect("第 0 章目录签仍在").1;
+    assert_eq!(all1, all0, "清空后全选按钮几何不变");
+    assert_eq!(clear1, clear0, "清空后清空按钮几何不变");
+    assert!(!painted_rects(&out).iter().any(|r| r.rect == clear1), "清空禁用时不应画底");
+    let _ = h.frame(vec![Event::PointerMoved(all1.center())]);
+    let out = h.idle();
+    assert!(has(&out, all1, theme::mix(surface, ink, 0.07)), "全选可用 hover = mix(surface, ink, 7%)");
+    let _ = h.frame(vec![Event::PointerMoved(chip1.center())]);
+    let out = h.idle();
+    assert!(has(&out, chip1, theme::mix(surface, ink, 0.07)), "未选目录签 hover = mix(surface, ink, 7%)");
+    assert!(!has(&out, chip1, theme::accent_wash()), "未选目录签仅 hover 不应是 accent_wash");
+    let chk1 = Rect::from_min_size(Pos2::new(chip1.left() + 9.0, chip1.center().y - 6.5), Vec2::splat(13.0));
+    assert!(has(&out, chk1, theme::mix(s2, ink, 0.07)), "悬停中的未选勾选框 = surface_2 向 ink 7%（实心浅面，不再画描边）");
+    for r in painted_rects(&out) {
+        if r.rect == chip1 || r.rect == chk1 {
+            assert_eq!(r.stroke.width, 0.0, "目录签/勾选框不应再用描边：{r:?}");
+        }
+    }
+    // 移开指针：未选目录签与勾选框回到静止 surface_2 实心浅面
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    let out = h.idle();
+    assert!(has(&out, chk1, s2), "未选目录签的勾选框静止 = surface_2 实心浅面");
+    let _ = std::fs::remove_dir_all(&dir);
+}
