@@ -656,17 +656,16 @@ fn new_project_entry_sits_atop_file_menu_and_creates_a_binder_project_from_file_
     assert_eq!(menu_items(&h.app, 1)[1].3, MenuAction::OpenProject);
     assert_eq!(palette::all_items_for_test().iter().find(|(id, ..)| *id == "project.open").unwrap().2, "Open project…");
     h.app.lang = Lang::Zh;
-    let target = loc.join("My Novel");
-    std::fs::create_dir_all(&target).unwrap();
-    // 注入原生目录选择结果（Some=选中 target），走与真实 rfd poll 完全相同落点。
-    h.app.native_dialog_test = Some((Kind::NewProjectFolder { zh: true }, Some(target.clone())));
+    let target = loc.join("My Novel.lumen");
+    // 批 B：原生 Save File 返回目标路径（不存在才新建）；未带后缀也会补，这里直接给带后缀规范名。
+    // 注入结果走与真实 rfd poll 完全相同落点。
+    h.app.native_dialog_test = Some((Kind::NewProjectSave { zh: true }, Some(target.clone())));
     h.click_menu_item(1, "新建工程…");
     let _ = h.settle(4);
     assert!(!h.app.new_project_dlg.open, "不再打开旧自绘 L4");
-    assert!(h.app.native_dialog_test.is_none(), "已请求原生新建工程文件夹选择");
+    assert!(h.app.native_dialog_test.is_none(), "已请求原生新建工程 Save File 选择");
     assert!(h.app.last_error.is_none(), "新建工程不该报错：{:?}", h.app.last_error);
     assert!(h.app.pending_dialog.is_none());
-    eprintln!("DBG f44 project={} err={:?} native={:?} dlg={} exists={}", h.app.project.is_some(), h.app.last_error, h.app.native_dialog_test, h.app.new_project_dlg.open, target.exists());
     let p = h.app.project.as_ref().expect("选中目录后应自动建/开工程");
     assert_eq!(p.root(), target.as_path());
     assert_eq!(p.manifest().title, "My Novel", "工程标题取所选文件夹名");
@@ -694,14 +693,13 @@ fn palette_project_new_works_in_file_mode_and_reopens_existing_manifest_without_
     std::fs::create_dir_all(&loc).unwrap();
     let mut h = H::new(1280.0, 800.0);
     assert!(h.app.project.is_none());
-    let target = loc.join("Palette Novel");
-    std::fs::create_dir_all(&target).unwrap();
+    let target = loc.join("Palette Novel.lumen");
     h.chord(ctrl(), Key::K);
     assert!(h.app.palette_open);
     h.type_text("新建工程");
     let out = h.idle();
     assert!(painted_text(&out).contains("project.new"), "命令面板应列出 project.new：\n{}", painted_text(&out));
-    h.app.native_dialog_test = Some((Kind::NewProjectFolder { zh: true }, Some(target.clone())));
+    h.app.native_dialog_test = Some((Kind::NewProjectSave { zh: true }, Some(target.clone())));
     h.tap(Key::Enter);
     let _ = h.settle(4);
     assert!(!h.app.palette_open, "执行后命令面板应收起");
@@ -716,25 +714,23 @@ fn palette_project_new_works_in_file_mode_and_reopens_existing_manifest_without_
     assert!(!tray_empty(&h.app.view_switch_hits), "建成功后顶栏出现");
     assert_eq!(menu_items(&h.app, PROJECT_MENU_SLOT).len(), PROJECT_ONLY.len());
 
-    // 选中已有 manifest 的目录（新建工程的原生流程）：直接打开已有工程，保留原标题/旧稿/原 manifest 字节，不覆盖。
-    let existing = loc.join("Existing Novel");
+    // 批 B：Save File 指向已有 manifest 的工程目录 → 明确「已存在」错误，不打开/不覆盖/不改 manifest/旧稿（打开已有请走打开工程）。
+    let existing = loc.join("Existing Novel.lumen");
     std::fs::create_dir_all(&existing).unwrap();
     std::fs::write(existing.join("旧稿.md"), "# 旧稿\n\n原有内容\n").unwrap();
     let _seed = Project::create(&existing, "已有标题").unwrap();
     let manifest_path = existing.join(".lumen").join("project.json");
     let manifest_before = std::fs::read(&manifest_path).unwrap();
     let mut h2 = H::new(1280.0, 800.0);
-    h2.app.native_dialog_test = Some((Kind::NewProjectFolder { zh: true }, Some(existing.clone())));
+    h2.app.native_dialog_test = Some((Kind::NewProjectSave { zh: true }, Some(existing.clone())));
     h2.chord(ctrl(), Key::K);
     h2.type_text("新建工程");
     h2.tap(Key::Enter);
     let _ = h2.settle(4);
-    assert!(!h2.app.new_project_dlg.open && h2.app.last_error.is_none(), "已有 manifest 应直接打开：{:?}", h2.app.last_error);
-    let p2 = h2.app.project.as_ref().expect("已有工程应被打开");
-    assert_eq!(p2.root(), existing.as_path());
-    assert_eq!(p2.manifest().title, "已有标题", "打开已有工程应保留原标题");
-    assert_eq!(h2.app.sidebar.mode(), Mode::Binder);
-    assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_before, "打开已有工程不应重写/覆盖 manifest");
+    assert!(h2.app.project.is_none(), "已有 manifest 不得暗地打开/覆盖：{:?}", h2.app.last_error);
+    let errs: Vec<String> = h2.app.toasts.iter().filter(|t| t.error).map(|t| t.text.clone()).collect();
+    assert!(errs.iter().any(|m| m.contains("已经是一个 Lumen 工程") && m.contains("不会覆盖")), "应明确报已有工程：{errs:?}");
+    assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_before, "不改已有 manifest 任何字节");
     assert_eq!(std::fs::read_to_string(existing.join("旧稿.md")).unwrap(), "# 旧稿\n\n原有内容\n");
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -30,6 +30,31 @@ pub enum Icon {
 // - 高 12：ROW_H 34，上下各留 11，和 13.5 的字视觉重心齐平。
 pub const ICON_W: f32 = 10.0;
 pub const ICON_H: f32 = 12.0;
+/// 批 B：行左侧选中/多选墨条与内容槽的几何（绘制与无头 probe 共用同一真相源）。
+/// 条：x=left+8，宽4 → right=left+12；文档图标槽中心 x0-1、宽 ICON_W=10 → left=x0-6。
+/// x0 由旧 18 调到 24：文档图标左缘 left+18，与条右缘净距 6pt（原 0pt 相贴）；归档箱图标宽14 净距仍≥4pt。
+/// 文件模式与 Binder 共用同一行布局，缩进/名称裁剪/命中仍整行由各自原逻辑计算。
+pub const ROW_BAR_X: f32 = 8.0;
+pub const ROW_BAR_W: f32 = 4.0;
+pub const ROW_CONTENT_X: f32 = 24.0;
+pub fn row_bar_rect(row_rect: Rect, stitch_on: bool, progress: f32) -> Rect {
+    let full = if stitch_on { ROW_H - 10.0 } else { ROW_H - 14.0 };
+    let h = (full * progress.clamp(0.0, 1.0)).max(0.0);
+    Rect::from_min_size(egui::pos2(row_rect.left() + ROW_BAR_X, row_rect.center().y - h * 0.5), Vec2::new(ROW_BAR_W, h))
+}
+pub fn row_doc_icon_slot(row_rect: Rect, depth: u16) -> Rect {
+    let x0 = row_rect.left() + ROW_CONTENT_X + depth as f32 * INDENT;
+    Rect::from_center_size(egui::pos2(x0 - 1.0, row_rect.center().y), Vec2::new(ICON_W, ICON_H))
+}
+pub fn row_archive_icon_slot(row_rect: Rect, depth: u16) -> Rect {
+    let x0 = row_rect.left() + ROW_CONTENT_X + depth as f32 * INDENT;
+    Rect::from_center_size(egui::pos2(x0 - 1.0, row_rect.center().y), Vec2::new(ICON_W + 4.0, ICON_H + 2.0))
+}
+pub fn row_bar_icon_gap(row_rect: Rect, depth: u16, archive_icon: bool) -> f32 {
+    let bar = row_bar_rect(row_rect, false, 1.0);
+    let icon = if archive_icon { row_archive_icon_slot(row_rect, depth) } else { row_doc_icon_slot(row_rect, depth) };
+    icon.left() - bar.right()
+}
 /// 线宽 1.2：再细在 1x 屏上会断，再粗这个尺寸就糊成一团。
 pub const ICON_STROKE: f32 = 1.2;
 
@@ -421,6 +446,8 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     app.sidebar.row_hits.clear();
     app.sidebar.tail_hits.clear();
     app.sidebar.drag_ghost_rect = None;
+    app.sidebar.row_bar_hit = None;
+    app.sidebar.row_icon_hit = None;
     let binder_mode = app.sidebar.mode() == Mode::Binder && app.project.is_some();
     let mut tail_clicked: Option<String> = None;
     let mut right_clicked: Option<(Row, egui::Pos2)> = None;
@@ -467,17 +494,17 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         let bar_on = selected || stitch_on;
         let bar_p = crate::ui::motion::t(ui.ctx(), egui::Id::new(("sb_row_bar", &row.key)), bar_on, crate::ui::motion::TICK);
         if bar_p > 0.001 {
-            let full = if stitch_on { ROW_H - 10.0 } else { ROW_H - 14.0 };
-            let h = (full * bar_p).max(2.0);
+            let bar = row_bar_rect(row_rect, stitch_on, bar_p);
             painter.rect_filled(
-                Rect::from_min_size(egui::pos2(row_rect.left() + 8.0, row_rect.center().y - h * 0.5), Vec2::new(4.0, h)),
+                bar,
                 egui::Rounding::same(theme::RADIUS_SMALL),
                 if stitch_on { theme::accent() } else { theme::morandi(0) },
             );
+            app.sidebar.row_bar_hit = Some(bar);
         }
 
         let indent = row.depth as f32 * INDENT;
-        let x0 = row_rect.left() + 18.0 + indent;
+        let x0 = row_rect.left() + ROW_CONTENT_X + indent;
 
         // 展开箭头
         let mut chevron_hit = false;
@@ -507,10 +534,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         // 缩进不会一深一浅地跳。
         if row.kind == RowKind::Archive {
             // 归档区：画成底栏那个"归档箱"，一眼分得出它不是普通目录
-            let slot = Rect::from_center_size(
-                egui::pos2(x0 - 1.0, row_rect.center().y),
-                Vec2::new(ICON_W + 4.0, ICON_H + 2.0),
-            );
+            let slot = row_archive_icon_slot(row_rect, row.depth);
             super::actions::paint_footer_icon(
                 &painter,
                 slot,
@@ -519,10 +543,8 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             );
         } else if !row.has_children {
             if let Some(icon) = icon_for(row.path.as_ref().and_then(|p| p.to_str()), row.kind) {
-                let slot = Rect::from_center_size(
-                    egui::pos2(x0 - 1.0, row_rect.center().y),
-                    Vec2::new(ICON_W, ICON_H),
-                );
+                let slot = row_doc_icon_slot(row_rect, row.depth);
+                app.sidebar.row_icon_hit = Some((row.key.clone(), slot));
                 // 选中行把图标提到正文色，其余时候它是配角
                 let color = if selected { theme::ink() } else { icon_color(icon) };
                 paint_icon(&painter, slot, icon, color);

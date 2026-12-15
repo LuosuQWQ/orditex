@@ -331,6 +331,9 @@ pub fn record_project(root: &Path, title: &str, tabs: usize) -> Option<Vec<Recen
     record_at(&file, root, title, tabs, unix_now()).ok()
 }
 
+/// 供最近文件索引等共用当前 unix 秒。
+pub fn unix_now_pub() -> i64 { unix_now() }
+
 /// 当前 unix 秒。系统时钟被拨到 1970 之前时退回 0，别让排序拿到负数怪值。
 fn unix_now() -> i64 {
     std::time::SystemTime::now()

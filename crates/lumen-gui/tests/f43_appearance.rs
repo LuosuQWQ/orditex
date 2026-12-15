@@ -73,6 +73,7 @@ impl H {
         lumen_gui::fonts::install(&ctx);
         theme::apply(&ctx);
         let mut app = LumenApp::new_for_test();
+        app.persist_to_disk = true; // f43 的 H 已把 LOCALAPPDATA 指到临时 root 且全局串行；显式允许写临时配置。
         app.lang = lang;
         app.prefs_open = true;
         let mut h = Self { ctx, app, t: 0.0, size: Vec2::new(w, h), mods: Modifiers::NONE };

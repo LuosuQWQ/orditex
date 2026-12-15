@@ -36,7 +36,7 @@ fn draft(app: &mut LumenApp, title: &str, body: &str) {
 fn project_draft_ctrl_s_saves_into_project_without_save_as_dialog() {
     let dir = tmpdir("project");
     let mut app = LumenApp::new_for_test();
-    app.new_project_at(&dir);
+    app.project = Some(lumen_store::Project::create(&dir, "project").unwrap());
     assert!(app.project.is_some());
     // 已有同名文件：自动避让，绝不覆盖。
     std::fs::write(dir.join("未命名.md"), "existing").unwrap();

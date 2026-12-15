@@ -333,6 +333,25 @@ fn prefs_page_language_startup(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, 
     } else {
         "Gentle: brief fades and tiny settling, never moving document text. Follow Windows obeys the system animation switch; Off shows everything instantly."
     }).size(11.0).color(theme::ink_faint()));
+    // 批 B：欢迎页最近卡片独立开关（默认开；旧配置 serde 默认 true；即时生效，changed→persist）。
+    ui.add_space(16.0);
+    ui.label(egui::RichText::new(if zh { "欢迎页" } else { "Welcome page" }).size(12.0).color(theme::ink_dim()));
+    let toggle_row = |ui: &mut egui::Ui, id: &str, label: &str, value: bool| -> bool {
+        let mut v = value;
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(30.0, 24.0), egui::Sense::hover());
+            if crate::ui::kit::switch(ui, rect, egui::Id::new(id), v, true, label) { v = !v; }
+            ui.label(egui::RichText::new(label).size(12.0).color(theme::ink()));
+        });
+        v
+    };
+    let vp = toggle_row(ui, "prefs_show_recent_projects", if zh { "显示最近工程" } else { "Show recent projects" }, app.config.show_recent_projects);
+    if vp != app.config.show_recent_projects { app.config.show_recent_projects = vp; *changed = true; }
+    ui.add_space(2.0);
+    let vf = toggle_row(ui, "prefs_show_recent_files", if zh { "显示最近文件" } else { "Show recent files" }, app.config.show_recent_files);
+    if vf != app.config.show_recent_files { app.config.show_recent_files = vf; *changed = true; }
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(if zh { "只在欢迎页列出；关闭后立即隐藏对应卡片区。" } else { "Shown only on the welcome page; turning one off hides that section immediately." }).size(11.0).color(theme::ink_faint()));
 }
 
 /// 「保存与恢复」页：关闭时会话三态 + 自动保存间隔。

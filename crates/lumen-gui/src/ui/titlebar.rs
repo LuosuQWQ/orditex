@@ -7,6 +7,21 @@ use crate::theme;
 use crate::ui::a11y;
 use eframe::egui::accesskit::Role;
 
+/// 批 B：窗口最大化/还原按钮的矢量几何（绘制与无头 probe 共用）。
+/// 普通窗口：1 个单方框（最大化）；全屏或系统最大化：2 个错位重叠的圆角方框（restore）。
+pub fn window_max_glyph_rects(button_rect: Rect, fullscreen: bool, maximized: bool) -> Vec<Rect> {
+    let c = button_rect.center();
+    if fullscreen || maximized {
+        let size = Vec2::new(9.0, 9.0);
+        vec![
+            Rect::from_center_size(egui::pos2(c.x + 1.5, c.y - 1.5), size),
+            Rect::from_center_size(egui::pos2(c.x - 1.5, c.y + 1.5), size),
+        ]
+    } else {
+        vec![Rect::from_center_size(c, Vec2::new(9.0, 8.0))]
+    }
+}
+
 pub fn draw(ctx: &egui::Context, app: &mut LumenApp, detached: bool) {
     egui::TopBottomPanel::top("titlebar")
         .exact_height(theme::TITLE_BAR_H)
@@ -56,45 +71,23 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp, detached: bool) {
             if draw_btn(min_rect, "—", if zh { "最小化" } else { "Minimize" }, false) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
-            // 批 A：全屏与最大化明确区分——全屏时是常驻 accent_wash 按下色块 + 四向内收箭头矢量图标（非文字字形），
-            // tooltip/读屏名字「退出全屏 / Exit full screen」；退出全屏恢复普通最大化按钮（▢/❐ 与「最大化/还原」）。
-            if app.fullscreen {
-                let fs_name = if zh { "退出全屏" } else { "Exit full screen" };
-                let resp = a11y::interact(ui, max_rect, egui::Id::new("winbtn_exit_fullscreen"), Sense::click(), Role::Button, fs_name).on_hover_text(fs_name);
-                let hovered = resp.hovered();
-                ui.painter().rect_filled(
-                    max_rect.shrink2(Vec2::new(6.0, 5.0)),
-                    egui::Rounding::same(5.0),
-                    if hovered { theme::accent_sel() } else { theme::accent_wash() },
-                );
-                let c = max_rect.center();
-                let ink = theme::accent();
-                let st = Stroke::new(1.6_f32, ink);
-                for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                    let outer = egui::pos2(c.x + sx * 6.2, c.y + sy * 6.2);
-                    let tip = egui::pos2(c.x + sx * 1.6, c.y + sy * 1.6);
-                    ui.painter().line_segment([outer, tip], st);
-                    // 箭头尖朝中心；两根倒刺朝外回折，四角合起来是明确的「收起全屏」符号。
-                    ui.painter().line_segment([tip, egui::pos2(tip.x + sx * 2.7, tip.y)], st);
-                    ui.painter().line_segment([tip, egui::pos2(tip.x, tip.y + sy * 2.7)], st);
-                }
-                if resp.clicked() {
-                    app.exit_fullscreen(ctx);
-                }
+            // 批 B：最大化/还原/全屏按钮统一为灰墨描边矢量 icon（无方框字形、无 accent 大底）。
+            let max_name = if app.fullscreen { if zh { "退出全屏" } else { "Exit full screen" } } else if app.maximized { if zh { "还原" } else { "Restore" } } else if zh { "最大化" } else { "Maximize" };
+            let resp = a11y::interact(ui, max_rect, egui::Id::new(("winbtn", "max_restore")), Sense::click(), Role::Button, max_name).on_hover_text(max_name);
+            let active = resp.hovered() || resp.is_pointer_button_down_on();
+            let bg = if active { theme::hover() } else { theme::chrome() };
+            if active { ui.painter().rect_filled(max_rect.shrink2(Vec2::new(6.0, 5.0)), egui::Rounding::same(5.0), bg); }
+            let st = Stroke::new(1.3_f32, if active { theme::ink() } else { theme::ink_dim() });
+            let shapes = window_max_glyph_rects(max_rect, app.fullscreen, app.maximized);
+            if shapes.len() == 1 {
+                ui.painter().rect_stroke(shapes[0], egui::Rounding::same(1.6), st);
             } else {
-                // 非全屏：最大化显示单框 ▢，已最大化显示叠框 ❐ 与「还原」。
-                let restore = app.maximized;
-                let restore_name = if restore {
-                    if zh { "还原" } else { "Restore" }
-                } else if zh {
-                    "最大化"
-                } else {
-                    "Maximize"
-                };
-                if draw_btn(max_rect, if restore { "❐" } else { "▢" }, restore_name, false) {
-                    app.maximized = !app.maximized;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(app.maximized));
-                }
+                ui.painter().rect_stroke(shapes[0], egui::Rounding::same(1.6), st);
+                ui.painter().rect_filled(shapes[1], egui::Rounding::same(1.6), bg);
+                ui.painter().rect_stroke(shapes[1], egui::Rounding::same(1.6), st);
+            }
+            if resp.clicked() {
+                if app.fullscreen { app.exit_fullscreen(ctx); } else { app.set_maximized(ctx, !app.maximized); }
             }
             if draw_btn(close_rect, "×", if zh { "关闭窗口" } else { "Close window" }, true) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -233,13 +226,16 @@ fn drag_region(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut LumenApp, drag:
     if pressed_here || resp.drag_started() {
         if app.fullscreen {
             app.leave_fullscreen_for_drag(ctx);
+        } else if app.maximized {
+            // OS 最大化窗口：先等真正的拖动阈值（保留单击/双击标题栏切换），
+            // 拖动成立才 Maximized(false) 回普通窗；pump 下一帧发一次 StartDrag。
+            if resp.drag_started() { app.leave_maximized_for_drag(ctx); }
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
     }
     if resp.double_clicked() && !app.fullscreen {
-        app.maximized = !app.maximized;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(app.maximized));
+        app.set_maximized(ctx, !app.maximized);
     }
 }
 

@@ -14,6 +14,7 @@ pub mod fonts;
 pub mod i18n;
 pub mod ime;
 pub mod io;
+pub mod recent_files;
 pub mod ipc;
 pub mod mdmark;
 pub mod session;

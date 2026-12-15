@@ -506,22 +506,71 @@ fn fullscreen_restore_plan_drag_exit_commands_icon_and_f11() {
     assert!(!out3.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, Cmd::StartDrag))), "之后不重复发 StartDrag");
     let _ = h.frame(vec![h.button(p, false)]);
     let _ = h.settle(3);
-    // 图标/状态：全屏专用矢量 inward 箭头 + 常驻 accent 按下色块 + tooltip/a11y 退出全屏；非全屏恢复常规最大化字形。
+    // 批 B 图标：灰墨矢量，普通单方框；全屏/最大化两错位重叠圆角方框 restore（无 ▢/❐ 字形、无 accent 大底）。
+    use lumen_gui::ui::titlebar::window_max_glyph_rects;
+    let max_button = Rect::from_min_size(Pos2::new(1280.0 - 46.0 * 2.0, 0.0), Vec2::new(46.0, theme::TITLE_BAR_H));
+    let normal_shapes = window_max_glyph_rects(max_button, false, false);
+    assert_eq!(normal_shapes.len(), 1, "正常窗口=单方框");
+    assert!((normal_shapes[0].width() - 9.0).abs() < 0.01 && (normal_shapes[0].height() - 8.0).abs() < 0.01);
+    let fs_shapes = window_max_glyph_rects(max_button, true, false);
+    let mx_shapes = window_max_glyph_rects(max_button, false, true);
+    assert_eq!(fs_shapes, mx_shapes, "F11 全屏与系统最大化同款 restore 图标");
+    assert_eq!(fs_shapes.len(), 2, "restore=两个错位重叠圆角方框");
+    for sq in &fs_shapes { assert!((sq.width() - 9.0).abs() < 0.01 && (sq.height() - 9.0).abs() < 0.01 && max_button.contains_rect(*sq)); }
+    assert!(((fs_shapes[0].center() - fs_shapes[1].center()) - Vec2::new(3.0, -3.0)).length() < 0.01, "双框各错位 (3,-3) 可见重叠层级");
     let mut fs = H::new_editing();
     fs.app.fullscreen = true;
     let out = fs.settle(3);
     let top = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, theme::TITLE_BAR_H));
     let txt = texts_in(&out, top).join("|");
-    assert!(!txt.contains("❐") && !txt.contains("▢"), "全屏不再用与最大化还原相同的 ❐ 字形：{txt}");
+    assert!(!txt.contains("❐") && !txt.contains("▢"), "窗口控制键不再用 ❐/▢ 文字字形：{txt}");
     let nodes = a11y(&mut fs, 5);
     assert!(has_node(&nodes, "Button", "退出全屏"), "全屏时 a11y/tooltip 名字应为退出全屏：{nodes:?}");
+    // 退出全屏 → 单方框 + 最大化名字。
     fs.app.fullscreen = false;
     let out = fs.settle(3);
     let txt = texts_in(&out, top).join("|");
-    assert!(txt.contains("▢"), "退出全屏后恢复常规最大化 ▢：{txt}");
-    assert!(!txt.contains("退出全屏"));
+    assert!(!txt.contains("▢") && !txt.contains("❐"), "退出后仍是矢量单方框而非旧字形：{txt}");
     let nodes = a11y(&mut fs, 5);
     assert!(has_node(&nodes, "Button", "最大化") && !has_node(&nodes, "Button", "退出全屏"));
+    // 实际最大化（含 OS Snap 同步后的状态）→ restore 双方框 + 「还原」名字。
+    fs.app.maximized = true;
+    let _ = fs.settle(3);
+    let nodes = a11y(&mut fs, 5);
+    assert!(has_node(&nodes, "Button", "还原") && !has_node(&nodes, "Button", "最大化"), "最大化应显示 restore/还原：{nodes:?}");
+    fs.app.maximized = false;
+    // OS 真实最大化状态同步纯逻辑：宽限帧保护自绘按钮乐观值；之后接受系统真相（Snap/Win+Up）。
+    let mut st = H::new_editing();
+    st.app.maximized = false;
+    st.app.maximize_cmd_grace = 2;
+    for _ in 0..2 { st.app.apply_viewport_maximized(Some(true)); }
+    assert!(!st.app.maximized, "命令宽限帧内不被旧视口 false 覆盖");
+    st.app.apply_viewport_maximized(Some(true));
+    assert!(st.app.maximized, "宽限后读到 OS 最大化=true → 同步 restore 图标状态");
+    st.app.apply_viewport_maximized(Some(false));
+    assert!(!st.app.maximized, "退出最大化同步回单框");
+    // OS 最大化窗口再拖动：按下沿不提前退最大化（保留单双击），真正拖动阈值成立才 Maximized(false)，下一帧恰好一次 StartDrag。
+    let mut m = H::new_editing();
+    m.app.maximized = true;
+    let mp = Pos2::new(700.0, 18.0);
+    let _ = m.frame(vec![Event::PointerMoved(mp)]);
+    let press = m.frame(vec![m.button(mp, true)]);
+    let pc: Vec<Cmd> = press.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
+    assert!(!pc.iter().any(|c| matches!(c, Cmd::Maximized(false) | Cmd::StartDrag)), "最大化下仅按下不立即破坏双击切换：{pc:?}");
+    let moved = m.frame(vec![Event::PointerMoved(mp + Vec2::new(24.0, 12.0))]);
+    let mc: Vec<Cmd> = moved.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
+    assert!(mc.iter().any(|c| matches!(c, Cmd::Maximized(false))), "OS 最大化真实拖动应先还原为普通窗：{mc:?}");
+    assert!(!mc.iter().any(|c| matches!(c, Cmd::StartDrag)), "还原当帧不急发 StartDrag：{mc:?}");
+    assert!(!m.app.maximized && m.app.pending_drag_after_fullscreen && m.app.suppress_drag_until_release);
+    let next = m.frame(Vec::new());
+    let nc: Vec<Cmd> = next.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
+    assert_eq!(nc.iter().filter(|c| matches!(c, Cmd::StartDrag)).count(), 1, "下一帧仍按住→还原后恰好一次 StartDrag（防重复）：{nc:?}");
+    assert!(!m.app.pending_drag_after_fullscreen);
+    let after = m.idle();
+    assert!(!after.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, Cmd::StartDrag))), "同一次按住不重复发");
+    let _ = m.frame(vec![m.button(mp, false)]);
+    let _ = m.settle(3);
+    assert!(!m.app.suppress_drag_until_release, "松键清理 suppress");
     // F11 仍切换全屏；退出清理 pending，不遗留拖动。
     let mut k = H::new_editing();
     let out = k.frame(vec![k.key_ev(Key::F11, true, Modifiers::NONE)]);

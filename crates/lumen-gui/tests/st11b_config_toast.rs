@@ -20,6 +20,7 @@ fn repeated_config_failures_do_not_stack_toasts() {
     unsafe { std::env::set_var("LOCALAPPDATA", &blocker) };
 
     let mut app = LumenApp::new_for_test();
+    app.persist_to_disk = true; // 临时 LOCALAPPDATA 指向 blocker，专门验证失败可见
     for _ in 0..3 {
         let ok = app.persist_config();
         assert!(!ok, "写不进去必须返回 false");

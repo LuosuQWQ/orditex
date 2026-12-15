@@ -134,6 +134,10 @@ pub struct Config {
     pub render_mode: String,
     /// 动效偏好：`system`（默认，跟随 Windows 显示动画）/ `gentle`（始终轻柔）/ `off`（关闭即时）。旧配置缺省=跟随系统。
     pub motion: MotionPref,
+    /// 欢迎页显示「最近工程」卡片（默认开；旧配置缺省开）。
+    pub show_recent_projects: bool,
+    /// 欢迎页显示「最近文件」卡片（默认开；旧配置缺省开）。
+    pub show_recent_files: bool,
 }
 
 impl Default for Config {
@@ -155,6 +159,8 @@ impl Default for Config {
             focus_mode: false,
             render_mode: String::new(),
             motion: MotionPref::System,
+            show_recent_projects: true,
+            show_recent_files: true,
         }
     }
 }

@@ -196,6 +196,9 @@ pub struct SidebarState {
     pub drag: Option<DragState>,
     /// 批 A：本帧拖动 ghost 的绘制矩形（None=没有 ghost）；只读探针，供无头验证 1:1 跟手/取消清除。
     pub drag_ghost_rect: Option<Rect>,
+    /// 批 B：本帧最后画出的选中/多选竖条矩形与 (row key, 文档/归档图标槽) 探针；只读，供绘制几何回归。
+    pub row_bar_hit: Option<Rect>,
+    pub row_icon_hit: Option<(String, Rect)>,
     pub scroll: f32,
     /// 行缓存（1 万节点时不每帧重建）
     pub rows: Vec<Row>,
@@ -269,6 +272,8 @@ impl Default for SidebarState {
             rename_focused: false,
             drag: None,
             drag_ghost_rect: None,
+            row_bar_hit: None,
+            row_icon_hit: None,
             scroll: 0.0,
             rows: Vec::new(),
             rows_dirty: false,

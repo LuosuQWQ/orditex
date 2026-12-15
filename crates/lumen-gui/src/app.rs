@@ -1301,6 +1301,32 @@ pub fn fullscreen_drag_restore_plan(restore: Option<&FullscreenRestore>) -> Vec<
     cmds
 }
 
+/// 路径中是否有名为 `.lumen` 的元数据目录分量（大小写不敏感）。这样的目录/其中路径永远不能当工程根或新工程目标。
+pub fn has_lumen_metadata_component(path: &std::path::Path) -> bool {
+    path.components().any(|c| matches!(c, std::path::Component::Normal(os) if os.to_string_lossy().eq_ignore_ascii_case(".lumen")))
+}
+
+/// 新建工程原生 Save 返回值规范化：未以 `.lumen`（忽略大小写）结尾则补上；已带后缀保持原样。
+pub fn normalize_new_project_target(selected: &std::path::Path) -> std::path::PathBuf {
+    let raw = selected.to_string_lossy();
+    if raw.to_ascii_lowercase().ends_with(".lumen") { selected.to_path_buf() } else { let mut os = selected.as_os_str().to_os_string(); os.push(".lumen"); std::path::PathBuf::from(os) }
+}
+
+/// 目录式工程包装名去掉结尾 `.lumen`；不是该后缀则原样。
+pub fn project_title_from_folder(dir: &std::path::Path) -> String {
+    let name = dir.file_name().map(|s| s.to_string_lossy().trim().to_string()).unwrap_or_default();
+    if name.len() > 6 && name[name.len() - 6..].eq_ignore_ascii_case(".lumen") { name[..name.len() - 6].trim().to_string() } else { name }
+}
+
+/// 从目标路径的祖先（不含目标自身；目标自身存在由 exists/manifest 守卫处理）往上找任一含 `.lumen/project.json` 的工程根。
+pub fn enclosing_project_root_for_target(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut cur = path.parent()?;
+    loop {
+        if cur.join(".lumen").join("project.json").is_file() { return Some(cur.to_path_buf()); }
+        cur = cur.parent()?;
+    }
+}
+
 pub struct LumenApp {
     pub lang: Lang,
     pub docs: Vec<Document>,
@@ -1382,12 +1408,18 @@ pub struct LumenApp {
     pub motion_override: Option<crate::ui::motion::Policy>,
     /// 无头测试注入：下一次原生目录对话框直接返回预设结果（Some=选中，None=取消），走与真实 rfd 同一个 poll 结果路径。
     pub native_dialog_test: Option<(crate::dialog::Kind, Option<std::path::PathBuf>)>,
+    /// 生产 new()=true 才写真实 appdata（projects.json/recent-files.json/config）；new_for_test=false：内存态、不污染用户目录。
+    pub persist_to_disk: bool,
+    /// 最近文件（仅文件模式独立打开/保存的普通文档；上限 8，独立 recent-files.json）。
+    pub recent_files: Vec<crate::recent_files::RecentFile>,
     /// 进入全屏前几何快照（拖动退出/恢复用）；普通退出即丢弃。
     pub fullscreen_restore: Option<FullscreenRestore>,
     /// 全屏标题栏拖动：已发退出/恢复命令，下一帧若仍按住则发一次 StartDrag。
     pub pending_drag_after_fullscreen: bool,
     /// 已把拖动交给 Windows 原生标题栏：本次按住期间抑制重复 StartDrag，松开即清。
     pub suppress_drag_until_release: bool,
+    /// 自绘最大化按钮/双击刚发出 Maximized 命令后的短暂宽限帧：别用尚未更新的旧视口状态覆盖乐观值。
+    pub maximize_cmd_grace: u8,
     /// F-27：人物与设定（提及表）浮层开着没
     pub mentions_open: bool,
     /// F-27：提及表面板状态（词表 / 输入 / 缓存索引 / 回执 / 热区，见 `ui::mentions`）
@@ -2280,9 +2312,12 @@ impl LumenApp {
             motion_runtime: true,
             motion_override: None,
             native_dialog_test: None,
+            persist_to_disk: true,
+            recent_files: Vec::new(),
             fullscreen_restore: None,
             pending_drag_after_fullscreen: false,
             suppress_drag_until_release: false,
+            maximize_cmd_grace: 0,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -2502,28 +2537,35 @@ impl LumenApp {
 
         let explicit_start = project_arg.is_some() || opened > 0 || demo_arg.is_some();
         if let Some(root) = project_arg {
-            // 和「打开文件夹」保持一致：没有 project.json 就建一个（空目录也能当工程）
-            let mut p = crate::sidebar::build::open_project(&root);
-            if p.is_none() && root.is_dir() {
-                let title = root
-                    .file_name()
-                    .map(|x| x.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "未命名工程".into());
-                if lumen_store::Project::create(&root, &title).is_ok() {
-                    p = crate::sidebar::build::open_project(&root);
+            if has_lumen_metadata_component(&root) {
+                // 批 B：绝不能把 .lumen 元数据目录/其中路径当 --project 根（曾在用户桌面误建 .lumen/.gitignore）。
+                app.last_error = Some(if app.lang == Lang::Zh { format!("这是 .lumen 元数据目录或其中的路径，不是工程根：{}。没有改动任何文件。", root.display()) } else { format!("That is a .lumen metadata folder or a path inside it, not a project root: {}. Nothing was changed.", root.display()) });
+                app.project = None;
+            } else {
+                // 和「打开文件夹」保持一致：没有 project.json 就建一个（空目录也能当工程）
+                let mut p = crate::sidebar::build::open_project(&root);
+                if p.is_none() && root.is_dir() {
+                    let title = root.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "未命名工程".into());
+                    if lumen_store::Project::create(&root, &title).is_ok() { p = crate::sidebar::build::open_project(&root); }
+                }
+                app.project = p;
+                app.sidebar.mode = Some(if app.project.is_some() { crate::sidebar::Mode::Binder } else { crate::sidebar::Mode::Files });
+                app.sidebar.expanded = Default::default();
+                app.sidebar.invalidate();
+                if app.project.is_some() {
+                    // CLI --project / 带工程内文件参数：先清掉启动占位幽灵标签，再有文档用文档；没有才打开已有首文档/给真实工程空白稿。
+                    app.purge_empty_untitled_placeholders();
+                    if app.docs.is_empty() {
+                        let root_dir = app.project.as_ref().unwrap().root().to_path_buf();
+                        let first_doc = app.project.as_ref().unwrap().docs().into_iter().find(|rel| !lumen_store::project::is_archived_path(rel) && root_dir.join(rel).is_file());
+                        if let Some(rel) = first_doc { app.open_file_tab_raw(root_dir.join(rel)); } else { app.ensure_blank_editing_doc(); }
+                    }
                 }
             }
-            app.project = p;
-            app.sidebar.mode = Some(if app.project.is_some() {
-                crate::sidebar::Mode::Binder
-            } else {
-                crate::sidebar::Mode::Files
-            });
-            app.sidebar.expanded = Default::default();
-            app.sidebar.invalidate();
         }
         // 启动行为按配置（欢迎页 / 文件模式 / 工程模式）；命令行显式给文件或工程时以命令行优先。
         app.recent = crate::session::load_recent();
+        app.recent_files = crate::recent_files::load_recent();
         if !explicit_start {
             app.apply_startup_mode_with_ctx(&cc.egui_ctx);
         }
@@ -2726,9 +2768,12 @@ impl LumenApp {
             motion_runtime: false,
             motion_override: None,
             native_dialog_test: None,
+            persist_to_disk: false,
+            recent_files: Vec::new(),
             fullscreen_restore: None,
             pending_drag_after_fullscreen: false,
             suppress_drag_until_release: false,
+            maximize_cmd_grace: 0,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -3565,6 +3610,11 @@ pub fn default_save_name(doc: &Document) -> String {
 
     /// 同上，但路径给定（菜单和测试都走这里）
     pub fn open_folder_path(&mut self, dir: &std::path::Path) {
+        if has_lumen_metadata_component(dir) {
+            let zh = self.lang == Lang::Zh;
+            self.last_error = Some(if zh { format!("这是 .lumen 元数据目录或其中的路径，不是工程根：{}。没有改动任何文件。", dir.display()) } else { format!("That is a .lumen metadata folder or a path inside it, not a project root: {}. Nothing was changed.", dir.display()) });
+            return;
+        }
         if self.stitch_dirty() {
             self.last_error = Some(if self.lang == Lang::Zh {
                 "拼接预览有未保存修改：请先保存（Ctrl+S）或关闭预览，再切换工程。".into()
@@ -3624,7 +3674,7 @@ pub fn default_save_name(doc: &Document) -> String {
             if k == kind {
                 // 注入结果直接走与 poll 相同的业务落点；不写进程全局 SLOT，避免同进程并行测试互相串结果。
                 match &kind {
-                    crate::dialog::Kind::NewProjectFolder { .. } => {
+                    crate::dialog::Kind::NewProjectSave { .. } => {
                         if let Some(path) = picked { self.new_project_at(&path); }
                         return;
                     }
@@ -3644,7 +3694,7 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 原自绘 L4 `open_new_project_dialog` 仅保留兼容旧用例，不再是任何产品入口。
     pub fn new_project(&mut self, ctx: &egui::Context) {
         let zh = self.lang == Lang::Zh;
-        self.launch_native_dialog(crate::dialog::Kind::NewProjectFolder { zh }, ctx);
+        self.launch_native_dialog(crate::dialog::Kind::NewProjectSave { zh }, ctx);
     }
 
     /// 打开已有工程：原生选文件夹。必须真的含 `.lumen/project.json`；否则明确提示不是工程，绝不走 create、不碰磁盘。
@@ -3656,6 +3706,10 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 原生选中目录后的「打开已有工程」落点（不新建、不破坏）。返回是否成功。
     pub fn open_existing_project_at(&mut self, dir: &std::path::Path) -> bool {
         let zh = self.lang == Lang::Zh;
+        if has_lumen_metadata_component(dir) {
+            self.last_error = Some(if zh { format!("这是 .lumen 元数据目录或其中的路径，不是工程根：{}。没有改动任何文件。", dir.display()) } else { format!("That is a .lumen metadata folder or a path inside it, not a project root: {}. Nothing was changed.", dir.display()) });
+            return false;
+        }
         if !lumen_store::project::manifest_path(dir).exists() {
             self.last_error = Some(if zh {
                 format!("这不是 Lumen 工程：{} 里没有 .lumen/project.json。没有新建或改动任何文件。", dir.display())
@@ -3711,32 +3765,43 @@ pub fn default_save_name(doc: &Document) -> String {
         self.touch_recent();
     }
 
-    /// 在指定目录建工程（「新建工程…」选完目录后的落点；无头/CLI 也直接调这里）。
-    /// - 目录名就是工程标题（不再写死「未命名工程」）；根目录无文件名时才退回默认名。
-    /// - 目录里已经有 manifest → **打开已有工程**（保留标题、顺序和文档），不报「已存在」也不覆盖。
-    /// - 否则交给既有 `Project::create` 自动建工程；成功切回工程 Binder 模式、清浏览根/展开集合。
-    pub fn new_project_at(&mut self, dir: &std::path::Path) {
-        let dir = dir.to_path_buf();
-        let title = dir
-            .file_name()
-            .map(|s| s.to_string_lossy().trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| if self.lang == Lang::Zh { "未命名工程".into() } else { "Untitled project".into() });
-        // 注意：`Project::open` 对没有 manifest 的目录也会成功（只在内存里扫描，不落盘），
-        // 所以必须先看 manifest 是否真的存在：有 → 只打开；没有 → create 把 manifest/.gitignore 落盘。
-        let opened = if lumen_store::project::manifest_path(&dir).exists() {
-            lumen_store::Project::open(&dir)
-        } else {
-            lumen_store::Project::create(&dir, &title)
-        };
-        match opened {
-            Ok(p) => {
-                self.attach_opened_project(p);
-                return;
-            }
-            Err(e) => self.last_error = Some(format!("新建工程失败：{e}")),
+    /// 新建工程底层落点（原生 Save File 返回值经 `normalize_new_project_target` 后进来）：
+    /// - 无 `.lumen` 后缀自动补；目标目录标题去掉 `.lumen`；
+    /// - 目标不存在才 `create_dir` + `Project::create`；绝不把已有 manifest/普通目录暗地打开或转换；
+    /// - `.lumen` 元数据目录/其中路径、任一工程祖先内部、父目录为 `.lumen` → 明确错误且零副作用。
+    pub fn new_project_at(&mut self, selected: &std::path::Path) {
+        let zh = self.lang == Lang::Zh;
+        let dir = normalize_new_project_target(selected);
+        let err = |app: &mut Self, msg: String| { app.last_error = Some(msg); };
+        if has_lumen_metadata_component(selected) || has_lumen_metadata_component(&dir) {
+            err(self, if zh { format!("不能在 .lumen 元数据目录里新建工程：{}。没有创建或改动任何文件。", dir.display()) } else { format!("Can't create a project inside a .lumen metadata folder: {}. Nothing was created or changed.", dir.display()) });
+            return;
         }
-        self.touch_recent();
+        if lumen_store::project::manifest_path(&dir).exists() {
+            err(self, if zh { format!("这里已经是一个 Lumen 工程：{}。不会覆盖或重复新建；要打开请用「打开工程…」。", dir.display()) } else { format!("A Lumen project already exists here: {}. It was not overwritten; use Open project to open it.", dir.display()) });
+            return;
+        }
+        if dir.exists() {
+            err(self, if zh { format!("目标已存在：{}。不会覆盖或把已有目录暗地转换成工程，请换个名字。", dir.display()) } else { format!("The target already exists: {}. Nothing was overwritten or converted into a project; choose another name.", dir.display()) });
+            return;
+        }
+        if let Some(root) = enclosing_project_root_for_target(&dir) {
+            err(self, if zh { format!("所选位置已经在工程 {} 内部，不能在工程里再新建工程。请选工程外的文件夹。", root.display()) } else { format!("The chosen location is inside the project {}. Projects can't be nested inside another project; choose a folder outside it.", root.display()) });
+            return;
+        }
+        let mut title = project_title_from_folder(&dir);
+        if title.is_empty() { title = if zh { "未命名工程".into() } else { "Untitled project".into() }; }
+        if let Err(e) = std::fs::create_dir(&dir) {
+            err(self, if zh { format!("新建工程失败：没能创建 {}（{e}）。没有改动任何已有文件。", dir.display()) } else { format!("Could not create the project folder {}: {e}. Nothing else was changed.", dir.display()) });
+            return;
+        }
+        match lumen_store::Project::create(&dir, &title) {
+            Ok(p) => self.attach_opened_project(p),
+            Err(e) => {
+                let _ = std::fs::remove_dir(&dir);
+                err(self, if zh { format!("新建工程失败：{e}") } else { format!("Could not create project: {e}") });
+            }
+        }
     }
 
     pub fn open_path(&mut self, path: std::path::PathBuf) {
@@ -4308,13 +4373,38 @@ pub fn default_save_name(doc: &Document) -> String {
             let root = p.root().to_path_buf();
             let title = p.manifest().title.clone();
             let tabs = self.docs.len();
-            if let Some(list) = crate::session::record_project(&root, &title, tabs) {
-                self.recent = list;
+            if self.persist_to_disk {
+                if let Some(list) = crate::session::record_project(&root, &title, tabs) {
+                    self.recent = list;
+                    return;
+                }
+            } else {
+                // 无头测试默认只更新内存态，绝不写真实 appdata。
+                let key = root.to_string_lossy().replace('/', "\\").to_lowercase();
+                self.recent.retain(|r| r.path.replace('/', "\\").to_lowercase() != key);
+                self.recent.insert(0, crate::session::RecentProject { path: root.to_string_lossy().into_owned(), title: if title.trim().is_empty() { "未命名工程".into() } else { title }, opened_at: 0, tabs });
+                self.recent.truncate(crate::session::RECENT_MAX);
                 return;
             }
         }
-        // 没有工程（只开了一个文件）：把列表从盘上读回来就行
-        self.recent = crate::session::load_recent();
+        if self.persist_to_disk { self.recent = crate::session::load_recent(); }
+    }
+
+    /// 记录最近文件（仅文件模式独立普通文档；工程内部文件/非工程模式不记）。new_for_test 不写盘，只维护内存列表。
+    pub fn touch_recent_file(&mut self, path: &std::path::Path) {
+        if self.project.is_some() { return; }
+        let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+        if !matches!(ext.as_str(), "md" | "markdown" | "txt") { return; }
+        if self.persist_to_disk {
+            if let Some(list) = crate::recent_files::record_file(path, crate::session::unix_now_pub()) { self.recent_files = list; return; }
+        }
+        let ps = path.to_string_lossy().into_owned();
+        let key = ps.replace('/', "\\").to_lowercase();
+        self.recent_files.retain(|r| r.path.replace('/', "\\").to_lowercase() != key);
+        let title = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| ps.clone());
+        let dir = path.parent().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        self.recent_files.insert(0, crate::recent_files::RecentFile { path: ps, title, dir, opened_at: 0 });
+        self.recent_files.truncate(crate::recent_files::RECENT_FILES_MAX);
     }
 
     /// 打开最近工程（欢迎页里点一条）
@@ -4325,9 +4415,14 @@ pub fn default_save_name(doc: &Document) -> String {
                 "{} 已经不在了（可能被移动或删除）",
                 p.display()
             ));
-            // 顺手把它从索引里清掉，别让死链一直挂在欢迎页
-            crate::session::prune_missing();
-            self.recent = crate::session::load_recent();
+            // 顺手把它从索引里清掉，别让死链一直挂在欢迎页（测试无盘模式只清内存，不碰真实 appdata）
+            if self.persist_to_disk {
+                crate::session::prune_missing();
+                self.recent = crate::session::load_recent();
+            } else {
+                let key = p.to_string_lossy().to_lowercase();
+                self.recent.retain(|r| r.path.to_lowercase() != key);
+            }
             return;
         }
         self.open_folder_path(&p);
@@ -4386,7 +4481,7 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 用户以为改动生效了，下次启动主题/字号/字体/自动保存全部静默回默认（ST-11）。
     pub fn persist_config(&mut self) -> bool {
         // 测试/截图会把配置来回改：别因此改写用户真实的 config.json（原有约定）
-        if std::env::var("LUMEN_NO_CONFIG_WRITE").is_ok() {
+        if std::env::var("LUMEN_NO_CONFIG_WRITE").is_ok() || !self.persist_to_disk {
             return true;
         }
         match self.config.save() {
@@ -4450,9 +4545,45 @@ pub fn default_save_name(doc: &Document) -> String {
         for cmd in plan { ctx.send_viewport_cmd(cmd); }
         self.pending_drag_after_fullscreen = true;
         self.suppress_drag_until_release = true;
+        self.maximize_cmd_grace = 4;
     }
 
-    /// 每帧开头处理全屏拖动后续：仍按住 → 发一次 StartDrag；已松开/取消 → 清 pending/suppress，不残留。
+    /// 自绘最大化按钮/双击：统一发命令并给 OS 状态同步留短暂宽限，避免旧视口值把图标闪回。
+    pub fn set_maximized(&mut self, ctx: &egui::Context, on: bool) {
+        self.maximized = on;
+        self.maximize_cmd_grace = 4;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(on));
+    }
+
+    /// OS 最大化（例如拖动到屏幕顶端 Snap）后再从标题栏拖动：先 Maximized(false) 回普通可移动窗口，
+    /// 下一帧仍按住再发一次 StartDrag（与全屏拖动共用 pending/suppress，防重复、松键清理）。
+    pub fn leave_maximized_for_drag(&mut self, ctx: &egui::Context) {
+        if !self.maximized { return; }
+        self.maximized = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        self.pending_drag_after_fullscreen = true;
+        self.suppress_drag_until_release = true;
+        self.maximize_cmd_grace = 4;
+    }
+
+    /// 读取真实 OS/viewport 最大化状态（系统 Snap、Win+Up、Aero Snap 等），不只信自绘按钮；宽限帧后接受系统真相。
+    fn sync_viewport_maximized(&mut self, ctx: &egui::Context) {
+        // 仅生产窗口有真实 winit 视口；new_for_test 的合成 RawInput 不应覆盖测试手动设定的最大化状态。
+        if !self.motion_runtime { return; }
+        let real = ctx.input(|i| i.viewport().maximized);
+        self.apply_viewport_maximized(real);
+    }
+
+    /// 纯状态落地（可单测）：宽限帧内不信旧视口值；之后 OS 说最大化就同步，系统 Snap/Win+Up 也显示 restore 图标。
+    pub fn apply_viewport_maximized(&mut self, real: Option<bool>) {
+        if self.maximize_cmd_grace > 0 {
+            self.maximize_cmd_grace -= 1;
+            return;
+        }
+        if let Some(m) = real { self.maximized = m; }
+    }
+
+    /// 每帧开头处理拖动后续（全屏/OS 最大化共用）：仍按住 → 发一次 StartDrag；已松开/取消 → 清 pending/suppress，不残留。
     fn pump_fullscreen_drag(&mut self, ctx: &egui::Context) {
         let (down, any) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.any_down()));
         if self.pending_drag_after_fullscreen {
@@ -4824,6 +4955,8 @@ pub fn default_save_name(doc: &Document) -> String {
                             self.last_error = Some(format!("{e}{hint}"));
                         }
                     }
+                } else if self.project.is_none() {
+                    if let Some(path) = self.doc().path.clone() { self.touch_recent_file(&path); }
                 }
             }
             CommandId::DocSaveAs => {
@@ -4959,6 +5092,7 @@ pub fn default_save_name(doc: &Document) -> String {
                 }
             }
         }
+        if saved_ok && self.project.is_none() { self.touch_recent_file(&path); }
         // 这是「关闭确认」里排队的保存：成功了就把队列推进一格，
         // 关标签/关窗口的动作在队列空了以后由 `process_save_queue` 执行。
         if let Some(i) = was_awaiting {
@@ -5666,6 +5800,8 @@ pub fn default_save_name(doc: &Document) -> String {
             self.active = self.docs.len() - 1;
             self.refresh_toc();
         }
+        // 只有文件模式独立打开普通文档才进「最近文件」；工程内部 md 即使被单独打开也不混入。
+        if self.project.is_none() { self.touch_recent_file(&path); }
     }
 
     /// 只读拦截 + 包标记。工具栏的上标/下标走这里（`wrap_selection` 是私有的）。
@@ -7119,6 +7255,7 @@ impl LumenApp {
             self.find_error = None;
         }
         self.pump_fullscreen_drag(ctx);
+        self.sync_viewport_maximized(ctx);
         // Deferred open for project search from menu/palette (opening click belongs to the menu, not outside).
         if self.pending_project_search_open {
             self.pending_project_search_open = false;
@@ -7505,7 +7642,7 @@ impl LumenApp {
                         }
                     }
                     crate::dialog::Kind::SaveProjectFolder => self.save_into_project(&path),
-                    crate::dialog::Kind::NewProjectFolder { .. } => self.new_project_at(&path),
+                    crate::dialog::Kind::NewProjectSave { .. } => self.new_project_at(&path),
                     crate::dialog::Kind::OpenProjectFolder { .. } => { self.open_existing_project_at(&path); }
                     crate::dialog::Kind::ExportWord => {
                         self.export_to(lumen_convert::Target::Docx, &path)
