@@ -26,10 +26,12 @@
 //!   容器扩展名因此是 `.md.lz4` 而不是契约里写的 `.md.zst`。
 
 pub mod atomic;
+pub mod backup;
 pub mod chunk;
 pub mod clock;
 pub mod encoding;
 pub mod external;
+pub mod health;
 pub mod locks;
 pub mod newline;
 pub mod onedrive;
@@ -42,6 +44,7 @@ pub mod util;
 pub mod wal;
 
 pub use atomic::{append_sync, remove_file, write_atomic, write_atomic_str, write_atomic_stream};
+pub use backup::{backup_zip, import_project, BackupOptions, BackupReport, ImportOptions, ImportReport};
 pub use chunk::{
     chunk_path, merge, merge_and_cleanup, plan_index, read_index, write_index, MergeReport,
     DEFAULT_CHUNK_SIZE,
@@ -49,6 +52,7 @@ pub use chunk::{
 pub use clock::{rfc3339, snapshot_id, snapshot_day};
 pub use encoding::{decode, detect, detect_file, EncodingAction, EncodingReport, TextEncoding};
 pub use external::needs_recheck;
+pub use health::{check_project, fix_project, fix_project_with, FixOptions, FixReceipt, FixReport, FixStatus, HealthItem, HealthReport, Severity};
 pub use locks::{is_stale, pid_alive, DocLock, LockInfo, LockManager, DEFAULT_STALE_AFTER};
 pub use newline::{NewlineStyle, DEFAULT_NEWLINE};
 pub use onedrive::OneDriveConflict;

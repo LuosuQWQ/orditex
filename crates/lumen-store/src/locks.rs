@@ -21,7 +21,7 @@ use crate::clock;
 use crate::util::{ensure_dir, io_error, join_rel, normalize_rel, read_bytes};
 
 /// 接管令牌的有效期：拿着令牌的进程崩了，超过这个时间就让别人重试。
-const CLAIM_TTL: Duration = Duration::from_secs(30);
+pub(crate) const CLAIM_TTL: Duration = Duration::from_secs(30);
 
 /// 默认「锁太旧」阈值：超过它就认为持有者已经不在了（崩溃没清理的情况）。
 pub const DEFAULT_STALE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);

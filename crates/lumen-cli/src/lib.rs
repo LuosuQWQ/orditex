@@ -78,6 +78,10 @@ fn run_inner(argv: Vec<String>) -> Res<i32> {
         if let Some(extra) = args.positional(0).and_then(cmds::mentions::canonical) {
             out::out(&cmds::mentions::help(extra));
             return Ok(0);
+        }        // F-28：`help health.check` / `health.fix` / `backup.zip` / `project.import` 也认
+        if let Some(extra) = args.positional(0).and_then(cmds::health::canonical) {
+            out::out(&cmds::health::help(extra));
+            return Ok(0);
         }
         out::out(&spec::global_help());
         return Ok(0);
@@ -138,6 +142,17 @@ fn run_inner(argv: Vec<String>) -> Res<i32> {
         let outcome = cmds::mentions::dispatch(extra, &args)?;
         emit(&outcome, args.json);
         return Ok(0);
+    }
+    // F-28：表外命令 health.* / backup.zip / project.import（工程体检/修复、备份、导入），
+    // 不属于 42 条动作，不进 CommandId 表；退出码由 handler 给出（见 cmds::health::dispatch）
+    if let Some(extra) = cmds::health::canonical(&args.cmd) {
+        if args.help {
+            out::out(&cmds::health::help(extra));
+            return Ok(0);
+        }
+        let (outcome, code) = cmds::health::dispatch(extra, &args)?;
+        emit(&outcome, args.json);
+        return Ok(code);
     }
 
     let Some(id) = find_command(&args.cmd) else {

@@ -1001,7 +1001,7 @@ struct Entry {
 ///   空段的整条忽略，不做猜测性修正 —— 伪造条目既不能越界跳过工程外路径，也不能让我们
 ///   跳过别的无关目录；`.lumen` 数据区本来就不参与扫描，也一并忽略；
 /// - 输出统一为 `/` 分隔、小写、无首尾 `/`（与 compile 侧 `path_key` 的归一化口径一致）。
-fn load_artifact_dirs(root: &Path) -> Vec<String> {
+pub(crate) fn load_artifact_dirs(root: &Path) -> Vec<String> {
     let path = lumen_dir(root).join(COMPILE_REGISTRY_FILE);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();

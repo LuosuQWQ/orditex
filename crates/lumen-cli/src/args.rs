@@ -25,6 +25,8 @@ pub const BOOL_FLAGS: &[&str] = &[
     "all",
     "ignore-case",
     "count-only",
+    "include-lumen",
+    "strict",
 ];
 
 /// 可带显式 `true|false` 的布尔参数（schema 里 kind=bool）。

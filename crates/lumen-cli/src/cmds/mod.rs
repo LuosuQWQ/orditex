@@ -5,6 +5,7 @@ pub mod doc;
 pub mod export;
 pub mod fmt;
 pub mod gui;
+pub mod health;
 pub mod mentions;
 pub mod meta;
 pub mod node;

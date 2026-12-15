@@ -1874,12 +1874,14 @@ name = "lumen-store"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "flate2",
  "lumen-core",
  "lz4_flex",
  "regex",
  "serde",
  "serde_json",
  "walkdir",
+ "zip",
 ]
 
 [[package]]
