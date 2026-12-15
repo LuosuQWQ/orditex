@@ -1087,7 +1087,7 @@ fn english_ui_shows_english_copy_for_core_flows() {
     // 备份页英文
     h.click_hit("tab_backup");
     let vis = screen_text(&h.settle(1));
-    for want in ["Back up project (.zip)", "Include .lumen (snapshots, archive, trash, large-file chunks, metadata)", "existing backups are never overwritten"] {
+    for want in ["Back up project (.zip)", "Include .lumen history and metadata", "without overwriting old backups"] {
         assert!(vis.contains(want), "英文备份页应显示 {want}：{vis}");
     }
 }

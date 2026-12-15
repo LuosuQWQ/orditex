@@ -263,7 +263,7 @@ fn replace_entry_is_reachable_from_edit_menu_palette_and_shortcut() {
 
     let pal = palette::all_items_for_test();
     let pitem = pal.iter().find(|(id, _, _)| *id == "edit.project_replace").expect("命令面板缺 edit.project_replace");
-    assert_eq!(pitem.1, "项目内替换（全库替换）");
+    assert_eq!(pitem.1, "项目内替换");
     assert!(!has_cjk(pitem.2), "命令面板英文名夹了中文");
     assert_eq!(shortcuts::hint("edit.project_replace"), "Ctrl+Shift+R");
     let sc = shortcuts::ALL.iter().find(|s| s.id == "edit.project_replace").expect("shortcuts::ALL 缺 edit.project_replace");
@@ -486,11 +486,11 @@ fn invalid_regex_shows_inline_error_and_writes_nothing_then_valid_regex_captures
     let out = h.settle(3);
     let err = h.app.replace_ui.error.clone().expect("非法正则应就地报错");
     assert!(err.contains("正则表达式无效"), "错误应指出是正则语法问题：{err}");
-    assert!(err.contains("请检查括号"), "错误应给出下一步：{err}");
+    assert!(err.contains("请检查正则语法"), "错误应给出下一步：{err}");
     assert!(h.app.replace_ui.preview.is_none() && !h.app.replace_ui.preview_pending, "出错不应留下预览");
     let txt = panel_text(&h, &out);
     assert!(txt.contains("正则表达式无效"), "错误要画在面板里：\n{txt}");
-    assert!(txt.contains("请检查括号"), "面板里也要有下一步：\n{txt}");
+    assert!(txt.contains("请检查正则语法"), "面板里也要有下一步：\n{txt}");
     assert_eq!(read_file(&dir, "第一卷/第一章.md"), a_before, "出错不写盘");
     assert_eq!(read_file(&dir, "第二章.md"), b_before);
     assert_eq!(manifest(&dir), manifest_before);
@@ -535,7 +535,7 @@ fn empty_pattern_disables_preview_and_no_hits_shows_clear_empty_state() {
     h.app.replace_open_panel();
     let out = h.settle(3);
     let txt = panel_text(&h, &out);
-    for want in ["项目内替换", "预览", "替换所选（0 处）", "现在不会改动任何文稿"] {
+    for want in ["项目内替换", "预览", "替换所选（0 处）", "此时不会改动文稿"] {
         assert!(txt.contains(want), "初始状态缺「{want}」：\n{txt}");
     }
     // 查找为空：点预览（禁用）什么都不发生
@@ -555,7 +555,7 @@ fn empty_pattern_disables_preview_and_no_hits_shows_clear_empty_state() {
     let _ = h.wait_until(|h| !h.app.replace_ui.preview_pending && h.app.replace_ui.preview.is_some());
     let out = h.settle(2);
     let txt = panel_text(&h, &out);
-    for want in ["命中 0 处 · 0 个文件 · 已选 0 处", "没有找到匹配", "换个关键词", "区分大小写"] {
+    for want in ["命中 0 处 · 0 个文件 · 已选 0 处", "没有找到匹配", "请更换关键词", "区分大小写"] {
         assert!(txt.contains(want), "无命中空态缺「{want}」：\n{txt}");
     }
     assert_eq!(h.app.replace_ui.preview.as_ref().unwrap().total_hits, 0);

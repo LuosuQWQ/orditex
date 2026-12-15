@@ -3239,7 +3239,7 @@ fn ui29_about_panel_uses_the_same_self_drawn_card_as_prefs() {
 
     // 内容保留
     let txt = painted_text(&out);
-    for want in ["lumen 0.1", "一个写东西用的编辑器", "构建"] {
+    for want in ["lumen 0.1", "本地 Markdown 编辑器", "构建"] {
         assert!(txt.contains(want), "关于浮层少了「{want}」：{txt}");
     }
     // 自绘按钮：不再有系统默认「好」按钮的灰底（那是 widgets 默认色）

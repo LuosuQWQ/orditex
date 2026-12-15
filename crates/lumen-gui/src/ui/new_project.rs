@@ -29,11 +29,11 @@ pub struct ProjectName {
 
 pub fn name_error_text(err: &NameError, zh: bool) -> String {
     match err {
-        NameError::Empty => if zh { "工程名称不能为空，也不能只有 .lumen 后缀或空白。".into() } else { "Project name cannot be empty, whitespace only, or just the .lumen suffix.".into() },
-        NameError::DotOnly => if zh { "名称不能只是点号，请写一个真正的名字。".into() } else { "A name made only of dots is not allowed.".into() },
-        NameError::IllegalChar(c) => if zh { format!("工程名里不能有 {c:?}；Windows 文件夹名不允许 < > : \" / \\ | ? * 或控制字符。") } else { format!("The name cannot contain {c:?}; Windows folder names do not allow < > : \" / \\ | ? * or control characters.") },
-        NameError::Reserved => if zh { "这是 Windows 保留设备名（如 CON、NUL、COM1），不能当文件夹名，请换一个。".into() } else { "That is a reserved Windows device name (such as CON, NUL or COM1); please choose another.".into() },
-        NameError::TooLong => if zh { "名字太长了：连同 .lumen 后缀最多 255 个字符，请缩短一些。".into() } else { "The name is too long: including .lumen it may be at most 255 characters.".into() },
+        NameError::Empty => if zh { "工程名称不能为空。".into() } else { "Project name cannot be empty.".into() },
+        NameError::DotOnly => if zh { "名称不能只含点号。".into() } else { "Name cannot contain only dots.".into() },
+        NameError::IllegalChar(c) => if zh { format!("工程名不能包含 {c:?}；Windows 不允许 < > : \" / \\ | ? * 或控制字符。") } else { format!("Name cannot contain {c:?}; Windows does not allow < > : \" / \\ | ? * or control characters.") },
+        NameError::Reserved => if zh { "这是 Windows 保留名称，请换一个。".into() } else { "That is a reserved Windows name; choose another.".into() },
+        NameError::TooLong => if zh { "名称过长（最多 255 个字符）。".into() } else { "Name is too long (maximum 255 characters).".into() },
     }
 }
 
@@ -183,19 +183,19 @@ pub fn validate_new_project(parent_raw: &str, name_raw: &str, zh: bool) -> NewPr
     let preview_name = pname_res.as_ref().map(|n| n.folder.clone()).unwrap_or_else(|_| name_raw.trim().to_string());
     let parent = resolve_parent(parent_raw);
     v.preview = match &parent { Some(p) => p.join(&preview_name).display().to_string(), None => format!("{}\\{}", parent_raw.trim(), preview_name) };
-    let Some(parent) = parent else { v.error = Some(if zh { "请填写保存位置：父文件夹不能为空。".into() } else { "Please choose a save location: the parent folder cannot be empty.".into() }); return v; };
+    let Some(parent) = parent else { v.error = Some(if zh { "保存位置不能为空。".into() } else { "Save location cannot be empty.".into() }); return v; };
     v.parent = Some(parent.clone());
     if !parent.is_dir() {
-        v.error = Some(if zh { format!("保存位置不存在或不是文件夹：{}。请用「选择其他位置…」或改正路径。", parent.display()) } else { format!("The save location doesn't exist or isn't a folder: {}. Choose another location or correct the path.", parent.display()) });
+        v.error = Some(if zh { format!("保存位置不存在或不是文件夹：{}", parent.display()) } else { format!("Save location does not exist or is not a folder: {}", parent.display()) });
         return v;
     }
     if crate::app::has_lumen_metadata_component(&parent) {
-        v.error = Some(if zh { format!("保存位置不能位于 .lumen 元数据目录中：{}。请选择工程外的普通文件夹。", parent.display()) } else { format!("The save location cannot be inside a .lumen metadata folder: {}. Choose a normal folder outside project metadata.", parent.display()) });
+        v.error = Some(if zh { format!("保存位置不能在 .lumen 元数据目录中：{}", parent.display()) } else { format!("Save location cannot be inside a .lumen metadata folder: {}", parent.display()) });
         return v;
     }
     let enclosing = if lumen_store::project::manifest_path(&parent).exists() { Some(parent.clone()) } else { crate::app::enclosing_project_root_for_target(&parent) };
     if let Some(root) = enclosing {
-        v.error = Some(if zh { format!("保存位置已经在工程 {} 内部（不能把工程根或它的子目录当作新工程的位置）。请选择工程外的文件夹。", root.display()) } else { format!("The save location is already inside the project {} (neither its root nor a subfolder can hold a new project). Choose a folder outside it.", root.display()) });
+        v.error = Some(if zh { format!("保存位置位于工程 {} 内部，请选择工程外的文件夹。", root.display()) } else { format!("Save location is inside project {}. Choose a folder outside it.", root.display()) });
         return v;
     }
     let pname = match pname_res { Ok(n) => n, Err(e) => { v.error = Some(name_error_text(&e, zh)); return v; } };
@@ -299,7 +299,7 @@ fn submit_new_project(app: &mut LumenApp, ctx: &egui::Context) {
         st.suggestion = sugg;
         st.can_submit = false;
     } else {
-        let msg = app.last_error.take().unwrap_or_else(|| if zh { "创建工程失败：没有创建任何文件，当前工程未改动。".into() } else { "Could not create the project: nothing was created and the current project was not changed.".into() });
+        let msg = app.last_error.take().unwrap_or_else(|| if zh { "创建工程失败，未改动任何文件。".into() } else { "Could not create the project: nothing was created and the current project was not changed.".into() });
         st.error = Some(msg); st.suggestion = None; st.can_submit = false;
     }
     app.new_project_dlg = st;
@@ -354,8 +354,6 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     if kit::activated(ui, &xresp) { act_x = true; }
                 });
             });
-            ui.add_space(4.0);
-            ui.label(RichText::new(if zh { "给新工程起个名字，并确认保存位置。旧工程不会被改动。" } else { "Name the new project and confirm where to save it. Existing projects are left untouched." }).size(12.0).color(theme::ink_dim()));
             ui.add_space(12.0);
             ui.label(RichText::new(if zh { "工程名称" } else { "Project name" }).size(12.5).strong().color(theme::ink()));
             ui.add_space(4.0);
@@ -375,8 +373,6 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                 ctx.memory_mut(|m| m.request_focus(name_id));
                 st.focus_pending = false;
             }
-            ui.add_space(4.0);
-            ui.label(RichText::new(if zh { "没写 .lumen 会自动补上；不会重复追加。" } else { ".lumen is added automatically if missing and never doubled." }).size(11.5).color(theme::ink_dim()));
             ui.add_space(10.0);
             ui.label(RichText::new(if zh { "保存位置" } else { "Save location" }).size(12.5).strong().color(theme::ink()));
             ui.add_space(4.0);

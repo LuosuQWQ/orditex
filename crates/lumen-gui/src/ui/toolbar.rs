@@ -38,15 +38,15 @@ fn btn_label(zh: bool, id: &str) -> String {
         "quote" => (if zh { "引用" } else { "Quote" }, ""),
         "link" => (if zh { "插入链接" } else { "Insert link" }, ""),
         "hr" => (if zh { "分隔线" } else { "Divider" }, ""),
-        "sup" => (if zh { "上标（^文字^）" } else { "Superscript (^text^)" }, ""),
-        "sub" => (if zh { "下标（~文字~）" } else { "Subscript (~text~)" }, ""),
+        "sup" => (if zh { "上标" } else { "Superscript" }, ""),
+        "sub" => (if zh { "下标" } else { "Subscript" }, ""),
         _ => ("", ""),
     };
     let hint = crate::shortcuts::hint(key_id);
     if hint.is_empty() {
         base.to_string()
     } else {
-        format!("{base}（{hint}）")
+        format!("{base} {hint}")
     }
 }
 
@@ -160,11 +160,7 @@ pub fn draw_in(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 theme::ink_faint(),
                 egui::Stroke::NONE,
             ));
-            let sresp = sresp.on_hover_text(if zh {
-                "段落样式：正文 / 标题 1-6"
-            } else {
-                "Paragraph style"
-            });
+            let sresp = sresp.on_hover_text(if zh { "段落样式" } else { "Paragraph style" });
             if sresp.clicked() {
                 app.style_menu = !app.style_menu;
                 app.style_menu_at = ctx.input(|i| i.time);
@@ -404,18 +400,9 @@ pub fn draw_in(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 rx -= 30.0;
                 let br = Rect::from_min_size(egui::pos2(rx, cy - 12.0), Vec2::new(28.0, 24.0));
                 let name = if act == 1 {
-                    format!(
-                        "{}（{}）",
-                        if zh { "撤销" } else { "Undo" },
-                        crate::shortcuts::hint("edit.undo")
-                    )
+                    format!("{} {}", if zh { "撤销" } else { "Undo" }, crate::shortcuts::hint("edit.undo"))
                 } else {
-                    // 重做早就改成 Ctrl+Shift+Z，这里以前写死 Ctrl+Y（C-24 提示部分）
-                    format!(
-                        "{}（{}）",
-                        if zh { "重做" } else { "Redo" },
-                        crate::shortcuts::hint("edit.redo")
-                    )
+                    format!("{} {}", if zh { "重做" } else { "Redo" }, crate::shortcuts::hint("edit.redo"))
                 };
                 let resp = a11y::interact(ui, br, egui::Id::new(("tb", id)), Sense::click(), Role::Button, name.clone());
                 let col = if resp.hovered() { theme::ink() } else { theme::ink_faint() };

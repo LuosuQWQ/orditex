@@ -62,9 +62,9 @@ pub fn draw_about(ctx: &egui::Context, app: &mut LumenApp) {
                     ui.add_space(5.0);
                     ui.label(
                         egui::RichText::new(if zh {
-                            "一个写东西用的编辑器。Rust + egui，纯本地。"
+                            "本地 Markdown 编辑器。"
                         } else {
-                            "An editor for writing. Rust + egui, purely local."
+                            "Local Markdown editor."
                         })
                         .size(12.5)
                         .color(theme::ink_dim()),

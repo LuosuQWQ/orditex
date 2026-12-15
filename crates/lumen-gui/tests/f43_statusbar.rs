@@ -629,7 +629,7 @@ fn hover_tooltip_and_real_clicks_open_stats_panel_without_touching_document_or_l
     assert_eq!(want_hover, theme::mix(on, theme::ink(), kit::HOVER_T), "kit Hover = mix(所在底, ink, 7%)");
     assert_eq!(hh.hover, Some("stats"), "悬停整段统计（含墨条/间隙）应被认作 stats：{:?}", hh.hover);
     assert_eq!(hh.hover_hint, Some(statusbar::stats_hint(true)));
-    assert_eq!(statusbar::stats_hint(true), "查看写作统计");
+    assert_eq!(statusbar::stats_hint(true), "写作统计");
     assert_eq!(hh.hover_fill, Some(want_hover), "hover_fill 应报告实际铺的 kit 中性墨底");
     assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::PointingHand, "悬停统计应换手型");
     assert!(has_filled(&out, zone, want_hover), "整组热区（文字+墨条+内边距）应铺 hover 托底");
@@ -655,7 +655,7 @@ fn hover_tooltip_and_real_clicks_open_stats_panel_without_touching_document_or_l
     let _ = h.idle();
     let out = h.settle(70);
     let tip = painted_text(&out);
-    assert!(tip.contains(statusbar::stats_hint(true)), "悬停应弹出 tooltip「查看写作统计」：\n{tip}");
+    assert!(tip.contains(statusbar::stats_hint(true)), "悬停应弹出 tooltip「写作统计」：\n{tip}");
     assert_eq!(h.app.status_hits.hover, Some("stats"), "停留期间仍是 hover");
 
     // ---- 真实点击文字区：打开现有写作统计详情弹窗 ----

@@ -30,14 +30,13 @@ const HITS_ID: &str = "f43_appearance_hits";
 pub const MAX_W: f32 = 820.0;
 const TRAY_PAD: f32 = 12.0;
 const GRID_GAP: f32 = 12.0;
-const CARD_H: f32 = 132.0;
+const CARD_H: f32 = 88.0;
 const SHEET_INSET: f32 = 4.0;
 const CARD_PAD: f32 = 12.0;
-const BLURB_H: f32 = 48.0;
 pub const PREVIEW_W: f32 = 232.0;
-const PREVIEW_H: f32 = 338.0;
+const PREVIEW_H: f32 = 284.0;
 const PREVIEW_INSET: f32 = 8.0;
-const CELL_H: f32 = 58.0;
+const CELL_H: f32 = 36.0;
 const CELL_COL_GAP: f32 = 16.0;
 const CELL_ROW_GAP: f32 = 12.0;
 const SWATCH: f32 = 28.0;
@@ -132,32 +131,20 @@ pub fn role_name(i: usize, zh: bool) -> &'static str {
 }
 
 pub fn role_hint(i: usize, zh: bool) -> &'static str {
+    // 字段的通用含义（仅读屏/兼容；自定四色区不再显示说明行）。
     match (i, zh) {
-        (0, true) => "铺底的颜色；浮层、侧栏、顶栏都从它和墨色混出来",
-        (0, false) => "The base color; panels, sidebar and chrome are mixed from it and ink",
-        (1, true) => "正文和文字的颜色；悬停变深、退灰也都靠它",
-        (1, false) => "Body text and all type; hover darkens toward it, disabled fades to paper",
-        (2, true) => "焦点、选中、进度——一屏只花在一处，不拿它做装饰",
-        (2, false) => "Focus, selection, progress — spent sparingly, never decoration",
-        (3, true) => "错误、危险、删改的朱批；只在出事和要确认时出现",
-        (3, false) => "Errors, danger and destructive marks only",
+        (0, true) => "背景色", (0, false) => "Background",
+        (1, true) => "文字色", (1, false) => "Text",
+        (2, true) => "强调色", (2, false) => "Accent",
+        (3, true) => "警示色", (3, false) => "Alert",
         _ => "",
     }
 }
 
 /// 语法错误时给人看的一句（含字段名、正确格式和「上一次配色仍在用」）。
 pub fn syntax_message(field: usize, zh: bool) -> String {
-    if zh {
-        format!(
-            "{}要填 6 位十六进制，例如 #2F5573。现在用的还是上一次的配色；改对后样张会立刻跟着变。",
-            role_name(field, true)
-        )
-    } else {
-        format!(
-            "{} needs 6 hex digits, like #2F5573. The last valid palette is still in use; the proof updates as soon as it parses.",
-            role_name(field, false)
-        )
-    }
+    if zh { format!("{}需填写 6 位十六进制颜色，例如 #2F5573。当前仍使用上一次有效配色。", role_name(field, true)) }
+    else { format!("{} needs a 6-digit hex color, e.g. #2F5573. The last valid palette is still in use.", role_name(field, false)) }
 }
 
 /// 提示的语气：`Info` = 已经自动处理好了（中性底，不吓人）；`Warning` = 仍需留意但仍可使用（alert_wash 底，文案明说仍可用）。
@@ -207,137 +194,53 @@ pub fn issue_messages(issues: &[ThemeIssue], zh: bool) -> Vec<HumanMsg> {
             ThemeIssue::InkContrast { ratio_bp, fixed_ink, fixed_paper } => {
                 let r = ratio(*ratio_bp);
                 match (fixed_ink, fixed_paper) {
-                    (Some((fi, ti)), Some((fp, tp))) => (
-                        MsgLevel::Info,
-                        if zh {
-                            format!(
-                                "这张纸太灰，单靠加深墨色到不了 7:1（现在 {}:1）。已自动修正：纸 {} → {}，墨 {} → {}。",
-                                r,
-                                theme::color_to_hex(*fp),
-                                theme::color_to_hex(*tp),
-                                theme::color_to_hex(*fi),
-                                theme::color_to_hex(*ti)
-                            )
-                        } else {
-                            format!(
-                                "This paper was too grey to reach 7:1 by darkening ink alone ({r}:1). Fixed for you: paper {} → {}, ink {} → {}.",
-                                theme::color_to_hex(*fp),
-                                theme::color_to_hex(*tp),
-                                theme::color_to_hex(*fi),
-                                theme::color_to_hex(*ti)
-                            )
-                        },
-                    ),
-                    (Some((fi, ti)), None) => (
-                        MsgLevel::Info,
-                        if zh {
-                            format!(
-                                "墨色在纸上不够清楚（{}:1，正文至少 7:1），已自动加深：{} → {}。现在读得清，无需手动处理。",
-                                r,
-                                theme::color_to_hex(*fi),
-                                theme::color_to_hex(*ti)
-                            )
-                        } else {
-                            format!(
-                                "Ink was too faint on this paper ({r}:1; body text needs 7:1), so it was darkened for you: {} → {}. Nothing else to do.",
-                                theme::color_to_hex(*fi),
-                                theme::color_to_hex(*ti)
-                            )
-                        },
-                    ),
-                    _ => (
-                        MsgLevel::Warning,
-                        if zh {
-                            format!("正文和纸的对比度只有 {}:1，自动修正后仍到不了 7:1：请换一张更浅或更深的纸。", r)
-                        } else {
-                            format!("Body text on this paper is only {r}:1 and could not be corrected to 7:1 — choose a lighter or darker paper.")
-                        },
-                    ),
+                    (Some((fi, ti)), Some((fp, tp))) => (MsgLevel::Info, if zh {
+                        format!("对比度不足（{}:1）。已调整：纸 {} → {}，墨 {} → {}。", r, theme::color_to_hex(*fp), theme::color_to_hex(*tp), theme::color_to_hex(*fi), theme::color_to_hex(*ti))
+                    } else {
+                        format!("Contrast too low ({r}:1). Adjusted: paper {} → {}, ink {} → {}.", theme::color_to_hex(*fp), theme::color_to_hex(*tp), theme::color_to_hex(*fi), theme::color_to_hex(*ti))
+                    }),
+                    (Some((fi, ti)), None) => (MsgLevel::Info, if zh {
+                        format!("正文对比度不足（{}:1，最低 7:1）。已加深墨色：{} → {}。", r, theme::color_to_hex(*fi), theme::color_to_hex(*ti))
+                    } else {
+                        format!("Body text contrast too low ({r}:1; minimum 7:1). Ink darkened: {} → {}.", theme::color_to_hex(*fi), theme::color_to_hex(*ti))
+                    }),
+                    _ => (MsgLevel::Warning, if zh {
+                        format!("正文对比度仅 {}:1，无法自动修正到 7:1。请调整纸色。", r)
+                    } else {
+                        format!("Body text contrast is only {r}:1 and could not be corrected to 7:1. Adjust the paper color.")
+                    }),
                 }
             }
-            ThemeIssue::AccentContrast { ratio_bp, from, to } => (
-                MsgLevel::Info,
-                if zh {
-                    format!(
-                        "强调色在纸、浮层和侧栏上偏浅（最低 {}:1，小字和图标要 ≥4.5:1），已朝墨色方向加深：{} → {}。",
-                        ratio(*ratio_bp),
-                        theme::color_to_hex(*from),
-                        theme::color_to_hex(*to)
-                    )
-                } else {
-                    format!(
-                        "Accent was too faint on paper, panels and the sidebar (lowest {}:1; small text and icons need 4.5:1), so it was deepened toward your ink: {} → {}.",
-                        ratio(*ratio_bp),
-                        theme::color_to_hex(*from),
-                        theme::color_to_hex(*to)
-                    )
-                },
-            ),
-            ThemeIssue::AlertContrast { ratio_bp, from, to } => (
-                MsgLevel::Info,
-                if zh {
-                    format!(
-                        "警示色在纸面和浮层上偏浅（最低 {}:1，错误说明要 ≥4.5:1），已自动加深：{} → {}。",
-                        ratio(*ratio_bp),
-                        theme::color_to_hex(*from),
-                        theme::color_to_hex(*to)
-                    )
-                } else {
-                    format!(
-                        "Alert was too faint on paper and panels (lowest {}:1; error notes need 4.5:1), so it was darkened for you: {} → {}.",
-                        ratio(*ratio_bp),
-                        theme::color_to_hex(*from),
-                        theme::color_to_hex(*to)
-                    )
-                },
-            ),
-            ThemeIssue::AccentAlertClose { distance_bp } => (
-                MsgLevel::Warning,
-                if zh {
-                    format!(
-                        "强调色和警示色看起来太像（色差 {:.0}，建议 ≥40）：选中的东西和报错可能分不清。现在的配色仍可使用；想更稳妥，把强调色换一个色相。",
-                        *distance_bp as f32 / 100.0
-                    )
-                } else {
-                    format!(
-                        "Accent and alert look too similar (distance {:.0}; aim for 40+): selected items may be mistaken for errors. The palette still works — try a different hue for accent.",
-                        *distance_bp as f32 / 100.0
-                    )
-                },
-            ),
+            ThemeIssue::AccentContrast { ratio_bp, from, to } => (MsgLevel::Info, if zh {
+                format!("强调色对比度不足（最低 {}:1，最低要求 4.5:1）。已加深：{} → {}。", ratio(*ratio_bp), theme::color_to_hex(*from), theme::color_to_hex(*to))
+            } else {
+                format!("Accent contrast too low (lowest {}:1; minimum 4.5:1). Deepened: {} → {}.", ratio(*ratio_bp), theme::color_to_hex(*from), theme::color_to_hex(*to))
+            }),
+            ThemeIssue::AlertContrast { ratio_bp, from, to } => (MsgLevel::Info, if zh {
+                format!("警示色对比度不足（最低 {}:1，最低要求 4.5:1）。已加深：{} → {}。", ratio(*ratio_bp), theme::color_to_hex(*from), theme::color_to_hex(*to))
+            } else {
+                format!("Alert contrast too low (lowest {}:1; minimum 4.5:1). Deepened: {} → {}.", ratio(*ratio_bp), theme::color_to_hex(*from), theme::color_to_hex(*to))
+            }),
+            ThemeIssue::AccentAlertClose { distance_bp } => (MsgLevel::Warning, if zh {
+                format!("强调色和警示色太像（色差 {:.0}，建议 ≥40）。仍可使用，建议更换强调色。", *distance_bp as f32 / 100.0)
+            } else {
+                format!("Accent and alert are too similar (distance {:.0}; recommended ≥40). Still usable; change the accent hue.", *distance_bp as f32 / 100.0)
+            }),
             ThemeIssue::SurfaceStepClose { pair, distance_bp } => {
                 let (a, b) = pair_names(*pair, zh);
-                (
-                    MsgLevel::Warning,
-                    if zh {
-                        format!(
-                            "{a}和{b}的深浅太接近（只差 {:.1}）：面板边界会糊成一块。仍可使用；建议把纸调亮些或把墨调深些。",
-                            *distance_bp as f32 / 100.0
-                        )
-                    } else {
-                        format!(
-                            "{a} and {b} are nearly the same shade (differ by {:.1}): panel edges will blur together. Still usable — lighten the paper or deepen the ink.",
-                            *distance_bp as f32 / 100.0
-                        )
-                    },
-                )
+                (MsgLevel::Warning, if zh {
+                    format!("{a}与{b}明暗过近（相差 {:.1}）。仍可使用，建议调整纸色或墨色。", *distance_bp as f32 / 100.0)
+                } else {
+                    format!("{a} and {b} are too close in shade (difference {:.1}). Still usable; adjust paper or ink.", *distance_bp as f32 / 100.0)
+                })
             }
             ThemeIssue::InkDimFaint { bg, ratio_bp } => {
                 let b = bg_name(*bg, zh);
-                (
-                    MsgLevel::Warning,
-                    if zh {
-                        format!(
-                            "次要文字的墨色仍偏淡（在{b}上 {}:1，建议 ≥4.5）；可以把墨色再加深一点。配色仍可使用。",
-                            ratio(*ratio_bp)
-                        )
-                    } else {
-                        format!(
-                            "Secondary text is still faint on {b} ({}:1; aim for 4.5+). The palette still works; consider deepening ink a little.",
-                            ratio(*ratio_bp)
-                        )
-                    },
-                )
+                (MsgLevel::Warning, if zh {
+                    format!("次要文字对比度偏低（{b}上 {}:1，建议 ≥4.5）。仍可使用，建议加深墨色。", ratio(*ratio_bp))
+                } else {
+                    format!("Secondary text contrast is low ({}:1 on {b}; recommended ≥4.5). Still usable; deepen the ink.", ratio(*ratio_bp))
+                })
             }
         };
         out.push(HumanMsg { level, text });
@@ -351,16 +254,16 @@ pub fn commit_failure_message(zh: bool, path: Option<&str>, detail: &str) -> Str
     if zh {
         let p = path.unwrap_or("config.json");
         if detail.is_empty() {
-            format!("配色没能写入配置（{p}）：已回滚到刚才的配色，这次改动没有生效。")
+            format!("配色写入失败（{p}），已回滚，没有生效。")
         } else {
-            format!("配色没能写入配置（{p}）：已回滚到刚才的配色，这次改动没有生效。{detail}")
+            format!("配色写入失败（{p}），已回滚，没有生效。{detail}")
         }
     } else {
         let p = path.unwrap_or("config.json");
         if detail.is_empty() {
-            format!("The palette could not be written to {p}. Your previous colors were restored; nothing changed.")
+            format!("Could not save palette to {p}. Previous colors restored; nothing changed.")
         } else {
-            format!("The palette could not be written to {p}. Your previous colors were restored; nothing changed. {detail}")
+            format!("Could not save palette to {p}. Previous colors restored; nothing changed. {detail}")
         }
     }
 }
@@ -439,8 +342,8 @@ fn tray_height(avail_w: f32) -> f32 {
     TRAY_PAD * 2.0 + rows as f32 * CARD_H + (rows as f32 - 1.0).max(0.0) * GRID_GAP
 }
 
-/// 在一张预设色卡的纸页 `sheet` 上画：名字（已选加「● 使用中」）、气质一句（最多三行）、
-/// 左下「侧栏 + 纸面 + 正文」小窗、右下 surface_2 托盘里的四色块。全部用 `pal`（该预设自己的派生色）。
+/// 在一张预设色卡的纸页 `sheet` 上画：只有名字（已选加「● 使用中」）、左下「侧栏 + 纸面 + 正文」小窗、
+/// 右下 surface_2 托盘里的四色块。不显示任何描述/气质文案；全部用 `pal`（该预设自己的派生色）。
 fn paint_card_sheet(p: &egui::Painter, sheet: Rect, preset: &theme::ThemePreset, pal: &Pal, zh: bool, selected: bool) {
     let paper = pal.paper;
     let ink = pal.ink;
@@ -449,7 +352,7 @@ fn paint_card_sheet(p: &egui::Painter, sheet: Rect, preset: &theme::ThemePreset,
     let inner = sheet.shrink(CARD_PAD);
     let inner_w = inner.width().max(40.0);
     let name_font = font_prop(14.0);
-    let (name, blurb) = if zh { (preset.name_zh, preset.blurb_zh) } else { (preset.name_en, preset.blurb_en) };
+    let name = if zh { preset.name_zh } else { preset.name_en };
     let marker = if zh { "● 使用中" } else { "● In use" };
     let mut name_max = inner_w;
     if selected {
@@ -463,13 +366,8 @@ fn paint_card_sheet(p: &egui::Painter, sheet: Rect, preset: &theme::ThemePreset,
         name_max = (inner_w - mw - 6.0).max(24.0);
     }
     draw_elided(p, name, name_font, ink, inner.min, name_max);
-    // 气质一句：字色 ink_dim（护栏保证在 paper 上 ≥4.5）；裁到固定两/三行的高度，不越过卡底。
-    let blurb_pos = Pos2::new(inner.left(), inner.top() + 22.0);
-    let bg = p.layout(blurb.to_string(), font_prop(11.5), dim, inner_w);
-    let clip = Rect::from_min_size(blurb_pos, Vec2::new(inner_w, BLURB_H));
-    p.with_clip_rect(clip).galley(blurb_pos, bg, dim);
-
-    // 底部一行：左小窗（104×28），右四色托盘（86×26）
+    let _ = dim;
+    // 底部一行：左小窗（104×28），右四色托盘（86×26）；中间不再有描述文字。
     let bottom_y = inner.bottom() - 28.0;
     let sample = Rect::from_min_size(Pos2::new(inner.left(), bottom_y), Vec2::new(104.0, 28.0));
     p.rect_filled(sample, egui::Rounding::same(theme::RADIUS_SMALL), pal.sidebar);
@@ -525,8 +423,9 @@ fn paint_tray(
         let selected = theme::preset_id() == preset.id;
         let spec = preset.spec(mode);
         let hx = spec.to_hex();
-        let (name, blurb) = if zh { (preset.name_zh, preset.blurb_zh) } else { (preset.name_en, preset.blurb_en) };
-        let a11y_name = if zh { format!("{name}：{blurb}") } else { format!("{name}: {blurb}") };
+        let name = if zh { preset.name_zh } else { preset.name_en };
+        // 读屏名字只报标准主题名；不朗读已撤下的气质描述。四色 hex 作为技术描述保留。
+        let a11y_name = name.to_string();
         let a11y_desc = format!(
             "paper {} · ink {} · accent {} · alert {}",
             hx[0], hx[1], hx[2], hx[3]
@@ -563,52 +462,33 @@ fn paint_preview(p: &egui::Painter, outer: Rect, pal: &Pal, zh: bool) {
     let x0 = s.left() + 12.0;
     let right = s.right() - 12.0;
     let w = (right - x0).max(40.0);
-    let mut y = s.top() + 12.0;
+    let mut y = s.top() + 14.0;
 
-    // ①② 标题、正文（第二句底下垫 selection_wash，字仍看得清）、次要信息
-    let title = if zh { "雨夜校稿" } else { "Night proofing" };
+    // 中性配色样张：只展示标准语义标签，不写故事/章节/稿件状态。
+    let title = if zh { "示例文字" } else { "Sample text" };
     let tg = p.layout_no_wrap(title.to_string(), font_prop(15.0), pal.ink);
     p.galley(Pos2::new(x0, y), tg.clone(), pal.ink);
-    y += tg.size().y + 4.0;
-    let (l1, l2) = if zh { ("纸很安静，", "墨在灯下慢慢干。") } else { ("The paper is quiet.", "Ink dries slowly.") };
-    let g1 = p.layout_no_wrap(l1.to_string(), font_prop(12.5), pal.ink);
-    p.galley(Pos2::new(x0, y), g1.clone(), pal.ink);
-    y += g1.size().y + 2.0;
-    let g2 = p.layout_no_wrap(l2.to_string(), font_prop(12.5), pal.ink);
-    p.rect_filled(
-        Rect::from_min_size(Pos2::new(x0 - 2.0, y - 1.0), Vec2::new(g2.size().x + 4.0, g2.size().y + 2.0)),
-        egui::Rounding::same(3.0),
-        pal.selection_wash,
-    );
-    p.galley(Pos2::new(x0, y), g2.clone(), pal.ink);
-    y += g2.size().y + 6.0;
-    let meta = if zh { "第 2 稿 · 1,280 字" } else { "Draft 2 · 1,280 words" };
-    let mg = p.layout_no_wrap(meta.to_string(), font_prop(11.0), pal.ink_dim);
-    p.galley(Pos2::new(x0, y), mg.clone(), pal.ink_dim);
-    y += mg.size().y + 10.0;
+    y += tg.size().y + 6.0;
+    let body = if zh { "正文文字" } else { "Body text" };
+    let bg = p.layout_no_wrap(body.to_string(), font_prop(12.5), pal.ink);
+    p.galley(Pos2::new(x0, y), bg.clone(), pal.ink);
+    y += bg.size().y + 4.0;
+    let secondary = if zh { "次要文字" } else { "Secondary text" };
+    let sg = p.layout_no_wrap(secondary.to_string(), font_prop(11.0), pal.ink_dim);
+    p.galley(Pos2::new(x0, y), sg.clone(), pal.ink_dim);
+    y += sg.size().y + 10.0;
 
-    // ③ 选中行 + 进度：accent_sel 淡底 + accent 左条 + 墨字
+    // 强调色：accent_sel 淡底 + accent 左条 + 墨字。
     let row = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(w, 26.0));
     p.rect_filled(row, egui::Rounding::same(theme::RADIUS_SMALL), pal.accent_sel);
-    p.rect_filled(
-        Rect::from_min_size(Pos2::new(row.left() + 4.0, row.center().y - 8.0), Vec2::new(2.0, 16.0)),
-        egui::Rounding::same(1.0),
-        pal.accent,
-    );
-    let row_title = if zh { "第三章 · 雨夜" } else { "Ch. 3 · Rainy Night" };
-    p.text(Pos2::new(row.left() + 13.0, row.center().y), Align2::LEFT_CENTER, row_title, font_prop(12.0), pal.ink);
-    p.text(Pos2::new(row.right() - 8.0, row.center().y), Align2::RIGHT_CENTER, "86%", font_prop(11.0), pal.ink_dim);
-    y += 26.0 + 6.0;
-    let track = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(w, 4.0));
-    p.rect_filled(track, egui::Rounding::same(2.0), pal.surface_2);
-    let fill = Rect::from_min_size(track.min, Vec2::new((w * 0.86).max(4.0), 4.0));
-    p.rect_filled(fill, egui::Rounding::same(2.0), pal.accent);
-    y += 4.0 + 12.0;
+    p.rect_filled(Rect::from_min_size(Pos2::new(row.left() + 4.0, row.center().y - 8.0), Vec2::new(2.0, 16.0)), egui::Rounding::same(1.0), pal.accent);
+    p.text(Pos2::new(row.left() + 13.0, row.center().y), Align2::LEFT_CENTER, if zh { "强调文字" } else { "Accent text" }, font_prop(12.0), pal.ink);
+    y += 26.0 + 10.0;
 
-    // ④ 墨印主按钮 + surface_2 次按钮（只展示）
+    // 主/次按钮。
     let bf = font_prop(12.0);
-    let pri = if zh { "保存手稿" } else { "Save" };
-    let sec = if zh { "导出副本" } else { "Export" };
+    let pri = if zh { "主要按钮" } else { "Primary" };
+    let sec = if zh { "次要按钮" } else { "Secondary" };
     let pw = (p.layout_no_wrap(pri.to_string(), bf.clone(), pal.paper).size().x + 24.0).max(76.0);
     let sw = (p.layout_no_wrap(sec.to_string(), bf.clone(), pal.ink).size().x + 24.0).max(76.0);
     let pri_r = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(pw, 28.0));
@@ -619,50 +499,45 @@ fn paint_preview(p: &egui::Painter, outer: Rect, pal: &Pal, zh: bool) {
     p.text(sec_r.center(), Align2::CENTER_CENTER, sec, bf, pal.ink);
     y += 28.0 + 10.0;
 
-    // ⑤ 墨池：surface_2 无框 + ink_faint 占位 + accent 光标
+    // 输入框：surface_2 + 次要占位文字 + accent 光标。
     let pool = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(w, 28.0));
     p.rect_filled(pool, egui::Rounding::same(theme::RADIUS_SMALL), pal.surface_2);
-    let ph = if zh { "搜索手稿…" } else { "Search drafts…" };
+    let ph = if zh { "输入文字" } else { "Input text" };
     let hg = p.layout_no_wrap(ph.to_string(), font_prop(11.5), pal.ink_faint);
     let hx = pool.left() + 9.0;
     p.galley(Pos2::new(hx, pool.center().y - hg.size().y * 0.5), hg.clone(), pal.ink_faint);
-    p.rect_filled(
-        Rect::from_min_size(Pos2::new(hx + hg.size().x + 2.0, pool.center().y - 7.0), Vec2::new(1.5, 14.0)),
-        egui::Rounding::same(0.75),
-        pal.caret,
-    );
+    p.rect_filled(Rect::from_min_size(Pos2::new(hx + hg.size().x + 2.0, pool.center().y - 7.0), Vec2::new(1.5, 14.0)), egui::Rounding::same(0.75), pal.caret);
     y += 28.0 + 12.0;
 
-    // ⑥ 复选块（未选浅面 / 已选 accent 实心 + paper 勾）+ 标签
+    // 复选与标签：中性标准状态名。
     let bx = 16.0;
     let un = Rect::from_min_size(Pos2::new(x0, y), Vec2::splat(bx));
     p.rect_filled(un, egui::Rounding::same(3.0), pal.surface_2);
-    let un_lbl = if zh { "仅本章" } else { "This chapter" };
-    let ug = p.layout_no_wrap(un_lbl.to_string(), font_prop(11.0), pal.ink_dim);
+    let un_lbl = if zh { "未选中" } else { "Unchecked" };
+    let ug = p.layout_no_wrap(un_lbl.to_string(), font_prop(10.5), pal.ink_dim);
     p.galley(Pos2::new(un.right() + 5.0, un.center().y - ug.size().y * 0.5), ug.clone(), pal.ink_dim);
-    let ck = Rect::from_min_size(Pos2::new(un.right() + 5.0 + ug.size().x + 12.0, y), Vec2::splat(bx));
+    let ck = Rect::from_min_size(Pos2::new(un.right() + 5.0 + ug.size().x + 8.0, y), Vec2::splat(bx));
     p.rect_filled(ck, egui::Rounding::same(3.0), pal.accent);
     let tick = egui::Stroke::new(1.6_f32, pal.paper);
     p.line_segment([Pos2::new(ck.left() + bx * 0.22, ck.top() + bx * 0.52), Pos2::new(ck.left() + bx * 0.43, ck.top() + bx * 0.73)], tick);
     p.line_segment([Pos2::new(ck.left() + bx * 0.43, ck.top() + bx * 0.73), Pos2::new(ck.left() + bx * 0.79, ck.top() + bx * 0.28)], tick);
-    let ck_lbl = if zh { "定稿" } else { "Final" };
-    let cg = p.layout_no_wrap(ck_lbl.to_string(), font_prop(11.0), pal.ink);
+    let ck_lbl = if zh { "已选中" } else { "Checked" };
+    let cg = p.layout_no_wrap(ck_lbl.to_string(), font_prop(10.5), pal.ink);
     p.galley(Pos2::new(ck.right() + 5.0, ck.center().y - cg.size().y * 0.5), cg.clone(), pal.ink);
-    // 标签胶囊（靠右，放不下就省，不挤主信息）
-    let tag = if zh { "草稿" } else { "Draft" };
-    let tg2 = p.layout_no_wrap(tag.to_string(), font_prop(11.0), pal.ink_dim);
+    let tag = if zh { "标签" } else { "Tag" };
+    let tg2 = p.layout_no_wrap(tag.to_string(), font_prop(10.5), pal.ink_dim);
     let pill_w = tg2.size().x + 16.0;
     let pill_x = right - pill_w;
     let content_end = ck.right() + 5.0 + cg.size().x;
-    if pill_x >= content_end + 8.0 {
+    if pill_x >= content_end + 2.0 {
         let pill = Rect::from_min_size(Pos2::new(pill_x, un.center().y - 10.0), Vec2::new(pill_w, 20.0));
         p.rect_filled(pill, egui::Rounding::same(4.0), pal.surface_2);
         p.galley(Pos2::new(pill.left() + 8.0, pill.center().y - tg2.size().y * 0.5), tg2, pal.ink_dim);
     }
     y += bx + 14.0;
 
-    // ⑦ 朱批：alert_wash 淡底 + alert 字，只给错误说明
-    let alert = if zh { "引文出处找不到，请核对第 12 行。" } else { "Citation not found — check line 12." };
+    // 警示色：alert_wash 淡底 + alert 短标签。
+    let alert = if zh { "警示文字" } else { "Alert text" };
     let ag = p.layout(alert.to_string(), font_prop(11.5), pal.danger, (w - 20.0).max(40.0));
     let bh = ag.size().y + 12.0;
     let block = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(w, bh));
@@ -847,30 +722,13 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut LumenApp, ctx: &egui::Context, zh:
     ui.add_space(24.0);
     let custom_active = theme::preset_id() == "custom";
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(if zh { "自定四色" } else { "Your own four" }).size(13.5).color(theme::ink()));
+        ui.label(egui::RichText::new(if zh { "自定四色" } else { "Custom colors" }).size(13.5).color(theme::ink()));
         if custom_active {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(if zh { "● 使用中 · 自定义" } else { "● In use · Custom" }).size(11.5).color(theme::accent()));
+                ui.label(egui::RichText::new(if zh { "● 使用中" } else { "● In use" }).size(11.5).color(theme::accent()));
             });
         }
     });
-    ui.add_space(2.0);
-    let status_line = if custom_active {
-        if zh {
-            "这四支是你自己选的；其余颜色由它们算出来。浅色 / 深色共用这组自定义色。".to_string()
-        } else {
-            "These four are yours; every other color is derived from them. Light and dark share the same custom palette.".to_string()
-        }
-    } else {
-        let cur = theme::preset_by_id(theme::preset_id());
-        let nm = cur.map(|p| if zh { p.name_zh } else { p.name_en }).unwrap_or("");
-        if zh {
-            format!("改动任意一支颜色，就从「{nm}」切到自定义。")
-        } else {
-            format!("Change any of the four colors to leave \"{nm}\" for a custom palette.")
-        }
-    };
-    ui.label(egui::RichText::new(status_line).size(11.5).color(theme::ink_dim()));
     ui.add_space(10.0);
 
     let cols = if inner_w >= 560.0 { 2usize } else { 1usize };
@@ -919,15 +777,10 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut LumenApp, ctx: &egui::Context, zh:
         if kit::activated(ui, &resp) {
             swatch_click = Some(i);
         }
-        // 中间：角色名 + 一句人话（可折行，裁到两行高）。
+        // 中间：只显示标准角色名，不配解释句。
         let mid_x = swatch.right() + 10.0;
-        let mid_w = (hex_rect.left() - 8.0 - mid_x).max(40.0);
         let ng = p.layout_no_wrap(role_name(i, zh).to_string(), font_prop(13.0), theme::ink());
-        p.galley(Pos2::new(mid_x, cell.top() + 4.0), ng, theme::ink());
-        let hint_pos = Pos2::new(mid_x, cell.top() + 23.0);
-        let hg = p.layout(role_hint(i, zh).to_string(), font_prop(11.5), theme::ink_dim(), mid_w);
-        let hint_clip = Rect::from_min_size(hint_pos, Vec2::new(mid_w, CELL_H - 25.0));
-        p.with_clip_rect(hint_clip).galley(hint_pos, hg, theme::ink_dim());
+        p.galley(Pos2::new(mid_x, cell.center().y - ng.size().y * 0.5), ng, theme::ink());
         // 右：十六进制墨池（不合法时 alert_wash + 错误说明挂 a11y description）。
         let bad = eval.bad_field == Some(i);
         let err_text = if bad { syntax_message(i, zh) } else { String::new() };
@@ -972,7 +825,7 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut LumenApp, ctx: &egui::Context, zh:
     // ---------------- 应用按钮 + 保存回执 ----------------
     ui.add_space(12.0);
     let (_, apply_row) = ui.allocate_space(Vec2::new(inner_w, 30.0));
-    let apply_label = if zh { "应用这四色" } else { "Apply these four" };
+    let apply_label = if zh { "应用" } else { "Apply" };
     let apply_font = font_prop(12.5);
     let atw = p.layout_no_wrap(apply_label.to_string(), apply_font.clone(), theme::paper()).size().x;
     let abw = (atw + 32.0).max(116.0);
@@ -999,7 +852,7 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut LumenApp, ctx: &egui::Context, zh:
         p.text(
             Pos2::new(apply_row.right(), apply_row.center().y),
             Align2::RIGHT_CENTER,
-            if zh { "已应用并记住" } else { "Applied and saved" },
+            if zh { "已应用" } else { "Applied" },
             font_prop(11.5),
             theme::ink_dim(),
         );

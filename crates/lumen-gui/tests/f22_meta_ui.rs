@@ -673,7 +673,7 @@ fn inspector_gives_clear_next_step_outside_a_project() {
     let out = h.settle(3);
     let txt = panel_text(&h, &out);
     assert!(txt.contains("检查器") && txt.contains("检查器只对工程里的文档生效"), "{txt}");
-    assert!(txt.contains("先打开或新建一个工程"), "{txt}");
+    assert!(txt.contains("先打开或新建工程"), "{txt}");
     assert!(h.app.inspector.hits.save.is_none() && h.app.inspector.hits.synopsis.is_none());
     assert!(!h.app.inspector_save(), "非工程保存应失败");
     assert!(h.app.inspector.status_line.as_ref().map(|n| n.error).unwrap_or(false));
@@ -689,7 +689,7 @@ fn inspector_gives_clear_next_step_outside_a_project() {
     let out = h.settle(3);
     let txt = panel_text(&h, &out);
     assert!(txt.contains("这份文档还没有保存到工程里"), "{txt}");
-    assert!(txt.contains("保存为项目"), "要说清下一步怎么存进工程：{txt}");
+    assert!(txt.contains("保存进工程"), "要给出下一步：{txt}");
     assert!(h.app.inspector.hits.save.is_none());
     h.tap(Key::Escape);
 

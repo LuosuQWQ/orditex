@@ -485,7 +485,7 @@ fn gate_message(gate: &HistoryGate, zh: bool) -> String {
         HistoryGate::Ready { .. } => String::new(),
         HistoryGate::NoProject => {
             if zh {
-                "版本历史只在工程里可用。先打开或新建一个工程，快照会保存在工程的 .lumen/snapshots 文件夹里。"
+                "版本历史只在工程里可用。"
                     .to_string()
             } else {
                 "Version history is available in projects only. Open or create a project first; snapshots are kept in its .lumen/snapshots folder."
@@ -494,7 +494,7 @@ fn gate_message(gate: &HistoryGate, zh: bool) -> String {
         }
         HistoryGate::NoPath => {
             if zh {
-                "当前文档还没有保存到工程里。先把它保存进工程，就能为它拍快照。".to_string()
+                "当前文档尚未保存到工程。".to_string()
             } else {
                 "This document has not been saved into a project yet. Save it inside a project to use snapshots."
                     .to_string()
@@ -502,7 +502,7 @@ fn gate_message(gate: &HistoryGate, zh: bool) -> String {
         }
         HistoryGate::OutsideProject => {
             if zh {
-                "当前文档不在打开的工程里，快照只适用于工程内的文档。".to_string()
+                "当前文档不在打开的工程中。".to_string()
             } else {
                 "This document is outside the open project. Snapshots are only available for documents inside the project."
                     .to_string()
@@ -680,7 +680,7 @@ impl LumenApp {
             Ok(b) => b,
             Err(e) => {
                 let msg = if zh {
-                    format!("读取快照失败：{e}。这份快照暂时不能查看或恢复，请换一份试试。")
+                    format!("读取快照失败：{e}")
                 } else {
                     format!("Could not read the snapshot: {e}. It cannot be viewed or restored right now; try another snapshot.")
                 };
@@ -868,7 +868,7 @@ impl LumenApp {
                     });
                 }
                 msg.push_str(if zh {
-                    "按 Ctrl+Z 可以撤销这次恢复。"
+                    "Ctrl+Z 可撤销恢复。"
                 } else {
                     " Press Ctrl+Z to undo the restore."
                 });
@@ -879,7 +879,7 @@ impl LumenApp {
                 // 失败：buffer 不动。store 可能在失败前已拍过安全快照，刷新列表让用户看到真实情况。
                 self.history_reload();
                 let msg = if zh {
-                    format!("恢复失败：{e}。当前文档没有改动。")
+                    format!("恢复失败：{e}")
                 } else {
                     format!("Restore failed: {e}. The current document was left unchanged.")
                 };
@@ -942,7 +942,7 @@ impl LumenApp {
 /// 底部说明：恢复前 store 会先替磁盘状态拍一份（编辑器里未保存的另有安全快照）。
 fn footer_note(zh: bool) -> &'static str {
     if zh {
-        "恢复前会自动再拍一份当前状态。"
+        "恢复前会自动创建快照。"
     } else {
         "Restore first saves the current state as a snapshot."
     }
@@ -1120,7 +1120,7 @@ fn panel_ui(
 
     ui.label(
         egui::RichText::new(if zh {
-            "快照会连同未保存的改动一起保存。"
+            "快照包含未保存的改动。"
         } else {
             "Snapshots include unsaved edits."
         })
@@ -1177,7 +1177,7 @@ fn panel_ui(
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(if zh {
-                            "点下面的「拍一份快照」，把此刻的稿子存一份。"
+                            "点击「拍一份快照」保存当前版本。"
                         } else {
                             "Click \"Take snapshot\" below to save the draft as it is now."
                         })
@@ -1330,12 +1330,12 @@ fn panel_ui(
                 if selected.is_none() {
                     let hint = if metas.is_empty() {
                         if zh {
-                            "拍了第一份快照后，选中它，这里会显示它和当前内容的逐行差异。"
+                            "选择一份快照查看差异。"
                         } else {
                             "Once you take a snapshot, select it to see its line-by-line differences from the current text here."
                         }
                     } else if zh {
-                        "在左侧选一份快照，看看它和当前内容差在哪。"
+                        "选择一份快照查看差异。"
                     } else {
                         "Select a snapshot on the left to see how it differs from the current text."
                     };

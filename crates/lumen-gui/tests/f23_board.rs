@@ -507,7 +507,7 @@ fn board_entry_is_reachable_from_menu_palette_and_shortcut() {
     let txt = panel_text(&h, &out);
     assert!(txt.contains("卡片") && txt.contains("只在工程里可用"), "{txt}");
     assert!(!txt.contains("大纲") && !txt.contains("Outliner"), "卡片空态不应再提大纲：{txt}");
-    assert!(txt.contains("打开文件夹"), "空态要给下一步：{txt}");
+    assert!(txt.contains("先打开或新建一个工程"), "空态要给下一步：{txt}");
     assert!(h.panel_rect().width() > 0.0, "面板应真的画出来");
     assert!(!h.app.palette_open && !h.app.find_open && !h.app.history_open && !h.app.inspector_open, "不该顺带打开别的浮层");
     assert_eq!(h.app.docs.len(), 1, "Ctrl+Shift+O 不该当成 Ctrl+O 打开文件对话框");
@@ -640,7 +640,7 @@ fn board_empty_states_speak_both_languages_and_give_next_steps() {
     h.app.lang = Lang::En;
     let out = h.settle(3);
     let txt = panel_text(&h, &out);
-    for want in ["Corkboard", "All documents are archived", "Restore one"] {
+    for want in ["Corkboard", "All documents are archived", "Restore a document"] {
         assert!(txt.contains(want), "英文全归档空态缺「{want}」：{txt}");
     }
     assert!(!has_cjk(&txt), "英文全归档空态夹了中文：{txt}");
@@ -661,7 +661,7 @@ fn board_empty_states_speak_both_languages_and_give_next_steps() {
     h.app.board_open_panel();
     let out = h.settle(4);
     let txt = panel_text(&h, &out);
-    for want in ["卡片", "Lost A", "Lost B", "缺失", "都不在磁盘上了", "重新切回卡片视图"] {
+    for want in ["卡片", "Lost A", "Lost B", "缺失", "稿件不在磁盘上", "检查工程文件夹"] {
         assert!(txt.contains(want), "中文全缺失说明缺「{want}」：{txt}");
     }
     assert!(!txt.contains("大纲") && !txt.contains("Outliner"), "全缺失说明也不该再提大纲：{txt}");
@@ -680,7 +680,7 @@ fn board_empty_states_speak_both_languages_and_give_next_steps() {
     h.app.lang = Lang::En;
     let out = h.settle(3);
     let txt = panel_text(&h, &out);
-    for want in ["None of these documents are on disk", "Missing", "Lost A", "Lost B"] {
+    for want in ["Documents are missing from disk", "Check the project folder", "Missing", "Lost A", "Lost B"] {
         assert!(txt.contains(want), "英文全缺失说明缺「{want}」：{txt}");
     }
     assert!(!has_cjk(&txt), "英文全缺失说明夹了中文：{txt}");
@@ -1604,7 +1604,7 @@ fn board_fits_small_window_in_corkboard_only_both_languages() {
     let screen2 = Rect::from_min_size(Pos2::ZERO, h2.size);
     assert!(screen2.contains_rect(hit3.panel), "英文小窗卡片墙面板跑出窗口：{:?}", hit3.panel);
     let txt = panel_text(&h2, &out);
-    for want in ["Corkboard", "Chapter One", "Rain on the window. She opens the door.", "Open document", "Move up", "Esc returns to the editor"] {
+    for want in ["Corkboard", "Chapter One", "Rain on the window. She opens the door.", "Open document", "Move up", "Esc returns"] {
         assert!(txt.contains(want), "英文小窗卡片墙缺「{want}」：\n{txt}");
     }
     for gone in ["Corkboard & Outliner", "Outliner", "Outline", "Status", "Draft", "Revising", "Final", "A handwritten note about the visitor."] {

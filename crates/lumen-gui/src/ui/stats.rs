@@ -178,27 +178,27 @@ pub fn title(zh: bool) -> &'static str {
 /// 非工程空态：一句发生了什么 + 一句下一步。
 pub fn no_project_copy(zh: bool) -> (&'static str, &'static str) {
     if zh {
-        ("写作统计只在工程里可用", "先打开或新建一个工程；之后这里会记下你每天写了多少字，以及每一章的进度。")
+        ("写作统计只在工程里可用", "先打开或新建一个工程。")
     } else {
-        ("Writing stats need a project", "Open or create a project first. Then this page keeps track of what you write each day and how far each chapter has come.")
+        ("Writing stats need a project", "Open or create a project first.")
     }
 }
 
 /// manifest 里还没有任何正文文档时的空态。
 pub fn no_chapters_copy(zh: bool) -> (&'static str, &'static str) {
     if zh {
-        ("还没有可以统计的章节", "在左侧 Binder 里新建一篇文档，写上几个字，这里就会出现它的字数。")
+        ("还没有可以统计的章节", "在 Binder 中新建文档。")
     } else {
-        ("No chapters to count yet", "Create a document in the Binder and write a few words. Its count will show up here.")
+        ("No chapters to count yet", "Create a document in the Binder.")
     }
 }
 
 /// 有章节、但还没有任何字数记录时的引导（不卖萌，给下一步）。
 pub fn first_words_hint(zh: bool) -> &'static str {
     if zh {
-        "还没有记下任何字数。打开任意一章写上几个字，这里就会开始计数。"
+        "还没有字数记录。"
     } else {
-        "No word counts recorded yet. Open a chapter and write a few words; the counts will start here."
+        "No word counts recorded yet."
     }
 }
 
@@ -237,9 +237,9 @@ pub fn met_chapter_label(zh: bool) -> &'static str {
 }
 pub fn no_daily_goal_hint(zh: bool) -> &'static str {
     if zh {
-        "还没设日目标。在下面填一个数，这里就有进度可看。"
+        "未设置日目标。"
     } else {
-        "No daily goal yet. Enter one below and progress will show up here."
+        "No daily goal set."
     }
 }
 pub fn remaining_text(left: u32, zh: bool) -> String {
@@ -280,7 +280,7 @@ pub fn goal_field_error(which: usize, raw: &str, zh: bool) -> String {
     let label = field_label(zh, which);
     let got = raw.trim();
     if zh {
-        format!("{label}要填 0 或正整数（0 = 不设目标），收到「{got}」")
+        format!("{label}要填 0 或正整数，收到「{got}」")
     } else {
         format!("{label} must be 0 or a positive whole number (0 = no goal); got \"{got}\"")
     }
@@ -289,7 +289,7 @@ pub fn goal_field_error(which: usize, raw: &str, zh: bool) -> String {
 /// 统计文件写盘失败时就地显示的话（说清发生了什么 + 下一步）。
 pub fn save_error_text(err: &str, zh: bool) -> String {
     if zh {
-        format!("统计写盘失败：{err}。稍后会自动重试；也可以点「保存目标」立刻重试。")
+        format!("统计保存失败：{err}。")
     } else {
         format!("Couldn't save the stats file: {err}. It will be retried shortly; choose Save goals to retry now.")
     }
@@ -333,10 +333,8 @@ pub fn chapter_status(words: Option<u32>, goal: u32, zh: bool) -> &'static str {
 
 pub fn legend(zh: bool, with_goal: bool) -> &'static str {
     match (zh, with_goal) {
-        (true, true) => "○ 未动笔   ◐ 在写   ● 已达章节目标",
-        (true, false) => "○ 未动笔   ◐ 在写（设了章节目标后，达标的章节记作 ●）",
-        (false, true) => "○ Not started   ◐ In progress   ● Chapter goal reached",
-        (false, false) => "○ Not started   ◐ In progress (set a chapter goal and reached chapters turn ●)",
+        (true, _) => "○ 未动笔   ◐ 在写   ● 已达章节目标",
+        (false, _) => "○ Not started   ◐ In progress   ● Chapter goal reached",
     }
 }
 
@@ -715,7 +713,7 @@ impl LumenApp {
                     store.set_goals(old);
                 }
                 let text = if zh {
-                    format!("目标没保存成功：{e}。原目标没变；检查工程目录是否可写后，再点「保存目标」重试。")
+                    format!("目标保存失败：{e}。原目标未改动。")
                 } else {
                     format!("Couldn't save the goals: {e}. The old goals are unchanged; check that the project folder is writable, then choose Save goals again.")
                 };

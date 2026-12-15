@@ -271,7 +271,7 @@ fn evaluate_draft_reports_bad_field_correction_and_fallback() {
         assert!(has_cjk(appearance::role_hint(i, true)));
         assert!(!has_cjk(appearance::role_hint(i, false)));
         assert!(appearance::syntax_message(i, true).contains("6 位十六进制"));
-        assert!(appearance::syntax_message(i, false).contains("6 hex digits"));
+        assert!(appearance::syntax_message(i, false).contains("6-digit hex"));
     }
 }
 
@@ -288,9 +288,9 @@ fn issue_messages_explain_auto_fixes_and_unfixable_warnings_in_both_languages() 
         let joined = msgs.iter().map(|m| m.text.clone()).collect::<Vec<_>>().join("\n");
         assert!(joined.contains("#B8C8E8") && joined.contains(&theme::color_to_hex(fixed.accent)), "应写出 from → to：{joined}");
         if zh {
-            assert!(joined.contains("已朝墨色方向"), "{joined}");
+            assert!(joined.contains("已加深"), "{joined}");
         } else {
-            assert!(joined.contains("deepened toward your ink"), "{joined}");
+            assert!(joined.contains("Deepened"), "{joined}");
             assert!(!has_cjk(&joined), "英文提示夹了中文：{joined}");
         }
     }
@@ -304,7 +304,7 @@ fn issue_messages_explain_auto_fixes_and_unfixable_warnings_in_both_languages() 
         if zh {
             assert!(warn.text.contains("太像") && warn.text.contains("仍可使用"), "{}", warn.text);
         } else {
-            assert!(warn.text.contains("too similar") && warn.text.contains("still works"), "{}", warn.text);
+            assert!(warn.text.contains("too similar") && warn.text.contains("Still usable"), "{}", warn.text);
             assert!(!has_cjk(&warn.text), "{}", warn.text);
         }
     }
@@ -324,8 +324,8 @@ fn issue_messages_explain_auto_fixes_and_unfixable_warnings_in_both_languages() 
         assert!(!m.text.trim().is_empty());
     }
     assert!(en[1].text.contains("Still usable"));
-    assert!(en[0].text.contains("darkened"));
-    assert!(en[4].level == MsgLevel::Warning && en[4].text.contains("choose a lighter or darker paper"));
+    assert!(en[0].text.contains("Deepened"));
+    assert!(en[4].level == MsgLevel::Warning && en[4].text.contains("Adjust the paper color"));
     let zh = appearance::issue_messages(&all, true);
     for m in &zh {
         assert!(has_cjk(&m.text), "中文 issue 文案应是中文：{}", m.text);
@@ -359,7 +359,7 @@ fn appearance_paints_six_real_paper_cards_selected_slot_and_live_proof() {
     assert_eq!(presets.len(), 6);
     for (i, preset) in presets.iter().enumerate() {
         let slot = hits.presets[i];
-        assert!(slot.width() > 200.0 && slot.height() > 120.0, "第 {i} 张色卡应有真实版面：{slot:?}");
+        assert!(slot.width() > 200.0 && slot.height() >= 80.0, "第 {i} 张紧凑色卡应有真实版面：{slot:?}");
         let pal = Pal::derive(preset.spec(Mode::Light), Mode::Light);
         let sheet = slot.shrink(4.0);
         assert!(has_fill(&out, sheet, pal.paper), "第 {i} 张卡的内页必须是该预设自己的 paper 色（{}）", preset.id);
@@ -368,8 +368,11 @@ fn appearance_paints_six_real_paper_cards_selected_slot_and_live_proof() {
     assert!(has_fill(&out, hits.presets[0], theme::accent_sel()), "默认选中的色卡外槽 = accent_sel");
     assert!(!has_fill(&out, hits.presets[2], theme::accent_sel()), "未选中的色卡不应有 accent_sel 衬底");
     let txt = painted_text(&out);
-    for want in ["宣纸·蓝黑", "夜读·灯下", "青瓷", "牛皮·铅笔", "白纸·黑墨", "原稿·赭石", "● 使用中", "暖纸、蓝黑钢笔水、朱笔改稿"] {
-        assert!(txt.contains(want), "样本册缺「{want}」");
+    for want in ["宣纸·蓝黑", "夜读·灯下", "青瓷", "牛皮·铅笔", "白纸·黑墨", "原稿·赭石", "● 使用中", "示例文字", "正文文字", "次要文字", "强调文字", "主要按钮", "次要按钮", "警示文字"] {
+        assert!(txt.contains(want), "配色页缺关键短标签「{want}」");
+    }
+    for gone in ["暖纸、蓝黑钢笔水", "深暖黑纸、象牙字", "凉干净", "手账感", "原教旨", "旧书稿味", "雨夜校稿", "纸很安静", "墨在灯下慢慢干", "第 2 稿", "第三章 · 雨夜", "搜索手稿", "保存手稿", "导出副本", "引文出处找不到", "定稿", "草稿", "仅本章", "已朝墨色方向加深", "这四支是你自己选的", "改动任意一支颜色"] {
+        assert!(!txt.contains(gone), "外观页已撤的废话/伪故事仍出现「{gone}」");
     }
     // 实时小样：候选配色 = 当前默认浅色；纸面、alert_wash 朱批、accent_sel 选中行、主按钮墨块都在。
     let pal = Pal::derive(theme::current_spec(), Mode::Light);
@@ -481,7 +484,7 @@ fn custom_low_contrast_accent_is_corrected_explained_and_persisted_as_effective(
     assert_eq!(theme::current_spec(), baseline);
     let out = h.settle(2);
     let txt = painted_text(&out);
-    assert!(txt.contains("已朝墨色方向加深"), "低对比强调色应显示「已自动修正」的中性说明：{txt}");
+    assert!(txt.contains("已加深") && txt.contains("强调色对比度不足"), "低对比强调色应显示简短修正说明：{txt}");
     assert!(txt.contains("#F4E98C"), "说明里应写出用户输入的原始色值");
     let raw = spec("#FBF8F3", "#2A241E", "#F4E98C", "#8E443D");
     let expected = theme::validate(raw, Mode::Light).adjusted.expect("应给出修正候选");
@@ -504,8 +507,8 @@ fn custom_low_contrast_accent_is_corrected_explained_and_persisted_as_effective(
     let disk = Config::load();
     assert_eq!(disk.theme_custom.as_ref().and_then(|c| c.to_spec()), Some(expected), "磁盘上应能重读出修正后的四色");
     let txt = painted_text(&out);
-    assert!(txt.contains("已应用并记住"), "提交成功应有安静的回执：{txt}");
-    assert!(txt.contains("已朝墨色方向加深"), "修正说明继续保留到用户再改动：{txt}");
+    assert!(txt.contains("已应用") && !txt.contains("已应用并记住"), "提交成功只留短回执「已应用」：{txt}");
+    assert!(txt.contains("已加深"), "修正说明继续保留到用户再改动：{txt}");
     assert!(painted_rects(&out).iter().any(|r| r.fill == theme::surface_2() && r.rect.width() > 200.0), "修正说明应是中性 surface_2 提示块");
 
     // 模拟重启：清运行时 → apply_config(Config::load) → 仍是自定义 + 生效四色
@@ -547,8 +550,8 @@ fn invalid_hex_does_not_apply_says_why_and_a_fixed_value_can_then_apply() {
     assert!(!Config::path().map(|p| p.exists()).unwrap_or(false), "非法输入不应触发任何写盘");
     assert!(has_fill(&out, hits.hex[1], theme::alert_wash()), "出错的墨池底 = alert_wash（压过 focus）");
     let txt = painted_text(&out);
-    assert!(txt.contains("墨要填 6 位十六进制，例如 #2F5573"), "语法错误应指出是哪一支、怎么改：{txt}");
-    assert!(txt.contains("现在用的还是上一次的配色"), "应说明上一次配色仍在生效：{txt}");
+    assert!(txt.contains("墨需填写 6 位十六进制颜色，例如 #2F5573"), "语法错误应指出字段、格式和例子：{txt}");
+    assert!(txt.contains("当前仍使用上一次有效配色"), "应说明上一次配色仍在生效：{txt}");
     // 应用按钮此时是禁用的墨块（向纸退 55%）；点了也不生效
     assert!(has_fill(&out, hits.apply_custom, theme::mix(theme::ink(), theme::paper(), 0.55)), "语法不合法时应用按钮应禁用");
     let _ = h.click_at(hits.apply_custom.center());
@@ -560,7 +563,7 @@ fn invalid_hex_does_not_apply_says_why_and_a_fixed_value_can_then_apply() {
     // 把出错的那支墨色改对（深松烟绿，过 7:1）→ 语法说明消失，可应用、全局切换、写盘
     h.set_hex(1, "#1F2A24");
     let out = h.settle(2);
-    assert!(!painted_text(&out).contains("要填 6 位十六进制"), "改对后语法说明应消失");
+    assert!(!painted_text(&out).contains("需填写 6 位十六进制颜色"), "改对后语法说明应消失");
     let hits = h.hits();
     assert!(has_fill(&out, hits.apply_custom, theme::ink()), "有效草稿时应用按钮恢复为可用墨印");
     let _ = h.click_at(hits.apply_custom.center());
@@ -587,7 +590,7 @@ fn accent_too_close_to_alert_shows_a_warning_but_still_applies_and_saves() {
     // 在两个字段间切换不应提前提交中间状态
     assert_eq!(theme::preset_id(), theme::DEFAULT_PRESET, "只编辑未点应用时不应改全局主题");
     let txt = painted_text(&out);
-    assert!(txt.contains("强调色和警示色看起来太像"), "应显示不可自动修的色相提醒：{txt}");
+    assert!(txt.contains("强调色和警示色太像"), "应显示不可自动修的色相提醒：{txt}");
     assert!(txt.contains("仍可使用"), "提醒必须明说仍可使用：{txt}");
     let hits = h.hits();
     let _ = h.click_at(hits.apply_custom.center());
@@ -599,8 +602,8 @@ fn accent_too_close_to_alert_shows_a_warning_but_still_applies_and_saves() {
     assert_eq!(theme::current_spec(), raw);
     assert_eq!(Config::load().theme_custom.and_then(|c| c.to_spec()), Some(raw), "仍可正常保存");
     let txt = painted_text(&out);
-    assert!(txt.contains("已应用并记住"));
-    assert!(txt.contains("强调色和警示色看起来太像"), "警示说明在应用后继续保留（因为配色仍如此）");
+    assert!(txt.contains("已应用") && !txt.contains("已应用并记住"));
+    assert!(txt.contains("强调色和警示色太像"), "警示说明在应用后继续保留（因为配色仍如此）");
     // 这是需要人看一眼的提醒 → alert_wash 底；文案已说「仍可使用」
     let pr = h.hits().preview;
     let _ = pr;
@@ -619,39 +622,15 @@ fn english_page_cards_proof_and_syntax_message_are_fully_localized() {
     let area = h.ctx.memory(|m| m.area_rect(egui::Id::new("prefs"))).expect("prefs Area");
     let txt = texts_in(&out, area).join("\n");
     for want in [
-        "Settings",
-        "Appearance",
-        "Fonts & size",
-        "Language & startup",
-        "Saving & recovery",
-        "Light & dark",
-        "Light",
-        "Dark",
-        "● In use",
-        "Xuan Paper · Blue-Black",
-        "Night Reading · Lamplight",
-        "Your own four",
-        "Paper",
-        "Ink",
-        "Accent",
-        "Alert",
-        "The base color; panels, sidebar and chrome are mixed from it and ink",
-        "Errors, danger and destructive marks only",
-        "Apply these four",
-        "Night proofing",
-        "The paper is quiet.",
-        "Ink dries slowly.",
-        "Draft 2 · 1,280 words",
-        "Ch. 3 · Rainy Night",
-        "Search drafts…",
-        "Save",
-        "Export",
-        "Citation not found — check line 12.",
-        "Reset",
-    ] {
+        "Settings", "Appearance", "Fonts & size", "Language & startup", "Saving & recovery",
+        "Light & dark", "Light", "Dark", "● In use", "Xuan Paper · Blue-Black", "Night Reading · Lamplight",
+        "Custom colors", "Paper", "Ink", "Accent", "Alert", "Apply",
+        "Sample text", "Body text", "Secondary text", "Accent text", "Primary", "Secondary", "Input text", "Unchecked", "Checked", "Tag", "Alert text", "Reset",
+    ]{
         assert!(txt.contains(want), "英文外观页缺「{want}」。实际文字：\n{txt}");
     }
     assert!(!has_cjk(&txt), "英文外观页里夹了中文：\n{txt}");
+    for gone in ["your own four", "The base color", "Errors, danger", "Night proofing", "The paper is quiet", "Ink dries slowly", "Draft 2", "Rainy Night", "Search drafts", "Save drafts", "Citation not found", "Apply these four"] { assert!(!txt.contains(gone), "English appearance still shows removed copy: {gone}\n{txt}"); }
     // 切换深色英文仍正常，按钮/标签保持英文
     let hits = h.hits();
     let _ = h.click_at(hits.modes[1].center());
@@ -661,7 +640,7 @@ fn english_page_cards_proof_and_syntax_message_are_fully_localized() {
     h.set_hex(2, "ZZZ");
     let out = h.settle(2);
     let txt = texts_in(&out, area).join("\n");
-    assert!(txt.contains("Accent needs 6 hex digits, like #2F5573."), "英文语法说明缺失或仍是中文：\n{txt}");
+    assert!(txt.contains("Accent needs a 6-digit hex color, e.g. #2F5573."), "英文语法说明缺失或仍是中文：\n{txt}");
     assert!(txt.contains("The last valid palette is still in use"), "英文应说明上一次配色仍在用：\n{txt}");
     assert!(!has_cjk(&txt), "英文错误态夹了中文：\n{txt}");
     assert!(has_fill(&out, h.hits().hex[2], theme::alert_wash()), "非法 accent 墨池 = alert_wash");
@@ -691,16 +670,16 @@ fn appearance_exposes_accessible_roles_names_selection_and_descriptions() {
         upd.nodes.iter().map(|(_, n)| n).find(|n| pred(n.name().as_deref().unwrap_or(""))).unwrap_or_else(|| panic!("无障碍树缺节点；现有名字样本：{:?}", upd.nodes.iter().filter_map(|(_, n)| n.name()).take(30).collect::<Vec<_>>()))
     };
     // 六张色卡：RadioButton、名字含预设名+气质、选中态与 toggled 正确、描述有四色 hex
-    let xuan = node(&|s| s.starts_with("宣纸·蓝黑："));
+    let xuan = node(&|s| s.starts_with("宣纸·蓝黑") && !s.contains("："));
     assert_eq!(xuan.role(), Role::RadioButton);
-    assert!(xuan.name().unwrap().contains("暖纸、蓝黑钢笔水、朱笔改稿"));
+    assert_eq!(xuan.name().unwrap(), "宣纸·蓝黑", "读屏只报标准主题名，不朗读已撤描述");
     assert_eq!(xuan.is_selected(), Some(true), "默认选中的宣纸卡应 selected=true");
     assert_eq!(xuan.toggled(), Some(egui::accesskit::Toggled::True));
     let desc = xuan.description().unwrap_or_default();
     for hx in ["paper #FBF8F3", "ink #2A241E", "accent #2F5573", "alert #8E443D"] {
         assert!(desc.contains(hx), "色卡 description 应读出四色（读屏能知道这张卡长什么样）：{desc}");
     }
-    let qc = node(&|s| s.starts_with("青瓷："));
+    let qc = node(&|s| s.starts_with("青瓷") && !s.contains("："));
     assert_eq!(qc.role(), Role::RadioButton);
     assert_eq!(qc.is_selected(), Some(false));
     assert_eq!(qc.toggled(), Some(egui::accesskit::Toggled::False));
@@ -717,7 +696,7 @@ fn appearance_exposes_accessible_roles_names_selection_and_descriptions() {
         let inp = node(&|s| s == format!("{role}的十六进制颜色"));
         assert_eq!(format!("{:?}", inp.role()), "TextInput", "{role} hex 应为文本输入");
     }
-    let apply = node(&|s| s == "应用这四色");
+    let apply = node(&|s| s == "应用");
     assert_eq!(apply.role(), Role::Button);
     assert!(!apply.is_disabled(), "有效草稿时应用按钮可用");
     // 无效 hex：invalid=True、description 念出完整中文错误、应用按钮 disabled
@@ -737,8 +716,8 @@ fn appearance_exposes_accessible_roles_names_selection_and_descriptions() {
     let inp = upd2.nodes.iter().map(|(_, n)| n).find(|n| n.name().as_deref() == Some("强调的十六进制颜色")).unwrap();
     assert!(format!("{:?}", inp.invalid()).contains("True"), "非法 hex 应标 invalid：{:?}", inp.invalid());
     let d = inp.description().unwrap_or_default();
-    assert!(d.contains("强调要填 6 位十六进制") && d.contains("现在用的还是上一次的配色"), "读屏应能听到哪里错、怎么改：{d}");
-    let apply2 = upd2.nodes.iter().map(|(_, n)| n).find(|n| n.name().as_deref() == Some("应用这四色")).unwrap();
+    assert!(d.contains("强调需填写 6 位十六进制颜色") && d.contains("当前仍使用上一次有效配色"), "读屏应能听到哪里错、怎么改：{d}");
+    let apply2 = upd2.nodes.iter().map(|(_, n)| n).find(|n| n.name().as_deref() == Some("应用")).unwrap();
     assert!(apply2.is_disabled(), "草稿非法时应用按钮应对读屏标 disabled");
     reset_theme();
     let _ = std::fs::remove_dir_all(&root);
@@ -811,10 +790,10 @@ fn failed_persist_is_visible_and_rolls_back_runtime_and_config() {
     // 失败可见：外观页就地中文说明（已回滚、没有生效）；全局 last_error 由 app 的 toast 消费，可能在若干帧后自动消失，
     // 所以这里以常驻在草稿里的就地错误为准（它直到用户下一次成功提交/编辑才清）。
     let txt = painted_text(&out);
-    assert!(txt.contains("配色没能写入配置"), "外观页应就地报错：{txt}");
-    assert!(txt.contains("已回滚到刚才的配色"), "错误必须说清已经回滚：{txt}");
-    assert!(txt.contains("这次改动没有生效"), "错误必须说清改动未生效：{txt}");
-    assert!(!txt.contains("已应用并记住"), "失败时不能显示成功回执");
+    assert!(txt.contains("配色写入失败"), "外观页应就地报错：{txt}");
+    assert!(txt.contains("已回滚"), "错误必须说清已经回滚：{txt}");
+    assert!(txt.contains("没有生效"), "错误必须说清改动未生效：{txt}");
+    assert!(!txt.contains("已应用"), "失败时不能显示成功回执");
     // 选中标记仍在原卡，青瓷卡没有误亮
     let hits = h.hits();
     assert!(has_fill(&out, hits.presets[0], theme::accent_sel()), "回滚后仍应是宣纸·蓝黑被选中");

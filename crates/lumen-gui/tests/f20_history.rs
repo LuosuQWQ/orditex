@@ -423,7 +423,7 @@ fn history_outside_project_shows_clear_hints_in_both_languages() {
     h.app.lang = Lang::Zh;
     let out = h.settle(3);
     let joined = texts_in(&out, h.area("history").unwrap()).join("\n");
-    assert!(joined.contains("不在打开的工程里"), "{joined}");
+    assert!(joined.contains("不在打开的工程中"), "{joined}");
     assert!(!joined.contains("Version history"));
 
     h.tap(Key::Escape);
@@ -597,8 +597,8 @@ fn history_entry_is_reachable_from_menu_palette_and_shortcut() {
 
     let pal = lumen_gui::ui::palette::all_items_for_test();
     let item = pal.iter().find(|(id, _, _)| *id == "view.history").expect("命令面板缺 view.history");
-    assert_eq!(item.1, "版本历史（快照）");
-    assert_eq!(item.2, "Version history (snapshots)");
+    assert_eq!(item.1, "版本历史");
+    assert_eq!(item.2, "Version history");
     assert!(!has_cjk(item.2), "命令面板英文名夹了中文");
     let visible_proj = lumen_gui::ui::palette::visible_items_for_test(&app);
     assert!(visible_proj.iter().any(|(id, ..)| *id == "view.history"), "有工程时命令面板应出现版本历史");

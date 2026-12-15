@@ -97,9 +97,9 @@ pub const STATS_ID: &str = "status_stats";
 /// P3a：统计段的点击提示（一行；tooltip 与 `StatusHits::hover_hint` 共用）
 pub fn stats_hint(zh: bool) -> &'static str {
     if zh {
-        "查看写作统计"
+        "写作统计"
     } else {
-        "View writing stats"
+        "Statistics"
     }
 }
 
@@ -441,13 +441,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             "mode",
             r,
             &resp,
-            if zh {
-                "渲染档位：全显示 / 隐藏标记 / 仅当前行"
-            } else {
-                "Render mode: all / hidden / cursor line"
-            },
+            if zh { "渲染档位" } else { "Render mode" },
         );
-        let resp = resp.on_hover_text(if zh { "渲染档位：全显示 / 隐藏标记 / 仅当前行" } else { "Render mode" });
+        let resp = resp.on_hover_text(if zh { "渲染档位" } else { "Render mode" });
         if resp.clicked() {
             app.cycle_render_mode();
         }
@@ -470,13 +466,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             "enc",
             r,
             &resp,
-            if zh {
-                "编码：UTF-8 / UTF-8 BOM（保存时按它写回）"
-            } else {
-                "Encoding: UTF-8 / UTF-8 BOM"
-            },
+            if zh { "编码" } else { "Encoding" },
         );
-        let resp = resp.on_hover_text(if zh { "编码：UTF-8 / UTF-8 BOM（保存时按它写回）" } else { "Encoding" });
+        let resp = resp.on_hover_text(if zh { "编码" } else { "Encoding" });
         if resp.clicked() {
             let d = app.doc_mut();
             if d.io.encoding.is_utf8() {
@@ -512,13 +504,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             "eol",
             r,
             &resp,
-            if zh {
-                "行尾风格：CRLF / LF（保存时按它写回）"
-            } else {
-                "Line endings: CRLF / LF"
-            },
+            if zh { "行尾" } else { "Line endings" },
         );
-        let resp = resp.on_hover_text(if zh { "行尾风格：CRLF / LF（保存时按它写回）" } else { "Line endings" });
+        let resp = resp.on_hover_text(if zh { "行尾" } else { "Line endings" });
         if resp.clicked() {
             app.doc_mut().eol_crlf = !app.doc().eol_crlf;
             app.doc_mut().dirty = true;
@@ -542,13 +530,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             "zoom",
             r,
             &resp,
-            if zh {
-                "缩放：左键换档，右键复位 100%"
-            } else {
-                "Zoom: left-click steps, right-click resets to 100%"
-            },
+            if zh { "缩放" } else { "Zoom" },
         );
-        let resp = resp.on_hover_text(if zh { "缩放：左键换档，右键复位 100%" } else { "Zoom" });
+        let resp = resp.on_hover_text(if zh { "缩放" } else { "Zoom" });
         if resp.clicked() {
             const STEPS: [f32; 6] = [0.8, 1.0, 1.25, 1.5, 2.0, 3.0];
             app.zoom = *STEPS.iter().find(|v| **v > app.zoom + 0.001).unwrap_or(&STEPS[0]);

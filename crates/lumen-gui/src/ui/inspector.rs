@@ -204,13 +204,13 @@ pub fn gate_copy(gate: &HistoryGate, zh: bool) -> (String, String) {
             if zh {
                 (
                     "检查器只对工程里的文档生效".to_string(),
-                    "先打开或新建一个工程（文件 → 打开文件夹…），再把这份文档保存进工程，就能记下摘要、标签和关键词。"
+                    "先打开或新建工程，并把文档保存进工程。"
                         .to_string(),
                 )
             } else {
                 (
                     "The inspector works on documents in a project".to_string(),
-                    "Open or create a project first (File, then Open folder…), save this document into it, and you can keep a synopsis, label and keywords."
+                    "Open or create a project and save this document into it."
                         .to_string(),
                 )
             }
@@ -219,12 +219,12 @@ pub fn gate_copy(gate: &HistoryGate, zh: bool) -> (String, String) {
             if zh {
                 (
                     "这份文档还没有保存到工程里".to_string(),
-                    "先把它保存进工程（文件 → 保存为项目…），再回来写摘要。".to_string(),
+                    "先把文档保存进工程。".to_string(),
                 )
             } else {
                 (
                     "This document is not saved into a project yet".to_string(),
-                    "Save it into a project first (File, then Save as project…), then come back to add a synopsis."
+                    "Save the document into a project first."
                         .to_string(),
                 )
             }
@@ -233,7 +233,7 @@ pub fn gate_copy(gate: &HistoryGate, zh: bool) -> (String, String) {
             if zh {
                 (
                     "这份文档不在当前打开的工程里".to_string(),
-                    "切到当前工程里的标签页，或者打开它所属的工程，再打开检查器。".to_string(),
+                    "切换到该工程的文档。".to_string(),
                 )
             } else {
                 (
@@ -696,9 +696,9 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                                             .desired_width(inner_w)
                                             .font(egui::FontId::new(13.0, egui::FontFamily::Proportional))
                                             .hint_text(if zh {
-                                                "这一章讲什么？给将来翻稿的自己留一句话"
+                                                "章节摘要"
                                             } else {
-                                                "What happens here? Leave a note for your future self."
+                                                "Synopsis"
                                             }),
                                     );
                                     a11y::name_input(ctx, out.id, if zh { "摘要" } else { "Synopsis" });
@@ -717,9 +717,9 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                                         kit::Pool {
                                             id: egui::Id::new(ID_LABEL),
                                             hint: if zh {
-                                                "卷或线：第一卷 · 主线 / A 线；可留空"
+                                                "选填"
                                             } else {
-                                                "Volume or thread: Volume I / Thread A; optional"
+                                                "Optional"
                                             },
                                             a11y: if zh { "标签" } else { "Label" },
                                             font: egui::FontId::new(13.0, egui::FontFamily::Proportional),
@@ -743,9 +743,9 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                                         kit::Pool {
                                             id: egui::Id::new(ID_KEYWORDS),
                                             hint: if zh {
-                                                "用逗号或空格分开：伏笔, 雨夜, 重逢"
+                                                "逗号或空格分隔"
                                             } else {
-                                                "Separate with commas or spaces: foreshadowing, rain, reunion"
+                                                "Separate with commas or spaces"
                                             },
                                             a11y: if zh { "关键词" } else { "Keywords" },
                                             font: egui::FontId::new(13.0, egui::FontFamily::Proportional),

@@ -253,7 +253,7 @@ fn retry_fix_label(zh: bool) -> &'static str {
     if zh { "重试安全修复" } else { "Retry safe fix" }
 }
 fn fix_a11y(zh: bool) -> &'static str {
-    if zh { "一键安全修复所有可安全修复项" } else { "Fix all safe items automatically" }
+    if zh { "安全修复" } else { "Safe fix" }
 }
 fn fixing_label(zh: bool) -> &'static str {
     if zh { "正在修复…" } else { "Fixing…" }
@@ -271,7 +271,7 @@ fn cancel_label(zh: bool) -> &'static str {
     if zh { "取消" } else { "Cancel" }
 }
 fn cancel_fix_a11y(zh: bool) -> &'static str {
-    if zh { "取消这次修复，不删除任何文件" } else { "Cancel this fix without deleting anything" }
+    if zh { "取消修复" } else { "Cancel fix" }
 }
 fn clean_title(zh: bool) -> &'static str {
     if zh { "体检通过" } else { "All clear" }
@@ -284,16 +284,16 @@ fn clean_sub(zh: bool) -> &'static str {
     }
 }
 fn scanning_body(zh: bool) -> &'static str {
-    if zh { "正在扫描工程：缺失文档、冲突副本、WAL、锁、快照与临时残留…" } else { "Scanning the project: missing documents, conflict copies, WAL, locks, snapshots and temp residue…" }
+    if zh { "正在扫描工程…" } else { "Scanning project…" }
 }
 fn no_project_head(zh: bool) -> &'static str {
     if zh { "这里需要一个工程" } else { "A project is needed here" }
 }
 fn no_project_body(zh: bool) -> &'static str {
     if zh {
-        "工程体检与备份只在工程里可用。请先打开或新建一个工程；「导入工程」页仍可把备份 zip 还原到新目录。"
+        "请先打开或新建一个工程。仍可在「导入工程」中还原备份。"
     } else {
-        "Project health and backup work inside a project. Open or create one first; the Import tab can still restore a backup zip into a new folder."
+        "Open or create a project first. Import can still restore a backup."
     }
 }
 fn backup_no_project(zh: bool) -> &'static str {
@@ -402,19 +402,19 @@ fn backing_up_label(zh: bool) -> &'static str {
 }
 fn include_lumen_label(zh: bool) -> &'static str {
     if zh {
-        "同时备份 .lumen（快照 / 归档 / 回收站 / 大文件分片 / 元数据）"
+        "同时备份 .lumen 历史与元数据"
     } else {
-        "Include .lumen (snapshots, archive, trash, large-file chunks, metadata)"
+        "Include .lumen history and metadata"
     }
 }
 fn include_lumen_a11y(zh: bool) -> &'static str {
-    if zh { "备份时包含 .lumen 里的快照、归档、回收站与元数据" } else { "Include .lumen snapshots, archive, trash and metadata in the backup" }
+    if zh { "同时备份 .lumen" } else { "Include .lumen" }
 }
 fn backup_hint(zh: bool) -> &'static str {
     if zh {
-        "备份会打包全部稿件与附件，并始终带上 .lumen/project.json 清单。\n勾选后另含 .lumen 的快照、归档、回收站、大文件分片与 stats / mentions / compile 等元数据。\n始终排除：锁、WAL、全文索引缓存、审计日志、.git、node_modules、target、成稿产物目录、临时文件与符号链接。\n输出到工程目录旁的 <工程名>-backup-<UTC时间>.zip；默认不覆盖既有备份。"
+        "备份全部稿件与附件，并包含清单。勾选后另含 .lumen 历史与元数据。\n始终排除：锁、WAL、索引缓存、临时文件与符号链接。\n输出到工程旁的 <工程名>-backup-<UTC时间>.zip，不覆盖旧备份。"
     } else {
-        "The backup packs every manuscript and attachment, plus the .lumen/project.json manifest.\nWhen checked it also includes .lumen snapshots, archive, trash, large-file chunks and metadata such as stats / mentions / compile.\nAlways excluded: locks, WAL, full-text index cache, audit logs, .git, node_modules, target, compiled output folders, temp files and symlinks.\nWritten next to the project as <name>-backup-<UTC time>.zip; existing backups are never overwritten."
+        "Backs up all documents and attachments with the manifest. Check the option to include .lumen history and metadata.\nAlways excluded: locks, WAL, index cache, temp files and symlinks.\nSaved next to the project as <name>-backup-<UTC time>.zip without overwriting old backups."
     }
 }
 fn backup_success_text(br: &BackupReport, zh: bool) -> String {
@@ -472,9 +472,9 @@ fn open_imported_a11y(zh: bool) -> &'static str {
 }
 fn import_hint(zh: bool) -> &'static str {
     if zh {
-        "目标目录必须不存在或为空，不覆盖任何既有工程；先选 zip 会自动建议一个同目录下的新文件夹（<名称>-restored），也可另选空目录。\n包内路径穿越、符号链接、重复路径、异常炸弹与损坏条目都会被拒绝；任何失败后端都会自动回滚已解出的内容。"
+        "目标目录必须不存在或为空，不覆盖既有工程。\n导入前校验路径和完整性，失败会回滚。"
     } else {
-        "The destination must be absent or empty; existing projects are never overwritten. Picking a zip first suggests a fresh sibling folder (<name>-restored); you can choose another empty folder.\nUnsafe archive paths, symlinks, duplicate entries, zip bombs and corrupt entries are rejected; any failure rolls back everything already extracted."
+        "The destination must not exist or must be empty; existing projects are not overwritten.\nPaths and integrity are verified before import; failures roll back."
     }
 }
 fn import_success_text(ir: &ImportReport, zh: bool) -> String {

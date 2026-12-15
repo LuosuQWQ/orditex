@@ -1076,7 +1076,7 @@ fn copy_and_parse_helpers_are_bilingual_and_strict() {
         assert!(stats::parse_goal_field(bad).is_err(), "{bad:?} 不该被接受");
     }
     let zh_err = stats::goal_field_error(0, "120x", true);
-    assert!(zh_err.contains("日目标") && zh_err.contains("120x") && zh_err.contains("0 = 不设目标"), "{zh_err}");
+    assert!(zh_err.contains("日目标") && zh_err.contains("120x") && zh_err.contains("0 或正整数"), "{zh_err}");
     let en_err = stats::goal_field_error(1, "-5", false);
     assert!(en_err.contains("Session goal") && en_err.contains("-5"), "{en_err}");
     assert!(!has_cjk(&en_err));

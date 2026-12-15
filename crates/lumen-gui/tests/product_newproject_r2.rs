@@ -257,7 +257,7 @@ fn manual_input_validates_inline_offers_suggestion_button_and_never_overwrites_o
     assert_eq!(h.app.new_project_dlg.preview, parent.join("Already.lumen").display().to_string(), "大小写后缀不双写且规范小写"); assert!(h.app.new_project_dlg.can_submit);
     assert!(!parent.join("我的小说.lumen").exists() && !parent.join("Already.lumen").exists(), "仅输入/预览绝不创建");
     // 非法：空/纯空白/仅后缀/非法字符/保留设备名 → 实时内联错误、主按钮禁用、目标 None；点击主按钮/Enter 都零创建。
-    for (bad, needle) in [("", "不能为空"), ("   ", "不能为空"), (".lumen", "不能为空"), ("a/b", "不能有"), ("a:b", "不能有"), ("bad?name", "不能有"), ("CON", "保留设备名")] {
+    for (bad, needle) in [("", "不能为空"), ("   ", "不能为空"), (".lumen", "不能为空"), ("a/b", "不能包含"), ("a:b", "不能包含"), ("bad?name", "不能包含"), ("CON", "保留名称")] {
         let out = set_name(&mut h, bad);
         let st = &h.app.new_project_dlg;
         assert!(!st.can_submit && st.target.is_none() && st.suggestion.is_none(), "非法名必须禁用主按钮：{bad:?}");
@@ -312,7 +312,7 @@ fn invalid_parent_disables_primary_inline_and_zero_side_effects() {
     let missing = base.join("missing-parent");
     let outer_before: Vec<_> = std::fs::read_dir(&outer).unwrap().flatten().map(|e| e.file_name()).collect();
     let meta_before: Vec<_> = std::fs::read_dir(&meta).unwrap().flatten().map(|e| e.file_name()).collect();
-    for (loc, needle) in [("", "父文件夹不能为空"), (missing.to_string_lossy().as_ref(), "保存位置不存在或不是文件夹"), (file_as_parent.to_string_lossy().as_ref(), "保存位置不存在或不是文件夹"), (outer.to_string_lossy().as_ref(), "已经在工程"), (sub.to_string_lossy().as_ref(), "已经在工程"), (meta.to_string_lossy().as_ref(), ".lumen 元数据目录"), (locks.to_string_lossy().as_ref(), ".lumen 元数据目录")] {
+    for (loc, needle) in [("", "保存位置不能为空"), (missing.to_string_lossy().as_ref(), "保存位置不存在或不是文件夹"), (file_as_parent.to_string_lossy().as_ref(), "保存位置不存在或不是文件夹"), (outer.to_string_lossy().as_ref(), "位于工程"), (sub.to_string_lossy().as_ref(), "位于工程"), (meta.to_string_lossy().as_ref(), ".lumen 元数据目录"), (locks.to_string_lossy().as_ref(), ".lumen 元数据目录")] {
         let mut h = H::new(); h.app.config.last_new_project_parent = Some(base.to_string_lossy().into_owned()); h.app.new_project(&h.ctx); let _ = h.settle(3);
         h.app.new_project_dlg.location = loc.to_string(); let out = h.settle(3);
         let st = &h.app.new_project_dlg;

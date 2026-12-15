@@ -183,12 +183,12 @@ impl MainView {
     /// 悬停提示：说明这枚按钮把中栏切到哪儿，不写假的快捷键。
     pub fn tip(self, zh: bool) -> &'static str {
         match (self, zh) {
-            (MainView::Editor, true) => "切回正文：继续编辑当前稿子（不丢字、不写盘）",
-            (MainView::Editor, false) => "Back to the editor to keep writing (nothing is lost or saved)",
-            (MainView::Corkboard, true) => "切到卡片：每张卡预览各章正文开头，可拖拽排序",
-            (MainView::Corkboard, false) => "Switch to the corkboard: each card previews the start of its document body",
-            (MainView::Outliner, true) => "卡片视图（大纲已撤）",
-            (MainView::Outliner, false) => "Corkboard view (the outliner was removed)",
+            (MainView::Editor, true) => "正文视图",
+            (MainView::Editor, false) => "Editor view",
+            (MainView::Corkboard, true) => "卡片视图",
+            (MainView::Corkboard, false) => "Corkboard view",
+            (MainView::Outliner, true) => "卡片视图",
+            (MainView::Outliner, false) => "Corkboard view",
         }
     }
 }
@@ -987,12 +987,12 @@ pub fn no_project_copy(zh: bool) -> (&'static str, &'static str) {
     if zh {
         (
             "卡片只在工程里可用",
-            "先从「文件 → 打开文件夹…」打开或新建一个工程；稿子会按 Binder 里的顺序排在这里。",
+            "先打开或新建一个工程。",
         )
     } else {
         (
             "Corkboard only works inside a project",
-            "Open or create a project first (File → Open folder…). Your documents will appear here in Binder order.",
+            "Open or create a project first.",
         )
     }
 }
@@ -1001,12 +1001,12 @@ pub fn empty_project_copy(zh: bool) -> (&'static str, &'static str) {
     if zh {
         (
             "还没有文档",
-            "在左栏 Binder 里新建或导入第一篇稿子，它就会出现在这张卡片墙上。",
+            "在 Binder 中新建或导入文档。",
         )
     } else {
         (
             "No documents yet",
-            "Create or import your first document in the Binder on the left, and it will show up here.",
+            "Create or import a document in the Binder.",
         )
     }
 }
@@ -1015,37 +1015,37 @@ pub fn all_archived_copy(zh: bool) -> (&'static str, &'static str) {
     if zh {
         (
             "稿子都已归档",
-            "到左栏的归档区选一篇「还原到原位置」，它就会回到这里。",
+            "在归档区选择「还原到原位置」。",
         )
     } else {
         (
             "All documents are archived",
-            "Restore one from the archive in the Binder on the left, and it will come back here.",
+            "Restore a document from the archive.",
         )
     }
 }
 
 pub fn all_missing_copy(zh: bool) -> &'static str {
     if zh {
-        "这些稿子都不在磁盘上了：检查工程文件夹是否被移动；把文件放回原处后重新切回卡片视图。"
+        "稿件不在磁盘上：请检查工程文件夹。"
     } else {
-        "None of these documents are on disk. Check whether the project folder was moved, put the files back, then switch back to Cards."
+        "Documents are missing from disk. Check the project folder."
     }
 }
 
 pub fn hint_text(view: BoardView, zh: bool) -> &'static str {
     match (view, zh) {
-        (BoardView::Corkboard, true) => "拖动或 Alt+↑↓ 调序（仅同一文件夹）· 方向键选择 · Enter 打开 · Esc 回正文",
-        (BoardView::Corkboard, false) => "Drag or Alt+↑/↓ to reorder (same folder only) · Arrows select · Enter opens · Esc returns to the editor",
+        (BoardView::Corkboard, true) => "拖动或 Alt+↑↓ 调序 · Enter 打开 · Esc 返回",
+        (BoardView::Corkboard, false) => "Drag or Alt+↑/↓ to reorder · Enter opens · Esc returns",
         // 大纲已撤：旧 BoardView::Outliner 仅兼容枚举，不再有 UI；文案与卡片一致（永不绘制）。
-        (BoardView::Outliner, true) => "拖动或 Alt+↑↓ 调序（仅同一文件夹）· 方向键选择 · Enter 打开 · Esc 回正文",
-        (BoardView::Outliner, false) => "Drag or Alt+↑/↓ to reorder (same folder only) · Arrows select · Enter opens · Esc returns to the editor",
+        (BoardView::Outliner, true) => "拖动或 Alt+↑↓ 调序 · Enter 打开 · Esc 返回",
+        (BoardView::Outliner, false) => "Drag or Alt+↑/↓ to reorder · Enter opens · Esc returns",
     }
 }
 
 pub fn drag_hint_text(zh: bool) -> &'static str {
     if zh {
-        "拖到同一文件夹的另一张卡片上，松开即可调整顺序"
+        "拖到同一文件夹的卡片上调序"
     } else {
         "Drop on another card in the same folder to reorder"
     }

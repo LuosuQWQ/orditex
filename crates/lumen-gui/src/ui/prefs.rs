@@ -294,9 +294,9 @@ fn prefs_page_language_startup(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, 
     use crate::config::StartupMode;
     let cur = app.config.startup();
     let modes = [
-        (StartupMode::Welcome, if zh { "显示欢迎页" } else { "Welcome page" }),
-        (StartupMode::File, if zh { "默认文件模式（空白未命名文档）" } else { "File mode (blank untitled document)" }),
-        (StartupMode::Project, if zh { "默认工程模式（最近工程，或新建工程）" } else { "Project mode (recent project, or new project)" }),
+        (StartupMode::Welcome, if zh { "欢迎页" } else { "Welcome" }),
+        (StartupMode::File, if zh { "文件模式" } else { "File" }),
+        (StartupMode::Project, if zh { "工程模式" } else { "Project" }),
     ];
     ui.horizontal_wrapped(|ui| {
         for (mode, label) in modes {
@@ -306,8 +306,6 @@ fn prefs_page_language_startup(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, 
             }
         }
     });
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new(if zh { "下次启动生效。" } else { "Takes effect on next launch." }).size(11.0).color(theme::ink_faint()));
     ui.add_space(16.0);
     ui.label(egui::RichText::new(if zh { "界面动效" } else { "Motion" }).size(12.0).color(theme::ink_dim()));
     use crate::config::MotionPref;
@@ -327,12 +325,6 @@ fn prefs_page_language_startup(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, 
             }
         }
     });
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new(if zh {
-        "轻柔：轻微淡入与落位，不移动正文；跟随系统时遵守 Windows「显示动画」；关闭后全部即时显示。"
-    } else {
-        "Gentle: brief fades and tiny settling, never moving document text. Follow Windows obeys the system animation switch; Off shows everything instantly."
-    }).size(11.0).color(theme::ink_faint()));
     // 批 B：欢迎页最近卡片独立开关（默认开；旧配置 serde 默认 true；即时生效，changed→persist）。
     ui.add_space(16.0);
     ui.label(egui::RichText::new(if zh { "欢迎页" } else { "Welcome page" }).size(12.0).color(theme::ink_dim()));
@@ -350,17 +342,15 @@ fn prefs_page_language_startup(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, 
     ui.add_space(2.0);
     let vf = toggle_row(ui, "prefs_show_recent_files", if zh { "显示最近文件" } else { "Show recent files" }, app.config.show_recent_files);
     if vf != app.config.show_recent_files { app.config.show_recent_files = vf; *changed = true; }
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new(if zh { "只在欢迎页列出；关闭后立即隐藏对应卡片区。" } else { "Shown only on the welcome page; turning one off hides that section immediately." }).size(11.0).color(theme::ink_faint()));
 }
 
 /// 「保存与恢复」页：关闭时会话三态 + 自动保存间隔。
 fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, changed: &mut bool) {
     ui.label(egui::RichText::new(if zh { "关闭时" } else { "On exit" }).size(12.0).color(theme::ink_dim()));
     for (mode, label) in [
-        (HotExit::Off, if zh { "不保存会话" } else { "Don't save" }),
-        (HotExit::OnExit, if zh { "保存会话（关窗也保存）" } else { "Save session" }),
-        (HotExit::OnExitAndWindowClose, if zh { "保存会话并保留窗口布局" } else { "Save session + layout" }),
+        (HotExit::Off, if zh { "不保存" } else { "Off" }),
+        (HotExit::OnExit, if zh { "保存会话" } else { "Save session" }),
+        (HotExit::OnExitAndWindowClose, if zh { "保存会话和窗口布局" } else { "Save session and window layout" }),
     ] {
         if ui.radio(app.config.hot_exit == mode, label).clicked() {
             app.config.hot_exit = mode;
@@ -395,7 +385,7 @@ fn prefs_close_button(ui: &mut egui::Ui, name: &str) -> bool {
     crate::ui::kit::activated(ui, &resp)
 }
 
-/// 导入降级报告：告诉用户"哪一段丢了什么"
+/// 导入报告：标题、摘要、明细。
 pub fn draw_import_report(ctx: &egui::Context, app: &mut LumenApp) {
     let Some((title, summary, detail)) = app.import_report.clone() else { return };
     // docs/44 I1：键盘事件只交给最上层（这里是它）；Esc = 知道了（IME 组合期间不抢）。
@@ -443,7 +433,7 @@ pub fn draw_import_report(ctx: &egui::Context, app: &mut LumenApp) {
                 );
             });
             ui.add_space(8.0);
-            if ui.button(if zh { "知道了" } else { "OK" }).clicked() {
+            if ui.button(if zh { "关闭" } else { "Close" }).clicked() {
                 app.import_report = None;
             }
                 });
@@ -570,7 +560,7 @@ pub fn draw_shortcuts(ctx: &egui::Context, app: &mut LumenApp) {
 }
 
 
-/// 崩溃日志窗口：告诉用户"崩了去哪儿看"，并把最后几十行直接摆出来。
+/// 崩溃日志窗口：显示日志路径与最后 200 行。
 /// 之前只有 panic hook 写文件，界面上没有任何入口——用户根本不知道该找什么。
 pub fn draw_crash(ctx: &egui::Context, app: &mut LumenApp) {
     if !app.crash_open {
@@ -620,9 +610,9 @@ pub fn draw_crash(ctx: &egui::Context, app: &mut LumenApp) {
                         None => {
                             ui.label(
                                 egui::RichText::new(if zh {
-                                    "没有崩溃记录（这是好事）"
+                                    "暂无崩溃记录"
                                 } else {
-                                    "No crashes recorded"
+                                    "No crash logs"
                                 })
                                 .size(12.5)
                                 .color(theme::ink_dim()),

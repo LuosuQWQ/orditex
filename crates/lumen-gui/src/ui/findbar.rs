@@ -102,7 +102,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                         }
                         if ui
                             .selectable_label(app.find_regex, ".*")
-                            .on_hover_text(if zh { "正则（替换支持 $1 分组）" } else { "Regex ($1 works in replace)" })
+                            .on_hover_text(if zh { "正则" } else { "Regex" })
                             .clicked()
                         {
                             app.find_regex = !app.find_regex;

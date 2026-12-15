@@ -392,7 +392,7 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
             (t("另存为…", "Save as…"), "", Some(DocSaveAs), MenuAction::Command),
             (t("导出为 Word…", "Export as Word…"), "", None, MenuAction::ExportDocx),
             (t("导出为 HTML…", "Export as HTML…"), "", None, MenuAction::ExportHtml),
-            (t("打开 Word 文档…（改完存回 docx）", "Open Word doc… (saves back as .docx)"), "", None, MenuAction::ImportDocx),
+            (t("打开 Word 文档…", "Open Word doc… (saves back as .docx)"), "", None, MenuAction::ImportDocx),
             (t("保存为项目…", "Save as project…"), "", None, MenuAction::SaveAsProject),
             (t("关闭标签", "Close tab"), "", Some(DocClose), MenuAction::Command),
             (t("导入报告…", "Import report…"), "", None, MenuAction::ShowImportReport),

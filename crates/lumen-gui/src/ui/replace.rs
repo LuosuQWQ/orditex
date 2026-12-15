@@ -159,9 +159,9 @@ fn current_query(st: &ReplaceUiState) -> ReplaceQuery {
 
 fn no_project_copy(zh: bool) -> (&'static str, &'static str) {
     if zh {
-        ("项目内替换只在工程里可用。", "先打开或新建一个工程，再回到这里：替换前会先预览全部命中，并自动为每份将改的文稿拍一份安全快照。")
+        ("项目内替换只在工程里可用。", "先打开或新建一个工程。")
     } else {
-        ("Replace in project is available in projects only.", "Open or create a project first. You will preview every match, and each file gets a safety snapshot before it is changed.")
+        ("Replace in project is available in projects only.", "Open or create a project first.")
     }
 }
 
@@ -169,13 +169,13 @@ fn no_project_copy(zh: bool) -> (&'static str, &'static str) {
 fn localize_engine_error(msg: &str, zh: bool) -> String {
     if msg.contains("正则表达式无效") {
         return if zh {
-            format!("{msg} 请检查括号、方括号是否成对，或者关掉「正则」按字面量查找。")
+            format!("{msg} 请检查正则语法，或关闭「正则」。")
         } else {
             "Invalid regular expression. Check parentheses and brackets, or turn off Regex to search literally.".to_string()
         };
     }
     if msg.contains("不能为空") {
-        return if zh { "查找内容不能为空：先输入要查找的文字。".to_string() } else { "Search text is empty. Type what to find first.".to_string() };
+        return if zh { "查找内容不能为空。".to_string() } else { "Search text is empty.".to_string() };
     }
     if msg.contains("预览之后已被修改") {
         return if zh { format!("{msg}") } else { "A file changed after the preview. Click Preview again, then replace.".to_string() };
@@ -550,9 +550,9 @@ fn close_name(zh: bool) -> &'static str {
 
 fn subtitle_text(zh: bool) -> &'static str {
     if zh {
-        "先预览全部命中，再决定改哪些文件；替换前自动为每一个将改的文稿拍一份安全快照，写失败会回滚。"
+        "先预览，再替换。替换前自动创建快照。"
     } else {
-        "Preview every match first, then choose which files to change. Each file gets a safety snapshot before writing, and any write failure is rolled back."
+        "Preview first, then replace. Snapshots are created before writing."
     }
 }
 
@@ -820,7 +820,7 @@ fn panel_ui(
     let (pattern_resp, pattern_rect) = ink_pool(
         ui,
         if zh { "查找" } else { "Find" },
-        if zh { "要查找的文字（字面量，或打开「正则」）" } else { "Text to find (literal, or turn on Regex)" },
+        if zh { "输入查找文字" } else { "Enter search text" },
         if zh { "查找内容" } else { "Find text" },
         pattern_id,
         &mut st.pattern,
@@ -844,7 +844,7 @@ fn panel_ui(
     let (repl_resp, repl_rect) = ink_pool(
         ui,
         if zh { "替换为" } else { "Replace" },
-        if zh { "要换成的文字；留空 = 删除命中" } else { "Replacement text; leave empty to delete matches" },
+        if zh { "输入替换文字，留空删除" } else { "Enter replacement text; leave empty to delete" },
         if zh { "替换为" } else { "Replacement text" },
         repl_id,
         &mut st.replacement,
@@ -982,9 +982,9 @@ fn panel_ui(
     if stale && st.preview_pending == false && st.apply_pending == false && st.error.is_none() {
         ui.add_space(8.0);
         let text = if zh {
-            "条件已改动：下面还是上一次预览的结果。请重新点「预览」，确认后才能替换。"
+            "条件已改动，请重新「预览」。"
         } else {
-            "Options changed: these results are from the previous preview. Click Preview again before replacing."
+            "Options changed. Preview again before replacing."
         };
         kit::notice(ui, inner_w, text, kit::Tone::Error);
     }
@@ -992,9 +992,9 @@ fn panel_ui(
         ui.add_space(12.0);
         let summary = report_summary(&report, zh);
         let hint = if zh {
-            "可在版本历史（Ctrl+Shift+H）里用标签为「替换前自动」的快照恢复这些文稿。"
+            "可在「版本历史」Ctrl+Shift+H 中用「替换前自动」快照恢复。"
         } else {
-            "Restore these files from Version history (Ctrl+Shift+H); each one has a before-replace snapshot."
+            "Restore from Version history (Ctrl+Shift+H) using the before-replace snapshots."
         };
         kit::notice(ui, inner_w, &summary, kit::Tone::Success);
         ui.add_space(4.0);
@@ -1005,16 +1005,16 @@ fn panel_ui(
     if st.preview.is_none() && !st.preview_pending && !st.apply_pending && st.report.is_none() && st.error.is_none() {
         ui.add_space(12.0);
         let hint = if zh {
-            "输入要查找的内容，点「预览」查看全部命中。现在不会改动任何文稿；替换前会先为每份将改的文件拍快照。"
+            "输入查找内容并点「预览」；此时不会改动文稿，替换前会创建快照。"
         } else {
-            "Type what to find, then click Preview to see every match. Nothing is written yet; each file gets a snapshot before it changes."
+            "Enter search text and click Preview. Nothing is written until you replace."
         };
         ui.label(egui::RichText::new(hint).size(12.0).color(theme::ink_dim()));
         return;
     }
     if st.apply_pending {
         ui.add_space(10.0);
-        let hint = if zh { "正在写入：先为每个将改的文件拍一份「替换前自动」快照，再逐个落盘；中途失败会回滚。" } else { "Writing: each file gets a before-replace snapshot first, then files are written atomically; any failure is rolled back." };
+        let hint = if zh { "正在写入并创建快照…" } else { "Writing and creating snapshots…" };
         ui.label(egui::RichText::new(hint).size(11.5).color(theme::ink_dim()));
         return;
     }
@@ -1062,9 +1062,9 @@ fn panel_ui(
     if total_hits == 0 {
         ui.add_space(16.0);
         let (head, hint) = if zh {
-            ("没有找到匹配", "换个关键词，或检查「正则」「区分大小写」开关，再点「预览」。")
+            ("没有找到匹配", "请更换关键词或检查选项后重试。")
         } else {
-            ("No matches found", "Try another keyword, check the Regex and Case sensitive switches, then click Preview again.")
+            ("No matches found", "Try another keyword or check the options.")
         };
         ui.label(egui::RichText::new(head).size(14.0).color(theme::ink()));
         ui.add_space(4.0);

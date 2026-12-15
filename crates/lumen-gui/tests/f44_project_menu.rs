@@ -225,12 +225,12 @@ struct Entry {
 
 const PROJECT_ONLY: &[Entry] = &[
     Entry { menu_zh: "在工程中查找…", menu_en: "Search in project…", pal_id: "ui.project_search", pal_zh: "在工程中查找", pal_en: "Search in project", shortcut: Some("nav.project_search"), action: titlebar::MenuAction::ProjectSearch },
-    Entry { menu_zh: "项目内替换…", menu_en: "Replace in project…", pal_id: "edit.project_replace", pal_zh: "项目内替换（全库替换）", pal_en: "Replace in project (whole project)", shortcut: Some("edit.project_replace"), action: titlebar::MenuAction::ShowReplace },
-    Entry { menu_zh: "版本历史…", menu_en: "Version history…", pal_id: "view.history", pal_zh: "版本历史（快照）", pal_en: "Version history (snapshots)", shortcut: Some("view.history"), action: titlebar::MenuAction::ShowHistory },
+    Entry { menu_zh: "项目内替换…", menu_en: "Replace in project…", pal_id: "edit.project_replace", pal_zh: "项目内替换", pal_en: "Replace in project", shortcut: Some("edit.project_replace"), action: titlebar::MenuAction::ShowReplace },
+    Entry { menu_zh: "版本历史…", menu_en: "Version history…", pal_id: "view.history", pal_zh: "版本历史", pal_en: "Version history", shortcut: Some("view.history"), action: titlebar::MenuAction::ShowHistory },
     Entry { menu_zh: "回收站…", menu_en: "Trash…", pal_id: "view.trash", pal_zh: "回收站", pal_en: "Trash", shortcut: None, action: titlebar::MenuAction::ShowTrash },
     Entry { menu_zh: "写作统计…", menu_en: "Writing stats…", pal_id: "view.stats", pal_zh: "写作统计", pal_en: "Writing stats", shortcut: None, action: titlebar::MenuAction::ShowStats },
     Entry { menu_zh: "卡片", menu_en: "Corkboard", pal_id: "view.board", pal_zh: "卡片", pal_en: "Corkboard", shortcut: Some("view.board"), action: titlebar::MenuAction::ShowBoard },
-    Entry { menu_zh: "工程体检 / 备份…", menu_en: "Project health & backup…", pal_id: "view.health", pal_zh: "工程体检 / 备份（体检、修复、备份 zip、导入）", pal_en: "Project health & backup (check, fix, backup zip, import)", shortcut: Some("view.health"), action: titlebar::MenuAction::ShowHealth },
+    Entry { menu_zh: "工程体检 / 备份…", menu_en: "Project health & backup…", pal_id: "view.health", pal_zh: "工程体检 / 备份", pal_en: "Project health & backup", shortcut: Some("view.health"), action: titlebar::MenuAction::ShowHealth },
 ];
 
 impl H {
@@ -747,8 +747,8 @@ fn palette_project_new_works_in_file_mode_and_reopens_existing_manifest_without_
     let st = &h2.app.new_project_dlg;
     assert!(!st.can_submit && st.target.is_none(), "工程内父目录主按钮必须禁用");
     let er = st.error.clone().unwrap_or_default();
-    assert!(er.contains("已经在工程") && er.contains("不能把工程根"), "应实时内联报位置在工程内部：{er:?}");
-    assert!(painted_text(&out2).contains("已经在工程"), "内联错误应真实可见");
+    assert!(er.contains("位于工程") && er.contains("请选择工程外的文件夹"), "应实时内联报位置在工程内部：{er:?}");
+    assert!(painted_text(&out2).contains("位于工程"), "内联错误应真实可见");
     let create = st.hits.create;
     let _ = h2.click_at(create.center()); let _ = h2.settle(3);
     assert!(h2.app.project.is_none() && h2.app.new_project_dlg.open, "禁用主按钮点击/提交不创建且 L4 保留");
