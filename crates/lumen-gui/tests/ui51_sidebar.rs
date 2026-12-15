@@ -632,7 +632,7 @@ fn archive_folder_context_menu_has_clear_and_delete_with_confirm() {
     assert!(MenuAction::DeleteArchive.needs_confirm());
     // 工程模式的普通文档：只给归档，**没有删除**（用户 #4）
     let doc_menu = actions::menu_for(&fake_row("封面.md", false, false), true);
-    assert_eq!(doc_menu.iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Archive]);
+    assert_eq!(doc_menu.iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Rename, MenuAction::Archive, MenuAction::Lock]);
     assert!(
         !doc_menu.iter().any(|i| matches!(i.action, MenuAction::Delete)),
         "工程模式右键不许有删除（用户 #4）"
@@ -643,7 +643,7 @@ fn archive_folder_context_menu_has_clear_and_delete_with_confirm() {
             .iter()
             .map(|i| i.action)
             .collect::<Vec<_>>(),
-        vec![MenuAction::Unlock]
+        vec![MenuAction::Open, MenuAction::Unlock]
     );
 
     // ---- ② 点「清空归档」→ 弹确认卡片；点「取消」什么都不删 ----

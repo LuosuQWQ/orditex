@@ -2581,6 +2581,8 @@ fn draw_editor_menu(ctx: &egui::Context, app: &mut LumenApp) {
     // 剪切/粘贴必须在这里有入口：自绘编辑器没有系统右键菜单，
     // 少了这两项用户只能靠快捷键（IX-12 / F-06 / F-08）。
     let items: Vec<(&str, u8)> = vec![
+        (if zh { "撤销" } else { "Undo" }, 10),
+        (if zh { "重做" } else { "Redo" }, 11),
         (if zh { "剪切" } else { "Cut" }, 8),
         (if zh { "复制" } else { "Copy" }, 1),
         (if zh { "粘贴" } else { "Paste" }, 9),
@@ -2590,6 +2592,7 @@ fn draw_editor_menu(ctx: &egui::Context, app: &mut LumenApp) {
         (if zh { "斜体" } else { "Italic" }, 5),
         (if zh { "删除线" } else { "Strikethrough" }, 6),
         (if zh { "行内代码" } else { "Inline code" }, 7),
+        (if zh { "查找…" } else { "Find…" }, 12),
     ];
     let row_h = 26.0;
     let w = 168.0;
@@ -2633,6 +2636,10 @@ fn draw_editor_menu(ctx: &egui::Context, app: &mut LumenApp) {
                 });
         });
     // 点外面关掉
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && action.is_none() {
+        app.editor_menu = None;
+        return;
+    }
     if ctx.input(|i| i.pointer.any_click()) && action.is_none() {
         let inside = ctx
             .memory(|m| m.area_rect(Id::new("editor_menu")))
@@ -2643,6 +2650,9 @@ fn draw_editor_menu(ctx: &egui::Context, app: &mut LumenApp) {
         }
     }
     match action {
+        Some(10) => { app.doc_mut().undo(); app.editor_menu = None; }
+        Some(11) => { app.doc_mut().redo(); app.editor_menu = None; }
+        Some(12) => { app.find_open = true; app.find_replace_mode = false; app.editor_menu = None; }
         Some(1) => {
             let text = app.doc().selection_text(false);
             if !text.is_empty() {

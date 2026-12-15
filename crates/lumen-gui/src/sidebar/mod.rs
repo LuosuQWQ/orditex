@@ -310,7 +310,7 @@ impl SidebarState {
 }
 
 pub const ROW_H: f32 = 34.0;
-pub const INDENT: f32 = 14.0;
+pub const INDENT: f32 = 18.0;
 pub const WIDTH: f32 = 220.0;
 pub const WIDTH_MIN: f32 = 180.0;
 pub const WIDTH_MAX: f32 = 400.0;

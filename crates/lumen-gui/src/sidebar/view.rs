@@ -782,16 +782,24 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 right_clicked = Some((row.clone(), p));
             }
         }
-        if resp.drag_started() && !row.archived && row.kind != RowKind::Archive {
-            // 归档件和归档区不参与拖拽排序：拖进/拖出只会改 manifest 不改文件，
-            // 下一次 rescan 就散架。要还原请手工把文件搬回去（本轮不做，见 docs/32 §六）。
+        if resp.drag_started()
+            && matches!(row.kind, RowKind::Doc | RowKind::External)
+            && !row.archived
+            && !row.locked
+            && row.kind != RowKind::Archive
+            && row.key != crate::ui::trash::TRASH_KEY
+        {
+            // 只拖普通未锁文档；文件夹/普通文档可作落点，归档/锁定/回收站特殊节点不可拖不可落。
             drag_started = Some((row.key.clone(), row_rect.center()));
         }
         // 落点判定（拖动中）
         if let Some(drag) = &app.sidebar.drag {
             if drag.active && resp.hovered() {
-                let into = row.has_children && row.kind == RowKind::Folder;
-                drop_into = Some((row.key.clone(), into));
+                // 空文件夹也可以作落点；归档/锁定/回收站不作落点。
+                let into = row.kind == RowKind::Folder && !row.archived && row.key != crate::ui::trash::TRASH_KEY;
+                let valid_drop = (row.kind == RowKind::Folder && !row.archived && row.key != crate::ui::trash::TRASH_KEY)
+                    || (matches!(row.kind, RowKind::Doc | RowKind::External) && !row.archived && !row.locked);
+                if valid_drop { drop_into = Some((row.key.clone(), into)); }
                 // 落点提示线
                 if !into {
                     painter.line_segment(
@@ -803,6 +811,21 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 }
             }
         }
+    }
+
+    // 根区域落点：拖动中指针在列表空白处（不在任何行上）→ 移到工程根（移出当前文件夹）。
+    if let Some(drag) = &app.sidebar.drag {
+        if drag.active {
+            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                if area.contains(p) && !app.sidebar.row_hits.iter().any(|(_, r)| r.contains(p)) {
+                    drop_into = Some((super::view::ROOT_DROP.to_string(), false));
+                }
+            }
+        }
+    }
+    if matches!(&drop_into, Some((t, _)) if t == super::view::ROOT_DROP) {
+        let ly = (area.top() + app.sidebar.rows.len() as f32 * ROW_H - scroll).clamp(area.top() + 2.0, area.bottom() - 2.0);
+        painter.line_segment([egui::pos2(area.left() + 12.0, ly), egui::pos2(area.right() - 12.0, ly)], egui::Stroke::new(2.0, theme::morandi(0)));
     }
 
     // P3b：回收站段接在所有 manifest 行之后（同一视口、同一滚动偏移；不是浮层）。
@@ -1142,63 +1165,97 @@ pub fn open_row(app: &mut LumenApp, key: &str) {
     }
 }
 
-/// 拖拽落点：移动文件 + 更新 manifest 顺序
+/// 工程根落点保留键：拖到根区域把文档移出当前文件夹，放到工程根。
+pub const ROOT_DROP: &str = "__project_root__";
+
+/// 拖拽落点：跨父级移动（进文件夹 / 移出到根 / 拖到另一文件夹的文档上归入该文件夹并排在其前）。
+/// rename 磁盘 → 改 manifest → save；save 失败快照回滚 manifest 并把文件搬回；失败可见错误，成功后同步已开标签路径/标题。
 pub fn apply_drop(app: &mut LumenApp, src: &str, target: &str, into: bool) {
     use std::path::Path;
-
-    // 归档区是"只进不出"的区域（本轮）：拖进来/拖出去都只会改 manifest 不改文件。
-    if lumen_store::project::is_archived_path(src) || lumen_store::project::is_archived_path(target) {
-        app.sidebar.toast("归档区里的稿子不能拖进拖出", ui_time(app));
+    let now = ui_time(app);
+    if src == target { return; }
+    if lumen_store::project::is_archived_path(src) || lumen_store::project::is_archived_path(target) || src == crate::ui::trash::TRASH_KEY || target == crate::ui::trash::TRASH_KEY {
+        app.sidebar.toast("归档/回收站特殊节点不能拖拽", now);
         return;
     }
-    let Some(project) = app.project.as_mut() else {
-        app.sidebar.toast("只有工程模式支持拖拽排序", ui_time(app));
+    let Some(src_row) = app.sidebar.rows.iter().find(|r| r.key == src).cloned() else { app.sidebar.toast("找不到要移动的文档", now); return; };
+    if src_row.locked || src_row.archived || !matches!(src_row.kind, RowKind::Doc | RowKind::External) {
+        app.sidebar.toast("这份文档不能拖动（锁定/归档/文件夹）", now);
         return;
-    };
-    let src_path = project.root().join(src);
-    let (new_rel, target_dir) = if into {
-        (format!("{target}/{}", file_name(src)), target.to_string())
+    }
+    let is_root = target == ROOT_DROP;
+    let mut target_is_folder = false;
+    if !is_root {
+        let Some(trow) = app.sidebar.rows.iter().find(|r| r.key == target).cloned() else { app.sidebar.toast("找不到落点", now); return; };
+        if trow.locked || trow.archived {
+            app.sidebar.toast("不能移入锁定/归档的节点", now);
+            return;
+        }
+        target_is_folder = trow.kind == RowKind::Folder;
+    }
+    let old_abs = app.project.as_ref().map(|p| p.root().join(src.replace('/', std::path::MAIN_SEPARATOR_STR)));
+    let Some(project) = app.project.as_mut() else { app.sidebar.toast("只有工程模式支持拖拽移动", now); return; };
+    let root = project.root().to_path_buf();
+    let fname = file_name(src);
+    let new_rel = if is_root {
+        fname.clone()
+    } else if target_is_folder {
+        format!("{target}/{fname}")
     } else {
         let parent = target.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
-        let rel = if parent.is_empty() { file_name(src) } else { format!("{parent}/{}", file_name(src)) };
-        (rel, parent)
+        if parent.is_empty() { fname.clone() } else { format!("{parent}/{fname}") }
     };
-    if new_rel == src {
+    if new_rel == src { return; }
+    let src_path = root.join(src.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let dest_path = root.join(new_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if dest_path.exists() { app.sidebar.toast(format!("目标已存在：{new_rel}"), now); return; }
+    let created_parent = match dest_path.parent() {
+        Some(dir) if !dir.exists() => { if let Err(e) = std::fs::create_dir_all(dir) { app.sidebar.toast(format!("移动失败：{e}"), now); return; } true }
+        _ => false,
+    };
+    if let Err(e) = std::fs::rename(&src_path, &dest_path) {
+        if created_parent { if let Some(dir) = dest_path.parent() { let _ = std::fs::remove_dir(dir); } }
+        app.sidebar.toast(format!("移动失败：{e}"), now);
         return;
     }
-    let dest_path = project.root().join(&new_rel);
-    if dest_path.exists() {
-        app.sidebar.toast(format!("目标已存在：{}", new_rel), ui_time(app));
+    let backup = project.clone();
+    let Some(mut node) = remove_node(&mut project.manifest_mut().roots, src) else {
+        *project = backup;
+        let _ = std::fs::rename(&dest_path, &src_path);
+        app.sidebar.toast("移动失败：清单里找不到源文档", now);
+        return;
+    };
+    node.path = new_rel.clone();
+    node.title = Path::new(&new_rel).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| new_rel.clone());
+    let inserted = if is_root {
+        project.manifest_mut().roots.push(node);
+        true
+    } else {
+        insert_near(&mut project.manifest_mut().roots, target, into || target_is_folder, node)
+    };
+    if !inserted {
+        *project = backup;
+        let _ = std::fs::rename(&dest_path, &src_path);
+        app.sidebar.toast("移动失败：清单落点无效，已还原", now);
         return;
     }
-    if let Some(dir) = dest_path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Err(e) = project.save_if_dirty() {
+        *project = backup;
+        let _ = std::fs::rename(&dest_path, &src_path);
+        let msg = format!("移动失败：工程清单没写进磁盘（{e}），已回滚");
+        app.last_error = Some(msg.clone());
+        app.sidebar.toast(msg, now);
+        return;
     }
-    match std::fs::rename(&src_path, &dest_path) {
-        Ok(_) => {
-            // manifest：删掉旧节点，插到目标位置
-            let node = remove_node(&mut project.manifest_mut().roots, src);
-            if let Some(mut node) = node {
-                node.path = new_rel.clone();
-                node.title = Path::new(&new_rel)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| new_rel.clone());
-                insert_near(&mut project.manifest_mut().roots, &target, into, node);
-                let _ = project.save();
-            }
-            app.sidebar.selected = Some(new_rel);
-            app.sidebar.invalidate();
-            app.sidebar.toast("已移动", ui_time(app));
-        }
-        Err(e) => {
-            // 失败必须回滚 + 提示，不能静默
-            app.sidebar.toast(format!("移动失败：{e}"), ui_time(app));
-        }
+    if let Some(old_abs) = old_abs {
+        super::actions::retarget_open_docs(app, &old_abs, &dest_path);
     }
-    let _ = target_dir;
+    app.last_error = None;
+    app.sidebar.selected = Some(new_rel);
+    if !is_root { app.sidebar.expanded.insert(target.to_string()); }
+    app.sidebar.invalidate();
+    app.sidebar.toast("已移动", now);
 }
-
 fn file_name(rel: &str) -> String {
     rel.rsplit('/').next().unwrap_or(rel).to_string()
 }
@@ -1223,7 +1280,7 @@ fn insert_near(
     target: &str,
     into: bool,
     node: lumen_core::layout::ManifestNode,
-) {
+) -> bool {
     fn walk(nodes: &mut Vec<lumen_core::layout::ManifestNode>, target: &str, into: bool, node: lumen_core::layout::ManifestNode) -> bool {
         if into {
             if let Some(t) = nodes.iter_mut().find(|n| n.path == target) {
@@ -1241,9 +1298,7 @@ fn insert_near(
         }
         false
     }
-    if !walk(roots, target, into, node.clone()) {
-        roots.push(node);
-    }
+    walk(roots, target, into, node)
 }
 
 fn ui_time(app: &LumenApp) -> f64 {

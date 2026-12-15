@@ -173,10 +173,10 @@ fn project_mode_shows_archive_folder_and_tail_not_trash() {
     let mk = |key: &str, kind: lumen_gui::sidebar::RowKind, archived: bool, locked: bool| lumen_gui::sidebar::Row { key: key.into(), title: key.into(), depth: 0, kind, has_children: false, expanded: false, label: None, status: None, words: 0, favorite: false, path: None, prev_sibling: None, archived, locked };
     use lumen_gui::sidebar::actions::{menu_for, MenuAction, TailIcon};
     let plain = mk("丙.md", lumen_gui::sidebar::RowKind::Doc, false, false);
-    assert_eq!(menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Archive]);
+    assert_eq!(menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Rename, MenuAction::Archive, MenuAction::Lock]);
     assert_eq!(TailIcon::Archive, hit.icon);
     let locked = mk("乙.md", lumen_gui::sidebar::RowKind::Doc, false, true);
-    assert_eq!(menu_for(&locked, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Unlock]);
+    assert_eq!(menu_for(&locked, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Unlock]);
     let arch_doc = mk(".lumen/archive/甲.md", lumen_gui::sidebar::RowKind::Doc, true, false);
     assert_eq!(menu_for(&arch_doc, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive, MenuAction::Delete], "归档中的文档可还原或右键删除");
     let arch_folder = mk(".lumen/archive", lumen_gui::sidebar::RowKind::Archive, false, false);
@@ -210,9 +210,9 @@ fn file_mode_has_no_tail_and_right_click_delete_is_undoable_in_app() {
     h.right_click_at(row.center());
     let menu_rect = h.app.sidebar.menu_hits.expect("右键应弹菜单");
     let menu = h.app.sidebar.menu.clone().expect("菜单状态");
-    assert_eq!(menu.items.iter().map(|i| i.action).collect::<Vec<_>>(), vec![lumen_gui::sidebar::actions::MenuAction::Delete]);
-    assert_eq!(menu.items[0].action.label(true), "删除");
-    let first = Rect::from_min_size(egui::pos2(menu_rect.left() + 4.0, menu_rect.top() + 4.0), Vec2::new(lumen_gui::sidebar::actions::MENU_W - 8.0, lumen_gui::sidebar::actions::MENU_ROW_H));
+    assert_eq!(menu.items.iter().map(|i| i.action).collect::<Vec<_>>(), vec![lumen_gui::sidebar::actions::MenuAction::Open, lumen_gui::sidebar::actions::MenuAction::Rename, lumen_gui::sidebar::actions::MenuAction::Delete]);
+    assert_eq!(menu.items[2].action.label(true), "删除");
+    let first = Rect::from_min_size(egui::pos2(menu_rect.left() + 4.0, menu_rect.top() + 4.0 + 2.0 * lumen_gui::sidebar::actions::MENU_ROW_H), Vec2::new(lumen_gui::sidebar::actions::MENU_W - 8.0, lumen_gui::sidebar::actions::MENU_ROW_H));
     let _ = h.click_at(first.center());
     let hits = h.app.sidebar.confirm_hits.expect("删除应先确认");
     let _ = h.click_at(hits.ok.center());

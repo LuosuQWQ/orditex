@@ -710,9 +710,9 @@ fn archived_doc_menu_offers_restore_but_archive_folder_does_not() {
     assert_eq!(actions::menu_for(&arch_folder, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::ClearArchive, MenuAction::DeleteArchive]);
     // 普通文档行：工程模式右键归档；锁定只能解锁。
     let plain = fake_row("封面.md", false, false);
-    assert_eq!(actions::menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Archive]);
+    assert_eq!(actions::menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Rename, MenuAction::Archive, MenuAction::Lock]);
     let locked = Row { kind: RowKind::Doc, ..fake_row("封面.md", false, true) };
-    assert_eq!(actions::menu_for(&locked, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Unlock]);
+    assert_eq!(actions::menu_for(&locked, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Unlock]);
     assert_eq!(MenuAction::RestoreArchive.label(true), "还原到原位置");
     assert_eq!(MenuAction::Delete.label(true), "删除");
 }

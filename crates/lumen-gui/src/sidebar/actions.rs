@@ -387,14 +387,21 @@ pub fn run_footer(ui: &mut egui::Ui, app: &mut LumenApp, btn: FooterBtn) {
 
 /// 在浏览根里造一个不重名的文件/文件夹（工程模式下就是工程根）。
 pub fn new_entry(app: &mut LumenApp, is_dir: bool) -> Option<std::path::PathBuf> {
-    // 建在哪：工程模式建在工程根；文件模式建在**当前浏览的目录**（不是工程根——
-    // 用户在 `章节/` 里点"新建文件"，新文件就该落在 `章节/` 里）。
-    let root = match app.sidebar.mode() {
-        Mode::Binder => app.project.as_ref().map(|p| p.root().to_path_buf()),
-        _ => app.sidebar.browse.clone(),
-    }
-    .or_else(|| app.sidebar.browse.clone())
-    .or_else(|| app.sidebar_root())?;
+    new_entry_at(app, is_dir, None)
+}
+
+/// 在指定的行文件夹里新建（右键文件夹→新建文件/文件夹）；不传则沿用底栏默认根。
+pub fn new_entry_at(app: &mut LumenApp, is_dir: bool, base: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let root = if let Some(b) = base {
+        b.to_path_buf()
+    } else {
+        match app.sidebar.mode() {
+            Mode::Binder => app.project.as_ref().map(|p| p.root().to_path_buf()),
+            _ => app.sidebar.browse.clone(),
+        }
+        .or_else(|| app.sidebar.browse.clone())
+        .or_else(|| app.sidebar_root())?
+    };
     let mut path = root.join(if is_dir { "新建文件夹" } else { "未命名.md" });
     let mut n = 0u32;
     while path.exists() && n < 999 {
@@ -839,6 +846,10 @@ pub fn delete_archive(app: &mut LumenApp, now: f64) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
+    Open,
+    Rename,
+    NewFile,
+    NewFolder,
     Archive,
     Lock,
     Unlock,
@@ -852,6 +863,14 @@ pub enum MenuAction {
 impl MenuAction {
     pub fn label(self, zh: bool) -> &'static str {
         match (self, zh) {
+            (MenuAction::Open, true) => "打开",
+            (MenuAction::Open, false) => "Open",
+            (MenuAction::Rename, true) => "重命名",
+            (MenuAction::Rename, false) => "Rename",
+            (MenuAction::NewFile, true) => "新建文件",
+            (MenuAction::NewFile, false) => "New file",
+            (MenuAction::NewFolder, true) => "新建文件夹",
+            (MenuAction::NewFolder, false) => "New folder",
             (MenuAction::Archive, true) => "归档",
             (MenuAction::Archive, false) => "Archive",
             (MenuAction::Lock, true) => "锁定",
@@ -888,21 +907,47 @@ pub struct MenuItem {
 pub fn menu_for(row: &Row, project_mode: bool) -> Vec<MenuItem> {
     if project_mode {
         match row.kind {
+            // 最新方向：工程模式是归档。归档中文档可还原，也可右键删除（从工程文件中真正移除）。
             RowKind::Archive => vec![
                 MenuItem { action: MenuAction::ClearArchive, enabled: true },
                 MenuItem { action: MenuAction::DeleteArchive, enabled: true },
             ],
-            // 最新方向：工程模式是归档。归档中的文档可还原，也可右键删除（从工程文件中真正移除）。
             RowKind::Doc if row.archived => vec![
                 MenuItem { action: MenuAction::RestoreArchive, enabled: true },
                 MenuItem { action: MenuAction::Delete, enabled: true },
             ],
-            RowKind::Doc if row.locked => vec![MenuItem { action: MenuAction::Unlock, enabled: true }],
-            RowKind::Doc => vec![MenuItem { action: MenuAction::Archive, enabled: true }],
+            RowKind::Doc if row.locked => vec![
+                MenuItem { action: MenuAction::Open, enabled: true },
+                MenuItem { action: MenuAction::Unlock, enabled: true },
+            ],
+            RowKind::Doc => vec![
+                MenuItem { action: MenuAction::Open, enabled: true },
+                MenuItem { action: MenuAction::Rename, enabled: true },
+                MenuItem { action: MenuAction::Archive, enabled: true },
+                MenuItem { action: MenuAction::Lock, enabled: true },
+            ],
+            RowKind::Folder => vec![
+                MenuItem { action: MenuAction::Open, enabled: true },
+                MenuItem { action: MenuAction::Rename, enabled: true },
+                MenuItem { action: MenuAction::NewFile, enabled: true },
+                MenuItem { action: MenuAction::NewFolder, enabled: true },
+            ],
             _ => Vec::new(),
         }
-    } else if matches!(row.kind, RowKind::Doc | RowKind::Folder | RowKind::External) {
-        vec![MenuItem { action: MenuAction::Delete, enabled: true }]
+    } else if matches!(row.kind, RowKind::Doc | RowKind::External) {
+        vec![
+            MenuItem { action: MenuAction::Open, enabled: true },
+            MenuItem { action: MenuAction::Rename, enabled: true },
+            MenuItem { action: MenuAction::Delete, enabled: true },
+        ]
+    } else if row.kind == RowKind::Folder {
+        vec![
+            MenuItem { action: MenuAction::Open, enabled: true },
+            MenuItem { action: MenuAction::Rename, enabled: true },
+            MenuItem { action: MenuAction::NewFile, enabled: true },
+            MenuItem { action: MenuAction::NewFolder, enabled: true },
+            MenuItem { action: MenuAction::Delete, enabled: true },
+        ]
     } else {
         Vec::new()
     }
@@ -1231,6 +1276,30 @@ pub fn draw_confirm(ctx: &egui::Context, app: &mut LumenApp) {
 /// 菜单动作落到具体操作（右键菜单点完之后调）。
 pub fn run_menu_action(app: &mut LumenApp, key: &str, action: MenuAction, now: f64) {
     match action {
+        MenuAction::Open => {
+            super::view::open_row(app, key);
+        }
+        MenuAction::Rename => {
+            let title = app.sidebar.rows.iter().find(|r| r.key == key).map(|r| r.title.clone()).unwrap_or_else(|| key.rsplit('/').next().unwrap_or(key).to_string());
+            app.sidebar.selected = Some(key.to_string());
+            app.sidebar.renaming = Some((key.to_string(), title));
+            app.sidebar.rename_blurred = false;
+            app.sidebar.rename_focused = false;
+        }
+        MenuAction::NewFile | MenuAction::NewFolder => {
+            let is_dir = matches!(action, MenuAction::NewFolder);
+            let is_project_folder = app.project.is_some() && app.sidebar.mode() == Mode::Binder;
+            let target_row = app.sidebar.rows.iter().find(|r| r.key == key && r.kind == RowKind::Folder).cloned();
+            let base: Option<std::path::PathBuf> = if is_project_folder {
+                app.project.as_ref().map(|p| p.root().join(key.replace('/', std::path::MAIN_SEPARATOR_STR)))
+            } else {
+                target_row.and_then(|r| r.path).map(|p| if p.is_file() { p.parent().map(|x| x.to_path_buf()).unwrap_or(p) } else { p })
+            };
+            if let Some(path) = new_entry_at(app, is_dir, base.as_deref()) {
+                if !is_dir { if let Some(doc) = crate::app::Document::from_path(path) { app.docs.push(doc); app.active = app.docs.len()-1; } }
+                app.sidebar.invalidate();
+            }
+        }
         MenuAction::Archive => {
             archive_row(app, key, now);
         }
