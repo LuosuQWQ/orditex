@@ -1472,6 +1472,13 @@ pub struct LumenApp {
     /// 提交帧的「回车吞掉」守卫截止时刻（ui 秒）：`ImeEvent::Commit` 后极短窗口内，
     /// 同一次物理回车带出来的 `Key::Enter` 不得再在正文里插换行；被消费一次 / 超时 / 其它键即失效。
     pub ime_commit_until: f64,
+    /// 上一帧结束时是否在组合态（IMM/egui/winit/OS 消息任一）：用来识别「本帧组合刚结束」。
+    pub ime_was_composing: bool,
+    /// 组合结束后的「吞掉首个 Backspace」守卫截止时刻（ui 秒）：连续退格删拼音删到最后一个时，
+    /// 同帧/紧邻一帧带出来的 Key::Backspace 不得再删正文里的上一个字符；一次性、短窗口。
+    pub ime_backspace_until: f64,
+    /// 已经处理过的 OS 级组合结束序号（`ime::os_end_seq`）：同帧内极短组合也能武装守卫。
+    pub ime_os_end_seen: u64,
     /// 光标矩形（屏幕坐标）。每帧都要上报给输入法，否则组合会被打断
     pub ime_caret: Option<egui::Rect>,
     /// 切换显示档位前的滚动锚点（首行字节，用于切完还原）
@@ -2248,6 +2255,9 @@ impl LumenApp {
             ime_preedit_egui: String::new(),
             ime_active_egui: false,
             ime_commit_until: 0.0,
+            ime_was_composing: false,
+            ime_backspace_until: 0.0,
+            ime_os_end_seen: 0,
             ime_caret: None,
             scroll_anchor: None,
             wrap: true,
@@ -2387,6 +2397,7 @@ impl LumenApp {
             }
         }
 
+        let explicit_start = project_arg.is_some() || opened > 0 || demo_arg.is_some();
         if let Some(root) = project_arg {
             // 和「打开文件夹」保持一致：没有 project.json 就建一个（空目录也能当工程）
             let mut p = crate::sidebar::build::open_project(&root);
@@ -2408,11 +2419,11 @@ impl LumenApp {
             app.sidebar.expanded = Default::default();
             app.sidebar.invalidate();
         }
-        // 启动行为按配置：不显示欢迎页 → 直接开一个空的 `未命名.md`
-        if !app.config.show_welcome {
-            app.new_doc();
-        }
+        // 启动行为按配置（欢迎页 / 文件模式 / 工程模式）；命令行显式给文件或工程时以命令行优先。
         app.recent = crate::session::load_recent();
+        if !explicit_start {
+            app.apply_startup_mode();
+        }
         if app.project.is_some() {
             app.touch_recent();
         }
@@ -2674,6 +2685,9 @@ impl LumenApp {
             ime_preedit_egui: String::new(),
             ime_active_egui: false,
             ime_commit_until: 0.0,
+            ime_was_composing: false,
+            ime_backspace_until: 0.0,
+            ime_os_end_seen: 0,
             scroll_anchor: None,
             wrap: true,
             resize_from: None,
@@ -2773,11 +2787,16 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 用户按空格上屏，那个字就落进了**新文档**（IX-10）。
     /// 这里同时通知输入法取消组合，免得它还在原处继续画候选窗。
     pub fn clear_ime(&mut self) {
-        let was = !self.ime_preedit.is_empty() || !self.ime_preedit_egui.is_empty() || self.ime_active_egui;
+        let was = !self.ime_preedit.is_empty()
+            || !self.ime_preedit_egui.is_empty()
+            || self.ime_active_egui
+            || crate::ime::os_composing();
         self.ime_preedit.clear();
         self.ime_preedit_egui.clear();
         self.ime_active_egui = false;
         self.ime_commit_until = 0.0;
+        self.ime_was_composing = false;
+        self.ime_backspace_until = 0.0;
         if was {
             crate::ime::cancel_composition();
         }
@@ -2785,16 +2804,25 @@ pub fn default_save_name(doc: &Document) -> String {
 
     /// 当前是否正在输入法组合中（docs/44 J2 / J1 的 IME 守卫唯一口径）。
     ///
-    /// 三个来源任一为真即可：IMM32 读到的预编辑串、egui 事件里的预编辑串、winit 的组合态。
-    /// 第三条专治「搜狗把拼音画在自己的组合窗里、应用读不到串」时 Backspace/Enter 漏进正文；
-    /// 三者都空时返回 false——无组合时 Backspace/Enter/方向键照常编辑，绝不永久禁用。
+    /// 四个来源任一为真即可：IMM32 读到的预编辑串、egui 事件里的预编辑串、winit 组合态、
+    /// **OS 级 WM_IME_START/END/COMPOSITION 观察到的组合态**（`ime::os_composing`）。
+    /// 后两条专治「搜狗把拼音画在自己的组合窗里、应用读不到串」时 Backspace/Enter 漏进正文；
+    /// 全空时返回 false——无组合时 Backspace/Enter/方向键照常编辑，绝不永久禁用。
     pub fn ime_is_composing(&self) -> bool {
-        !self.ime_preedit.is_empty() || !self.ime_preedit_egui.is_empty() || self.ime_active_egui
+        !self.ime_preedit.is_empty()
+            || !self.ime_preedit_egui.is_empty()
+            || self.ime_active_egui
+            || crate::ime::os_composing()
     }
 
     /// 本次提交是否还在「吞掉同一次回车的 Enter」极短窗口内（无副作用，过期自动为假）。
     pub fn ime_commit_enter_pending(&self, now: f64) -> bool {
         self.ime_commit_until > 0.0 && now <= self.ime_commit_until
+    }
+
+    /// 组合刚结束后，是否还在「吞掉首个 Backspace」的极短窗口内（一次性、过期自动为假）。
+    pub fn ime_backspace_pending(&self, now: f64) -> bool {
+        self.ime_backspace_until > 0.0 && now <= self.ime_backspace_until
     }
 
     /// 切到第 `i` 个标签（用户动作入口：标签点击 / Ctrl+Tab / 新建后跳转）。
@@ -2820,6 +2848,70 @@ pub fn default_save_name(doc: &Document) -> String {
         self.clear_ime();
         self.docs.push(doc);
         self.active = self.docs.len() - 1;
+    }
+
+    /// 让当前活动文档成为可直接书写的空白未命名稿（清欢迎页）：新建工程成功 / 打开无文档工程后调用。
+    /// 当前若就是空白未命名草稿（欢迎起页或文件模式空白页）就原地复用，不再多开标签；否则新开一个并切过去。
+    pub fn ensure_blank_editing_doc(&mut self) {
+        use lumen_core::TextBuffer;
+        if self.docs.is_empty() {
+            self.docs.push(Document::untitled(self.lang));
+            self.active = 0;
+        }
+        let reuse = {
+            let d = self.doc();
+            d.path.is_none() && d.buffer.len_bytes() == 0 && !d.readonly && !d.locked
+        };
+        if reuse {
+            self.clear_ime();
+            let d = self.doc_mut();
+            d.show_welcome = false;
+            d.save_error = None;
+            d.conflict = false;
+        } else {
+            self.new_doc();
+        }
+        self.welcome = crate::ui::welcome::WelcomeState::default();
+    }
+
+    /// 按配置执行启动行为（真实启动在有 CLI 显式参数时不调用；无头验收可直接调）。
+    /// - Welcome：保持初始欢迎起页。
+    /// - File：默认文件模式，直接一张空白未命名文档（非欢迎页、无工程）。
+    /// - Project：优先打开最近的可读工程（最近列表按时间倒序，取第一个目录与 manifest 仍在的）；没有可用最近工程则打开新建工程对话框。
+    pub fn apply_startup_mode(&mut self) {
+        use crate::config::StartupMode;
+        match self.config.startup() {
+            StartupMode::Welcome | StartupMode::Unknown => {}
+            StartupMode::File => {
+                use lumen_core::TextBuffer;
+                if self.doc().show_welcome && self.doc().buffer.len_bytes() == 0 {
+                    self.clear_ime();
+                    let d = self.doc_mut();
+                    d.show_welcome = false;
+                    d.dirty = false;
+                } else if self.doc().path.is_some() || !self.doc().show_welcome {
+                    // 已有用户文档/已经非欢迎页：不动它。
+                } else {
+                    self.ensure_blank_editing_doc();
+                }
+                self.welcome = crate::ui::welcome::WelcomeState::default();
+            }
+            StartupMode::Project => {
+                if self.project.is_none() {
+                    let found = self.recent.iter().find_map(|r| {
+                        let p = std::path::PathBuf::from(&r.path);
+                        if p.is_dir() && lumen_store::project::manifest_path(&p).is_file() { Some(p) } else { None }
+                    });
+                    if let Some(root) = found {
+                        self.open_folder_path(&root);
+                    } else {
+                        self.open_new_project_dialog();
+                    }
+                } else {
+                    self.ensure_blank_editing_doc();
+                }
+            }
+        }
     }
 
     /// F-31：用内置模板新建一份可写的稿子。
@@ -3226,6 +3318,12 @@ pub fn default_save_name(doc: &Document) -> String {
                 self.open_path(f);
             }
         }
+        if self.project.is_some() {
+            let has_project_doc = self.docs.iter().any(|d| d.path.as_ref().map(|p| p.starts_with(&dir)).unwrap_or(false));
+            if !has_project_doc {
+                self.ensure_blank_editing_doc();
+            }
+        }
         self.touch_recent();
     }
 
@@ -3266,6 +3364,7 @@ pub fn default_save_name(doc: &Document) -> String {
                 self.board.was_open = false;
                 self.sidebar.trash_reveal = false;
                 self.trash_confirm = None;
+                self.ensure_blank_editing_doc();
             }
             Err(e) => self.last_error = Some(format!("新建工程失败：{e}")),
         }
@@ -5933,6 +6032,10 @@ pub fn default_save_name(doc: &Document) -> String {
 /// IME 提交帧「吞掉同一次回车的 Enter」守卫窗口（秒）：只够覆盖同帧 / 紧随一帧的重复 Key::Enter。
 pub const IME_COMMIT_GUARD_SECS: f64 = 0.06;
 
+/// IME 组合结束「吞掉首个 Backspace」守卫窗口（秒）：连续退格删拼音删到最后一个时，
+/// 组合结束与同一次物理 Backspace 同帧/紧邻下一帧到达，只吞这一下（约 2 帧），之后退格恢复正常。
+pub const IME_BACKSPACE_GUARD_SECS: f64 = 0.035;
+
 /// 关闭确认的三种情形
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseIntent {
@@ -5963,7 +6066,12 @@ impl LumenApp {
         }
         ui::titlebar::draw(ctx, self, !main);
 
-        if main && self.sidebar_open {
+        // 极简欢迎页：起页像纯文本编辑器一样干净——不展开侧栏/把手、工具栏、标签栏、状态栏。
+        let welcome_now = {
+            use lumen_core::TextBuffer;
+            main && self.doc().show_welcome && self.doc().buffer.len_bytes() == 0 && !self.palette_open && !self.board_open
+        };
+        if main && self.sidebar_open && !welcome_now {
             // 可拖拽改宽度：**不能**用 `exact_width`（它会覆盖拖拽结果），
             // 用 default_width + width_range，拖完把新宽度记回 `sidebar_w`
             //（标签栏、把手位置都靠它对齐）。
@@ -5987,7 +6095,7 @@ impl LumenApp {
         }
         // 悬浮把手（展开时是 ‹、收起时是 ›）：收起后侧栏**不占布局宽度**，
         // 正文从窗口左边缘开始，只有鼠标靠过来才浮出把手。
-        if main {
+        if main && !welcome_now {
             crate::ui::sidebar::draw_handle(ctx, self);
         }
 
@@ -5995,16 +6103,14 @@ impl LumenApp {
             .frame(egui::Frame::none().fill(theme::paper()))
             .show(ctx, |ui| {
                 let full = ui.max_rect();
+                let status_h = if welcome_now { 0.0 } else { theme::STATUS_H };
                 let status_rect = egui::Rect::from_min_size(
-                    egui::pos2(full.left(), full.bottom() - theme::STATUS_H),
-                    egui::vec2(full.width(), theme::STATUS_H),
+                    egui::pos2(full.left(), full.bottom() - status_h),
+                    egui::vec2(full.width(), status_h),
                 );
                 // 工具栏在**标签栏下方**，只占编辑区宽度（不越过侧栏）
-                // 欢迎页：标签栏和工具栏都还没"存在"（用户：概念在欢迎页之后才有）
-                let welcome = {
-                    use lumen_core::TextBuffer;
-                    self.doc().show_welcome && self.doc().buffer.len_bytes() == 0 && !self.palette_open && !self.board_open
-                };
+                // 欢迎页：标签栏/工具栏/状态栏都还没"存在"（纯文本编辑器起页）。
+                let welcome = welcome_now;
                 // 拆出去的窗口没有标签栏（它只显示一份文档）
                 let tabs_h = if main && !welcome { theme::TAB_BAR_H } else { 0.0 };
                 let tabs_rect = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), tabs_h));
@@ -6035,7 +6141,9 @@ impl LumenApp {
                         ui::editor::draw(ui, editor_rect, self);
                     }
                 }
-                ui::statusbar::draw(ui, status_rect, self);
+                if !welcome_now {
+                    ui::statusbar::draw(ui, status_rect, self);
+                }
         if overlays {
             crate::ui::findbar::draw(ctx, self);
             crate::ui::project_search::draw(ctx, self);
@@ -6560,45 +6668,93 @@ impl LumenApp {
         {
             let now = self.ui_now;
             let events = ctx.input(|i| i.events.clone());
+            let prev_was = self.ime_was_composing;
+            let os_active = crate::ime::os_composing();
+            let os_end = crate::ime::os_end_seq();
+            let os_ended = os_end != self.ime_os_end_seen;
+            self.ime_os_end_seen = os_end;
             let mut last: Option<String> = None;
             let mut has_commit = false;
-            // 非回车按键（空格/数字/方向等）：若与 Commit 同帧出现，说明这次提交是选词键带出的，
-            // 不是回车提交——不武装「吞 Enter」守卫，免得吞掉用户紧接着敲的换行。
+            let mut saw_disabled = false;
+            let mut saw_ime_activity = false;
+            let mut saw_enter_key = false;
+            let mut saw_backspace_key = false;
+            // 其它按键（空格/数字/方向等）：若与 Commit/组合结束同帧出现，说明这一下不是回车提交、
+            // 也不是退格删最后一个拼音——不武装对应守卫，免得吞掉用户紧接着的正常输入。
             let mut other_key = false;
             for e in &events {
                 match e {
-                    egui::Event::Ime(ev) => match ev {
-                        egui::ImeEvent::Preedit(s) => {
-                            last = Some(s.clone());
-                            self.ime_active_egui = true;
+                    egui::Event::Ime(ev) => {
+                        saw_ime_activity = true;
+                        match ev {
+                            egui::ImeEvent::Preedit(s) => {
+                                last = Some(s.clone());
+                                self.ime_active_egui = true;
+                            }
+                            egui::ImeEvent::Commit(_) => {
+                                last = Some(String::new());
+                                has_commit = true;
+                                self.ime_active_egui = false;
+                            }
+                            egui::ImeEvent::Disabled => {
+                                last = Some(String::new());
+                                saw_disabled = true;
+                                self.ime_active_egui = false;
+                            }
+                            egui::ImeEvent::Enabled => {
+                                self.ime_active_egui = true;
+                            }
                         }
-                        egui::ImeEvent::Commit(_) => {
-                            last = Some(String::new());
-                            has_commit = true;
-                            self.ime_active_egui = false;
-                        }
-                        egui::ImeEvent::Disabled => {
-                            last = Some(String::new());
-                            self.ime_active_egui = false;
-                        }
-                        egui::ImeEvent::Enabled => {
-                            self.ime_active_egui = true;
-                        }
+                    }
+                    egui::Event::Key { key, pressed: true, .. } => match key {
+                        egui::Key::Enter => saw_enter_key = true,
+                        egui::Key::Backspace => saw_backspace_key = true,
+                        _ => other_key = true,
                     },
-                    egui::Event::Key { key, pressed: true, .. } if *key != egui::Key::Enter => other_key = true,
                     egui::Event::Text(_) => other_key = true,
                     _ => {}
                 }
             }
+            // 本帧事件处理完后的 egui/winit/OS 组合态（不含 app.ime_preedit：它是上一帧解析结果，
+            // 要等编辑器里的 IMM 轮询刷新）。只要还有任一路径说「正在组合」，就不算结束。
+            let egui_state_active = self.ime_active_egui
+                || last.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+                || (last.is_none() && !self.ime_preedit_egui.is_empty());
+            let now_event_composing = egui_state_active || os_active;
+            let ended_now = (prev_was || has_commit || saw_disabled || os_ended) && !now_event_composing;
+
+            // ---- ① Enter 提交守卫（第一轮，保持原语义）----
             if has_commit {
-                if other_key {
+                if other_key || saw_backspace_key {
                     self.ime_commit_until = 0.0;
                 } else {
                     // 提交帧（含紧随其后的下一帧）里第一下 Key::Enter 视为同一次物理回车，吞掉。
                     self.ime_commit_until = now + IME_COMMIT_GUARD_SECS;
                 }
-            } else if other_key {
+            } else if other_key || saw_backspace_key {
                 self.ime_commit_until = 0.0;
+            }
+
+            // ---- ② 组合结束后的 Backspace 守卫（第二轮实机反馈）----
+            // 连续退格删拼音删到最后一个：组合结束（Disabled/Commit/OS END/上一帧还在组合本帧不在）
+            // 与同一次物理 Backspace 同帧或紧邻一帧到达。武装一个短守卫，让编辑器吞掉这第一下退格。
+            // 回车提交（saw_enter）与选词提交（other_key）都不武装，只吞真正的「结束退格」。
+            if ended_now && !other_key && !saw_enter_key {
+                self.ime_backspace_until = now + IME_BACKSPACE_GUARD_SECS;
+            } else if other_key || saw_enter_key {
+                self.ime_backspace_until = 0.0;
+            }
+            if std::env::var("LUMEN_IME_LOG").is_ok()
+                && (ended_now || saw_ime_activity || os_ended || os_active || prev_was)
+            {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-ime.log") {
+                    let _ = writeln!(
+                        f,
+                        "ime-state t={now:.3} prev_was={prev_was} egui_active={} os_active={os_active} os_ended={os_ended} ended_now={ended_now} bs_key={saw_backspace_key} enter_key={saw_enter_key} other={other_key} => bs_guard={:.3} enter_guard={:.3}",
+                        egui_state_active, self.ime_backspace_until, self.ime_commit_until
+                    );
+                }
             }
             if let Some(p) = last {
                 if std::env::var("LUMEN_IME_LOG").is_ok() {
@@ -7089,6 +7245,8 @@ impl LumenApp {
                 let _ = writeln!(f, "  rows=[{}]", rows.join(", "));
             }
         }
+        // IME 第二轮：记下本帧结束时的组合态（含 OS 消息观察），供下一帧识别「组合刚结束」。
+        self.ime_was_composing = self.ime_is_composing();
         // 本帧结束：没被接走的键盘事件丢弃，绝不残留到下一帧或落到编辑器。
         self.key_frame_end();
     }

@@ -10,6 +10,7 @@
 
 #[cfg(windows)]
 mod imp {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     type Hwnd = isize;
     type Himc = isize;
 
@@ -64,6 +65,130 @@ mod imp {
         fn ClientToScreen(hwnd: Hwnd, p: *mut Point) -> i32;
     }
 
+    // ---- 2026-12-15 第二轮：OS 级组合态观察（监听 WM_IME_START/END/COMPOSITION）----
+    //
+    // 实机第二轮反馈：搜狗把拼音画在自己的组合窗，IMM 串为空；winit/egui 的
+    // Enabled/Disabled 事件在用户环境也没能可靠覆盖组合期。这里在 lumen 自己的窗口过程上
+    // 只读观察这三条 WM_IME_* 消息，把「OS 认为正在组合」记进全局原子量，供编辑器查询。
+    // 不修改/不拦截任何消息：处理完一律 CallWindowProcW 链回安装前的原窗口过程。
+    // 挂钩按 hwnd 去重、记录各自的 prev（与 ipc.rs 同一套稳妥做法：绝不共用 prev、绝不套娃）。
+    const WM_KILLFOCUS: u32 = 0x0008;
+    const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
+    const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
+    const WM_IME_COMPOSITION: u32 = 0x010F;
+    const GCS_COMPREADSTR_BIT: u32 = 0x0001;
+    const GCS_COMPSTR_BIT: u32 = 0x0008;
+    const GCS_RESULTSTR_BIT: u32 = 0x0800;
+    const GWLP_WNDPROC: i32 = -4;
+
+    static OS_COMPOSING: AtomicBool = AtomicBool::new(false);
+    static OS_START_SEQ: AtomicU64 = AtomicU64::new(0);
+    static OS_END_SEQ: AtomicU64 = AtomicU64::new(0);
+    /// 每个被观察的 hwnd → 安装前的原窗口过程（按 hwnd 各记各的，不共用）。
+    static OS_HOOKED: std::sync::Mutex<Vec<(isize, isize)>> = std::sync::Mutex::new(Vec::new());
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+        fn CallWindowProcW(prev: isize, hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+        fn DefWindowProcW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+    }
+
+    fn os_log(msg: &str) {
+        if std::env::var("LUMEN_IME_LOG").is_err() {
+            return;
+        }
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-ime.log") {
+            let _ = writeln!(f, "os-ime {msg}");
+        }
+    }
+
+    /// 观察者窗口过程：只更新原子状态，然后原样链回该 hwnd 自己的上一个窗口过程。
+    unsafe extern "system" fn os_observer_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
+        unsafe {
+            match msg {
+                WM_IME_STARTCOMPOSITION => {
+                    let was = OS_COMPOSING.swap(true, Ordering::SeqCst);
+                    if !was {
+                        OS_START_SEQ.fetch_add(1, Ordering::SeqCst);
+                    }
+                    os_log(&format!("start hwnd={hwnd} was={was}"));
+                }
+                WM_IME_COMPOSITION => {
+                    let flags = lp as u32;
+                    let chars = flags & (GCS_COMPSTR_BIT | GCS_COMPREADSTR_BIT);
+                    // 纯 RESULTSTR 是「上屏结果」，随后会有 ENDCOMPOSITION；不拿它当开始。
+                    // 带 COMPSTR/COMPREADSTR 说明还在写预编辑串（Hangul 的 END 后补发 RESULT 不会误置真）。
+                    if chars != 0 && !OS_COMPOSING.load(Ordering::SeqCst) {
+                        OS_COMPOSING.store(true, Ordering::SeqCst);
+                        OS_START_SEQ.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if std::env::var("LUMEN_IME_LOG").is_ok() {
+                        os_log(&format!("composition hwnd={hwnd} flags={flags:#x} chars={chars:#x} active={}", OS_COMPOSING.load(Ordering::SeqCst)));
+                    }
+                }
+                WM_IME_ENDCOMPOSITION => {
+                    let was = OS_COMPOSING.swap(false, Ordering::SeqCst);
+                    OS_END_SEQ.fetch_add(1, Ordering::SeqCst);
+                    os_log(&format!("end hwnd={hwnd} was={was}"));
+                }
+                WM_KILLFOCUS => {
+                    // 窗口失焦：组合不可能还在本窗口继续；清掉残留「组合中」，防止焦点回来后键被永久吞掉。
+                    // 不计 END 序号（不是输入法结束组合，不该武装退格守卫）。
+                    if OS_COMPOSING.swap(false, Ordering::SeqCst) {
+                        os_log("killfocus reset active");
+                    }
+                }
+                _ => {}
+            }
+            // 按 hwnd 查安装时记下的前一个窗口过程；查不到就退回 DefWindowProc，绝不递归自己。
+            let prev = OS_HOOKED
+                .lock()
+                .ok()
+                .and_then(|v| v.iter().find(|(h, _)| *h == hwnd).map(|(_, p)| *p))
+                .unwrap_or(0);
+            if prev != 0 {
+                CallWindowProcW(prev, hwnd, msg, wp, lp)
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+    }
+
+    /// 给一个 lumen 窗口装上只读 IME 消息观察者（可重复调用；同一 hwnd 只装一次）。
+    pub fn watch_hwnd(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let mut hooked = OS_HOOKED.lock().unwrap_or_else(|e| e.into_inner());
+        if hooked.iter().any(|(h, _)| *h == hwnd) {
+            return;
+        }
+        let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, os_observer_proc as usize as isize) };
+        if prev == 0 {
+            os_log(&format!("install failed hwnd={hwnd}"));
+            return;
+        }
+        hooked.push((hwnd, prev));
+        os_log(&format!("installed hwnd={hwnd} prev={prev:#x}"));
+    }
+
+    /// OS 级组合态（观察到的 WM_IME_START/COMPOSITION 之后、END 之前为真）。
+    pub fn os_composing() -> bool {
+        OS_COMPOSING.load(Ordering::SeqCst)
+    }
+
+    /// OS 级组合结束序号：每收到一次 WM_IME_ENDCOMPOSITION 自增（含开始未被观察到的极短组合）。
+    pub fn os_end_seq() -> u64 {
+        OS_END_SEQ.load(Ordering::SeqCst)
+    }
+
+    /// OS 级组合开始序号（诊断 / 日志用）。
+    pub fn os_start_seq() -> u64 {
+        OS_START_SEQ.load(Ordering::SeqCst)
+    }
+
     #[link(name = "imm32")]
     unsafe extern "system" {
         fn ImmGetContext(hwnd: Hwnd) -> Himc;
@@ -108,6 +233,8 @@ mod imp {
             if hwnd == 0 {
                 return None;
             }
+            // 每次轮询顺带确保当前活动窗口已被观察（启动时 win::polish 也装过一次）。
+            watch_hwnd(hwnd);
             let himc = ImmGetContext(hwnd);
             if himc == 0 {
                 return None;
@@ -226,7 +353,10 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{cancel_composition, composition, set_position, set_suppressed, suppressed};
+pub use imp::{
+    cancel_composition, composition, os_composing, os_end_seq, os_start_seq, set_position, set_suppressed,
+    suppressed, watch_hwnd,
+};
 
 #[cfg(all(test, windows))]
 mod tests {
@@ -259,3 +389,21 @@ pub fn cancel_composition() {}
 
 #[cfg(not(windows))]
 pub fn set_position(_client_x: f32, _client_y: f32) {}
+
+#[cfg(not(windows))]
+pub fn watch_hwnd(_hwnd: isize) {}
+
+#[cfg(not(windows))]
+pub fn os_composing() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn os_end_seq() -> u64 {
+    0
+}
+
+#[cfg(not(windows))]
+pub fn os_start_seq() -> u64 {
+    0
+}

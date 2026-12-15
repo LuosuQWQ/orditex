@@ -306,3 +306,149 @@ fn clear_ime_resets_winit_active_state_so_backspace_still_works() {
     h.tap(Key::Backspace);
     assert_eq!(h.text(), "x", "clear_ime 之后 Backspace 必须正常删除");
 }
+
+// ============================================================ 第二轮实机反馈：连续退格删拼音到最后一个
+
+/// ① 微软拼音场景：组合中连续退格删拼音，删到最后一个那一帧组合结束（Disabled/空 Preedit）
+/// 与同一次物理 Backspace 同帧到达 → 首个 Backspace 被吞，正文里上一个字符绝不能被连带删掉；
+/// 之后无组合的 Backspace 立刻恢复正常。
+#[test]
+fn backspace_ending_composition_same_frame_does_not_delete_body_before_it() {
+    let mut h = H::new("正文");
+    h.frame(vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("n".into()))]);
+    h.idle();
+    assert!(h.app.ime_is_composing());
+
+    // 组合结束 + 同一次物理 Backspace 同帧（Backspace 事件排在 IME 事件之前也要挡住）。
+    h.frame(vec![
+        ev_key(Key::Backspace, true),
+        ev_key(Key::Backspace, false),
+        ime(ImeEvent::Preedit(String::new())),
+        ime(ImeEvent::Disabled),
+    ]);
+    assert_eq!(h.text(), "正文", "删最后一个拼音的那一下 Backspace 绝不能连带删正文上一个字符");
+    assert_eq!(h.cursor(), "正文".len(), "光标也不该被这枚守卫外的退格移动");
+    assert!(!h.app.ime_is_composing(), "Disabled 后已不在组合态");
+    assert!(!h.app.ime_backspace_pending(h.t), "结束守卫被这一下 Backspace 一次性消费");
+
+    // 下一帧再按 Backspace 是用户真要删正文：必须正常删除。
+    h.idle();
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "正", "守卫之后的正常 Backspace 必须删除正文最后一个字");
+}
+
+/// 同一场景，事件顺序反过来（IME 的 Preedit("")/Disabled 在前、Key::Backspace 在后）同样只吞这一下。
+#[test]
+fn backspace_ending_composition_same_frame_ime_events_first_also_swallowed() {
+    let mut h = H::new("甲乙");
+    h.frame(vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("ni".into()))]);
+    h.idle();
+    h.frame(vec![
+        ime(ImeEvent::Preedit(String::new())),
+        ime(ImeEvent::Disabled),
+        ev_key(Key::Backspace, true),
+        ev_key(Key::Backspace, false),
+    ]);
+    assert_eq!(h.text(), "甲乙", "IME 事件在前时同帧 Backspace 也被结束守卫吞掉");
+    h.idle();
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "甲", "随后正常退格恢复");
+}
+
+/// 组合结束帧没有 Backspace；紧邻的下一帧才到 Key::Backspace → 仍被一次性吞掉，再下一次正常。
+#[test]
+fn backspace_next_frame_after_composition_end_is_swallowed_once_then_normal() {
+    let mut h = H::new("abc");
+    h.frame(vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("xyz".into()))]);
+    h.idle();
+    // 组合结束时没有按键（例如点了别处/输入法自己结束）。
+    h.frame(vec![ime(ImeEvent::Preedit(String::new())), ime(ImeEvent::Disabled)]);
+    assert_eq!(h.text(), "abc");
+    assert!(h.app.ime_backspace_pending(h.t + DT), "组合刚结束：下一帧的 Backspace 守卫应待命");
+    // 紧邻下一帧的 Backspace：被吞一次。
+    h.frame(vec![ev_key(Key::Backspace, true), ev_key(Key::Backspace, false)]);
+    assert_eq!(h.text(), "abc", "紧邻下一帧的首个 Backspace 仍属组合结束余波，不得删正文");
+    assert!(!h.app.ime_backspace_pending(h.t), "守卫只生效一次");
+    // 再下一次 Backspace 正常删除。
+    h.idle();
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "ab", "守卫消费后 Backspace 正常删除");
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "a", "连续正常退格持续有效");
+}
+
+/// 上一帧并未观察到组合，但本帧事件里组合「刚开始就结束」（Preedit→Disabled）且同帧 Backspace：
+/// 仍按「本帧曾处于组合/刚结束」武装守卫，吞掉这一下（不能只看上一帧布尔）。
+#[test]
+fn composition_start_and_end_within_same_frame_still_guards_backspace() {
+    let mut h = H::new("XY");
+    h.frame(vec![
+        ime(ImeEvent::Preedit("n".into())),
+        ime(ImeEvent::Preedit(String::new())),
+        ime(ImeEvent::Disabled),
+        ev_key(Key::Backspace, true),
+        ev_key(Key::Backspace, false),
+    ]);
+    assert_eq!(h.text(), "XY", "同帧内开始又结束的组合带出的 Backspace 不删正文");
+    h.idle();
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "X", "之后正常退格恢复");
+}
+
+/// 回车/空格提交不是「退格结束组合」：不能误武装 Backspace 守卫，紧随其后的正常退格必须立刻生效。
+#[test]
+fn enter_or_space_commit_does_not_arm_backspace_guard() {
+    // 回车提交英文：紧接 Backspace 立即可删正文最后一个字母。
+    let mut h = H::new("hello");
+    h.frame(vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("abc".into()))]);
+    h.idle();
+    h.frame(vec![
+        ime(ImeEvent::Preedit(String::new())),
+        ime(ImeEvent::Commit("abc".into())),
+        ime(ImeEvent::Disabled),
+        ev_key(Key::Enter, true),
+        ev_key(Key::Enter, false),
+    ]);
+    h.idle();
+    assert_eq!(h.text(), "helloabc");
+    assert!(!h.app.ime_backspace_pending(h.t + DT), "回车提交不武装 Backspace 守卫");
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "helloab", "回车提交后紧接的 Backspace 必须正常删除");
+
+    // 空格选词提交：同帧含非回车键，也不武装 Backspace 守卫。
+    let mut h = H::new("base");
+    h.frame(vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("ni".into()))]);
+    h.idle();
+    h.frame(vec![
+        ev_key(Key::Space, true),
+        ev_key(Key::Space, false),
+        ime(ImeEvent::Preedit(String::new())),
+        ime(ImeEvent::Commit("你".into())),
+        ime(ImeEvent::Disabled),
+    ]);
+    h.idle();
+    assert_eq!(h.text(), "base你");
+    assert!(!h.app.ime_backspace_pending(h.t + DT), "空格选词提交不武装 Backspace 守卫");
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "base", "选词提交后紧接的 Backspace 必须正常删除刚上屏的字");
+}
+
+/// 守卫窗口过期后自动失效：不会长期吞掉正常 Backspace。
+#[test]
+fn backspace_guard_expires_and_normal_backspace_never_disabled() {
+    let mut h = H::new("xyz");
+    // 纯正常输入（无任何 IME 事件）：一次性连退三下，全部生效。
+    h.tap(Key::Backspace);
+    h.tap(Key::Backspace);
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "", "无 IME 时连续 Backspace 正常删空");
+    let mut h = H::new("mn");
+    h.frame(vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("a".into()))]);
+    h.idle();
+    h.frame(vec![ime(ImeEvent::Preedit(String::new())), ime(ImeEvent::Disabled)]);
+    h.settle(4); // 超过 35ms 守卫窗口
+    assert!(!h.app.ime_backspace_pending(h.t), "守卫应按时间过期");
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "m", "守卫过期后 Backspace 正常删除");
+}
+

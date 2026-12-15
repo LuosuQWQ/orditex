@@ -295,7 +295,15 @@ fn dialog_opens_with_default_name_real_documents_focus_select_all_and_creates_re
     let reopened = Project::open(&target).expect("Project::open 应能重新打开");
     assert_eq!(reopened.manifest().title, "我的小说");
     assert_eq!(h.app.sidebar.mode(), lumen_gui::sidebar::Mode::Binder, "成功后切到工程 Binder");
-    assert_eq!(h.doc_text(), doc_before, "建工程不改当前打开的草稿");
+    // 批一 C：建工程成功后 active 立即是未命名空白可编辑稿（非欢迎页），原欢迎草稿仍留在后台标签不被改写。
+    {
+        let d = h.app.doc();
+        assert_eq!(d.buffer.slice(0..d.buffer.len_bytes()).to_string(), "", "新工程后 active 应是空白未命名稿");
+        assert!(d.path.is_none() && !d.show_welcome, "active 为未落盘、非欢迎页的可编辑稿：path={:?} welcome={}", d.path, d.show_welcome);
+        assert!(!d.readonly && !d.locked);
+        assert_eq!(h.app.docs.len(), 2, "原欢迎草稿保留在后台标签，新开了活动空白稿");
+        assert_eq!(h.app.docs[0].buffer.slice(0..h.app.docs[0].buffer.len_bytes()).to_string(), doc_before, "原草稿内容不改");
+    }
     assert_eq!(h.app.key_owner(), KeyOwner::Editor, "对话框关闭后键盘归还编辑器");
     assert!(h.ctx.memory(|m| m.focused()).is_none(), "关闭后不应残留对话框输入焦点");
     let _ = std::fs::remove_dir_all(&base);
@@ -591,7 +599,10 @@ fn ime_composition_blocks_esc_and_enter_typing_never_leaks_and_commit_frame_ente
     let root = g.app.project.as_ref().expect("应创建成功").root().to_path_buf();
     assert_eq!(root.parent(), Some(loc.as_path()));
     assert!(root.file_name().unwrap().to_string_lossy().ends_with(".lumen"));
-    assert_eq!(g.doc_text(), g_doc, "建工程不碰正稿");
+    // 批一 C：建完 active 是空白未命名稿（非欢迎），原来那张草稿仍在后台标签、内容原样。
+    assert_eq!(g.doc_text(), "", "新工程后 active 是空白可写稿");
+    assert!(g.app.doc().path.is_none() && !g.app.doc().show_welcome && !g.app.doc().readonly && !g.app.doc().locked);
+    assert_eq!(g.app.docs[0].buffer.slice(0..g.app.docs[0].buffer.len_bytes()).to_string(), g_doc, "原草稿内容不改");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -603,7 +614,7 @@ fn english_dialog_is_fully_translated_and_exposes_dialog_inputs_buttons_to_a11y(
     h.app.lang = Lang::En;
     let out = h.open();
     let txt = painted_text(&out);
-    for want in ["New project", "Project name", "Location (path is editable)", ".lumen", "Create project", "Cancel", "Documents"] {
+    for want in ["New project", "Project name", "Location", ".lumen", "Create project", "Cancel", "Documents"] {
         assert!(txt.contains(want), "English dialog missing {want}: \n{txt}");
     }
     for cjk in ["新建工程", "工程名称", "保存位置", "创建工程", "取消"] {

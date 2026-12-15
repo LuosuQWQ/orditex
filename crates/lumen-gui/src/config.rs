@@ -65,6 +65,18 @@ impl Default for HotExit {
     }
 }
 
+/// 启动时先看到什么：欢迎页（极简双入口）/ 默认文件模式（直接空白未命名文档）/ 默认工程模式（最近工程，否则新建工程对话框）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupMode {
+    Welcome,
+    File,
+    Project,
+    /// 手改坏了的未知值：不崩，读回时按旧 show_welcome 规则回退。
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -88,8 +100,11 @@ pub struct Config {
     pub font_cjk: String,
     /// 拉丁/英文字体文件（绝对路径）。空 = 自动。
     pub font_latin: String,
-    /// 启动时是否显示欢迎页。`false` = 直接开一个 `未命名.md` 空白文档。
+    /// 旧版开关（保留兼容）：true=欢迎页，false=文件模式。新配置以 startup_mode 为准；旧配置缺该字段时由它推导。
     pub show_welcome: bool,
+    /// 启动行为：`welcome` / `file` / `project`。None = 旧配置，按 show_welcome 推导。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_mode: Option<StartupMode>,
     /// 输入法候选窗的垂直偏移（像素，正数 = 往上）。
     /// `-999` = 自动（按输入法/DPI 推算）；用户可以在首选项里拖。
     pub ime_pad: i32,
@@ -116,6 +131,7 @@ impl Default for Config {
             font_cjk: String::new(),
             font_latin: String::new(),
             show_welcome: true,
+            startup_mode: Some(StartupMode::Welcome),
             ime_pad: -999,
             typewriter: false,
             focus_mode: false,
@@ -168,6 +184,21 @@ impl Config {
         lumen_store::write_atomic(&p, &bytes).map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
         })
+    }
+
+    /// 生效的启动行为（兼容旧配置：没有 startup_mode 时由 show_welcome 推导）。
+    pub fn startup(&self) -> StartupMode {
+        match self.startup_mode {
+            Some(StartupMode::Welcome) | Some(StartupMode::File) | Some(StartupMode::Project) => self.startup_mode.unwrap(),
+            _ => if self.show_welcome { StartupMode::Welcome } else { StartupMode::File },
+        }
+    }
+
+    /// 首选项切换启动行为时同时写新字段与旧 show_welcome（旧版本/旧测试读它仍一致）。
+    pub fn set_startup(&mut self, mode: StartupMode) {
+        let mode = match mode { StartupMode::Unknown => StartupMode::Welcome, m => m };
+        self.startup_mode = Some(mode);
+        self.show_welcome = mode == StartupMode::Welcome;
     }
 
     /// 配置里的主题字符串 → 主题档位。认不出的值一律回纸白，

@@ -1890,10 +1890,12 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     }
 
     let now = ui.input(|i| i.time);
-    // 组合态三个来源任一（IMM 串 / egui 串 / winit Enabled 态）：搜狗读不到串时靠第三条，
-    // 组合期间的 Backspace/Delete/Enter/方向键一律归输入法，不进正文。
+    // 组合态四个来源任一（IMM 串 / egui 串 / winit 态 / OS 级 WM_IME_* 观察态）：
+    // 搜狗读不到串时靠 OS 观察，组合期间 Backspace/Delete/Enter/方向键一律归输入法，不进正文。
     let composing = app.ime_is_composing();
     let mut commit_enter_pending = app.ime_commit_enter_pending(now);
+    // 第二轮：组合刚结束时同帧/紧邻一帧的首个 Backspace 也只吞一次，不删正文上一个字符。
+    let mut backspace_guard = app.ime_backspace_pending(now);
     let events = ui.input(|i| i.events.clone());
     // 翻页步长：可视行数 - 2（留一点上下文）
     let page_step = line_h * ((rect.height() / line_h) - 2.0).max(1.0);
@@ -1936,6 +1938,12 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                     commit_enter_pending = false;
                     app.ime_commit_until = 0.0;
                 }
+                // 这一下退格已经在组合态里被归给输入法（可能是删最后一个拼音、同帧组合态还没结算完）；
+                // 若守卫已武装也一并消费，避免下一帧把用户正常退格误吞。
+                if key == egui::Key::Backspace && backspace_guard {
+                    backspace_guard = false;
+                    app.ime_backspace_until = 0.0;
+                }
                 let _ = (key, modifiers);
             }
             // 2026-12-15 实机反馈③：中文输入法里打英文按回车提交时，Commit 与同一次物理回车的
@@ -1944,6 +1952,13 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             egui::Event::Key { key: egui::Key::Enter, pressed: true, .. } if commit_enter_pending => {
                 commit_enter_pending = false;
                 app.ime_commit_until = 0.0;
+            }
+            // 2026-12-15 第二轮实机反馈①：连续退格删拼音删到第一个时，组合结束（Disabled / OS END）
+            // 与同一次物理 Backspace 同帧到达；app.ui 已在本帧开头结算组合态，这里若已不在组合中，
+            // 仍由「组合结束守卫」吞掉这第一下 Backspace（一次性、约 35ms，同帧/下一帧），不删正文上一个字符。
+            egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. } if backspace_guard => {
+                backspace_guard = false;
+                app.ime_backspace_until = 0.0;
             }
             egui::Event::Key { key, pressed: true, modifiers, .. } => match key {
                 egui::Key::Backspace => app.doc_mut().backspace(),

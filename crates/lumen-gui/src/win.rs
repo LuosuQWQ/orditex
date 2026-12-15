@@ -308,6 +308,8 @@ pub fn polish(title: &str) -> isize {
         // 4) 让样式变更立即生效（否则要等下次 resize）
         SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }
+    // IME 第二轮：给主窗口装只读 WM_IME_* 观察者（按 hwnd 去重；只链回原窗口过程，不改消息）。
+    crate::ime::watch_hwnd(hwnd);
     hwnd
 }
 
@@ -436,6 +438,8 @@ pub fn polish_hwnd(hwnd: isize) -> bool {
             r.left, r.top, w, h
         ));
     }
+    // IME 第二轮：拆出去的窗口也装同一套只读观察者（按 hwnd 去重）。
+    crate::ime::watch_hwnd(hwnd);
     true
 }
 

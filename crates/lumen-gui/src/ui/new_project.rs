@@ -209,6 +209,8 @@ fn install_project(app: &mut LumenApp, project: lumen_store::Project) {
     app.sidebar.trash_reveal = false;
     app.trash_confirm = None;
     app.touch_recent();
+    // 成功建工程后直接进入可写状态：拉起/复用一张空白未命名文档并清欢迎页，右侧就是编辑器。
+    app.ensure_blank_editing_doc();
 }
 
 enum Attempt {
@@ -378,7 +380,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     st.hits = NewProjectHits::default();
                     ui.label(RichText::new(title).size(17.0).strong().color(theme::ink()));
                     ui.add_space(5.0);
-                    ui.label(RichText::new(if zh { "在当前用户的文档文件夹里自动建一个专属工程文件夹，不用系统选文件夹框。" } else { "Creates a dedicated project folder inside your Documents folder; no system folder picker involved." }).size(12.0).color(theme::ink_dim()));
+                    ui.label(RichText::new(if zh { "在文档文件夹里新建工程。" } else { "Creates a project folder in Documents." }).size(12.0).color(theme::ink_dim()));
                     ui.add_space(12.0);
                     ui.label(RichText::new(if zh { "工程名称" } else { "Project name" }).size(12.5).strong().color(theme::ink()));
                     ui.add_space(4.0);
@@ -404,9 +406,9 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                         st.focus_pending = false;
                     }
                     ui.add_space(4.0);
-                    ui.label(RichText::new(if zh { "可改成任意中文 / 英文合法名；没有写 .lumen 会自动补上，已有则保留。" } else { "Change it to any legal Chinese or English name; .lumen is appended automatically and kept if already present." }).size(11.5).color(theme::ink_dim()));
+                    ui.label(RichText::new(if zh { "可改名；没写 .lumen 会自动补上。" } else { "Rename freely; .lumen is added if missing." }).size(11.5).color(theme::ink_dim()));
                     ui.add_space(10.0);
-                    ui.label(RichText::new(if zh { "保存位置（可直接编辑路径）" } else { "Location (path is editable)" }).size(12.5).strong().color(theme::ink()));
+                    ui.label(RichText::new(if zh { "保存位置" } else { "Location" }).size(12.5).strong().color(theme::ink()));
                     ui.add_space(4.0);
                     let loc_frame = egui::Frame::none()
                         .fill(theme::surface())
@@ -418,8 +420,6 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     st.hits.location = loc_frame.response.rect;
                     a11y::name_input(ctx, loc_id, if zh { "保存位置" } else { "Location" });
                     if loc_frame.inner.changed() { changed = true; }
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(if zh { "默认是 Windows 为你这个用户指定的文档文件夹；目录不存在时会在你确认后才创建。" } else { "Defaults to your real Windows Documents known folder; missing folders are created only after you confirm." }).size(11.5).color(theme::ink_dim()));
                     if changed {
                         st.error = None;
                         st.existing_project = None;

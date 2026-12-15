@@ -199,7 +199,11 @@ fn drag_region(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut LumenApp, drag:
         return;
     }
     let resp = ui.interact(drag, egui::Id::new(id), Sense::click_and_drag());
-    if resp.drag_started() {
+    // 实机修正：ViewportCommand::StartDrag 文档要求「左键刚按下时立即调用」；等 drag_started()
+    // （指针先移过阈值才为真）再发，Windows 原生拖窗常已错过按下时机，表现为标题栏按着拖不动。
+    // 按下沿立即发 StartDrag；drag_started 保留为兜底。双击仍由 release 后的 double_clicked 切换最大化。
+    let pressed_here = resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed());
+    if pressed_here || resp.drag_started() {
         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
     if resp.double_clicked() {

@@ -286,19 +286,23 @@ fn prefs_page_language_startup(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, 
     });
     ui.add_space(16.0);
     ui.label(egui::RichText::new(if zh { "启动时" } else { "On startup" }).size(12.0).color(theme::ink_dim()));
-    ui.horizontal(|ui| {
-        let mut welcome = app.config.show_welcome;
-        if ui.selectable_label(welcome, if zh { "显示欢迎页" } else { "Show welcome page" }).clicked() {
-            welcome = true;
-        }
-        if ui.selectable_label(!welcome, if zh { "直接新建未命名.md" } else { "Open Untitled.md" }).clicked() {
-            welcome = false;
-        }
-        if welcome != app.config.show_welcome {
-            app.config.show_welcome = welcome;
-            *changed = true;
+    use crate::config::StartupMode;
+    let cur = app.config.startup();
+    let modes = [
+        (StartupMode::Welcome, if zh { "显示欢迎页" } else { "Welcome page" }),
+        (StartupMode::File, if zh { "默认文件模式（空白未命名文档）" } else { "File mode (blank untitled document)" }),
+        (StartupMode::Project, if zh { "默认工程模式（最近工程，或新建工程）" } else { "Project mode (recent project, or new project)" }),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        for (mode, label) in modes {
+            if ui.selectable_label(cur == mode, label).clicked() && cur != mode {
+                app.config.set_startup(mode);
+                *changed = true;
+            }
         }
     });
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(if zh { "下次启动生效。" } else { "Takes effect on next launch." }).size(11.0).color(theme::ink_faint()));
 }
 
 /// 「保存与恢复」页：关闭时会话三态 + 自动保存间隔。
