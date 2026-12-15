@@ -299,7 +299,10 @@ fn dialog_opens_with_default_name_real_documents_focus_select_all_and_creates_re
     {
         let d = h.app.doc();
         assert_eq!(d.buffer.slice(0..d.buffer.len_bytes()).to_string(), "", "新工程后 active 应是空白未命名稿");
-        assert!(d.path.is_none() && !d.show_welcome, "active 为未落盘、非欢迎页的可编辑稿：path={:?} welcome={}", d.path, d.show_welcome);
+        let draft = d.path.as_ref().expect("工程里的未命名稿应直接落盘");
+        assert!(draft.starts_with(&target) && draft.is_file(), "active 稿应在工程根内真实存在：{draft:?}");
+        assert_eq!(std::fs::read_to_string(draft).unwrap(), "", "落盘的未命名稿为空");
+        assert!(!d.show_welcome, "active 非欢迎页");
         assert!(!d.readonly && !d.locked);
         assert_eq!(h.app.docs.len(), 2, "原欢迎草稿保留在后台标签，新开了活动空白稿");
         assert_eq!(h.app.docs[0].buffer.slice(0..h.app.docs[0].buffer.len_bytes()).to_string(), doc_before, "原草稿内容不改");
@@ -601,7 +604,10 @@ fn ime_composition_blocks_esc_and_enter_typing_never_leaks_and_commit_frame_ente
     assert!(root.file_name().unwrap().to_string_lossy().ends_with(".lumen"));
     // 批一 C：建完 active 是空白未命名稿（非欢迎），原来那张草稿仍在后台标签、内容原样。
     assert_eq!(g.doc_text(), "", "新工程后 active 是空白可写稿");
-    assert!(g.app.doc().path.is_none() && !g.app.doc().show_welcome && !g.app.doc().readonly && !g.app.doc().locked);
+    let gdraft = g.app.doc().path.clone().expect("工程里的未命名稿应直接落盘");
+    assert!(gdraft.starts_with(&root) && gdraft.is_file());
+    assert_eq!(std::fs::read_to_string(&gdraft).unwrap(), "");
+    assert!(!g.app.doc().show_welcome && !g.app.doc().readonly && !g.app.doc().locked);
     assert_eq!(g.app.docs[0].buffer.slice(0..g.app.docs[0].buffer.len_bytes()).to_string(), g_doc, "原草稿内容不改");
     let _ = std::fs::remove_dir_all(&base);
 }

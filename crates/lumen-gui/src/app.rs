@@ -1254,6 +1254,14 @@ pub struct DeletedFileUndo {
     pub bytes: Vec<u8>,
 }
 
+/// 打开普通文档时的落点：当前标签 / 另起工程主窗口 / 另起文件模式主窗口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenRoute {
+    CurrentTab,
+    NewProjectWindow(std::path::PathBuf),
+    NewFileWindow,
+}
+
 pub struct LumenApp {
     pub lang: Lang,
     pub docs: Vec<Document>,
@@ -1269,6 +1277,8 @@ pub struct LumenApp {
     /// F-31：欢迎页的状态（模板样张的热区 / 滚动偏移 / 可视区）。不在欢迎页时是默认值。
     pub welcome: crate::ui::welcome::WelcomeState,
     pub maximized: bool,
+    pub spawned_mode_windows: Vec<(Option<std::path::PathBuf>, std::path::PathBuf)>,
+    pub spawn_mode_windows_enabled: bool,
     /// 菜单刚打开的时刻：用来忽略"打开它的那一次点击"，否则点开就被自己的 click 关掉
     pub menu_opened_at: f64,
     /// 编辑区右键菜单的位置（`Some` = 菜单开着）
@@ -2155,6 +2165,8 @@ impl LumenApp {
             prefs_open: false,
             shortcuts_open: false,
             spell: load_spell_checker(),
+            spawned_mode_windows: Vec::new(),
+            spawn_mode_windows_enabled: true,
             spell_on: true,
             spell_stamp: (usize::MAX, u64::MAX),
             crash_open: false,
@@ -2326,6 +2338,7 @@ impl LumenApp {
         }
 
         let mut opened = 0usize;
+        let arg_files_first = arg_files.first().cloned();
         let arg_files_last = arg_files.last().cloned();
         // 非文本格式（epub/mobi/docx）不在这里内联构造，交给 open_any 的专门路径
         let mut deferred: Vec<std::path::PathBuf> = Vec::new();
@@ -2399,6 +2412,12 @@ impl LumenApp {
             app.find_refresh();
         }
 
+        // 打开工程目录里的 md（无 --project）时自动加载所属工程，开成工程主窗口。
+        if project_arg.is_none() {
+            if let Some(root) = arg_files_first.as_ref().and_then(|p| find_project_root(p)) {
+                project_arg = Some(root);
+            }
+        }
         // 有工程就尝试恢复上次会话（hot exit）
         if app.hot_exit {
             if let Some(root) = project_arg.as_ref() {
@@ -2586,6 +2605,8 @@ impl LumenApp {
             prefs_open: false,
             shortcuts_open: false,
             spell: load_spell_checker(),
+            spawned_mode_windows: Vec::new(),
+            spawn_mode_windows_enabled: false,
             spell_on: true,
             spell_stamp: (usize::MAX, u64::MAX),
             crash_open: false,
@@ -2851,6 +2872,28 @@ pub fn default_save_name(doc: &Document) -> String {
     }
 
     pub fn new_doc(&mut self) {
+        // 工程模式：未命名稿直接落工程根目录（空文件、唯一文件名、绝不覆盖），再作为普通标签打开。
+        if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
+            self.clear_ime();
+            let drop_empty_placeholder = !self.docs.is_empty() && {
+                let d = self.doc();
+                d.path.is_none() && d.buffer.len_bytes() == 0 && !d.dirty && !d.readonly && !d.locked
+            };
+            if drop_empty_placeholder {
+                self.docs.remove(self.active);
+                self.active = self.active.min(self.docs.len().saturating_sub(1));
+            }
+            let path = Self::unique_untitled_path(&root, "未命名");
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(f) => {
+                    drop(f);
+                    crate::sidebar::actions::rescan_project(self);
+                    self.open_file_tab_raw(path);
+                }
+                Err(e) => { self.last_error = Some(format!("新建文件失败（{}）：{e}", path.display())); }
+            }
+            return;
+        }
         let n = self.docs.iter().filter(|d| d.path.is_none()).count();
         let mut doc = Document::untitled(self.lang);
         doc.show_welcome = false;
@@ -2913,6 +2956,14 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 当前若就是空白未命名草稿（欢迎起页或文件模式空白页）就原地复用，不再多开标签；否则新开一个并切过去。
     pub fn ensure_blank_editing_doc(&mut self) {
         use lumen_core::TextBuffer;
+        // 工程模式：不能留只在内存里的未命名标签——直接在工程根建真实的未命名.md 并打开。
+        if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
+            let active_in_project = !self.docs.is_empty()
+                && self.doc().path.as_ref().map(|p| p.starts_with(&root)).unwrap_or(false);
+            if !active_in_project { self.new_doc(); }
+            self.welcome = crate::ui::welcome::WelcomeState::default();
+            return;
+        }
         if self.docs.is_empty() {
             self.docs.push(Document::untitled(self.lang));
             self.active = 0;
@@ -3374,7 +3425,7 @@ pub fn default_save_name(doc: &Document) -> String {
             if let Some(f) = files.into_iter().find(|p| {
                 matches!(p.extension().and_then(|e| e.to_str()), Some("md") | Some("markdown") | Some("txt"))
             }) {
-                self.open_path(f);
+                self.open_file_tab_raw(f);
             }
         }
         if self.project.is_some() {
@@ -3431,7 +3482,7 @@ pub fn default_save_name(doc: &Document) -> String {
     }
 
     pub fn open_path(&mut self, path: std::path::PathBuf) {
-        self.open_file_at(path);
+        self.open_file_tab_raw(path);
     }
 
     /// 窗口边缘热区：改光标，按下时把 resize 交给系统（ViewportCommand::BeginResize）
@@ -3968,7 +4019,7 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 打开第 `i` 条项目搜索结果：开文件 → 选中命中 → 滚到光标。
     pub fn project_open_hit(&mut self, i: usize) {
         let Some(h) = self.project_results.get(i).cloned() else { return };
-        self.open_file_at(h.path.clone());
+        self.open_file_tab_raw(h.path.clone());
         let len = self.doc().buffer.len_bytes();
         let d = self.doc_mut();
         d.cursor = h.offset.min(len);
@@ -5068,7 +5119,7 @@ pub fn default_save_name(doc: &Document) -> String {
             return true;
         }
         // 沿用既有打开入口：已在标签里就切过去，不在就新开；来源稿的 buffer / 磁盘字节都不动。
-        self.open_file_at(target);
+        self.open_file_tab_raw(target);
         true
     }
 
@@ -5160,7 +5211,54 @@ pub fn default_save_name(doc: &Document) -> String {
         }
     }
 
+    /// 普通 md/txt 的打开落点（防工程/文件模式串窗）：
+    /// 当前工程内的文件→加标签；别工程的文件→新工程主窗口；工程窗外普通文件→新文件模式主窗口；
+    /// 当前是文件模式时：普通文件→加标签，属于某工程→新工程主窗口。
+    pub fn route_for_opening(&self, path: &std::path::Path) -> OpenRoute {
+        let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+        if !matches!(ext.as_str(), "md" | "markdown" | "txt") || !path.is_file() {
+            return OpenRoute::CurrentTab;
+        }
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let cur = self.project.as_ref().map(|p| canon(p.root()));
+        let tgt = find_project_root(path).map(|r| canon(&r));
+        match (&cur, &tgt) {
+            (Some(c), Some(t)) if c == t => OpenRoute::CurrentTab,
+            (_, Some(t)) => OpenRoute::NewProjectWindow(t.clone()),
+            (Some(_), None) => OpenRoute::NewFileWindow,
+            (None, None) => OpenRoute::CurrentTab,
+        }
+    }
+
+    /// 需要独立模式窗口时起一个新的 lumen 主进程（`--allow-multi`；工程文件带 `--project`），
+    /// 当前窗口的文档/工程/模式完全不动。返回 true 表示已走独立窗口（测试里只记录）。
+    pub fn open_in_routed_window(&mut self, path: &std::path::Path) -> bool {
+        let (project_root, label) = match self.route_for_opening(path) {
+            OpenRoute::CurrentTab => return false,
+            OpenRoute::NewProjectWindow(root) => (Some(root), "工程"),
+            OpenRoute::NewFileWindow => (None, "文件"),
+        };
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.spawned_mode_windows.push((project_root.clone(), abs.clone()));
+        if !self.spawn_mode_windows_enabled { return true; }
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => { self.last_error = Some(format!("无法打开新{label}窗口：{e}")); return true; }
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--allow-multi");
+        if let Some(root) = project_root.as_ref() { cmd.arg(format!("--project={}", root.display())); }
+        cmd.arg(&abs);
+        if let Err(e) = cmd.spawn() { self.last_error = Some(format!("无法打开新{label}窗口：{e}")); }
+        true
+    }
+
     pub fn open_file_at(&mut self, path: std::path::PathBuf) {
+        if self.open_in_routed_window(&path) { return; }
+        self.open_file_tab_raw(path);
+    }
+
+    fn open_file_tab_raw(&mut self, path: std::path::PathBuf) {
         // 同一个文件已经在标签里：切过去，不再开一个（e2e-b 发现会重复开）
         if let Some(i) = self.docs.iter().position(|d| d.path.as_deref() == Some(path.as_path())) {
             self.active = i;
@@ -6866,11 +6964,8 @@ impl LumenApp {
         // 多视口已经很便宜（第二个窗口 +6 MB），没必要省这一下。
         // `LUMEN_OPEN_AS_TAB=1` 可以退回"当标签打开"的老行为。
         for path in crate::ipc::pump() {
-            if std::env::var("LUMEN_OPEN_AS_TAB").is_ok() {
-                self.open_any(path);
-            } else {
-                self.open_in_new_window(path);
-            }
+            // 外部请求打开：由 open_any 统一按模式隔离路由。
+            self.open_any(path);
         }
         self.refresh_spell();
         self.handle_resize(ctx);

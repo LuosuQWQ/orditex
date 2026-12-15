@@ -1159,6 +1159,8 @@ pub fn open_row(app: &mut LumenApp, key: &str) {
                     .map(|r| r.join(&rel))
                     .unwrap_or(rel.clone()),
             };
+            // 模式隔离：文件模式点了属于某工程的 md → 另起工程主窗口；工程模式点了别的工程/普通 md → 也另起对应主窗口。
+            if app.open_in_routed_window(&abs) { return; }
             let loaded = crate::app::Document::from_path(abs.clone());
             if std::env::var("LUMEN_SIDEBAR_LOG").is_ok() {
                 use std::io::Write;

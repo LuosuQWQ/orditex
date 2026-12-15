@@ -290,7 +290,10 @@ fn startup_modes_apply_to_real_app_state_welcome_file_project_recent_and_dialog_
     let _ = q.settle(3);
     assert!(q.app.project.as_ref().map(|p| p.root() == dir.as_path()).unwrap_or(false), "应打开最近工程");
     assert!(!q.app.new_project_dlg.open);
-    assert!(!q.app.doc().show_welcome && q.doc_text().is_empty() && q.app.doc().path.is_none(), "空工程应给空白未命名编辑稿而非欢迎页");
+    let recent_path = q.app.doc().path.clone().expect("工程模式的未命名稿应直接落进工程根");
+    assert!(!q.app.doc().show_welcome && q.doc_text().is_empty(), "空工程应给空白编辑稿而非欢迎页");
+    assert!(recent_path.starts_with(&dir) && recent_path.is_file(), "未命名稿件应已真实建在工程里：{recent_path:?}");
+    assert_eq!(std::fs::read_to_string(&recent_path).unwrap(), "");
     q.type_text("最近工程直接写");
     q.chord(ctrl(), Key::S);
     let _ = q.settle(3);
@@ -332,7 +335,10 @@ fn new_project_success_opens_blank_editable_active_doc_and_ctrl_s_saves_inside_p
     let d = h.app.doc();
     assert!(!d.show_welcome, "建完工程应清欢迎页");
     assert_eq!(d.buffer.slice(0..d.buffer.len_bytes()).to_string(), "", "active 应是空白未命名稿");
-    assert!(d.path.is_none() && !d.readonly && !d.locked);
+    let draft_path = d.path.clone().expect("新工程里的未命名稿应直接落盘");
+    assert!(draft_path.starts_with(&root_dir) && draft_path.is_file(), "草稿应在工程根里：{draft_path:?}");
+    assert_eq!(std::fs::read_to_string(&draft_path).unwrap(), "", "落盘的是空白未命名稿");
+    assert!(!d.readonly && !d.locked);
     assert_eq!(h.app.active, h.app.docs.len() - 1);
     assert!(h.app.welcome.new_text_hit == Rect::NOTHING && h.app.welcome.new_project_hit == Rect::NOTHING, "欢迎页热区应清空");
     let txt = painted(&out);
