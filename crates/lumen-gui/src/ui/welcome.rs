@@ -44,8 +44,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) -> bool {
         _ => false,
     }));
     if typing {
+        app.welcome_begin_file_mode();
         app.doc_mut().show_welcome = false;
-        app.welcome = WelcomeState::default();
         return false;
     }
     let mut state = WelcomeState::default();
@@ -98,6 +98,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) -> bool {
         return true;
     }
     if click_text {
+        app.welcome_begin_file_mode();
         app.new_doc_from_template(crate::templates::TemplateKind::Blank);
         return false;
     }

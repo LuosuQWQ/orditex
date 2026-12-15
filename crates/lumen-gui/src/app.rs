@@ -3043,6 +3043,23 @@ pub fn default_save_name(doc: &Document) -> String {
     /// - 标签名仍是「未命名.md」、`path` 仍是 `None`：还没有落盘，不伪装成某个文件；
     ///   `dirty = false` 是因为模板刚装入、还没有用户的改动；`disk_hash` 记的是模板正文的指纹，
     ///   所以编辑后再撤销回模板，脏点会灭（和保存过的文档同一套判定）。
+    /// 欢迎页选择「新建文本」/ 直接在欢迎页键入：进入纯文件模式，丢掉任何残留的工程上下文
+    /// （最近工程启动时可能还挂着 project），只保留一张新的未命名临时稿，不再落进工程。
+    pub fn welcome_begin_file_mode(&mut self) {
+        self.project = None;
+        self.clear_ime();
+        self.docs = vec![Document::untitled(self.lang)];
+        self.active = 0;
+        self.sidebar.mode = Some(crate::sidebar::Mode::Files);
+        self.sidebar.browse = None;
+        self.sidebar.forward.clear();
+        self.sidebar.expanded.clear();
+        self.sidebar.invalidate();
+        self.board.was_open = false;
+        self.trash_confirm = None;
+        self.welcome = crate::ui::welcome::WelcomeState::default();
+    }
+
     pub fn new_doc_from_template(&mut self, kind: crate::templates::TemplateKind) {
         use crate::templates::TemplateKind;
         let lang = self.lang;

@@ -362,3 +362,46 @@ fn new_project_success_opens_blank_editable_active_doc_and_ctrl_s_saves_inside_p
     assert!(root_dir.join(".lumen").join("project.json").is_file());
     let _ = std::fs::remove_dir_all(&base);
 }
+// ============================================================ 实机：欢迎页点新建文本必须进入文件模式，不能落进残留工程
+#[test]
+fn welcome_new_text_and_typing_enter_file_mode_even_if_project_context_lingered() {
+    let base = root("welcome-file-mode");
+    let proj = base.join("残留工程.lumen");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("未命名.md"), "").unwrap();
+    let _ = Project::create(&proj, "残留工程").unwrap();
+
+    let mut h = H::new();
+    assert!(h.app.doc().show_welcome);
+    h.app.project = Some(Project::open(&proj).unwrap());
+    h.app.sidebar.mode = Some(lumen_gui::sidebar::Mode::Binder);
+    h.app.sidebar.invalidate();
+    let out = h.settle(3);
+    let r = h.app.welcome.new_text_hit;
+    assert!(r.width() > 0.0 && r.height() > 0.0, "欢迎页应有新建文本按钮");
+    let _ = painted(&out);
+    let _ = h.click_at(r.center());
+    assert!(h.app.project.is_none(), "点新建文本后必须是文件模式，不能保留工程");
+    assert_eq!(h.app.sidebar.mode(), lumen_gui::sidebar::Mode::Files);
+    assert_eq!(h.app.docs.len(), 1);
+    let d = h.app.doc();
+    assert!(!d.show_welcome);
+    assert!(d.path.is_none() && !d.dirty, "应是内存里的文件模式未命名稿，而不是工程里的 未命名.md");
+    let md_count = std::fs::read_dir(&proj).unwrap().flatten().filter(|e| e.path().extension().map(|x| x == "md").unwrap_or(false)).count();
+    assert_eq!(md_count, 1, "工程目录不应多出新建文件");
+    h.type_text("普通文本");
+    assert_eq!(h.doc_text(), "普通文本");
+    assert!(h.app.project.is_none() && h.app.doc().path.is_none(), "继续输入仍是文件模式临时稿");
+
+    // 直接在欢迎页键入也应进入文件模式（不只是在点按钮时）。
+    let mut k = H::new();
+    k.app.project = Some(Project::open(&proj).unwrap());
+    k.app.sidebar.mode = Some(lumen_gui::sidebar::Mode::Binder);
+    let _ = k.settle(3);
+    let _ = k.frame(vec![Event::Text("直接写".into())]);
+    let _ = k.settle(2);
+    assert!(k.app.project.is_none(), "欢迎页直接键入也要切到文件模式");
+    assert!(k.app.doc().path.is_none() && !k.app.doc().show_welcome);
+    assert!(k.doc_text().contains("直接写"));
+    let _ = std::fs::remove_dir_all(&base);
+}
