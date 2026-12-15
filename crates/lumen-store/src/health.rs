@@ -229,6 +229,8 @@ pub fn check_project(root: impl AsRef<Path>) -> Result<HealthReport> {
     let manifest_file = project::manifest_path(&root);
     let mut manifest_docs: BTreeSet<String> = BTreeSet::new();
     let mut manifest_ok = false;
+    // F-41：工程层打开成功时留着它，后面扫稿件的相对 Markdown 链接（只读）。
+    let mut project_for_links: Option<Project> = None;
     if !manifest_file.is_file() {
         items.push(HealthItem {
             severity: Severity::Error,
@@ -245,6 +247,7 @@ pub fn check_project(root: impl AsRef<Path>) -> Result<HealthReport> {
             Ok(p) => {
                 manifest_ok = true;
                 inspect_manifest(&root, p.manifest(), &mut manifest_docs, &mut items);
+                project_for_links = Some(p.clone());
                 for rel in &p.report().added {
                     items.push(HealthItem {
                         severity: Severity::Info,
@@ -288,6 +291,10 @@ pub fn check_project(root: impl AsRef<Path>) -> Result<HealthReport> {
     inspect_snapshots(&root, &known, &mut items);
     inspect_temps(&root, &mut items);
     inspect_caches(&root, &mut items);
+    // F-41：相对 Markdown 链接断链检查（只报告 link.broken，不改稿、不参与自动修复）。
+    if let Some(p) = &project_for_links {
+        inspect_links(&root, p, &mut items);
+    }
 
     Ok(HealthReport::finish(&root, now, items))
 }
@@ -1168,4 +1175,763 @@ fn action_text(action: &str) -> &'static str {
         FIX_DELETE_STALE_TEMP => "清理已退出进程留下的元数据临时文件",
         _ => "清理残留",
     }
+}
+
+
+// ================================================================ F-41：相对 Markdown 链接断链检查（只报告）
+
+/// 工程体检的 F-41 扩展：扫描**活动稿件**（manifest 里未归档的 `.md` / `.markdown` 文档，含刚补登记的磁盘新稿）
+/// 中的相对 Markdown 链接，目标在工程内解析不到时产出只报告项 `link.broken`（severity = warning）。
+///
+/// 设计（低误报优先）：
+/// - **支持**：行内链接 `[text](target "title")`、图片 `![alt](target)`（同样校验）、带引用的引用式定义
+///   `[label]: target`（仅当该 label 在正文里真的被 `[label]` / `[text][label]` 引用时才校验，避免把
+///   孤立的 `[提示]: 说明` 之类误当链接）；目标可写成 `<带 空格.md>`、带 `"title"` / `'title'` /
+///   `(title)`；目标里的 `#fragment` 与 `?query` 会剥离；`%XX` 百分号解码（中文/空格 URL 编码）；
+///   反斜杠转义（`\_`、`\ ` 等）与 Windows 风格 `\` 分隔符（`sub\章节.md`）按路径分隔处理。
+/// - **忽略（不是工程内的相对目标）**：任何带 URI scheme 的（`http:` `https:` `mailto:` `ftp:` `tel:`
+///   `data:` `javascript:` `file:` 及自定义 `xxx:`）、协议相对 `//host/...`、绝对路径 `/...`、
+///   盘符/UNC、纯 `#anchor`、`?query`、空目标、以及按来源稿所在目录规范化后**越出工程根**的 `../..`。
+/// - **代码/注释区跳过**：围栏代码块（```` ``` ```` / `~~~`，含 2 空格内缩进、长围栏、未闭合到文末）、
+///   空行后开始的 4 空格/Tab 缩进代码块、行内代码 span（任意长度反引号，含反引号的内容）、HTML 注释
+///   `<!-- ... -->`；反斜杠转义的 `\[...\](...)` 与 `[text]\(...)` 也不算链接。
+/// - **归属**：只扫未归档文档；已归档文档（`.lumen/archive/...`）不做来源（其相对基准已改变，扫了会噪声）。
+///   活动稿件指向一份**已归档**文档的原路径时，目标确实不在原处：仍报 `link.broken`，message/advice 额外
+///   指明「已归档」，建议还原归档件或更新链接。
+/// - **去重**：同一来源稿里多次指向同一缺失解析路径只出一条，message 注明出现次数；不同来源稿各自报告。
+/// - **只读**：只读取/解码稿件（`encoding::decode` 支持 UTF-8/UTF-16/GBK），绝不写盘；`fixable = false`，
+///   不参与 `fix_project`，不改稿件、不改 manifest。
+fn inspect_links(root: &Path, project: &Project, items: &mut Vec<HealthItem>) {
+    // 归档件的原相对路径：活动稿件若仍指向原路径，提示「可能已归档」。
+    let mut archived_origins: BTreeSet<String> = BTreeSet::new();
+    walk_nodes(&project.manifest().roots, &mut |n| {
+        if n.kind == NodeKind::Doc && n.meta.archived {
+            if let Some(orig) = project.archive_origin(&n.path) {
+                let o = normalize_rel(&orig);
+                if !o.is_empty() {
+                    archived_origins.insert(o);
+                }
+            }
+        }
+    });
+    let mut sources: Vec<String> = Vec::new();
+    walk_nodes(&project.manifest().roots, &mut |n| {
+        if n.kind != NodeKind::Doc || n.meta.archived {
+            return;
+        }
+        let rel = normalize_rel(&n.path);
+        if rel.is_empty() || rel.starts_with(".lumen/") {
+            return;
+        }
+        let lower = rel.to_ascii_lowercase();
+        // 只有 Markdown 稿件里才按 Markdown 语法找链接；纯 .txt 不做（避免把普通文本里的方括号当链接）。
+        if !(lower.ends_with(".md") || lower.ends_with(".markdown")) {
+            return;
+        }
+        sources.push(rel);
+    });
+    sources.sort();
+    sources.dedup();
+    for src in sources {
+        let Ok(abs) = join_rel(root, &src) else { continue };
+        if !abs.is_file() {
+            continue; // 缺失稿件已由 doc.missing 报告，这里没有内容可读
+        }
+        let Ok(bytes) = std::fs::read(&abs) else { continue };
+        let decoded = crate::encoding::decode(&bytes);
+        let text = decoded.text;
+        for (resolved, raw, count) in broken_links_in(root, &src, &text) {
+            let archived = archived_origins.contains(&resolved);
+            let mut message = format!(
+                "「{src}」里的链接目标「{raw}」不存在（解析为工程内路径 {resolved}）"
+            );
+            if count > 1 {
+                message.push_str(&format!("；同一目标在本文档里被引用 {count} 处"));
+            }
+            if archived {
+                message.push_str("；该路径对应的文档已归档到归档区，不在原位置");
+            }
+            let advice = if archived {
+                "目标文档被归档后不再位于原路径。可在归档区把它还原回原位置，或更新链接指向新位置；体检只报告，不会修改稿件。".to_string()
+            } else {
+                "检查链接地址是否拼错、目标文件是否被移动/改名或删除（图片/附件同理）；若目标还没创建，先建好文件或暂时去掉链接。体检只报告，不会修改稿件。".to_string()
+            };
+            items.push(HealthItem {
+                severity: Severity::Warning,
+                code: "link.broken",
+                message,
+                path: src.clone(),
+                doc: Some(src.clone()),
+                fixable: false,
+                fix_action: None,
+                advice,
+            });
+        }
+    }
+}
+
+/// 解析一份来源稿里的全部相对链接：返回 `(工程内规范化相对路径, 原始目标展示, 次数)`，按缺失路径排序。
+/// 只返回「相对且规范后仍在工程根内、但磁盘上不存在」的目标；越界/外链/纯锚点等一律忽略。
+fn broken_links_in(root: &Path, src_rel: &str, text: &str) -> Vec<(String, String, usize)> {
+    let masked = mask_code_regions(text);
+    // 解析路径 → (首次原始写法, 出现次数)
+    let mut broken: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    let mut consider = |raw: &str, weight: usize| {
+        let Some(rel) = resolve_link_target(src_rel, raw) else { return };
+        let exists = join_rel(root, &rel).map(|p| p.exists()).unwrap_or(false);
+        if !exists {
+            let e = broken.entry(rel).or_insert_with(|| (raw.trim().to_string(), 0));
+            e.1 += weight.max(1);
+        }
+    };
+    for raw in parse_inline_link_targets(&masked) {
+        consider(&raw, 1);
+    }
+    // 引用式定义：weight = 正文里引用它的次数（定义行自身不计）
+    for (raw, uses) in parse_reference_definitions(&masked) {
+        consider(&raw, uses);
+    }
+    broken.into_iter().map(|(rel, (raw, n))| (rel, raw, n)).collect()
+}
+
+/// 把一段 Markdown 文本里的代码/注释区域替换成空格（保持字节长度与换行），之后再做链接语法解析。
+fn mask_code_regions(text: &str) -> String {
+    let mut buf = text.as_bytes().to_vec();
+    let len = buf.len();
+
+    // ---- 1) 围栏代码块 + 缩进代码块（按行）
+    let mut fence: Option<(u8, usize)> = None;
+    let mut prev_blank = true;
+    let mut in_indented = false;
+    let mut i = 0usize;
+    while i < len {
+        let line_start = i;
+        let mut line_end = i;
+        while line_end < len && buf[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let content_end = if line_end > line_start && buf[line_end - 1] == b'\r' { line_end - 1 } else { line_end };
+        let line: Vec<u8> = buf[line_start..content_end].to_vec();
+        let next = if line_end < len { line_end + 1 } else { len };
+
+        if let Some((fc, flen)) = fence {
+            for b in &mut buf[line_start..line_end] {
+                *b = b' ';
+            }
+            if closing_fence(&line, fc, flen) {
+                fence = None;
+            }
+            prev_blank = false;
+            in_indented = false;
+            i = next;
+            continue;
+        }
+        let blank = line.iter().all(|b| *b == b' ' || *b == b'\t' || *b == b'\r');
+        if blank {
+            prev_blank = true;
+            i = next;
+            continue;
+        }
+        if let Some((fc, flen)) = opening_fence(&line) {
+            fence = Some((fc, flen));
+            for b in &mut buf[line_start..line_end] {
+                *b = b' ';
+            }
+            prev_blank = false;
+            in_indented = false;
+            i = next;
+            continue;
+        }
+        if indent_width(&line) >= 4 && (prev_blank || in_indented) {
+            for b in &mut buf[line_start..line_end] {
+                *b = b' ';
+            }
+            in_indented = true;
+            prev_blank = false;
+            i = next;
+            continue;
+        }
+        in_indented = false;
+        prev_blank = false;
+        i = next;
+    }
+
+    // ---- 2) HTML 注释
+    mask_html_comments(&mut buf);
+    // ---- 3) 行内代码 span
+    mask_inline_code(&mut buf);
+
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+fn opening_fence(line: &[u8]) -> Option<(u8, usize)> {
+    let mut i = 0usize;
+    while i < line.len() && i < 3 && line[i] == b' ' {
+        i += 1;
+    }
+    if i >= line.len() || (line[i] != b'`' && line[i] != b'~') {
+        return None;
+    }
+    let ch = line[i];
+    let mut j = i;
+    while j < line.len() && line[j] == ch {
+        j += 1;
+    }
+    let run = j - i;
+    if run < 3 {
+        return None;
+    }
+    // 反引号围栏的 info string 不能再含反引号（CommonMark）
+    if ch == b'`' && line[j..].contains(&b'`') {
+        return None;
+    }
+    Some((ch, run))
+}
+
+fn closing_fence(line: &[u8], ch: u8, min: usize) -> bool {
+    let mut i = 0usize;
+    while i < line.len() && i < 3 && line[i] == b' ' {
+        i += 1;
+    }
+    let mut j = i;
+    while j < line.len() && line[j] == ch {
+        j += 1;
+    }
+    if j - i < min {
+        return false;
+    }
+    line[j..].iter().all(|b| *b == b' ' || *b == b'\t' || *b == b'\r')
+}
+
+fn indent_width(line: &[u8]) -> usize {
+    let mut w = 0usize;
+    for &b in line {
+        match b {
+            b' ' => w += 1,
+            b'\t' => w = (w / 4 + 1) * 4,
+            _ => break,
+        }
+    }
+    w
+}
+
+fn mask_html_comments(buf: &mut [u8]) {
+    let len = buf.len();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        if &buf[i..i + 4] == b"<!--" {
+            let start = i;
+            let mut j = i + 4;
+            let mut end = len;
+            while j + 3 <= len {
+                if &buf[j..j + 3] == b"-->" {
+                    end = j + 3;
+                    break;
+                }
+                j += 1;
+            }
+            for b in &mut buf[start..end] {
+                if *b != b'\n' && *b != b'\r' {
+                    *b = b' ';
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn backtick_run(buf: &[u8], at: usize) -> usize {
+    let mut j = at;
+    while j < buf.len() && buf[j] == b'`' {
+        j += 1;
+    }
+    j - at
+}
+
+fn mask_inline_code(buf: &mut [u8]) {
+    let len = buf.len();
+    let mut i = 0usize;
+    while i < len {
+        if buf[i] == b'`' {
+            let n = backtick_run(buf, i);
+            let mut j = i + n;
+            let mut found: Option<usize> = None;
+            while j < len {
+                if buf[j] == b'`' {
+                    let m = backtick_run(buf, j);
+                    if m == n {
+                        found = Some(j);
+                        break;
+                    }
+                    j += m;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(close) = found {
+                for b in &mut buf[i..close + n] {
+                    if *b != b'\n' && *b != b'\r' {
+                        *b = b' ';
+                    }
+                }
+                i = close + n;
+                continue;
+            }
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// 扫描 masked 文本里的行内链接 / 图片，返回每个成功解析的 `(raw_dest, end_after_close_paren)` 的 raw_dest。
+fn parse_inline_link_targets(masked: &str) -> Vec<String> {
+    let b = masked.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' {
+            // 反斜杠转义：`\[` 不是链接开始；对非 ASCII 标点不做跨字节跳过
+            if i + 1 < b.len() && b[i + 1].is_ascii_punctuation() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'[' {
+            if let Some((raw, _end)) = parse_inline_link(b, i) {
+                if !raw.trim().is_empty() {
+                    out.push(raw);
+                }
+                // 只前进 1 字节：链接文字里嵌套的图片 `[![alt](img)](target)` 也要被继续扫描到
+                i += 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 从 `b[open] == '['` 开始解析一个行内链接；成功返回 `(raw_dest, 结束位置)`（结束位置在 `)` 之后）。
+fn parse_inline_link(b: &[u8], open: usize) -> Option<(String, usize)> {
+    let len = b.len();
+    let mut depth = 1usize;
+    let mut j = open + 1;
+    let mut close: Option<usize> = None;
+    while j < len {
+        let c = b[j];
+        if c == b'\\' && j + 1 < len {
+            j += 2;
+            continue;
+        }
+        if c == b'[' {
+            depth += 1;
+        } else if c == b']' {
+            depth -= 1;
+            if depth == 0 {
+                close = Some(j);
+                break;
+            }
+        }
+        j += 1;
+    }
+    let close = close?;
+    if close + 1 >= len || b[close + 1] != b'(' {
+        return None;
+    }
+    parse_link_destination(b, close + 2)
+}
+
+/// 从 `(` 之后开始解析 `destination [title] )`。语法不完整 / 有未配对括号一律返回 None（宁漏不误报）。
+fn parse_link_destination(b: &[u8], pos: usize) -> Option<(String, usize)> {
+    let len = b.len();
+    let is_ws = |c: u8| c == b' ' || c == b'\t' || c == b'\n' || c == b'\r';
+    let mut k = pos;
+    while k < len && is_ws(b[k]) {
+        k += 1;
+    }
+    if k >= len {
+        return None;
+    }
+    let (start, dest_end): (usize, usize);
+    if b[k] == b'<' {
+        k += 1;
+        start = k;
+        let mut found: Option<usize> = None;
+        while k < len {
+            let c = b[k];
+            if c == b'\\' && k + 1 < len {
+                k += 2;
+                continue;
+            }
+            if c == b'\n' || c == b'\r' || c == b'<' {
+                return None;
+            }
+            if c == b'>' {
+                found = Some(k);
+                break;
+            }
+            k += 1;
+        }
+        dest_end = found?;
+        k = dest_end + 1;
+    } else {
+        start = k;
+        let mut paren = 0usize;
+        while k < len {
+            let c = b[k];
+            if c == b'\\' && k + 1 < len && b[k + 1] != b'\n' && b[k + 1] != b'\r' {
+                k += 2;
+                continue;
+            }
+            if c == b'(' {
+                paren += 1;
+                k += 1;
+                continue;
+            }
+            if c == b')' {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+                k += 1;
+                continue;
+            }
+            if is_ws(c) {
+                break;
+            }
+            if c < 0x20 {
+                return None;
+            }
+            k += 1;
+        }
+        if paren != 0 {
+            return None;
+        }
+        dest_end = k;
+    }
+    let raw = String::from_utf8_lossy(&b[start..dest_end]).to_string();
+    // 目标之后：可选空白 + 可选 title（"..." / '...' / (...)）+ `)`
+    let mut m = dest_end.max(k);
+    while m < len && is_ws(b[m]) {
+        m += 1;
+    }
+    if m < len && (b[m] == b'"' || b[m] == b'\'' || b[m] == b'(') {
+        let close_ch = if b[m] == b'(' { b')' } else { b[m] };
+        m += 1;
+        let mut closed = false;
+        while m < len {
+            let c = b[m];
+            if c == b'\\' && m + 1 < len {
+                m += 2;
+                continue;
+            }
+            if c == close_ch {
+                m += 1;
+                closed = true;
+                break;
+            }
+            m += 1;
+        }
+        if !closed {
+            return None;
+        }
+        while m < len && is_ws(b[m]) {
+            m += 1;
+        }
+    }
+    if m < len && b[m] == b')' {
+        Some((raw, m + 1))
+    } else {
+        None
+    }
+}
+
+fn normalize_ref_label(label: &str) -> String {
+    label.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// 引用式定义 `[label]: destination "title"`（只认行首最多 3 空格、目的地与标签同一行）。
+/// 只返回**确实被正文引用**的定义（`[label]` 在 masked 文本里至少出现两次：定义行一次 + 引用一次）。
+fn parse_reference_definitions(masked: &str) -> Vec<(String, usize)> {
+    struct Def {
+        label: String,
+        label_key: String,
+        dest: String,
+    }
+    let mut defs: Vec<Def> = Vec::new();
+    for line in masked.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && i < 3 && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'[' {
+            continue;
+        }
+        let mut j = i + 1;
+        let mut label_end: Option<usize> = None;
+        let mut ok = true;
+        while j < bytes.len() {
+            let c = bytes[j];
+            if c == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
+            }
+            if c == b'[' {
+                ok = false;
+                break;
+            }
+            if c == b']' {
+                label_end = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        if !ok {
+            continue;
+        }
+        let Some(le) = label_end else { continue };
+        let label = line[i + 1..le].trim();
+        if label.is_empty() || label.starts_with('^') {
+            continue; // 脚注定义 [^1]: ... 不是链接
+        }
+        if le + 1 >= bytes.len() || bytes[le + 1] != b':' {
+            continue;
+        }
+        let rest = line[le + 2..].trim_start_matches(|c| c == ' ' || c == '\t');
+        if rest.is_empty() {
+            continue;
+        }
+        let Some(dest) = parse_ref_dest(rest) else { continue };
+        if dest.is_empty() {
+            continue;
+        }
+        defs.push(Def { label: label.to_string(), label_key: normalize_ref_label(label), dest });
+    }
+    if defs.is_empty() {
+        return Vec::new();
+    }
+    let hay = masked.to_lowercase();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for d in defs {
+        if !seen.insert(d.label_key.clone()) {
+            continue; // 同名定义只认第一条（CommonMark）
+        }
+        let needle = format!("[{}]", d.label.to_lowercase());
+        let total = hay.matches(&needle).count();
+        // 定义行自身算一次；其余都是正文里的引用（`[label]` / `[text][label]` / `[label][]`）
+        if total >= 2 {
+            out.push((d.dest, total - 1));
+        }
+    }
+    out
+}
+
+/// `[label]:` 之后的目的地：`<...>` 或到空白为止的一个 token（反斜杠转义不截断）。
+fn parse_ref_dest(rest: &str) -> Option<String> {
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] == b'<' {
+        let mut k = 1usize;
+        while k < bytes.len() {
+            let c = bytes[k];
+            if c == b'\\' && k + 1 < bytes.len() {
+                k += 2;
+                continue;
+            }
+            if c == b'>' {
+                return Some(rest[1..k].to_string());
+            }
+            k += 1;
+        }
+        return None;
+    }
+    let mut k = 0usize;
+    while k < bytes.len() {
+        let c = bytes[k];
+        if c == b'\\' && k + 1 < bytes.len() {
+            k += 2;
+            continue;
+        }
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            break;
+        }
+        k += 1;
+    }
+    if k == 0 {
+        None
+    } else {
+        Some(rest[..k].to_string())
+    }
+}
+
+// ---------------------------------------------------------------- 链接目标解析
+
+/// URI scheme 判定：`[A-Za-z][A-Za-z0-9+.-]*:`。`http:`/`mailto:`/`C:`/`data:` 等都不是工程相对路径。
+fn has_uri_scheme(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'+' | b'-' | b'.')) {
+        i += 1;
+    }
+    i < b.len() && b[i] == b':'
+}
+
+/// 截掉第一个**未被反斜杠转义**的 `#`（fragment）或 `?`（query）。`\#`、`%23` 不当分隔符。
+fn cut_fragment_query(raw: &str) -> &str {
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'#' || b[i] == b'?' {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// `%XX` 百分号解码；解码后不是合法 UTF-8 返回 None（不猜、不报）。
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// 反斜杠处理：
+/// - 整体是 Windows 风格路径（存在 `\` 后跟字母/中文/`\`/`.`/`:` 等）→ 所有 `\` 当路径分隔符 `/`；
+/// - 否则按 Markdown 反斜杠转义：`\_` `\(` `\)` `\ ` `\#` 等还原为字面字符。
+fn unescape_link_target(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut win_style = false;
+    for w in chars.windows(2) {
+        if w[0] == '\\' {
+            let n = w[1];
+            if n == '\\' || n == '.' || n == ':' || (!(n.is_ascii_punctuation() || n == ' ')) {
+                win_style = true;
+                break;
+            }
+        }
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            if i + 1 < chars.len() {
+                let n = chars[i + 1];
+                if win_style {
+                    // 只丢掉反斜杠本身、换成 `/`；后面的字符原样保留（不能跳过，可能是中文/字母）
+                    out.push('/');
+                    i += 1;
+                    continue;
+                } else if n.is_ascii_punctuation() || n == ' ' {
+                    out.push(n);
+                } else {
+                    out.push('/');
+                }
+                i += 2;
+                continue;
+            }
+            // 末尾孤立的反斜杠按目录分隔符处理
+            out.push('/');
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// 把链接目标解析为「工程内规范化的相对路径」。返回 None = 不是工程内相对目标（外链/锚点/绝对/越界/空等）。
+fn resolve_link_target(src_rel: &str, raw_dest: &str) -> Option<String> {
+    let raw = raw_dest.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let head = cut_fragment_query(raw).trim();
+    if head.is_empty() {
+        return None; // 纯 #anchor / 纯 ?query
+    }
+    if has_uri_scheme(head) || head.starts_with('/') {
+        return None;
+    }
+    let unescaped = unescape_link_target(head);
+    let unescaped = unescaped.trim();
+    if unescaped.is_empty() || unescaped.starts_with('/') || unescaped.starts_with('\\') || unescaped.starts_with("//") {
+        return None;
+    }
+    let decoded = percent_decode(unescaped)?;
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+    let decoded_trim = decoded.trim();
+    if decoded_trim.is_empty() || decoded_trim.starts_with('/') || decoded_trim.starts_with('\\') {
+        return None;
+    }
+    if has_uri_scheme(decoded_trim) || decoded_trim.starts_with("//") {
+        return None; // 百分号编码后的外链/协议相对
+    }
+    // 按来源稿所在目录解析 `.` / `..`；越过工程根 → 放弃（越界不算断链，避免误报）
+    let mut stack: Vec<&str> = Vec::new();
+    if let Some((dir, _)) = src_rel.rsplit_once('/') {
+        for seg in dir.split('/') {
+            if !seg.is_empty() {
+                stack.push(seg);
+            }
+        }
+    }
+    for seg in decoded_trim.split(|c| c == '/' || c == '\\') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    return None;
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        return None; // 指向工程根自身（目录存在），不报
+    }
+    Some(stack.join("/"))
 }
