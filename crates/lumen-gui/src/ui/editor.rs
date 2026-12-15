@@ -1896,10 +1896,46 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     let mut commit_enter_pending = app.ime_commit_enter_pending(now);
     // 第二轮：组合刚结束时同帧/紧邻一帧的首个 Backspace 也只吞一次，不删正文上一个字符。
     let mut backspace_guard = app.ime_backspace_pending(now);
+    // 第三轮（搜狗 TSF）：本帧被输入法以 VK_PROCESSKEY 接管的按键队列（app.ui 开头取好）。
+    // 那些按键 winit 会还原成普通 Key 事件送进来，但语义上已经归输入法，绝不能当编辑命令。
+    let mut ime_consumed = app.ime_consumed_frame.clone();
     let events = ui.input(|i| i.events.clone());
     // 翻页步长：可视行数 - 2（留一点上下文）
     let page_step = line_h * ((rect.height() / line_h) - 2.0).max(1.0);
     for ev in events {
+        // 输入法已接管的按键：只跳过 `Key{pressed:true}`（Text / Ime::Commit 等上屏文本不在此列，照常插入）。
+        let ime_key_handled = match &ev {
+            egui::Event::Key { key, pressed: true, .. } => {
+                crate::ime::ime_consumed_key_matches(&mut ime_consumed, *key)
+            }
+            _ => false,
+        };
+        if std::env::var_os("LUMEN_IME_LOG").is_some() {
+            let show = matches!(ev, egui::Event::Key { pressed: true, .. } | egui::Event::Ime(_) | egui::Event::Text(_));
+            if show {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-ime.log") {
+                    let _ = writeln!(f, "ed t={now:.3} composing={composing} bs_guard={backspace_guard} enter_guard={commit_enter_pending} ime_key_handled={ime_key_handled} ev={ev:?}");
+                }
+            }
+        }
+        if ime_key_handled {
+            // 输入法已经处理了这一下（删拼音、选词、移候选……）；应用侧什么都不做。
+            // 但若这一下 Backspace/Enter 恰好是组合结束那枚、守卫已在 app.ui 里武装，
+            // 它已经被这里跳过、不会再走到下面的守卫分支 —— 守卫要就地消费掉，
+            // 否则紧随其后的第一下真实退格/回车会在 35/60ms 窗口内被误吞。
+            if let egui::Event::Key { key, pressed: true, .. } = &ev {
+                if *key == egui::Key::Backspace && backspace_guard {
+                    backspace_guard = false;
+                    app.ime_backspace_until = 0.0;
+                }
+                if *key == egui::Key::Enter && commit_enter_pending {
+                    commit_enter_pending = false;
+                    app.ime_commit_until = 0.0;
+                }
+            }
+            continue;
+        }
         match ev {
             // **按事件顺序立即插入**。以前是 `edit_text = Some(s)`，两个毛病：
             // 1. 同一帧来多个 Text（快速输入、帧卡顿后的补发、输入法连发）只留最后一个

@@ -452,3 +452,183 @@ fn backspace_guard_expires_and_normal_backspace_never_disabled() {
     assert_eq!(h.text(), "m", "守卫过期后 Backspace 正常删除");
 }
 
+
+// ============================================================ 第三轮实机反馈：搜狗（TSF）组合期间 Backspace 仍删正文
+
+use lumen_gui::ime::{ime_consumed_key_matches, is_ime_processkey_keydown, note_ime_consumed_key, vk_for_egui_key};
+
+/// 实机（搜狗 16.7 / Win11）原始消息：组合中的字母与 Backspace 全是 `WM_KEYDOWN wp=0xE5`，
+/// 期间没有任何 WM_IME_START/END/COMPOSITION，也没有 egui Ime 事件。窗口过程观察者把这些
+/// keydown 按还原出的虚拟键码记入队列；编辑器必须把对应的 `Key{pressed:true}` 当输入法已消费。
+#[test]
+fn sogou_processkey_letters_and_backspaces_never_touch_body_then_normal_backspace_deletes() {
+    let mut h = H::new("甲乙丙");
+    assert!(!h.app.ime_is_composing(), "搜狗夹具：组合期间应用侧组合态本来就是 false");
+
+    // 打 nihao：5 个 keydown 都被 VK_PROCESSKEY 接管（0x4E/0x49/0x48/0x41/0x4F）。
+    for (vk, key) in [(0x4E, Key::N), (0x49, Key::I), (0x48, Key::H), (0x41, Key::A), (0x4F, Key::O)] {
+        note_ime_consumed_key(vk);
+        h.frame(vec![ev_key(key, true), ev_key(key, false)]);
+        assert_eq!(h.text(), "甲乙丙", "拼音字母只是 Key 事件，绝不能写进正文");
+        assert_eq!(h.cursor(), "甲乙丙".len());
+    }
+    h.idle();
+    assert!(!h.app.ime_is_composing(), "搜狗组合中应用侧四路组合态都读不到");
+    assert!(!h.app.ime_backspace_pending(h.t), "不该武装任何守卫");
+
+    // 连续按 Backspace 删拼音：字母 o→a→h→i→n 五下全部是 VK_PROCESSKEY + Backspace(0x08)。
+    for n in 1..=5 {
+        note_ime_consumed_key(0x08);
+        h.frame(vec![ev_key(Key::Backspace, true), ev_key(Key::Backspace, false)]);
+        h.idle();
+        assert_eq!(h.text(), "甲乙丙", "第 {n} 下删拼音的 Backspace 不得删正文");
+        assert_eq!(h.cursor(), "甲乙丙".len(), "第 {n} 下也不得移动正文光标");
+    }
+    // 拼音删空后，下一次 Backspace 不再被输入法接管：正常删正文最后一个字。
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "甲乙", "退出组合后的普通 Backspace 必须正常删正文一字");
+    assert_eq!(h.cursor(), "甲乙".len());
+}
+
+/// 搜狗空格选词：Space keydown 被接管（0x20），上屏走 IME Commit；Commit 必须照常插入，Space 不多插空格，
+/// 随后普通 Backspace 立即删掉刚上屏的字。
+#[test]
+fn sogou_processkey_space_commit_inserts_text_and_next_backspace_deletes_normally() {
+    let mut h = H::new("甲乙丙");
+    for (vk, key) in [(0x4E, Key::N), (0x49, Key::I), (0x48, Key::H), (0x41, Key::A), (0x4F, Key::O)] {
+        note_ime_consumed_key(vk);
+        h.frame(vec![ev_key(key, true), ev_key(key, false)]);
+    }
+    h.idle();
+    assert_eq!(h.text(), "甲乙丙");
+
+    // 实机事件顺序：Key::Space(pressed) 先到，随后 Ime Enabled/Disabled/Commit("你好")/Disabled。
+    note_ime_consumed_key(0x20);
+    h.frame(vec![
+        ev_key(Key::Space, true),
+        ev_key(Key::Space, false),
+        ime(ImeEvent::Enabled),
+        ime(ImeEvent::Disabled),
+        ime(ImeEvent::Commit("你好".into())),
+        ime(ImeEvent::Disabled),
+    ]);
+    h.idle();
+    assert_eq!(h.text(), "甲乙丙你好", "选词上屏的 Commit 必须落进正文");
+    assert!(!h.app.ime_is_composing(), "提交后无残留组合态");
+    assert_eq!(h.app.ime_backspace_until, 0.0, "空格选词不武装退格守卫");
+
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "甲乙丙你", "提交后普通 Backspace 立即删正文一字");
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "甲乙丙", "继续退格正常");
+}
+
+/// 搜狗回车提交英文：Enter keydown 被接管（0x0D），上屏走 Ime Commit("nihao")。
+/// 只上屏文本、不多插换行；守卫在这一次被接管的 Enter 上就地消费，紧接着的真实回车立刻恢复换行。
+#[test]
+fn sogou_processkey_enter_commit_no_extra_newline_and_guard_consumed() {
+    let mut h = H::new("甲乙丙");
+    for (vk, key) in [(0x4E, Key::N), (0x49, Key::I), (0x48, Key::H), (0x41, Key::A), (0x4F, Key::O)] {
+        note_ime_consumed_key(vk);
+        h.frame(vec![ev_key(key, true), ev_key(key, false)]);
+    }
+    h.idle();
+    note_ime_consumed_key(0x0D);
+    h.frame(vec![
+        ev_key(Key::Enter, true),
+        ev_key(Key::Enter, false),
+        ime(ImeEvent::Enabled),
+        ime(ImeEvent::Disabled),
+        ime(ImeEvent::Commit("nihao".into())),
+        ime(ImeEvent::Disabled),
+    ]);
+    h.idle();
+    assert_eq!(h.text(), "甲乙丙nihao", "回车提交的英文要上屏");
+    assert!(!h.text().contains('\n'), "被接管的 Enter 不能再插一个换行");
+    assert_eq!(h.app.ime_commit_until, 0.0, "Enter 守卫已被这次接管的 Enter 消费掉");
+    assert!(!h.app.ime_commit_enter_pending(h.t), "守卫不残留");
+
+    // 紧接下一帧用户真的按回车（<60ms）：必须正常换行，不能被残留守卫误吞。
+    h.tap(Key::Enter);
+    assert_eq!(h.text(), "甲乙丙nihao\n", "提交后的正常回车立即生效");
+}
+
+/// 微软拼音回归：组合中 Backspace 同时是 VK_PROCESSKEY(0x08) 且有 Ime Preedit/Disabled 事件。
+/// 删到最后一个拼音那一下组合结束、守卫被武装，但这一下已被「输入法接管」跳过，守卫必须就地消费，
+/// 紧接的真实 Backspace 才能立即删正文；新路径不得破坏第二轮已修好的行为。
+#[test]
+fn ms_pinyin_processkey_backspace_ending_composition_consumes_guard_and_next_deletes() {
+    let mut h = H::new("甲乙丙");
+    h.frame(vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("ni".into()))]);
+    h.idle();
+    assert!(h.app.ime_is_composing());
+
+    // 第一下：删 i，串变 n。被接管 + Preedit 更新，正文不动。
+    note_ime_consumed_key(0x08);
+    h.frame(vec![
+        ev_key(Key::Backspace, true),
+        ev_key(Key::Backspace, false),
+        ime(ImeEvent::Preedit("n".into())),
+    ]);
+    h.idle();
+    assert_eq!(h.text(), "甲乙丙", "删拼音的 Backspace 不删正文");
+    assert!(h.app.ime_is_composing(), "仍有拼音 n，组合继续");
+
+    // 第二下：删 n，Preedit 清空 + Disabled，组合结束；同一次物理 Backspace 仍带 VK_PROCESSKEY。
+    note_ime_consumed_key(0x08);
+    h.frame(vec![
+        ev_key(Key::Backspace, true),
+        ev_key(Key::Backspace, false),
+        ime(ImeEvent::Preedit(String::new())),
+        ime(ImeEvent::Disabled),
+    ]);
+    assert_eq!(h.text(), "甲乙丙", "删最后一个拼音的那一下绝不能连带删正文上一个字符");
+    assert_eq!(h.cursor(), "甲乙丙".len());
+    assert!(!h.app.ime_is_composing(), "Disabled 后组合结束");
+    assert_eq!(h.app.ime_backspace_until, 0.0, "结束守卫被这次被接管的 Backspace 消费，不残留");
+
+    // 紧接下一帧（两帧内，<35ms）用户真实按 Backspace：必须立刻删正文一字。
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "甲乙", "守卫之后的正常 Backspace 必须删除正文最后一个字");
+}
+
+/// 队列对账是保守的：只有虚拟键码对得上才吞；残留的无关标记（例如 winit 没产出事件的扩展键）
+/// 绝不能把紧随其后的真实 Backspace 一起吞掉。非 Key 事件（Text/IME Commit）不受队列影响。
+#[test]
+fn stale_or_mismatched_consumed_marker_never_swallows_real_backspace_or_text() {
+    // 窗口消息分类纯函数（真机日志归纳）：只有 VK_PROCESSKEY 的 keydown 才算被输入法接管。
+    assert!(is_ime_processkey_keydown(0x0100, 0xE5), "WM_KEYDOWN + VK_PROCESSKEY");
+    assert!(is_ime_processkey_keydown(0x0104, 0xE5), "WM_SYSKEYDOWN + VK_PROCESSKEY");
+    assert!(!is_ime_processkey_keydown(0x0100, 0x08), "组合结束后的普通 Backspace（wp=0x08）必须归应用");
+    assert!(!is_ime_processkey_keydown(0x0101, 0xE5), "keyup 不记入队列");
+    assert!(!is_ime_processkey_keydown(0x0102, 0xE5), "WM_CHAR 不是按键接管");
+
+    // 纯函数对账表。
+    assert_eq!(vk_for_egui_key(Key::Backspace), Some(0x08));
+    assert_eq!(vk_for_egui_key(Key::Enter), Some(0x0D));
+    assert_eq!(vk_for_egui_key(Key::N), Some(0x4E));
+    let mut q = std::collections::VecDeque::from(vec![0x4E]);
+    assert!(!ime_consumed_key_matches(&mut q, Key::Backspace), "标记是 N、事件是 Backspace → 不匹配");
+    assert!(q.is_empty(), "不匹配的队列项被丢弃，不留给后续按键");
+    let mut q = std::collections::VecDeque::from(vec![0x08]);
+    assert!(ime_consumed_key_matches(&mut q, Key::Backspace));
+    assert!(!ime_consumed_key_matches(&mut q, Key::Backspace), "队列空后一律按普通按键处理");
+
+    // 残留标记 0x4E（没有对应的 egui Key 事件）＋ 真实 Backspace：正文必须被删。
+    let mut h = H::new("甲乙丙");
+    note_ime_consumed_key(0x4E);
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "甲乙", "无关残留标记不能吞掉真实 Backspace");
+
+    // 被接管标记成对出现：Backspace 被吞，但同帧到达的 Text/Commit 仍照常插入。
+    let mut h = H::new("甲乙丙");
+    note_ime_consumed_key(0x08);
+    h.frame(vec![
+        ev_key(Key::Backspace, true),
+        ev_key(Key::Backspace, false),
+        Event::Text("好".into()),
+        ime(ImeEvent::Commit("的".into())),
+    ]);
+    h.idle();
+    assert_eq!(h.text(), "甲乙丙好的", "队列只作用于 Key{{pressed:true}}，上屏文本不受影响");
+}

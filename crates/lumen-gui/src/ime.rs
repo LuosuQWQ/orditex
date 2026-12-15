@@ -81,6 +81,43 @@ mod imp {
     const GCS_RESULTSTR_BIT: u32 = 0x0800;
     const GWLP_WNDPROC: i32 = -4;
 
+    // ---- 2026-12-15 第三轮：搜狗（TSF）组合期按键识别 ----
+    //
+    // 真机原始消息证据（搜狗 16.7.0.4912，Win11 22631）：
+    //   打字/退格期间**没有** WM_IME_STARTCOMPOSITION / WM_IME_COMPOSITION / WM_IME_ENDCOMPOSITION，
+    //   winit 也没有产生任何 egui Ime 事件；每个组合中的按键（字母、Backspace）都是
+    //   `WM_KEYDOWN wp=0xE5 (VK_PROCESSKEY)`，lParam 低字是原始扫描码（Backspace=0x0E）。
+    //   winit 用 ImmGetVirtualKey 还原出真实键，再作为普通 `egui::Event::Key` 交给应用，
+    //   于是「组合中按 Backspace」看起来和普通退格一模一样 → 编辑器删了正文。
+    // 所以「这个按键是否被输入法接管」只能从这条原始消息判断：VK_PROCESSKEY 的 keydown
+    // 一律记进本线程队列，应用按顺序把对应的 egui Key 事件判为输入法已消费、不再当编辑命令。
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const VK_PROCESSKEY: usize = 0xE5;
+    const MAPVK_VSC_TO_VK_EX: u32 = 3;
+
+    thread_local! {
+        /// 当前线程（= 窗口线程 = egui 主线程）上被输入法以 VK_PROCESSKEY 接管的 keydown，按到达顺序排队。
+        static CONSUMED_KEYS: std::cell::RefCell<std::collections::VecDeque<u32>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+
+    /// 记录一次「输入法已接管的 keydown」。WndProc 观察者调用；供上报/诊断与队列对齐。
+    pub fn note_ime_consumed_key(vk: u32) {
+        CONSUMED_KEYS.with(|q| {
+            let mut q = q.borrow_mut();
+            // 防止异常情况下无限堆积（正常每帧都被应用取空）。
+            if q.len() < 64 {
+                q.push_back(vk);
+            }
+        });
+    }
+
+    /// 应用每帧取走本帧之前累积的、被输入法接管的按键（虚拟键码，按到达顺序）。
+    pub fn take_ime_consumed_keys() -> Vec<u32> {
+        CONSUMED_KEYS.with(|q| q.borrow_mut().drain(..).collect())
+    }
+
     static OS_COMPOSING: AtomicBool = AtomicBool::new(false);
     static OS_START_SEQ: AtomicU64 = AtomicU64::new(0);
     static OS_END_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -90,6 +127,8 @@ mod imp {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
         fn CallWindowProcW(prev: isize, hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
         fn DefWindowProcW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
     }
@@ -104,9 +143,87 @@ mod imp {
         }
     }
 
+    /// `WM_KEYDOWN wp=VK_PROCESSKEY` 的真实虚拟键码：优先问 IMM（winit 也是这么还原的），
+    /// 拿不到再从 lParam 的扫描码换算。
+    unsafe fn resolve_processkey_vk(hwnd: isize, lp: isize) -> u32 {
+        unsafe {
+            let vk = ImmGetVirtualKey(hwnd);
+            // 实机：观察者在链上排在 winit 之后，它已经取走过原键，这里再问 ImmGetVirtualKey
+            // 只会拿回 VK_PROCESSKEY 本身（0xE5）——这种情况改用 lParam 里的扫描码换算。
+            if vk != 0 && vk != VK_PROCESSKEY as u32 {
+                return vk;
+            }
+            let scan = ((lp as usize >> 16) & 0xFF) as u32;
+            let ext = if (lp as usize) & (1 << 24) != 0 { 0xE000 } else { 0 };
+            let mapped = MapVirtualKeyW(scan | ext, MAPVK_VSC_TO_VK_EX);
+            if mapped != 0 {
+                mapped
+            } else {
+                MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX)
+            }
+        }
+    }
+
+    /// 2026-12-15 第三轮真机诊断（只在 `LUMEN_IME_LOG` 下调用）：把到达本窗口的
+    /// IME / 退格 / 回车相关原始消息逐条写进 lumen-ime.log，用于判定搜狗的按键与组合事件走哪条路。
+    fn raw_log(hwnd: isize, msg: u32, wp: usize, lp: isize) {
+        let keyish = matches!(msg, 0x0100 | 0x0101 | 0x0104 | 0x0105 | 0x0102 | 0x0109);
+        let interesting = matches!(msg, 0x010D..=0x0110 | 0x0281..=0x0286 | 0x0288 | 0x0051)
+            || (keyish && matches!(wp, 0x08 | 0x0D | 0xE5 | 0x20));
+        if !interesting {
+            return;
+        }
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() % 100000)
+            .unwrap_or(0);
+        let name = match msg {
+            0x0100 => "WM_KEYDOWN",
+            0x0101 => "WM_KEYUP",
+            0x0104 => "WM_SYSKEYDOWN",
+            0x0105 => "WM_SYSKEYUP",
+            0x0102 => "WM_CHAR",
+            0x0109 => "WM_UNICHAR",
+            0x0051 => "WM_INPUTLANGCHANGEREQUEST",
+            0x0281 => "WM_IME_SETCONTEXT",
+            0x0282 => "WM_IME_NOTIFY",
+            0x0283 => "WM_IME_CONTROL",
+            0x0284 => "WM_IME_COMPOSITIONFULL",
+            0x0285 => "WM_IME_SELECT",
+            0x0286 => "WM_IME_CHAR",
+            0x0288 => "WM_IME_REQUEST",
+            0x010D => "WM_IME_STARTCOMPOSITION",
+            0x010E => "WM_IME_ENDCOMPOSITION",
+            0x010F => "WM_IME_COMPOSITION",
+            0x0110 => "WM_IME_KEYDOWN",
+            _ => "WM_",
+        };
+        let cur = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+        let extra = if wp == VK_PROCESSKEY && matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            format!(" processkey_vk={:#x}", unsafe { resolve_processkey_vk(hwnd, lp) })
+        } else {
+            String::new()
+        };
+        os_log(&format!(
+            "raw t={t} hwnd={hwnd} {name}({msg:#06x}) wp={wp:#x} lp={lp:#x} hooked={} active={} observer={:#x}{extra}",
+            cur == os_observer_proc as *const () as usize as isize,
+            OS_COMPOSING.load(Ordering::SeqCst),
+            os_observer_proc as *const () as usize
+        ));
+    }
+
     /// 观察者窗口过程：只更新原子状态，然后原样链回该 hwnd 自己的上一个窗口过程。
     unsafe extern "system" fn os_observer_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
         unsafe {
+            if super::is_ime_processkey_keydown(msg, wp) {
+                // 输入法接管了这一下按键（搜狗 TSF 的字母/退格/回车/空格都走这里）。
+                // 只记录「谁被接管」，不改消息本身：照常交给 winit 与输入法处理。
+                let vk = resolve_processkey_vk(hwnd, lp);
+                note_ime_consumed_key(vk);
+            }
+            if std::env::var_os("LUMEN_IME_LOG").is_some() {
+                raw_log(hwnd, msg, wp, lp);
+            }
             match msg {
                 WM_IME_STARTCOMPOSITION => {
                     let was = OS_COMPOSING.swap(true, Ordering::SeqCst);
@@ -165,13 +282,13 @@ mod imp {
         if hooked.iter().any(|(h, _)| *h == hwnd) {
             return;
         }
-        let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, os_observer_proc as usize as isize) };
+        let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, os_observer_proc as *const () as usize as isize) };
         if prev == 0 {
             os_log(&format!("install failed hwnd={hwnd}"));
             return;
         }
         hooked.push((hwnd, prev));
-        os_log(&format!("installed hwnd={hwnd} prev={prev:#x}"));
+        os_log(&format!("installed hwnd={hwnd} prev={prev:#x} observer={:#x}", os_observer_proc as *const () as usize));
     }
 
     /// OS 级组合态（观察到的 WM_IME_START/COMPOSITION 之后、END 之前为真）。
@@ -195,6 +312,7 @@ mod imp {
         fn ImmReleaseContext(hwnd: Hwnd, himc: Himc) -> i32;
         fn ImmGetCompositionStringW(himc: Himc, index: u32, buf: *mut u16, len: u32) -> i32;
         fn ImmNotifyIME(himc: Himc, action: u32, index: u32, value: u32) -> i32;
+        fn ImmGetVirtualKey(hwnd: Hwnd) -> u32;
         fn ImmSetCompositionWindow(himc: Himc, form: *const CompositionForm) -> i32;
         fn ImmSetCandidateWindow(himc: Himc, form: *const CandidateForm) -> i32;
     }
@@ -234,6 +352,14 @@ mod imp {
                 return None;
             }
             // 每次轮询顺带确保当前活动窗口已被观察（启动时 win::polish 也装过一次）。
+            if std::env::var_os("LUMEN_IME_LOG").is_some() {
+                static LAST_POLL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
+                if LAST_POLL.swap(hwnd as isize, Ordering::SeqCst) != hwnd as isize {
+                    let cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+                    let known = OS_HOOKED.lock().ok().and_then(|v| v.iter().find(|(h, _)| *h == hwnd).map(|(_, p)| *p));
+                    os_log(&format!("poll-active hwnd={hwnd} curproc={cur:#x} observer={} prev_recorded={known:?}", cur == os_observer_proc as *const () as usize as isize));
+                }
+            }
             watch_hwnd(hwnd);
             let himc = ImmGetContext(hwnd);
             if himc == 0 {
@@ -352,11 +478,66 @@ mod imp {
     }
 }
 
+/// 纯函数（真机日志归纳）：这一条窗口消息是否表示「输入法接管了一次按键」。
+/// 只认 `WM_KEYDOWN` / `WM_SYSKEYDOWN` 且 `wParam == VK_PROCESSKEY(0xE5)`；
+/// 普通 keydown（如组合结束后的 Backspace `wp=0x08`）、keyup、WM_CHAR 都不算。
+pub fn is_ime_processkey_keydown(msg: u32, wp: usize) -> bool {
+    matches!(msg, 0x0100 | 0x0104) && wp == 0xE5
+}
+
 #[cfg(windows)]
 pub use imp::{
-    cancel_composition, composition, os_composing, os_end_seq, os_start_seq, set_position, set_suppressed,
-    suppressed, watch_hwnd,
+    cancel_composition, composition, note_ime_consumed_key, os_composing, os_end_seq, os_start_seq, set_position,
+    set_suppressed, suppressed, take_ime_consumed_keys, watch_hwnd,
 };
+
+/// 把「IME 以 VK_PROCESSKEY 接管的按键队列」里的下一个，与 winit 还原出的 `egui::Key` 对账：
+/// - 队列空 → 这是普通按键，返回 false；
+/// - 队首与该键对应同一个虚拟键（或该 egui 键不在映射表内）→ 返回 true：输入法已消费，应用不得再处理；
+/// - 虚拟键不一致 → 说明这条队列项没有对应的 egui 事件（winit 没发），丢弃它，但**不**吞掉眼前这个真实按键。
+pub fn ime_consumed_key_matches(queue: &mut std::collections::VecDeque<u32>, key: egui::Key) -> bool {
+    match queue.pop_front() {
+        None => false,
+        Some(vk) => match vk_for_egui_key(key) {
+            Some(k) => k == vk,
+            None => true,
+        },
+    }
+}
+
+/// `egui::Key` → Windows 虚拟键码（只用于上面的对账；不认识的返回 None）。
+pub fn vk_for_egui_key(key: egui::Key) -> Option<u32> {
+    use egui::Key;
+    Some(match key {
+        Key::ArrowDown => 0x28,
+        Key::ArrowLeft => 0x25,
+        Key::ArrowRight => 0x27,
+        Key::ArrowUp => 0x26,
+        Key::Escape => 0x1B,
+        Key::Tab => 0x09,
+        Key::Backspace => 0x08,
+        Key::Enter => 0x0D,
+        Key::Space => 0x20,
+        Key::Insert => 0x2D,
+        Key::Delete => 0x2E,
+        Key::Home => 0x24,
+        Key::End => 0x23,
+        Key::PageUp => 0x21,
+        Key::PageDown => 0x22,
+        Key::A => 0x41, Key::B => 0x42, Key::C => 0x43, Key::D => 0x44, Key::E => 0x45,
+        Key::F => 0x46, Key::G => 0x47, Key::H => 0x48, Key::I => 0x49, Key::J => 0x4A,
+        Key::K => 0x4B, Key::L => 0x4C, Key::M => 0x4D, Key::N => 0x4E, Key::O => 0x4F,
+        Key::P => 0x50, Key::Q => 0x51, Key::R => 0x52, Key::S => 0x53, Key::T => 0x54,
+        Key::U => 0x55, Key::V => 0x56, Key::W => 0x57, Key::X => 0x58, Key::Y => 0x59,
+        Key::Z => 0x5A,
+        Key::Num0 => 0x30, Key::Num1 => 0x31, Key::Num2 => 0x32, Key::Num3 => 0x33, Key::Num4 => 0x34,
+        Key::Num5 => 0x35, Key::Num6 => 0x36, Key::Num7 => 0x37, Key::Num8 => 0x38, Key::Num9 => 0x39,
+        Key::Comma => 0xBC, Key::Period => 0xBE, Key::Minus => 0xBD, Key::Plus => 0xBB,
+        Key::Semicolon => 0xBA, Key::Quote => 0xDE, Key::Slash => 0xBF, Key::Backslash => 0xDC,
+        Key::OpenBracket => 0xDB, Key::CloseBracket => 0xDD, Key::Backtick => 0xC0,
+        _ => return None,
+    })
+}
 
 #[cfg(all(test, windows))]
 mod tests {
@@ -406,4 +587,12 @@ pub fn os_end_seq() -> u64 {
 #[cfg(not(windows))]
 pub fn os_start_seq() -> u64 {
     0
+}
+
+#[cfg(not(windows))]
+pub fn note_ime_consumed_key(_vk: u32) {}
+
+#[cfg(not(windows))]
+pub fn take_ime_consumed_keys() -> Vec<u32> {
+    Vec::new()
 }

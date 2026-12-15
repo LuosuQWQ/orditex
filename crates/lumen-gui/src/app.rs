@@ -1499,6 +1499,9 @@ pub struct LumenApp {
     pub ime_backspace_until: f64,
     /// 已经处理过的 OS 级组合结束序号（`ime::os_end_seq`）：同帧内极短组合也能武装守卫。
     pub ime_os_end_seen: u64,
+    /// 第三轮：本帧从 `ime::take_ime_consumed_keys()` 取到的「输入法以 VK_PROCESSKEY 接管」的按键队列。
+    /// `app.ui()` 每帧开头刷新；编辑器按同一顺序对账，把这些按键当输入法已处理、不当编辑命令。
+    pub ime_consumed_frame: std::collections::VecDeque<u32>,
     /// 光标矩形（屏幕坐标）。每帧都要上报给输入法，否则组合会被打断
     pub ime_caret: Option<egui::Rect>,
     /// 切换显示档位前的滚动锚点（首行字节，用于切完还原）
@@ -2282,6 +2285,7 @@ impl LumenApp {
             ime_was_composing: false,
             ime_backspace_until: 0.0,
             ime_os_end_seen: 0,
+            ime_consumed_frame: std::collections::VecDeque::new(),
             ime_caret: None,
             scroll_anchor: None,
             wrap: true,
@@ -2723,6 +2727,7 @@ impl LumenApp {
             ime_was_composing: false,
             ime_backspace_until: 0.0,
             ime_os_end_seen: 0,
+            ime_consumed_frame: std::collections::VecDeque::new(),
             scroll_anchor: None,
             wrap: true,
             resize_from: None,
@@ -6868,6 +6873,9 @@ impl LumenApp {
         {
             let now = self.ui_now;
             let events = ctx.input(|i| i.events.clone());
+            // 第三轮：本帧之前窗口过程观察到的「输入法已接管（VK_PROCESSKEY）」按键，按到达顺序。
+            let mut ime_consumed = std::collections::VecDeque::from(crate::ime::take_ime_consumed_keys());
+            self.ime_consumed_frame = ime_consumed.clone();
             let prev_was = self.ime_was_composing;
             let os_active = crate::ime::os_composing();
             let os_end = crate::ime::os_end_seq();
@@ -6883,6 +6891,27 @@ impl LumenApp {
             // 也不是退格删最后一个拼音——不武装对应守卫，免得吞掉用户紧接着的正常输入。
             let mut other_key = false;
             for e in &events {
+                // 这个 egui 按键是否对应窗口过程看到的 VK_PROCESSKEY（输入法已接管）：
+                // 只对账 `pressed:true` 的 Key 事件（与 WndProc 只记 keydown 对应）。分类/守卫仍照旧看它，
+                // 编辑器则据此跳过，不再把退格/回车/方向/删除当编辑命令。
+                let ime_key_handled = match e {
+                    egui::Event::Key { key, pressed: true, .. } => {
+                        crate::ime::ime_consumed_key_matches(&mut ime_consumed, *key)
+                    }
+                    _ => false,
+                };
+                if std::env::var_os("LUMEN_IME_LOG").is_some() {
+                    let show = match e {
+                        egui::Event::Key { .. } | egui::Event::Ime(_) | egui::Event::Text(_) => true,
+                        _ => false,
+                    };
+                    if show {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-ime.log") {
+                            let _ = writeln!(f, "ev t={now:.3} composing_before={} os_active={} ime_key_handled={ime_key_handled} {e:?}", self.ime_is_composing(), crate::ime::os_composing());
+                        }
+                    }
+                }
                 match e {
                     egui::Event::Ime(ev) => {
                         saw_ime_activity = true;
