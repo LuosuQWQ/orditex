@@ -6873,11 +6873,35 @@ impl LumenApp {
         {
             let now = self.ui_now;
             let events = ctx.input(|i| i.events.clone());
-            // 第三轮：本帧之前窗口过程观察到的「输入法已接管（VK_PROCESSKEY）」按键，按到达顺序。
-            let mut ime_consumed = std::collections::VecDeque::from(crate::ime::take_ime_consumed_keys());
-            self.ime_consumed_frame = ime_consumed.clone();
             let prev_was = self.ime_was_composing;
             let os_active = crate::ime::os_composing();
+            // 第四轮（微软拼音回归隔离）：本帧 winit/OS 是否正在用**标准 IME 事件**报告组合。
+            let native_ime = prev_was
+                || os_active
+                || self.ime_active_egui
+                || !self.ime_preedit.is_empty()
+                || !self.ime_preedit_egui.is_empty()
+                || events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
+            // 第三轮：本帧之前窗口过程观察到的「输入法已接管（VK_PROCESSKEY）」按键，按到达顺序。
+            let raw_consumed = crate::ime::take_ime_consumed_keys();
+            let mut ime_consumed = std::collections::VecDeque::from(raw_consumed.clone());
+            // 微软拼音等标准 IME：组合态/Preedit/Commit/守卫本来就可靠，PROCESSKEY 只是同一次按键的
+            // TSF 包装，绝不能拿它再干扰编辑键。只有「标准 IME 事件全都没有」的帧（搜狗 TSF 组合）
+            // 才启用 PROCESSKEY 兜底。
+            if native_ime {
+                ime_consumed.clear();
+            }
+            self.ime_consumed_frame = ime_consumed.clone();
+            if std::env::var_os("LUMEN_IME_LOG").is_some() && !raw_consumed.is_empty() {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("lumen-ime.log") {
+                    let _ = writeln!(
+                        f,
+                        "ime-keyqueue t={now:.3} native_ime={native_ime} raw={raw_consumed:x?} fallback_used={}",
+                        !native_ime
+                    );
+                }
+            }
             let os_end = crate::ime::os_end_seq();
             let os_ended = os_end != self.ime_os_end_seen;
             self.ime_os_end_seen = os_end;
@@ -6895,8 +6919,11 @@ impl LumenApp {
                 // 只对账 `pressed:true` 的 Key 事件（与 WndProc 只记 keydown 对应）。分类/守卫仍照旧看它，
                 // 编辑器则据此跳过，不再把退格/回车/方向/删除当编辑命令。
                 let ime_key_handled = match e {
-                    egui::Event::Key { key, pressed: true, .. } => {
-                        crate::ime::ime_consumed_key_matches(&mut ime_consumed, *key)
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                        let matched = crate::ime::ime_consumed_key_matches(&mut ime_consumed, *key);
+                        // Ctrl/Alt 组合是应用快捷键（保存/撤销/全选…），即使 TSF 把 keydown 包成
+                        // PROCESSKEY 也属于用户对应用的命令，绝不能被当成输入法吃的文本键吞掉。
+                        matched && !modifiers.command && !modifiers.ctrl && !modifiers.alt
                     }
                     _ => false,
                 };

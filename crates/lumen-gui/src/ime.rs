@@ -115,7 +115,11 @@ mod imp {
 
     /// 应用每帧取走本帧之前累积的、被输入法接管的按键（虚拟键码，按到达顺序）。
     pub fn take_ime_consumed_keys() -> Vec<u32> {
-        CONSUMED_KEYS.with(|q| q.borrow_mut().drain(..).collect())
+        let out: Vec<u32> = CONSUMED_KEYS.with(|q| q.borrow_mut().drain(..).collect());
+        if !out.is_empty() && std::env::var_os("LUMEN_IME_LOG").is_some() {
+            os_log(&format!("take-consumed {out:x?}"));
+        }
+        out
     }
 
     static OS_COMPOSING: AtomicBool = AtomicBool::new(false);
@@ -219,6 +223,9 @@ mod imp {
                 // 输入法接管了这一下按键（搜狗 TSF 的字母/退格/回车/空格都走这里）。
                 // 只记录「谁被接管」，不改消息本身：照常交给 winit 与输入法处理。
                 let vk = resolve_processkey_vk(hwnd, lp);
+                if std::env::var_os("LUMEN_IME_LOG").is_some() {
+                    os_log(&format!("enqueue hwnd={hwnd} wp={wp:#x} lp={lp:#x} vk={vk:#x}"));
+                }
                 note_ime_consumed_key(vk);
             }
             if std::env::var_os("LUMEN_IME_LOG").is_some() {
@@ -491,18 +498,24 @@ pub use imp::{
     set_suppressed, suppressed, take_ime_consumed_keys, watch_hwnd,
 };
 
-/// 把「IME 以 VK_PROCESSKEY 接管的按键队列」里的下一个，与 winit 还原出的 `egui::Key` 对账：
+/// 把「IME 以 VK_PROCESSKEY 接管的按键队列」与 winit 还原出的 `egui::Key` 对账（只应在 `Key{pressed:true}` 上调用）：
 /// - 队列空 → 这是普通按键，返回 false；
-/// - 队首与该键对应同一个虚拟键（或该 egui 键不在映射表内）→ 返回 true：输入法已消费，应用不得再处理；
-/// - 虚拟键不一致 → 说明这条队列项没有对应的 egui 事件（winit 没发），丢弃它，但**不**吞掉眼前这个真实按键。
+/// - 从队首起找到与该键对应同一个虚拟键的条目（或该 egui 键不在映射表内）→ 返回 true：输入法已消费，应用不得再处理；
+/// - 途中虚拟键对不上的队首（winit 没产出 Key 事件的修饰键/扩展键等）→ 丢弃并继续找；找不到就返回 false，
+///   绝不把眼前这个真实按键错吞，也不让无用条目挡在后面真正对应的条目之前。
 pub fn ime_consumed_key_matches(queue: &mut std::collections::VecDeque<u32>, key: egui::Key) -> bool {
-    match queue.pop_front() {
-        None => false,
-        Some(vk) => match vk_for_egui_key(key) {
-            Some(k) => k == vk,
-            None => true,
-        },
+    while let Some(vk) = queue.pop_front() {
+        match vk_for_egui_key(key) {
+            // 队首与这个 egui 键对应同一个虚拟键：就是它。
+            Some(k) if k == vk => return true,
+            // 不认识的 egui 键：按位置对应当前队首（调用方只在按下事件上调用）。
+            None => return true,
+            // 队首不是这个键：它多半是 winit 没有产出 Key 事件的条目（硬件修饰键、扩展键等），
+            // 丢弃后继续找；不能让它挡住后面真正对应的条目，也不能把当前真实按键错吞。
+            _ => continue,
+        }
     }
+    false
 }
 
 /// `egui::Key` → Windows 虚拟键码（只用于上面的对账；不认识的返回 None）。

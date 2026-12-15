@@ -1905,8 +1905,10 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     for ev in events {
         // 输入法已接管的按键：只跳过 `Key{pressed:true}`（Text / Ime::Commit 等上屏文本不在此列，照常插入）。
         let ime_key_handled = match &ev {
-            egui::Event::Key { key, pressed: true, .. } => {
-                crate::ime::ime_consumed_key_matches(&mut ime_consumed, *key)
+            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                let matched = crate::ime::ime_consumed_key_matches(&mut ime_consumed, *key);
+                // 与 app.ui 同一规则：Ctrl/Alt 快捷键不归 PROCESSKEY 兜底管。
+                matched && !modifiers.command && !modifiers.ctrl && !modifiers.alt
             }
             _ => false,
         };

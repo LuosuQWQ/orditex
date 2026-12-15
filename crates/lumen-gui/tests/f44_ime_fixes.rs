@@ -620,15 +620,127 @@ fn stale_or_mismatched_consumed_marker_never_swallows_real_backspace_or_text() {
     h.tap(Key::Backspace);
     assert_eq!(h.text(), "甲乙", "无关残留标记不能吞掉真实 Backspace");
 
-    // 被接管标记成对出现：Backspace 被吞，但同帧到达的 Text/Commit 仍照常插入。
+    // 无标准 IME 事件的帧（搜狗式）：Backspace 被吞，但同帧到达的 Text 仍照常插入。
     let mut h = H::new("甲乙丙");
     note_ime_consumed_key(0x08);
     h.frame(vec![
         ev_key(Key::Backspace, true),
         ev_key(Key::Backspace, false),
         Event::Text("好".into()),
-        ime(ImeEvent::Commit("的".into())),
     ]);
     h.idle();
-    assert_eq!(h.text(), "甲乙丙好的", "队列只作用于 Key{{pressed:true}}，上屏文本不受影响");
+    assert_eq!(h.text(), "甲乙丙好", "队列只作用于 Key{{pressed:true}}，Text 上屏不受影响");
+
+    // 标准 IME 事件帧（微软式 Commit）：不启用 PROCESSKEY 兜底，Commit 照常上屏。
+    let mut h = H::new("甲乙丙");
+    note_ime_consumed_key(0x0D);
+    h.frame(vec![
+        ev_key(Key::Enter, true),
+        ev_key(Key::Enter, false),
+        ime(ImeEvent::Enabled),
+        ime(ImeEvent::Preedit("hello".into())),
+        ime(ImeEvent::Commit("hello".into())),
+        ime(ImeEvent::Disabled),
+    ]);
+    h.idle();
+    assert_eq!(h.text(), "甲乙丙hello", "标准 IME 的 Commit 不受 PROCESSKEY 兜底影响、无额外换行");
+}
+
+// ============================================================ 第四轮：微软拼音回归隔离（PROCESSKEY 兜底只给没有标准 IME 事件的搜狗式帧）
+
+/// 微软拼音等标准 IME 正在报告组合态时，即使窗口过程同时看到了 VK_PROCESSKEY keydown，
+/// 也绝不启用兜底队列：`app.ime_consumed_frame` 必须为空，编辑路径完全交回第二轮的组合/守卫逻辑。
+#[test]
+fn native_ime_active_frame_ignores_processkey_queue() {
+    let mut h = H::new("甲乙丙");
+    h.frame(vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("ni".into()))]);
+    h.idle();
+    assert!(h.app.ime_is_composing());
+
+    // 微软拼音组合中的 Backspace：窗口过程记了 PROCESSKEY(0x08)，但 winit 的 Ime 事件才是真相来源。
+    note_ime_consumed_key(0x08);
+    h.frame(vec![
+        ev_key(Key::Backspace, true),
+        ev_key(Key::Backspace, false),
+        ime(ImeEvent::Preedit("n".into())),
+    ]);
+    assert!(h.app.ime_consumed_frame.is_empty(), "标准 IME 活跃帧必须忽略 PROCESSKEY 队列");
+    assert_eq!(h.text(), "甲乙丙", "组合中仍由既有组合分支保护正文");
+    assert!(h.app.ime_is_composing());
+
+    // 组合结束（空 Preedit + Disabled）同帧：仍由第二轮守卫接管，队列不参与。
+    note_ime_consumed_key(0x08);
+    h.frame(vec![
+        ev_key(Key::Backspace, true),
+        ev_key(Key::Backspace, false),
+        ime(ImeEvent::Preedit(String::new())),
+        ime(ImeEvent::Disabled),
+    ]);
+    assert!(h.app.ime_consumed_frame.is_empty(), "结束帧有 Ime 事件，同样不走兜底");
+    assert_eq!(h.text(), "甲乙丙", "删最后一个拼音的 Backspace 不删正文");
+    assert_eq!(h.app.ime_backspace_until, 0.0, "第二轮守卫已消费");
+    h.idle();
+    h.tap(Key::Backspace);
+    assert_eq!(h.text(), "甲乙", "随后普通 Backspace 立即删正文");
+}
+
+/// 有标准 Ime 事件的单帧（即使上一帧没在组合，例如微软标点/数字选词/提交）也不启用兜底；
+/// 同帧的 PROCESSKEY 标记不会让任何编辑键被兜底吞掉。
+#[test]
+fn frame_with_ime_event_never_uses_processkey_fallback_even_if_prev_frame_idle() {
+    let mut h = H::new("甲乙丙");
+    assert!(!h.app.ime_is_composing());
+    note_ime_consumed_key(0x0D);
+    h.frame(vec![
+        ev_key(Key::Enter, true),
+        ev_key(Key::Enter, false),
+        ime(ImeEvent::Enabled),
+        ime(ImeEvent::Commit("的".into())),
+        ime(ImeEvent::Disabled),
+    ]);
+    assert!(h.app.ime_consumed_frame.is_empty(), "含 Ime 事件的帧不启用兜底");
+    assert_eq!(h.text(), "甲乙丙的", "标准 Commit 上屏，Enter 不多插换行");
+    h.idle();
+    h.tap(Key::Enter);
+    assert_eq!(h.text(), "甲乙丙的\n", "之后真实回车正常换行");
+}
+
+/// Ctrl/Alt 快捷键不属于输入法文本消费：即使 TSF 把 Ctrl+A 的 keydown 包成 VK_PROCESSKEY，
+/// 在搜狗式兜底生效的帧里也必须放行，Ctrl+A 正常全选。
+#[test]
+fn ctrl_shortcut_is_never_swallowed_by_processkey_fallback() {
+    let mut h = H::new("abc");
+    note_ime_consumed_key(0x41);
+    let ctrl_a = Event::Key {
+        key: Key::A,
+        physical_key: Some(Key::A),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers { ctrl: true, command: true, ..Modifiers::NONE },
+    };
+    h.frame(vec![ctrl_a, Event::Key {
+        key: Key::A,
+        physical_key: Some(Key::A),
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers { ctrl: true, command: true, ..Modifiers::NONE },
+    }]);
+    assert_eq!(h.app.doc().anchor, Some(0), "Ctrl+A 在全选起点");
+    assert_eq!(h.cursor(), 3, "Ctrl+A 光标到文末（全选生效，没有被 PROCESSKEY 兜底吞掉）");
+    h.idle();
+    assert_eq!(h.text(), "abc", "快捷键不改正文");
+}
+
+/// 队列对账：遇到不属于当前 egui 键的队首（例如 winit 不发 Key 事件的修饰键/扩展键）要跳过并继续找，
+/// 不能让它挡住后面真正匹配的 Backspace；也不能把不匹配的真实按键误吞。
+#[test]
+fn queue_matching_skips_non_key_entries_and_finds_backspace() {
+    let mut q = std::collections::VecDeque::from(vec![0xA2, 0x08]);
+    assert!(ime_consumed_key_matches(&mut q, Key::Backspace), "跳过修饰键条目后找到 Backspace");
+    assert!(q.is_empty());
+    let mut q = std::collections::VecDeque::from(vec![0xA2, 0x08]);
+    assert!(!ime_consumed_key_matches(&mut q, Key::S), "Ctrl+S 的 S 与残留 Backspace 不对应");
+    assert!(q.is_empty(), "不匹配的条目全部丢弃，不留给下一帧");
+    let mut q = std::collections::VecDeque::from(vec![0x25, 0x08]);
+    assert!(ime_consumed_key_matches(&mut q, Key::Backspace), "未知/不匹配条目不阻塞后续匹配");
 }
