@@ -1312,6 +1312,8 @@ pub struct LumenApp {
     pub board_open: bool,
     /// F-23：卡片墙 + 大纲表的缓存、选中、拖拽、虚拟化窗口与回执（见 `ui::corkboard`）
     pub board: crate::ui::corkboard::BoardState,
+    /// F-23 · P3c：顶栏可见「正文 | 卡片 | 大纲」分段控件本帧热区（由 titlebar 写，用例/截图脚本读）
+    pub view_switch_hits: crate::ui::corkboard::ViewSwitchHits,
     /// F-27：人物与设定（提及表）浮层开着没
     pub mentions_open: bool,
     /// F-27：提及表面板状态（词表 / 输入 / 缓存索引 / 回执 / 热区，见 `ui::mentions`）
@@ -2164,6 +2166,7 @@ impl LumenApp {
             collection: crate::ui::collection::CollectionState::default(),
             board_open: false,
             board: crate::ui::corkboard::BoardState::default(),
+            view_switch_hits: crate::ui::corkboard::ViewSwitchHits::default(),
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -2579,6 +2582,7 @@ impl LumenApp {
             collection: crate::ui::collection::CollectionState::default(),
             board_open: false,
             board: crate::ui::corkboard::BoardState::default(),
+            view_switch_hits: crate::ui::corkboard::ViewSwitchHits::default(),
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -5720,12 +5724,13 @@ impl LumenApp {
                 // 欢迎页：标签栏和工具栏都还没"存在"（用户：概念在欢迎页之后才有）
                 let welcome = {
                     use lumen_core::TextBuffer;
-                    self.doc().show_welcome && self.doc().buffer.len_bytes() == 0 && !self.palette_open
+                    self.doc().show_welcome && self.doc().buffer.len_bytes() == 0 && !self.palette_open && !self.board_open
                 };
                 // 拆出去的窗口没有标签栏（它只显示一份文档）
                 let tabs_h = if main && !welcome { theme::TAB_BAR_H } else { 0.0 };
                 let tabs_rect = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), tabs_h));
-                let tb_h = if self.toolbar_open && !welcome { theme::TOOLBAR_H } else { 0.0 };
+                // P3c：卡片/大纲占中栏时，格式工具栏（B/I/S…）对隐藏的正文没有意义，让出高度；视图切换在顶栏常显。
+                let tb_h = if self.toolbar_open && !welcome && !self.board_open { theme::TOOLBAR_H } else { 0.0 };
                 let toolbar_rect = egui::Rect::from_min_size(
                     egui::pos2(full.left(), tabs_rect.bottom()),
                     egui::vec2(full.width(), tb_h),
@@ -5737,14 +5742,19 @@ impl LumenApp {
                 if main && !welcome {
                     ui::tabs::draw(ui, tabs_rect, self);
                 }
-                if self.toolbar_open && !welcome {
+                if tb_h > 0.0 {
                     crate::ui::toolbar::draw_in(ui, toolbar_rect, self);
                 }
                 // F-31：空白欢迎页画稿纸样张（ui/welcome.rs）；其余一律 editor。
                 // welcome::draw 返回 false = 刚敲了字，本帧立刻接着画编辑区，输入不丢。
                 let stay_welcome = welcome && ui::welcome::draw(ui, editor_rect, self);
                 if !stay_welcome {
-                    ui::editor::draw(ui, editor_rect, self);
+                    if self.board_open {
+                        // P3c：卡片墙 / 大纲表是中栏 L2 工作视图，占用正文编辑器自己的矩形（不是浮层）。
+                        crate::ui::corkboard::draw_in(ui, editor_rect, self);
+                    } else {
+                        ui::editor::draw(ui, editor_rect, self);
+                    }
                 }
                 ui::statusbar::draw(ui, status_rect, self);
         if overlays {
@@ -5761,8 +5771,7 @@ impl LumenApp {
             crate::ui::inspector::draw(ctx, self);
             // F-29：合集连续预览浮层（只读；和首选项 / 版本历史 / 回收站同一套 Area 卡片）
             crate::ui::collection::draw(ctx, self);
-            // F-23：卡片与大纲浮层（卡片墙 / 大纲表；和合集预览同一套 Area 卡片）
-            crate::ui::corkboard::draw(ctx, self);
+            // P3c：卡片墙 / 大纲表已归位中栏 L2（见 draw_window → corkboard::draw_in），不再在浮层区画居中 Area。
             // F-27：人物与设定（提及表）浮层（只读；点命中跳转并关闭，把键盘交还正文）
             crate::ui::mentions::draw(ctx, self);
             // F-26：项目内替换浮层（预览 / 勾选 / 先快照后事务写盘）

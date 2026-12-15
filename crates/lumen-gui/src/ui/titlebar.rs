@@ -127,6 +127,15 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp, detached: bool) {
 
             // 中英切换徽章已去掉（用户要求）：语言设置进了「首选项」。
 
+            // P3c：顶栏中部常显的工作视图分段控件「正文 | 卡片 | 大纲」（拆出去的单文档窗口不画）。
+            // 当前项 = accent_sel + accent 点（kit capsule RadioButton）；点一下直接把中栏切成对应 L2 视图。
+            let switch_tray = if detached {
+                app.view_switch_hits = crate::ui::corkboard::ViewSwitchHits::default();
+                None
+            } else {
+                draw_view_switch(ui, app, x, min_rect.left(), zh)
+            };
+
             // 拆出去的窗口**没有标签栏**，文档名原来哪儿都不显示（用户："标题里显示未命名"）。
             // 这里把它画在标题栏正中间：`文档名 — lumen`，脏文档带一个圆点（UI-24）。
             if detached {
@@ -151,20 +160,129 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp, detached: bool) {
                 }
             }
 
-            // 拖动区：菜单右侧 → 窗口按钮左侧
-            let drag = Rect::from_min_max(
-                egui::pos2(x + 10.0, rect.top()),
-                egui::pos2(min_rect.left() - 8.0, rect.bottom()),
-            );
-            let resp = ui.interact(drag, egui::Id::new("titlebar_drag"), Sense::click_and_drag());
-            if resp.drag_started() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            if resp.double_clicked() {
-                app.maximized = !app.maximized;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(app.maximized));
+            // 拖动区：菜单右侧 → 窗口按钮左侧；中间留给视图分段控件，拖动区分成左右两段，不让拖拽抢走按钮点击。
+            if let Some(tray) = switch_tray {
+                let left = Rect::from_min_max(
+                    egui::pos2(x + 10.0, rect.top()),
+                    egui::pos2((tray.left() - 8.0).max(x + 10.0), rect.bottom()),
+                );
+                drag_region(ctx, ui, app, left, "titlebar_drag");
+                let right = Rect::from_min_max(
+                    egui::pos2(tray.right() + 8.0, rect.top()),
+                    egui::pos2(min_rect.left() - 8.0, rect.bottom()),
+                );
+                drag_region(ctx, ui, app, right, "titlebar_drag_right");
+            } else {
+                let drag = Rect::from_min_max(
+                    egui::pos2(x + 10.0, rect.top()),
+                    egui::pos2(min_rect.left() - 8.0, rect.bottom()),
+                );
+                drag_region(ctx, ui, app, drag, "titlebar_drag");
             }
         });
+}
+
+/// 标题栏空白处：拖动窗口 / 双击最大化（和旧行为一致，只是避开视图按钮所在托盘）。
+fn drag_region(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut LumenApp, drag: Rect, id: &str) {
+    if drag.width() < 2.0 || drag.height() < 2.0 {
+        return;
+    }
+    let resp = ui.interact(drag, egui::Id::new(id), Sense::click_and_drag());
+    if resp.drag_started() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if resp.double_clicked() {
+        app.maximized = !app.maximized;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(app.maximized));
+    }
+}
+
+/// 顶栏可见的「正文 | 卡片 | 大纲」分段控件。返回托盘矩形（没画/放不下返回 None）。
+/// 宽裕时用全称（英文 Editor / Corkboard / Outliner），窄窗自动退到短标签（Write / Cards / Outline）并收紧内距；
+/// 放在菜单右侧到窗口按钮左侧的可用空间里居中（空间不够时左靠可容纳处），不遮菜单/窗口键。
+fn draw_view_switch(ui: &mut egui::Ui, app: &mut LumenApp, menus_end: f32, min_left: f32, zh: bool) -> Option<Rect> {
+    use crate::ui::corkboard::MainView;
+    use crate::ui::kit;
+    app.view_switch_hits = crate::ui::corkboard::ViewSwitchHits::default();
+    let avail_l = menus_end + 8.0;
+    let avail_r = min_left - 8.0;
+    let avail = avail_r - avail_l;
+    if avail < 100.0 {
+        return None;
+    }
+    let font = egui::FontId::new(kit::CAPSULE_FONT_PX, egui::FontFamily::Proportional);
+    let tint = theme::surface();
+    let gap = 2.0_f32;
+    let pad = 3.0_f32;
+    let cap_h = 24.0_f32;
+    let tray_h = cap_h + pad * 2.0;
+    let widths_for = |ui: &egui::Ui, compact: bool, extra_pad: f32| -> Vec<f32> {
+        MainView::ALL
+            .iter()
+            .map(|v| {
+                let label = v.label(zh, compact);
+                let tw = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::ink()).size().x;
+                (tw + kit::CAPSULE_DOT + kit::CAPSULE_DOT_GAP + extra_pad).max(46.0)
+            })
+            .collect()
+    };
+    // 先全称，再短标签，再仅在极端窄窗里收紧横向内距。
+    let mut compact = false;
+    let mut extra = 16.0;
+    let mut widths = widths_for(ui, false, extra);
+    let tray_w_for = |ws: &[f32]| ws.iter().sum::<f32>() + gap * (ws.len().saturating_sub(1)) as f32 + pad * 2.0;
+    if tray_w_for(&widths) > avail {
+        compact = true;
+        widths = widths_for(ui, true, extra);
+    }
+    if tray_w_for(&widths) > avail {
+        extra = 10.0;
+        widths = widths_for(ui, compact, extra);
+    }
+    let tray_w = tray_w_for(&widths);
+    if tray_w > avail + 0.5 {
+        return None;
+    }
+    let rect = ui.max_rect();
+    let want_x = (avail_l + avail_r) * 0.5 - tray_w * 0.5;
+    let tray_x = want_x.clamp(avail_l, (avail_r - tray_w).max(avail_l));
+    let tray = Rect::from_min_size(egui::pos2(tray_x, rect.center().y - tray_h * 0.5), Vec2::new(tray_w, tray_h));
+    ui.painter().rect_filled(tray, egui::Rounding::same(theme::RADIUS_SMALL + 1.0), tint);
+    let mut hits = crate::ui::corkboard::ViewSwitchHits::default();
+    hits.tray = tray;
+    let mut picked: Option<MainView> = None;
+    let mut cx = tray.left() + pad;
+    let current = app.main_view();
+    for (i, view) in MainView::ALL.iter().enumerate() {
+        let label = view.label(zh, compact);
+        let r = Rect::from_min_size(egui::pos2(cx, tray.center().y - cap_h * 0.5), Vec2::new(widths[i], cap_h));
+        let resp = kit::capsule(
+            ui,
+            r,
+            egui::Id::new(("f43_view_switch", i)),
+            label,
+            current == *view,
+            tint,
+            true,
+            Role::RadioButton,
+            view.a11y(zh),
+        );
+        let resp = resp.on_hover_text(view.tip(zh));
+        if kit::activated(ui, &resp) {
+            picked = Some(*view);
+        }
+        match view {
+            MainView::Editor => hits.editor = r,
+            MainView::Corkboard => hits.cards = r,
+            MainView::Outliner => hits.outline = r,
+        }
+        cx += widths[i] + gap;
+    }
+    app.view_switch_hits = hits;
+    if let Some(v) = picked {
+        app.main_view_set(v);
+    }
+    Some(tray)
 }
 
 
@@ -298,7 +416,7 @@ pub enum MenuAction {
     ShowMentions,
     /// F-25：写作统计（今日 / 本次 / 章节目标 + 逐章字数表）
     ShowStats,
-    /// F-23：卡片与大纲（卡片墙 + 大纲表；浮层版，P3 归位中栏）
+    /// F-23 · P3c：卡片与大纲（卡片墙 + 大纲表）——中栏 L2 工作视图；菜单/快捷键切换，与顶栏可见分段控件同一真相源
     ShowBoard,
     /// F-28：工程体检 / 备份 / 导入（L3 浮层：扫描报告、安全修复、备份 zip、导入工程）
     ShowHealth,
@@ -475,7 +593,7 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
             MenuAction::ShowCollection => app.collection_open_panel(),
             MenuAction::ShowReplace => app.replace_open_panel(),
             MenuAction::ShowMentions => app.mentions_open_panel(),
-            MenuAction::ShowBoard => app.board_open_panel(),
+            MenuAction::ShowBoard => app.board_toggle(),
     MenuAction::ShowStats => app.stats_open_panel(),
             MenuAction::ShowHealth => app.health_open_panel(ctx),
             MenuAction::InsertImage => app.pending_dialog = Some(crate::dialog::Kind::InsertImage),

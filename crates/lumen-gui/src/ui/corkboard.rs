@@ -49,10 +49,10 @@ use crate::ui::toast::Toast;
 
 /// 面板宽上限（pt）：够摆四张索引卡，又不至于把稿纸铺满整个大屏。
 pub const PANEL_W: f32 = 1040.0;
-const PANEL_ID: &str = "f23_board_panel";
-const SCRIM_ID: &str = "f23_board_scrim";
 const CARDS_ID: &str = "f23_board_cards";
 const OUTLINE_ID: &str = "f23_board_outline";
+/// 旧浮层的内边距，仅保留给本文件下面的纯版式单测换算 1040 宽时的网格；运行时嵌入中栏用 draw_in 里的响应式边距。
+#[cfg(test)]
 const PAD: f32 = 18.0;
 const SCROLL_RESERVE: f32 = 12.0;
 
@@ -136,6 +136,80 @@ impl BoardView {
             (BoardView::Corkboard, false) => "Corkboard",
             (BoardView::Outliner, true) => "大纲",
             (BoardView::Outliner, false) => "Outliner",
+        }
+    }
+}
+
+/// 中栏当前的工作视图（docs/45 L2）：正文编辑器 / 卡片墙 / 大纲表，三者互斥，占同一块中栏。
+/// `Editor` 时 `board_open=false`；`Corkboard/Outliner` 时 `board_open=true` 且 `board.view` 指明哪一枚。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MainView {
+    Editor,
+    Corkboard,
+    Outliner,
+}
+
+impl MainView {
+    pub const ALL: [MainView; 3] = [MainView::Editor, MainView::Corkboard, MainView::Outliner];
+    /// 顶栏可见分段控件的短标签（中英）。
+    pub fn label(self, zh: bool, compact: bool) -> &'static str {
+        match (self, zh, compact) {
+            (MainView::Editor, true, _) => "正文",
+            (MainView::Editor, false, false) => "Editor",
+            (MainView::Editor, false, true) => "Write",
+            (MainView::Corkboard, true, _) => "卡片",
+            (MainView::Corkboard, false, false) => "Corkboard",
+            (MainView::Corkboard, false, true) => "Cards",
+            (MainView::Outliner, true, _) => "大纲",
+            (MainView::Outliner, false, false) => "Outliner",
+            (MainView::Outliner, false, true) => "Outline",
+        }
+    }
+    /// 读屏名字（和可见标签同词根，明确是「视图」）。
+    pub fn a11y(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (MainView::Editor, true) => "正文视图",
+            (MainView::Editor, false) => "Editor view",
+            (MainView::Corkboard, true) => "卡片视图",
+            (MainView::Corkboard, false) => "Corkboard view",
+            (MainView::Outliner, true) => "大纲视图",
+            (MainView::Outliner, false) => "Outliner view",
+        }
+    }
+    /// 悬停提示：说明这枚按钮把中栏切到哪儿，不写假的快捷键。
+    pub fn tip(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (MainView::Editor, true) => "切回正文：继续编辑当前稿子（不丢字、不写盘）",
+            (MainView::Editor, false) => "Back to the editor to keep writing (nothing is lost or saved)",
+            (MainView::Corkboard, true) => "切到卡片墙：像索引卡一样看各章的摘要与状态",
+            (MainView::Corkboard, false) => "Switch to the corkboard: chapters as index cards",
+            (MainView::Outliner, true) => "切到大纲：按四列表查看并重排章节",
+            (MainView::Outliner, false) => "Switch to the outliner: a four-column table of chapters",
+        }
+    }
+}
+
+/// 顶栏「正文 | 卡片 | 大纲」可见分段控件的热区（用例 / 截图脚本按它点）。
+#[derive(Debug, Clone)]
+pub struct ViewSwitchHits {
+    pub tray: Rect,
+    pub editor: Rect,
+    pub cards: Rect,
+    pub outline: Rect,
+}
+
+impl Default for ViewSwitchHits {
+    fn default() -> Self {
+        Self { tray: Rect::NOTHING, editor: Rect::NOTHING, cards: Rect::NOTHING, outline: Rect::NOTHING }
+    }
+}
+
+impl ViewSwitchHits {
+    pub fn rect_of(&self, view: MainView) -> Rect {
+        match view {
+            MainView::Editor => self.editor,
+            MainView::Corkboard => self.cards,
+            MainView::Outliner => self.outline,
         }
     }
 }
@@ -728,9 +802,9 @@ pub fn title_text(zh: bool) -> &'static str {
 
 pub fn close_a11y(zh: bool) -> &'static str {
     if zh {
-        "关闭卡片与大纲"
+        "返回正文"
     } else {
-        "Close corkboard & outliner"
+        "Back to editor"
     }
 }
 
@@ -818,18 +892,18 @@ pub fn all_archived_copy(zh: bool) -> (&'static str, &'static str) {
 
 pub fn all_missing_copy(zh: bool) -> &'static str {
     if zh {
-        "这些稿子都不在磁盘上了：检查工程文件夹是否被移动；把文件放回原处后重新打开面板。"
+        "这些稿子都不在磁盘上了：检查工程文件夹是否被移动；把文件放回原处后重新切回卡片或大纲视图。"
     } else {
-        "None of these documents are on disk. Check whether the project folder was moved, put the files back, then reopen the panel."
+        "None of these documents are on disk. Check whether the project folder was moved, put the files back, then switch back to Cards or Outline."
     }
 }
 
 pub fn hint_text(view: BoardView, zh: bool) -> &'static str {
     match (view, zh) {
-        (BoardView::Corkboard, true) => "拖动或 Alt+↑↓ 调序（仅同一文件夹）· 方向键选择 · Enter 打开 · Tab 切换 · Esc 关闭",
-        (BoardView::Corkboard, false) => "Drag or Alt+↑/↓ to reorder (same folder only) · Arrows select · Enter opens · Tab switches · Esc closes",
-        (BoardView::Outliner, true) => "方向键选择 · Enter 打开 · Alt+↑↓ 调序 · Tab 切换视图 · Esc 关闭",
-        (BoardView::Outliner, false) => "Arrows select · Enter opens · Alt+↑/↓ reorders · Tab switches view · Esc closes",
+        (BoardView::Corkboard, true) => "拖动或 Alt+↑↓ 调序（仅同一文件夹）· 方向键选择 · Enter 打开 · Tab 切到大纲 · Esc 回正文",
+        (BoardView::Corkboard, false) => "Drag or Alt+↑/↓ to reorder (same folder only) · Arrows select · Enter opens · Tab switches to Outline · Esc returns to the editor",
+        (BoardView::Outliner, true) => "方向键选择 · Enter 打开 · Alt+↑↓ 调序 · Tab 切到卡片 · Esc 回正文",
+        (BoardView::Outliner, false) => "Arrows select · Enter opens · Alt+↑/↓ reorders · Tab switches to Cards · Esc returns to the editor",
     }
 }
 
@@ -1140,6 +1214,40 @@ impl LumenApp {
             self.board_close();
         } else {
             self.board_open_panel();
+        }
+    }
+
+    /// 当前中栏工作视图（visible segmented control 的真相源）。
+    pub fn main_view(&self) -> MainView {
+        if !self.board_open {
+            return MainView::Editor;
+        }
+        match self.board.view {
+            BoardView::Corkboard => MainView::Corkboard,
+            BoardView::Outliner => MainView::Outliner,
+        }
+    }
+
+    /// 切中栏视图（顶栏可见分段控件 / 菜单 / 快捷键共用）：Editor=回正文；Cards/Outliner=进入/切换板式视图。
+    /// 只改视图与板式缓存/选中/滚动，不碰任何文档缓冲区、光标、dirty 或磁盘；当前标签与 active 原样保留。
+    pub fn main_view_set(&mut self, view: MainView) {
+        match view {
+            MainView::Editor => {
+                if self.board_open {
+                    self.board_close();
+                } else {
+                    self.board.was_open = false;
+                }
+            }
+            MainView::Corkboard | MainView::Outliner => {
+                let bv = if view == MainView::Corkboard { BoardView::Corkboard } else { BoardView::Outliner };
+                if self.board_open {
+                    self.board_set_view(bv);
+                } else {
+                    self.board.view = bv;
+                    self.board_open_panel();
+                }
+            }
         }
     }
 
@@ -2167,7 +2275,7 @@ fn panel_ui(
     ui.set_style(crate::ui::prefs::themed_style(ctx));
     ui.set_width(inner_w);
     ui.set_max_height(inner_max_h);
-    a11y::region(ui, ui.max_rect(), egui::Id::new("f23_board_dialog"), Role::Dialog, title_text(zh));
+    a11y::region(ui, ui.max_rect(), egui::Id::new("f23_board_region"), Role::Region, title_text(zh));
     let start_y = ui.cursor().top();
 
     // ---- 标题行：标题 + 右上角 × ----
@@ -2302,77 +2410,57 @@ fn panel_ui(
     ui.label(egui::RichText::new(hint).size(HINT_PX).color(color));
 }
 
-/// 画卡片与大纲浮层（由 `LumenApp::draw_window` 在浮层区每帧调用）。面板关着时立刻返回。
-pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
+/// 在中栏嵌入绘制「卡片 / 大纲」工作视图（L2）：由 `LumenApp::draw_window` 在正文区域调用。
+/// - 不再创建居中 Area / 遮罩 / Dialog；占据整块中栏（`rect` = 标签栏与状态栏之间、侧栏右侧的编辑器矩形）。
+/// - 标题、卡片/大纲子页签、前移/后移/撤销/打开文档、网格/大纲虚拟化、拖拽、回执全部复用原实现；
+///   只把绘制根从浮层换成这里的纸面版心，并把控件状态写回 `app.board`。
+/// - 点右上角 × / Esc / Enter 或双击卡片 → 回正文（`board_close`，不丢文档、不写正文）。
+pub fn draw_in(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     if !app.board_open {
         app.board.was_open = false;
         return;
     }
     if !app.board.was_open {
-        // 外部（菜单 / 用例）直接把 board_open 置真：当作刚打开，重建缓存并选活动文档
+        // 外部（菜单 / 快捷键 / 用例）直接把 board_open 置真：当作刚切到该视图，重建缓存并选活动文档
         app.board_open_panel();
     } else {
         app.board_sync(false);
     }
-    // Esc 兜底（正常由 board_handle_keys 结算；输入法组合期间不抢 Esc；命令面板在最上层时也不抢）
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() && !app.palette_open {
-        app.board_close();
-        return;
-    }
+    let ctx = ui.ctx().clone();
     let zh = app.lang == Lang::Zh;
-    let screen = ctx.screen_rect();
-    let w = PANEL_W.min((screen.width() - 48.0).max(320.0));
-    let top = (screen.height() * 0.06).clamp(12.0, 48.0);
-    let max_h = (screen.height() - top - 14.0).max(180.0);
-    let inner_w = w - PAD * 2.0;
-    let inner_max_h = (max_h - PAD * 2.0).max(120.0);
-
-    // 遮罩：Foreground 层的一整块可点区域，挡住下面所有窗口 / 正文的指针事件
-    let mut scrim_clicked = false;
-    egui::Area::new(egui::Id::new(SCRIM_ID))
-        .order(egui::Order::Foreground)
-        .fade_in(false)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(rect, egui::Rounding::ZERO, theme::scrim());
-            if resp.clicked() {
-                scrim_clicked = true;
-            }
-        });
-
+    // 纸面直接铺满整块中栏；宽窗留 24pt 呼吸，窄窗收到 16pt（不再有居中卡片/圆角/阴影/遮罩）。
+    ui.painter_at(rect).rect_filled(rect, egui::Rounding::ZERO, theme::paper());
+    let pad_x = if rect.width() >= 760.0 { 24.0 } else { 16.0 };
+    let pad_top = if rect.height() >= 520.0 { 18.0 } else { 12.0 };
+    let pad_bottom = if rect.height() >= 520.0 { 16.0 } else { 10.0 };
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.left() + pad_x, rect.top() + pad_top),
+        Pos2::new((rect.right() - pad_x).max(rect.left() + pad_x + 120.0), (rect.bottom() - pad_bottom).max(rect.top() + pad_top + 80.0)),
+    );
     let pending_outline = app.board.outline_scroll_to.take();
     let pending_cards = app.board.cards_scroll_to.take();
     let mut hits = BoardHits::default();
+    hits.panel = rect;
     let mut acts = BoardActs::default();
     let mut frame = BoardFrame::default();
-    let area = egui::Area::new(egui::Id::new(PANEL_ID))
-        .order(egui::Order::Tooltip)
-        .fade_in(false)
-        .fixed_pos(egui::pos2(screen.center().x - w * 0.5, screen.top() + top))
-        .show(ctx, |ui| {
-            egui::Frame::none()
-                .fill(theme::paper())
-                .rounding(egui::Rounding::same(theme::RADIUS_CARD))
-                .inner_margin(egui::Margin::same(PAD))
-                .show(ui, |ui| {
-                    panel_ui(
-                        ui,
-                        ctx,
-                        app,
-                        zh,
-                        inner_w,
-                        inner_max_h,
-                        pending_outline,
-                        pending_cards,
-                        &mut hits,
-                        &mut acts,
-                        &mut frame,
-                    );
-                });
-        });
-    let panel_rect = area.response.rect;
-    hits.panel = panel_rect;
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::LEFT)),
+        |ui| {
+            panel_ui(
+                ui,
+                &ctx,
+                app,
+                zh,
+                inner.width(),
+                inner.height(),
+                pending_outline,
+                pending_cards,
+                &mut hits,
+                &mut acts,
+                &mut frame,
+            );
+        },
+    );
 
     // 写回这一帧的虚拟化窗口 / 拖拽 / 滚动信息
     {
@@ -2393,14 +2481,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     }
     app.board.hits = hits;
 
-    // 点遮罩（面板外）= 关；点面板里的空白处不算
-    let inside_panel = ctx
-        .input(|i| i.pointer.interact_pos())
-        .map(|q| panel_rect.contains(q))
-        .unwrap_or(false);
-    let close = (scrim_clicked && !inside_panel) || acts.close;
-
-    // 结算动作（顺序：视图 → 选中 → 后台打开 → 调序 → 撤销 → 拖放 → 打开主按钮 / 双击 → 关闭）
+    // 结算动作（顺序：视图 → 选中 → 后台打开 → 调序 → 撤销 → 拖放 → 打开主按钮 / 双击 → 回正文）
     if let Some(view) = acts.view {
         app.board_set_view(view);
     }
@@ -2430,12 +2511,10 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     if let Some(rel) = acts.activate.take() {
         let _ = app.board_activate_rel(&rel);
     }
-    if close && app.board_open {
+    if acts.close && app.board_open {
         app.board_close();
     }
-    let _ = close;
 }
-
 
 // ============================================================ 单测（纯函数）
 #[cfg(test)]

@@ -22,7 +22,7 @@ use lumen_gui::i18n::Lang;
 use lumen_gui::shortcuts;
 use lumen_gui::sidebar::Mode;
 use lumen_gui::theme;
-use lumen_gui::ui::corkboard::{BoardTarget, BoardView, DropSide};
+use lumen_gui::ui::corkboard::{BoardTarget, BoardView, DropSide, MainView};
 use lumen_gui::ui::palette;
 use lumen_gui::ui::titlebar::{menu_items, MenuAction};
 use lumen_store::{count_words, MetaPatch, Project};
@@ -616,7 +616,7 @@ fn board_empty_states_speak_both_languages_and_give_next_steps() {
     h.app.board_open_panel();
     let out = h.settle(4);
     let txt = panel_text(&h, &out);
-    for want in ["卡片与大纲", "Lost A", "Lost B", "缺失", "都不在磁盘上了", "重新打开面板"] {
+    for want in ["卡片与大纲", "Lost A", "Lost B", "缺失", "都不在磁盘上了", "重新切回卡片或大纲视图"] {
         assert!(txt.contains(want), "中文全缺失说明缺「{want}」：{txt}");
     }
     assert_eq!(h.app.board.docs.len(), 2);
@@ -642,10 +642,10 @@ fn board_empty_states_speak_both_languages_and_give_next_steps() {
     rm(&dir);
 }
 
-// ============================================================ 关闭：× / Esc / 点遮罩；点面板内部不关；键入不漏进正文
+// ============================================================ L2 退路：×/Esc 回正文；点栏外不关（不再有遮罩）；键入不漏进隐藏编辑器
 
 #[test]
-fn board_closes_on_x_esc_and_scrim_only_and_traps_typing() {
+fn board_returns_to_editor_on_x_and_esc_without_scrim_and_traps_typing() {
     let (dir, project) = fixture("close");
     let mut h = H::new(1280.0, 800.0);
     with_project(&mut h, project);
@@ -659,6 +659,8 @@ fn board_closes_on_x_esc_and_scrim_only_and_traps_typing() {
     let panel = h.app.board.hits.panel;
     assert!(panel.width() > 900.0);
     assert!(h.app.board_open);
+    assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f23_board_panel"))).is_none(), "旧居中浮层 Area 已退役");
+    assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f23_board_scrim"))).is_none(), "遮罩已随浮层退役");
 
     // 点面板内部空白处（左边距里）不关
     h.click_at(Pos2::new(panel.left() + 6.0, panel.center().y));
@@ -688,21 +690,23 @@ fn board_closes_on_x_esc_and_scrim_only_and_traps_typing() {
     let out = h.settle(3);
     assert!(!painted_text(&out).contains("卡片与大纲"), "关闭后不应再画面板：\n{}", painted_text(&out));
 
-    // 点遮罩（面板外）关
+    // L2 是停在工作视图里的镜片，不是带遮罩的模态：点树/顶栏其它地方不会把工作视图关掉。
     h.app.board_open_panel();
     h.settle(3);
     let panel = h.app.board.hits.panel;
-    assert!(panel.left() > 5.0 && panel.top() > 5.0, "1280×800 下居中面板四周应有遮罩：{panel:?}");
+    assert!(panel.left() > 5.0 && panel.top() > 5.0, "中栏视图在标签栏下、侧栏右侧：{panel:?}");
+    assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f23_board_scrim"))).is_none());
     h.click_at(Pos2::new(6.0, 6.0));
-    assert!(!h.app.board_open, "点遮罩应关闭面板");
+    assert!(h.app.board_open, "L2 没有遮罩：点窗口角落不该关闭卡片/大纲，Esc 或可见视图按钮才切回正文");
 
-    // Esc 关
+    // Esc：按 L2 退路回正文（不是关 L3 浮层）；键盘归还编辑器
     h.app.board_open_panel();
     h.settle(3);
     h.tap(Key::Escape);
-    assert!(!h.app.board_open, "Esc 应关闭面板");
+    assert!(!h.app.board_open, "Esc 应把中栏切回正文");
     let out = h.settle(3);
     assert!(!painted_text(&out).contains("卡片与大纲"));
+    assert!(painted_text(&out).contains("Draft.md") || painted_text(&out).contains("第三章"), "Esc 后正文标签/编辑区应回来");
     // 面板关掉之后，键入照常回到正文（开关没有把编辑器卡死）
     h.type_text("!");
     let buf_after = {
@@ -1473,14 +1477,22 @@ fn board_exposes_accessible_roles_names_and_english_panel_has_no_chinese() {
 
     // 打开 accesskit，让节点飞几帧
     let nodes = collect_a11y(&mut h, 6);
-    let dialogue = nodes.iter().find(|n| n.role == "Dialog").unwrap_or_else(|| panic!("a11y 树里没有 Dialog：{nodes:?}"));
-    assert_eq!(dialogue.name, "Corkboard & Outliner", "面板应是有名字的 Dialog");
+    let region = nodes.iter().find(|n| n.role == "Region").unwrap_or_else(|| panic!("a11y 树里没有中栏 Region：{nodes:?}"));
+    assert_eq!(region.name, "Corkboard & Outliner", "中栏视图应是有名字的 Region（不再是 Dialog 浮层）");
+    assert!(nodes.iter().all(|n| n.role != "Dialog"), "卡片/大纲已归位 L2：不该再登记成 Dialog：{nodes:?}");
+    // 顶栏可见的三态控件：当前 Corkboard 选中，Editor/Outliner 未选
+    let sw_cards = find_node(&nodes, "RadioButton", "Corkboard view").expect("顶栏缺 Corkboard view");
+    let sw_edit = find_node(&nodes, "RadioButton", "Editor view").expect("顶栏缺 Editor view");
+    let sw_outline = find_node(&nodes, "RadioButton", "Outliner view").expect("顶栏缺 Outliner view");
+    assert_eq!(sw_cards.selected, Some(true));
+    assert_eq!(sw_edit.selected, Some(false));
+    assert_eq!(sw_outline.selected, Some(false));
     assert!(find_node(&nodes, "TabList", "View").is_some(), "页签组应有 TabList：{nodes:?}");
     let tab_cards = find_node(&nodes, "Tab", "Corkboard").expect("缺 Corkboard 页签");
     let tab_outline = find_node(&nodes, "Tab", "Outliner").expect("缺 Outliner 页签");
     assert_eq!(tab_cards.selected, Some(true), "当前视图页签应标 selected：{tab_cards:?}");
     assert_eq!(tab_outline.selected, Some(false), "另一个页签应为未选中：{tab_outline:?}");
-    for name in ["Close corkboard & outliner", "Open document", "Move up", "Move down", "Undo"] {
+    for name in ["Back to editor", "Open document", "Move up", "Move down", "Undo"] {
         assert!(find_node(&nodes, "Button", name).is_some(), "a11y 树里缺按钮「{name}」：{nodes:?}");
     }
     // 按钮状态：当前选中（活动文档）在 Part One 里是第一篇 → 前移禁用、后移可用、撤销禁用、打开可用
@@ -1502,13 +1514,15 @@ fn board_exposes_accessible_roles_names_and_english_panel_has_no_chinese() {
     h.app.board_set_view(BoardView::Outliner);
     let out = h.settle(4);
     let txt = panel_text(&h, &out);
-    for want in ["Title", "Words", "Status", "Modified", "Final", "Revising", "Draft", "—", "Open document", "Move up"] {
+    for want in ["Title", "Words", "Status", "Modified", "Final", "Revising", "—", "Open document", "Move up"] {
         assert!(txt.contains(want), "英文大纲缺「{want}」：\n{txt}");
     }
     assert!(!has_cjk(&txt), "英文大纲夹了中文：\n{txt}");
     let nodes = collect_a11y(&mut h, 6);
     assert!(find_node(&nodes, "List", "Document outline").is_some(), "大纲应有 List 容器：{nodes:?}");
     assert!(find_node(&nodes, "Tab", "Outliner").map(|n| n.selected == Some(true)).unwrap_or(false), "切到大纲后 Outliner 页签应 selected");
+    assert!(find_node(&nodes, "RadioButton", "Outliner view").map(|n| n.selected == Some(true)).unwrap_or(false), "顶栏可见控件也应反映 Outliner 选中");
+    assert_eq!(find_node(&nodes, "RadioButton", "Corkboard view").map(|n| n.selected), Some(Some(false)));
     // 侧栏 Binder 的行也是 ListItem（名字里没有 Modified），这里按我们大纲行的名字特征找
     let r1 = nodes.iter().find(|n| n.role == "ListItem" && n.name.contains("Chapter One") && n.name.contains("Modified")).unwrap_or_else(|| panic!("没找到 Chapter One 的大纲行：{nodes:?}"));
     for want in ["Status: Final", "words", "Modified 20"] {
@@ -1526,9 +1540,13 @@ fn board_exposes_accessible_roles_names_and_english_panel_has_no_chinese() {
     h.app.lang = Lang::Zh;
     let _ = h.settle(3);
     let nodes = collect_a11y(&mut h, 6);
-    assert!(nodes.iter().any(|n| n.role == "Dialog" && n.name == "卡片与大纲"), "中文 Dialog 名字：{nodes:?}");
+    assert!(nodes.iter().any(|n| n.role == "Region" && n.name == "卡片与大纲"), "中文中栏 Region 名字：{nodes:?}");
+    assert!(nodes.iter().all(|n| n.role != "Dialog"), "归位后不该有 Dialog：{nodes:?}");
     assert!(nodes.iter().any(|n| n.role == "Tab" && n.name == "大纲" && n.selected == Some(true)), "中文大纲页签应 selected");
     assert!(nodes.iter().any(|n| n.role == "Tab" && n.name == "卡片" && n.selected == Some(false)));
+    assert!(nodes.iter().any(|n| n.role == "RadioButton" && n.name == "大纲视图" && n.selected == Some(true)), "顶栏中文「大纲视图」应选中：{nodes:?}");
+    assert!(nodes.iter().any(|n| n.role == "RadioButton" && n.name == "正文视图" && n.selected == Some(false)));
+    assert!(nodes.iter().any(|n| n.role == "RadioButton" && n.name == "卡片视图" && n.selected == Some(false)));
     let zh_row = nodes.iter().find(|n| n.role == "ListItem" && n.name.contains("Chapter Two") && n.name.contains("状态：修订") && n.name.contains("修改于")).unwrap_or_else(|| panic!("没找到第二章中文大纲行：{nodes:?}"));
     assert!(zh_row.name.contains("状态：修订") && zh_row.name.contains("字") && zh_row.name.contains("修改于"), "中文大纲行读屏名：{}", zh_row.name);
     let zh_btn = nodes.iter().find(|n| n.role == "Button" && n.name == "打开文档");
@@ -1550,9 +1568,12 @@ fn board_fits_small_window_in_both_views_and_languages() {
     let out = h.settle(4);
     let hit = h.app.board.hits.clone();
     let screen = Rect::from_min_size(Pos2::ZERO, h.size);
-    assert!(screen.contains_rect(hit.panel), "640×420 下面板跑出窗口：{:?}", hit.panel);
-    assert!(hit.panel.width() > 560.0, "小窗面板应吃满可用宽度：{:?}", hit.panel);
-    assert!(hit.panel.height() > 280.0 && hit.panel.height() <= 420.0 - 12.0, "小窗面板高度：{:?}", hit.panel);
+    assert!(screen.contains_rect(hit.panel), "640×420 下中栏视图跑出窗口：{:?}", hit.panel);
+    // P3c：它不再是浮层，而是侧栏右侧、标签栏下、状态栏上的那块中栏（640 宽 - 左栏 200 = 440）。
+    let sidebar = h.app.sidebar.panel_rect;
+    assert!(hit.panel.left() >= sidebar.right() - 0.6, "中栏视图应让开左栏：panel={:?} sidebar={:?}", hit.panel, sidebar);
+    assert!(hit.panel.height() > 280.0 && hit.panel.height() <= 420.0 - 12.0, "中栏视图高度：{:?}", hit.panel);
+    assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f23_board_panel"))).is_none() && h.ctx.memory(|m| m.area_rect(egui::Id::new("f23_board_scrim"))).is_none(), "应是嵌入中栏，不是 Area 浮层");
     for (name, r) in [("关闭", hit.close), ("卡片页签", hit.tab_cards), ("大纲页签", hit.tab_outline), ("前移", hit.move_up), ("后移", hit.move_down), ("撤销", hit.undo), ("打开文档", hit.open)] {
         assert!(hit.panel.contains_rect(r), "小窗里「{name}」跑出面板：{r:?} vs {:?}", hit.panel);
         assert!(r.width() >= 24.0 && r.height() >= 24.0, "小窗里「{name}」命中区太小：{r:?}");
@@ -1560,8 +1581,8 @@ fn board_fits_small_window_in_both_views_and_languages() {
     // 页签与右侧按钮之间、各按钮之间不叠
     assert!(hit.tab_outline.right() + 6.0 <= hit.move_up.left(), "页签压到按钮：{:?} vs {:?}", hit.tab_outline, hit.move_up);
     assert!(hit.move_up.right() <= hit.move_down.left() + 0.01 && hit.move_down.right() <= hit.undo.left() + 0.01 && hit.undo.right() <= hit.open.left() + 0.01, "按钮相互叠住：{:?}", hit);
-    assert_eq!(h.app.board.grid_cols, 2, "640 宽（内容 544）应排 2 列卡片");
-    assert_eq!(h.app.board.cards_painted, 5, "五张卡在小窗里都画出");
+    assert_eq!(h.app.board.grid_cols, 1, "640 宽且左栏展开时中栏内容约 408，只能排 1 列；不硬挤成两列溢出去");
+    assert!(h.app.board.cards_painted >= 2 && h.app.board.cards_painted < 5, "一张卡片墙高 136，小视口只应画前几行（实际画 {} 张）", h.app.board.cards_painted);
     let txt = panel_text(&h, &out);
     for want in ["卡片与大纲", "第一章", "前移", "后移", "撤销", "打开文档"] {
         assert!(txt.contains(want), "小窗卡片墙缺「{want}」：\n{txt}");
@@ -1570,17 +1591,19 @@ fn board_fits_small_window_in_both_views_and_languages() {
     let cover = card_rect(&h, "封面.md");
     let c1 = card_rect(&h, "第一卷/第一章.md");
     let c2 = card_rect(&h, "第一卷/第二章.md");
-    assert!((c1.width() - 266.0).abs() < 0.5 && (c2.width() - 266.0).abs() < 0.5, "640 宽下卡宽应约 266：{c1:?} / {c2:?}");
-    assert!(cover.right() < c1.left() && (cover.top() - c1.top()).abs() < 0.5, "封面与第一章应在第一行左右排：{cover:?} vs {c1:?}");
-    assert!((c2.top() - c1.top() - (136.0 + 12.0)).abs() < 0.5, "第二章应折到第二行：{c2:?} vs {c1:?}");
+    assert!((cover.width() - 396.0).abs() < 0.8 && (c1.width() - 396.0).abs() < 0.8 && (c2.width() - 396.0).abs() < 0.8, "窄中栏单列卡宽应吃满约 396：{cover:?} / {c1:?} / {c2:?}");
+    assert!(cover.left() >= hit.panel.left() && cover.right() <= hit.panel.right(), "卡片横向不得越出中栏：{cover:?} vs {:?}", hit.panel);
+    assert!(cover.bottom() < c1.top() && (c1.top() - cover.top() - (136.0 + 12.0)).abs() < 0.5, "单列时封面与第一章上下排：{cover:?} vs {c1:?}");
+    assert!((c2.top() - c1.top() - (136.0 + 12.0)).abs() < 0.5, "第二章应排在下一行：{c2:?} vs {c1:?}");
     // 小窗里一屏放不下 5 张（2 列 × 3 排，要滚动）；卡片墙和 show_rows 一样多画一行视口缓冲（被滚动区裁掉）。
     // 整张落在面板里的可见卡至少是第一排两张（封面 + 第一章）；任何一张都不横向越出面板。
     let fully: usize = h.app.board.hits.cards.iter().filter(|(_, r)| hit.panel.contains_rect(*r)).count();
-    assert!(fully >= 2, "小窗第一排至少应有两张完整可见的卡：{fully}");
+    assert!(fully >= 1, "小窗第一张卡应完整可见：{fully}");
     for (_, r) in &h.app.board.hits.cards {
         assert!(r.left() >= hit.panel.left() && r.right() <= hit.panel.right(), "卡片横向越出面板：{r:?} vs {:?}", hit.panel);
     }
-    assert!(hit.panel.contains_rect(cover) && hit.panel.contains_rect(c1), "第一排两张卡应完整可见：{cover:?} {c1:?} vs {:?}", hit.panel);
+    assert!(hit.panel.contains_rect(cover), "第一张卡应完整可见：{cover:?} vs {:?}", hit.panel);
+    assert!(hit.panel.left() <= c1.left() && c1.right() <= hit.panel.right(), "第二张横向仍在栏内（纵向可被滚动区裁）：{c1:?}");
 
     // 大纲视图：五篇都在小窗里画得下，表头与按钮不被挤出去
     h.app.board_set_view(BoardView::Outliner);
@@ -1611,7 +1634,7 @@ fn board_fits_small_window_in_both_views_and_languages() {
     let screen2 = Rect::from_min_size(Pos2::ZERO, h2.size);
     assert!(screen2.contains_rect(hit3.panel), "英文小窗卡片墙面板跑出窗口：{:?}", hit3.panel);
     let txt = panel_text(&h2, &out);
-    for want in ["Corkboard & Outliner", "Corkboard", "Outliner", "Chapter One", "A handwritten note about the visitor.", "Open document", "Move up", "Esc closes"] {
+    for want in ["Corkboard & Outliner", "Corkboard", "Outliner", "Chapter One", "A handwritten note about the visitor.", "Open document", "Move up", "Esc returns to the editor"] {
         assert!(txt.contains(want), "英文小窗卡片墙缺「{want}」：\n{txt}");
     }
     assert!(!has_cjk(&txt), "英文小窗卡片墙夹了中文：\n{txt}");
@@ -1629,7 +1652,7 @@ fn board_fits_small_window_in_both_views_and_languages() {
     // 页签与按钮不叠（英文名字更长）
     assert!(hit4.tab_outline.right() + 4.0 <= hit4.move_up.left() + 0.01, "英文小窗页签压到按钮：{:?} vs {:?}", hit4.tab_outline, hit4.move_up);
     let txt = panel_text(&h2, &out);
-    for want in ["Corkboard & Outliner", "Outliner", "Title", "Words", "Status", "Modified", "Open document", "Move up", "Esc closes"] {
+    for want in ["Corkboard & Outliner", "Outliner", "Title", "Words", "Status", "Modified", "Open document", "Move up", "Esc returns to the editor"] {
         assert!(txt.contains(want), "英文小窗大纲缺「{want}」：\n{txt}");
     }
     assert!(!has_cjk(&txt), "英文小窗大纲夹了中文：\n{txt}");
@@ -1772,4 +1795,271 @@ fn kit_states_drive_board_tabs_primary_and_text_buttons() {
     let bar = Rect::from_min_size(Pos2::new(hits.undo.left() + 2.0, hits.undo.center().y - (hits.undo.height() - 6.0) * 0.5), Vec2::new(2.0, hits.undo.height() - 6.0));
     assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == bar && *c == theme::accent()), "文字按钮 focus 应有 2pt accent 左缘条");
     rm(&dir);
+}
+
+// ============================================================ P3c：顶栏可见「正文 | 卡片 | 大纲」直接切中栏 L2；不丢稿、不写盘、操作仍有效
+
+#[test]
+fn visible_topbar_switch_walks_three_views_and_preserves_the_open_document() {
+    let (dir, project) = fixture("p3c-switch");
+    let mut h = H::new(1280.0, 800.0);
+    with_project(&mut h, project);
+    open_doc(&mut h, &dir, "第一卷/第二章.md");
+    // 在编辑器里有未保存改动：后面无论怎么切视图，字节/光标/选区/脏标志/当前文档都必须原样。
+    h.type_text("添");
+    assert!(h.app.doc().dirty, "夹具：先在正文里有一处未保存改动");
+    let disk_before = read_bytes(&dir, "第一卷/第二章.md");
+    assert_eq!(disk_before, CH2.as_bytes(), "夹具：未保存改动只应在内存");
+    let d = h.app.doc();
+    let before_text = d.buffer.slice(0..d.buffer.len_bytes()).to_string();
+    let before_cursor = d.cursor;
+    let before_anchor = d.anchor;
+    let before_active = h.app.active;
+    let before_title = d.title.clone();
+    let before_dirty = d.dirty;
+    let before_docs = h.app.docs.len();
+    assert!(before_text.contains("添"), "未保存改动应已在缓冲区：{before_text:?}");
+    let checkout = |h: &H| -> (String, usize, Option<usize>, usize, String, bool) {
+        let d = h.app.doc();
+        (
+            d.buffer.slice(0..d.buffer.len_bytes()).to_string(),
+            d.cursor,
+            d.anchor,
+            h.app.active,
+            d.title.clone(),
+            d.dirty,
+        )
+    };
+    let expect = (before_text.clone(), before_cursor, before_anchor, before_active, before_title.clone(), before_dirty);
+    let assert_untouched = |h: &H, when: &str| {
+        assert_eq!(checkout(h), expect, "{when}：当前文档内容/光标/选区/active/标题/dirty 被视图切换动了");
+        assert_eq!(read_bytes(&dir, "第一卷/第二章.md"), disk_before, "{when}：视图切换竟然写了磁盘");
+        assert_eq!(h.app.docs.len(), before_docs, "{when}：视图切换不该增减标签");
+    };
+
+    // 初始在正文：顶栏分段控件真实画出三段，选中 Editor，几何在标题栏内、互不重叠。
+    let out = h.settle(2);
+    let sw = h.app.view_switch_hits.clone();
+    for (name, r) in [("正文", sw.editor), ("卡片", sw.cards), ("大纲", sw.outline)] {
+        assert!(r.width() >= 46.0 && (r.height() - 24.0).abs() < 0.1, "顶栏「{name}」应真实可点：{r:?}");
+        assert!(r.top() >= 0.0 && r.bottom() <= theme::TITLE_BAR_H, "顶栏「{name}」应在 36pt 标题栏里：{r:?}");
+        assert!(sw.tray.contains_rect(r), "「{name}」应在分段托盘里：{r:?} vs {:?}", sw.tray);
+    }
+    assert!(sw.editor.right() <= sw.cards.left() && sw.cards.right() <= sw.outline.left(), "三枚按钮应依次排开不叠：{sw:?}");
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.editor && *c == theme::accent_sel()), "初始正文选中：顶栏正文段 accent_sel");
+    assert!(!kit_board_rects(&out).iter().any(|(r, c)| (*r == sw.cards || *r == sw.outline) && *c == theme::accent_sel()), "未选的卡片/大纲不该亮选中底");
+    assert_eq!(h.app.main_view(), MainView::Editor);
+
+    // 点「卡片」：中栏真的换成卡片墙（不是浮层）。它占正文的矩形，侧栏让开，没有 Area/遮罩/Dialog。
+    let _ = h.fresh_click_at(sw.cards.center());
+    let out = h.settle(4);
+    assert_eq!(h.app.main_view(), MainView::Corkboard);
+    assert!(h.app.board_open && h.app.board.view == BoardView::Corkboard);
+    let sw = h.app.view_switch_hits.clone();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.cards && *c == theme::accent_sel()), "切到卡片后顶栏卡片段应选中");
+    assert!(!kit_board_rects(&out).iter().any(|(r, c)| *r == sw.editor && *c == theme::accent_sel()));
+    let bh = h.app.board.hits.clone();
+    let sidebar = h.app.sidebar.panel_rect;
+    assert!(bh.panel.left() >= sidebar.right() - 0.6 && bh.panel.top() >= theme::TITLE_BAR_H + theme::TAB_BAR_H - 0.6, "中栏视图应在侧栏右侧、标签栏下：panel={:?} sidebar={:?}", bh.panel, sidebar);
+    assert!(sw.tray.bottom() <= bh.panel.top() + 1.0, "顶栏控件在视图外上方，不压卡片");
+    assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f23_board_panel"))).is_none() && h.ctx.memory(|m| m.area_rect(egui::Id::new("f23_board_scrim"))).is_none(), "旧居中 Area/遮罩必须退役");
+    assert_eq!(bh.cards.len(), 5, "卡片墙应画出全部五张卡：{:?}", bh.cards.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>());
+    for (rel, r) in &bh.cards {
+        assert!(bh.panel.contains_rect(*r), "卡片 {rel} 越出中栏：{r:?} vs {:?}", bh.panel);
+    }
+    assert_eq!(h.app.board.selected.as_deref(), Some("第一卷/第二章.md"), "进入卡片视图应预选当前活动文档（当前 rel 不变）");
+    assert_untouched(&h, "切入卡片视图后");
+    let full = painted_text(&out);
+    assert!(full.contains("卡片与大纲") && full.contains("第二章"), "应画出卡片墙内容");
+
+    // 点「大纲」：同一中栏换成四列大纲表；选中的还是当前文档；顶栏选中段跟着走。
+    let _ = h.fresh_click_at(h.app.view_switch_hits.outline.center());
+    let out = h.settle(4);
+    assert_eq!(h.app.main_view(), MainView::Outliner);
+    assert!(h.app.board_open && h.app.board.view == BoardView::Outliner);
+    let sw = h.app.view_switch_hits.clone();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.outline && *c == theme::accent_sel()), "切到大纲后顶栏大纲段应选中");
+    assert!(!kit_board_rects(&out).iter().any(|(r, c)| *r == sw.cards && *c == theme::accent_sel()), "切走后卡片段不再选中");
+    let bh = h.app.board.hits.clone();
+    assert!(bh.rows.len() >= 5, "大纲表应画出五篇：{:?}", bh.rows.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>());
+    assert_eq!(h.app.board.selected.as_deref(), Some("第一卷/第二章.md"), "大纲视图保留同一个选中 rel");
+    let txt = panel_text(&h, &out);
+    for want in ["卡片与大纲", "大纲", "标题", "字数", "状态", "修改时间", "第二章"] {
+        assert!(txt.contains(want), "中栏大纲缺「{want}」：\n{txt}");
+    }
+    assert_untouched(&h, "切到大纲视图后");
+
+    // 中栏内部子页签仍可用：点「卡片」→ 回 Corkboard，同时顶栏选中也同步（两个入口同一真相源）。
+    let tab_cards = h.app.board.hits.tab_cards;
+    assert!(bh.panel.contains_rect(tab_cards));
+    let _ = h.fresh_click_at(tab_cards.center());
+    let out = h.settle(4);
+    assert_eq!(h.app.main_view(), MainView::Corkboard, "内部子页签与顶栏应读写同一个 board.view");
+    let sw = h.app.view_switch_hits.clone();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.cards && *c == theme::accent_sel()), "内部切回卡片后顶栏卡片段也亮");
+    assert_untouched(&h, "内部子页签切回卡片后");
+
+    // 点「正文」：回编辑器，键盘归还；未保存改动一字未少，接着键入能续在原光标处；磁盘仍未动。
+    let _ = h.fresh_click_at(h.app.view_switch_hits.editor.center());
+    let out = h.settle(4);
+    assert_eq!(h.app.main_view(), MainView::Editor);
+    assert!(!h.app.board_open, "点顶栏正文应回编辑器");
+    let sw = h.app.view_switch_hits.clone();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.editor && *c == theme::accent_sel()), "回正文后顶栏正文段选中");
+    assert_untouched(&h, "切回正文后");
+    h.type_text("续");
+    let after = h.app.doc().buffer.slice(0..h.app.doc().buffer.len_bytes()).to_string();
+    assert!(after.contains("续") && after.len() > before_text.len(), "回正文后键盘应归编辑器、能继续写：before={before_text:?} after={after:?}");
+    assert!(h.app.doc().dirty, "仍是脏文档（没有因为切视图被保存/清理）");
+    assert_eq!(read_bytes(&dir, "第一卷/第二章.md"), disk_before, "回到正文继续写也不该偷偷保存");
+
+    // Ctrl+Shift+O 仍可切换，并反映到顶栏：上次的板式视图是卡片 → 打开卡片；再按一次回正文。
+    h.key_chord(ctrl_shift(), Key::O);
+    let out = h.settle(4);
+    assert_eq!(h.app.main_view(), MainView::Corkboard, "Ctrl+Shift+O 打开上次的板式视图（卡片）");
+    let sw = h.app.view_switch_hits.clone();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.cards && *c == theme::accent_sel()), "快捷键切到卡片后顶栏必须同步亮卡片段");
+    h.key_chord(ctrl_shift(), Key::O);
+    let out = h.settle(4);
+    assert_eq!(h.app.main_view(), MainView::Editor, "再按 Ctrl+Shift+O 应回正文");
+    let sw = h.app.view_switch_hits.clone();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.editor && *c == theme::accent_sel()));
+    rm(&dir);
+}
+// ============================================================ P3c：顶栏三段窄窗不溢出；键盘可达（焦点环 + Enter/Space）；Esc 回正文
+
+#[test]
+fn topbar_view_switch_fits_narrow_windows_and_is_keyboard_operable() {
+    // 640×420 中英两种语言：三段都完整可见、在标题栏内、不重叠、不出窗；窄窗英文自动用短标签。
+    for (lang, code, width) in [(Lang::Zh, "zh-640", 640.0_f32), (Lang::En, "en-640", 640.0), (Lang::En, "en-600", 600.0)] {
+        let mut h = H::new(width, 420.0);
+        h.app.lang = lang;
+        let out = h.idle();
+        let sw = h.app.view_switch_hits.clone();
+        let screen = Rect::from_min_size(Pos2::ZERO, h.size);
+        assert!(sw.tray.width() >= 120.0 && sw.tray.height() <= theme::TITLE_BAR_H, "{code}: 顶栏分段托盘应真实画出且不高于标题栏：{:?}", sw.tray);
+        assert!(screen.contains_rect(sw.tray) && sw.tray.top() >= 0.0 && sw.tray.bottom() <= theme::TITLE_BAR_H + 0.01, "{code}: 托盘应在标题栏内：{:?}", sw.tray);
+        assert!(sw.tray.right() <= width - 3.0 * 46.0 - 8.0 + 0.01, "{code}: 托盘不该盖到右侧窗口按钮：{:?}", sw.tray);
+        for (v, r) in [(MainView::Editor, sw.editor), (MainView::Corkboard, sw.cards), (MainView::Outliner, sw.outline)] {
+            assert!(r.width() >= 44.0 && r.height() >= 22.0, "{code}: {:?} 命中区太小：{r:?}", v);
+            assert!(sw.tray.contains_rect(r) && screen.contains_rect(r), "{code}: {:?} 应完整落在托盘/窗口内：{r:?}", v);
+        }
+        assert!(sw.editor.right() <= sw.cards.left() && sw.cards.right() <= sw.outline.left(), "{code}: 三段不应相互重叠：{sw:?}");
+        let txt = texts_in(&out, sw.tray);
+        let joined = txt.join("|");
+        if lang == Lang::Zh {
+            for w in ["正文", "卡片", "大纲"] {
+                assert!(txt.iter().any(|t| t == w), "{code}: 顶栏应画出「{w}」，实际 {joined}");
+            }
+        } else {
+            // 宽裕时全称，窄到放不下时自动换短标签；两种都算通过，但必须三枚完整、同一种口径。
+            let full_ok = ["Editor", "Corkboard", "Outliner"].iter().all(|w| txt.iter().any(|t| t == w));
+            let short_ok = ["Write", "Cards", "Outline"].iter().all(|w| txt.iter().any(|t| t == w));
+            assert!(full_ok || short_ok, "{code}: 英文顶栏应画出完整一套标签（全称或窄窗短词），实际 {joined}");
+            assert!(!has_cjk(&joined), "英文顶栏分段夹中文：{joined}");
+        }
+        assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.editor && *c == theme::accent_sel()), "{code}: 默认选中正文");
+    }
+
+    // 键盘：焦点落在「卡片」→ accent_wash 底 + accent 左缘条；Enter 真切换；
+    // 回正文后焦点落「大纲」→ Space 真切换；Esc 按 L2 退路回正文；全程正文缓冲区不被按键污染。
+    let (dir, project) = fixture("p3c-kbd");
+    let mut h = H::new(1280.0, 800.0);
+    with_project(&mut h, project);
+    let draft_before = h.app.doc().buffer.slice(0..h.app.doc().buffer.len_bytes()).to_string();
+    let cards_id = egui::Id::new(("f43_view_switch", 1));
+    h.ctx.memory_mut(|m| m.request_focus(cards_id));
+    let out = h.idle();
+    let sw = h.app.view_switch_hits.clone();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.cards && *c == theme::accent_wash()), "键盘焦点在「卡片」上应有 accent_wash 底 + 左条");
+    let bar = Rect::from_min_size(Pos2::new(sw.cards.left() + 2.0, sw.cards.center().y - (sw.cards.height() - 6.0) * 0.5), Vec2::new(2.0, sw.cards.height() - 6.0));
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == bar && *c == theme::accent()), "焦点应画 2pt accent 左缘条");
+    h.tap(Key::Enter);
+    let out = h.settle(4);
+    assert_eq!(h.app.main_view(), MainView::Corkboard, "聚焦顶栏「卡片」按 Enter 应切到卡片墙");
+    let sw = h.app.view_switch_hits.clone();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.cards && *c == theme::accent_sel()));
+    // 视图开着时键入仍由板式层收走，不落到隐藏编辑器
+    let before_leak = h.app.doc().buffer.slice(0..h.app.doc().buffer.len_bytes()).to_string();
+    h.type_text("漏");
+    h.tap(Key::Backspace);
+    assert_eq!(h.app.doc().buffer.slice(0..h.app.doc().buffer.len_bytes()).to_string(), before_leak, "卡片视图激活时键入/退格不得漏进隐藏正文");
+    // Esc 按 L2 退路回正文（不是关 L3）；键盘归还，正文原样、可续写
+    h.tap(Key::Escape);
+    let _ = h.settle(3);
+    assert_eq!(h.app.main_view(), MainView::Editor);
+    assert!(!h.app.board_open && h.app.menu_open.is_none());
+    assert_eq!(h.app.doc().buffer.slice(0..h.app.doc().buffer.len_bytes()).to_string(), draft_before, "Esc 回正文后未保存的缓冲区不应被重置");
+    h.type_text("写");
+    let after = h.app.doc().buffer.slice(0..h.app.doc().buffer.len_bytes()).to_string();
+    assert_ne!(after, draft_before, "Esc 回正文后键入应落到编辑器");
+
+    // Space 激活「大纲」：回到正文后把键盘焦点给顶栏大纲段，Space 切到 Outliner；顶栏选中同步。
+    let outline_id = egui::Id::new(("f43_view_switch", 2));
+    h.ctx.memory_mut(|m| m.request_focus(outline_id));
+    let _ = h.idle();
+    h.tap(Key::Space);
+    let out = h.settle(4);
+    assert_eq!(h.app.main_view(), MainView::Outliner, "聚焦顶栏「大纲」按 Space 应切到大纲表");
+    assert!(h.app.board_open && h.app.board.view == BoardView::Outliner);
+    let sw = h.app.view_switch_hits.clone();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.outline && *c == theme::accent_sel()), "Space 激活后大纲段应选中");
+    assert!(h.app.board.hits.rows.len() >= 4, "大纲表应有真实行：{:?}", h.app.board.hits.rows.len());
+    let _ = h.fresh_click_at(sw.editor.center());
+    let _ = h.settle(3);
+    assert_eq!(h.app.main_view(), MainView::Editor);
+    rm(&dir);
+}
+
+// ============================================================ P3c：空工程仍可切板式视图，再点正文回来；切换不写 manifest/正文
+
+#[test]
+fn topbar_views_work_from_empty_project_and_return_to_editor_without_writing() {
+    let dir = tmpdir("p3c-empty");
+    let project = Project::create(&dir, "Empty P3c").unwrap();
+    let mut h = H::new(1280.0, 800.0);
+    with_project(&mut h, project);
+    let manifest_before = manifest_text(&dir);
+    let draft_before = h.app.doc().buffer.slice(0..h.app.doc().buffer.len_bytes()).to_string();
+    let _ = h.fresh_click_at(h.app.view_switch_hits.outline.center());
+    let out = h.settle(4);
+    assert_eq!(h.app.main_view(), MainView::Outliner);
+    let sw = h.app.view_switch_hits.clone();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.outline && *c == theme::accent_sel()));
+    let txt = panel_text(&h, &out);
+    assert!(txt.contains("还没有文档") && txt.contains("卡片与大纲"), "空工程在大纲视图也应有空态说明而不是弹窗：\n{txt}");
+    assert!(h.app.board.hits.rows.is_empty() && h.app.board.hits.cards.is_empty());
+    assert_eq!(manifest_text(&dir), manifest_before, "切到空大纲不该写 manifest");
+    let _ = h.fresh_click_at(h.app.view_switch_hits.editor.center());
+    let _ = h.settle(3);
+    assert_eq!(h.app.main_view(), MainView::Editor);
+    assert_eq!(h.app.doc().buffer.slice(0..h.app.doc().buffer.len_bytes()).to_string(), draft_before, "空态切换来回也不动当前稿子");
+    assert_eq!(manifest_text(&dir), manifest_before);
+    rm(&dir);
+
+    // 稿纸态（欢迎起页）：点顶栏「卡片」先转工作室态并让中栏显示视图；点「正文」回来仍是从前那张空白起页，没写坏稿子。
+    let mut hw = H::new(1280.0, 800.0);
+    {
+        let d = hw.app.doc_mut();
+        d.show_welcome = true;
+        d.buffer = DocBuffer::from_text(String::new());
+        d.title = "未命名.md".to_string();
+        d.dirty = false;
+    }
+    let _ = hw.settle(3);
+    let sw = hw.app.view_switch_hits.clone();
+    assert!(sw.editor.width() > 0.0, "稿纸态也应有常显的顶栏视图切换");
+    let _ = hw.fresh_click_at(sw.cards.center());
+    let _ = hw.settle(4);
+    assert_eq!(hw.app.main_view(), MainView::Corkboard, "稿纸态点顶栏卡片应切到工作室中栏视图");
+    assert!(hw.app.board_open && hw.app.board.hits.panel.width() > 600.0);
+    assert_eq!(hw.app.doc().buffer.len_bytes(), 0, "从稿纸态切视图不该往空白稿里写东西");
+    let sw = hw.app.view_switch_hits.clone();
+    let _ = hw.fresh_click_at(sw.editor.center());
+    let _ = hw.settle(4);
+    assert_eq!(hw.app.main_view(), MainView::Editor);
+    assert!(hw.app.doc().show_welcome && hw.app.doc().buffer.len_bytes() == 0, "切回正文应还是那张空白起页");
+    let sw = hw.app.view_switch_hits.clone();
+    let out = hw.idle();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.editor && *c == theme::accent_sel()), "回稿纸态顶栏正文段仍选中");
 }

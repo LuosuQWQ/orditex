@@ -335,7 +335,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
             Action::ShowReplace => app.replace_open_panel(),
             Action::ShowMentions => app.mentions_open_panel(),
             Action::ShowStats => app.stats_open_panel(),
-            Action::ShowBoard => app.board_open_panel(),
+            Action::ShowBoard => app.board_toggle(),
             Action::ShowHealth => app.health_open_panel(ctx),
             Action::DetachTab => {
                 let i = app.active;
