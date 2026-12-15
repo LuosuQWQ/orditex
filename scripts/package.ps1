@@ -18,6 +18,15 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "构建失败" }
     }
 
+    # 权限：受限构建环境（如 DSH 的 Low 完整性工作区）产出的 exe 会继承 Low Mandatory Label，
+    # Windows 会以低完整性令牌启动它，连用户自己的「文档」目录都写不了。
+    # 发布前把二进制和输出目录显式标回 Medium，普通用户双击即可正常保存/新建工程。
+    foreach ($bin in @("target\release\lumen.exe", "target\release\lumen-lum.exe")) {
+        if (Test-Path $bin) { & icacls.exe $bin /setintegritylevel Medium | Out-Null }
+    }
+    $outDir = Join-Path $root "out"
+    if (Test-Path $outDir) { & icacls.exe $outDir /setintegritylevel "(OI)(CI)Medium" | Out-Null }
+
     $stage = Join-Path $root "out\lumen-$ver"
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
