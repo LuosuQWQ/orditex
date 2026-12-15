@@ -22,6 +22,7 @@ use crate::app::LumenApp;
 use crate::i18n::Lang;
 use crate::theme;
 use crate::ui::a11y;
+use crate::ui::kit;
 
 /// 面板宽（pt）：一列读数 + 三行目标，够宽到不挤，又不至于摊成报表。
 pub const PANEL_W: f32 = 600.0;
@@ -365,84 +366,73 @@ fn font_small() -> egui::FontId {
     egui::FontId::new(12.0, egui::FontFamily::Proportional)
 }
 
-/// 右上角 ×（与回收站 / 检查器同一手法：自绘，悬停变亮 + 手形光标 + 很轻的 hover 底）。
+/// 右上角 ×：kit 图标幽灵（静止 ink_faint、hover 中性墨块、键盘 focus 才垫 accent_wash + 左条）。
 fn x_button(ui: &mut egui::Ui, name: &str) -> (bool, Rect) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, name, a11y::clickable);
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+    let (rect, allocated) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
+    let resp = kit::icon_button(
+        ui,
+        rect,
+        allocated.id,
         "×",
         egui::FontId::new(17.0, egui::FontFamily::Proportional),
-        if resp.hovered() { theme::ink() } else { theme::ink_faint() },
+        theme::surface(),
+        true,
+        name,
     );
-    (resp.clicked(), rect)
+    (kit::activated(ui, &resp), rect)
 }
 
-/// 主按钮：墨块（ink 实底 + paper 字）——一屏只给「保存目标」这一枚；焦点是外圈 accent_wash 块。
+/// 主按钮：墨印（ink 实底 + paper 字）——一屏只给「保存目标」这一枚；六态/焦点光环由 `kit::button` 统一。
+/// 尺寸仍按标签实宽算：`(text_w + 28).max(64)` × 28，命中矩形与旧实现逐像素一致。
 fn primary_button(ui: &mut egui::Ui, label: &str, a11y_name: &str, id: egui::Id) -> (bool, Rect) {
     let font = egui::FontId::new(12.5, egui::FontFamily::Proportional);
     let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::paper()).size().x;
     let w = (text_w + 28.0).max(64.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
-    let resp = a11y::interact(ui, rect, id, Sense::click(), Role::Button, a11y_name);
-    let hot = resp.hovered() || resp.is_pointer_button_down_on();
-    let p = ui.painter();
-    if resp.has_focus() {
-        // 键盘焦点：整块 accent_wash 托底（和 hover 同级可见）
-        p.rect_filled(rect.expand(2.0), egui::Rounding::same(theme::RADIUS_SMALL + 2.0), theme::accent_wash());
-    }
-    let fill = if resp.is_pointer_button_down_on() {
-        theme::mix(theme::ink(), theme::paper(), 0.16)
-    } else if hot {
-        theme::mix(theme::ink(), theme::paper(), 0.08)
-    } else {
-        theme::ink()
-    };
-    p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), fill);
-    p.text(rect.center(), Align2::CENTER_CENTER, label, font, theme::paper());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let activated = resp.clicked()
-        || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)));
-    (activated, rect)
+    let resp = kit::button(
+        ui,
+        rect,
+        kit::Button {
+            id,
+            label,
+            kind: kit::ButtonKind::Primary,
+            on: theme::surface(),
+            enabled: true,
+            busy: None,
+            a11y: a11y_name,
+            font,
+        },
+    );
+    (kit::activated(ui, &resp), rect)
 }
 
-/// 一个目标输入框：墨池（surface_2 底、无框）；焦点变 accent_wash；不合法时 alert_wash 底 + 下方说明。
-fn goal_field(ui: &mut egui::Ui, row: Rect, id: &str, value: &mut String, name: &str, valid: bool) -> (egui::Response, Rect) {
+/// 一个目标输入框：kit 墨池（surface_2 无框底；hover 深 4%；focus accent_wash；不合法/非法时 alert_wash
+/// **压过 focus**，错误说明走 accesskit 的 description）。池的分配矩形与旧实现相同。
+fn goal_field(
+    ui: &mut egui::Ui,
+    row: Rect,
+    id: &str,
+    value: &mut String,
+    name: &str,
+    valid: bool,
+    error: Option<&str>,
+) -> (egui::Response, Rect) {
     let pool = Rect::from_min_size(egui::pos2(row.left() + FIELD_LABEL_W, row.center().y - 14.0), Vec2::new(FIELD_W, 28.0));
     let eid = egui::Id::new(id);
-    let focused = ui.memory(|m| m.has_focus(eid));
-    let hovered = ui.rect_contains_pointer(pool);
-    let fill = if focused {
-        theme::accent_wash()
-    } else if !valid {
-        theme::alert_wash()
-    } else if hovered {
-        theme::mix(theme::surface_2(), theme::ink(), 0.04)
-    } else {
-        theme::surface_2()
-    };
-    ui.painter().rect_filled(pool, egui::Rounding::same(theme::RADIUS_SMALL), fill);
-    let resp = ui.put(
-        pool.shrink2(Vec2::new(9.0, 4.0)),
-        egui::TextEdit::singleline(value)
-            .id(eid)
-            .frame(false)
-            .margin(egui::Margin::same(0.0))
-            .desired_width(f32::INFINITY)
-            .font(egui::FontId::new(13.5, egui::FontFamily::Proportional))
-            .text_color(theme::ink()),
+    let resp = kit::ink_pool(
+        ui,
+        pool,
+        value,
+        kit::Pool {
+            id: eid,
+            hint: "",
+            a11y: name,
+            font: egui::FontId::new(13.5, egui::FontFamily::Proportional),
+            enabled: true,
+            invalid: !valid,
+            error,
+        },
     );
-    a11y::name_input(ui.ctx(), eid, name);
-    if resp.has_focus() || hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
-    }
     (resp, pool)
 }
 
@@ -847,6 +837,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
 
                         let used = (ui.cursor().top() - start_y).max(0.0);
                         let body_max = (max_h - PAD * 2.0 - used).max(120.0);
+                        kit::solid_scroll(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt(SCROLL_ID)
                             .auto_shrink([false, true])
@@ -1020,6 +1011,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                                     }
                                     ui.add_space(5.0);
                                     let list_h = (rows.len() as f32 * ROW_H).min(LIST_MAX_H);
+                                    kit::solid_scroll(ui, |ui| {
                                     egui::ScrollArea::vertical()
                                         .id_salt(LIST_ID)
                                         .auto_shrink([false, true])
@@ -1086,6 +1078,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                                                 hits.rows.push((row.rel.clone(), rect));
                                             }
                                         });
+                                    });
                                     ui.add_space(7.0);
                                     ui.label(egui::RichText::new(legend(zh, goals.chapter > 0)).size(11.0).color(theme::ink_faint()));
                                 }
@@ -1115,6 +1108,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                                 ];
                                 for (value, id, which) in fields {
                                     let valid = parse_goal_field(value).is_ok();
+                                    let error_text = if valid { None } else { Some(goal_field_error(which, value, zh)) };
                                     let (row, _) = ui.allocate_exact_size(Vec2::new(inner_w, FIELD_STEP), Sense::hover());
                                     let label = field_label(zh, which);
                                     ui.painter().text(egui::pos2(row.left(), row.center().y), Align2::LEFT_CENTER, label, small.clone(), theme::ink_dim());
@@ -1123,7 +1117,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                                     } else {
                                         format!("{label} ({})", unit(zh))
                                     };
-                                    let (resp, pool) = goal_field(ui, row, id, value, &name, valid);
+                                    let (resp, pool) = goal_field(ui, row, id, value, &name, valid, error_text.as_deref());
                                     ui.painter().text(
                                         egui::pos2(pool.right() + 10.0, row.center().y),
                                         Align2::LEFT_CENTER,
@@ -1151,23 +1145,20 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                                 // 错误用 alert 色 + 文字说明哪里不对、怎么改；颜色不单独表意。
                                 if let Some(err) = &save_error {
                                     ui.add_space(6.0);
-                                    ui.label(egui::RichText::new(save_error_text(err, zh)).size(12.0).color(theme::alert()));
+                                    kit::notice(ui, inner_w, &save_error_text(err, zh), kit::Tone::Error);
                                 }
                                 if let Some(n) = &note {
                                     ui.add_space(8.0);
-                                    let color = match n.kind {
-                                        NoteKind::Error => theme::alert(),
-                                        NoteKind::Ok => theme::ink(),
-                                        NoteKind::Info => theme::ink_dim(),
+                                    let (tone, text) = match n.kind {
+                                        NoteKind::Error => (kit::Tone::Error, n.text.clone()),
+                                        NoteKind::Ok => (kit::Tone::Success, format!("✓ {}", n.text)),
+                                        NoteKind::Info => (kit::Tone::Info, n.text.clone()),
                                     };
-                                    let text = match n.kind {
-                                        NoteKind::Ok => format!("✓ {}", n.text),
-                                        _ => n.text.clone(),
-                                    };
-                                    ui.label(egui::RichText::new(text).size(12.0).color(color));
+                                    kit::notice(ui, inner_w, &text, tone);
                                 }
                                 ui.add_space(4.0);
                             });
+                        });
                     });
             })
     };

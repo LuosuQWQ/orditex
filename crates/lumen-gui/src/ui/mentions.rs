@@ -20,7 +20,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use eframe::egui::accesskit::Role;
-use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Key as EKey, Rect, Sense, Vec2};
+use eframe::egui::{self, Align2, FontFamily, FontId, Key as EKey, Rect, Sense, Vec2};
 use lumen_index::mentions::{
     self, MentionIndex, MentionOptions, ProjectScan, ScanWarning, TermError, TermMentions, TermsWarning,
     MAX_TERMS,
@@ -31,6 +31,7 @@ use crate::app::LumenApp;
 use crate::i18n::Lang;
 use crate::theme;
 use crate::ui::a11y;
+use crate::ui::kit;
 
 /// 面板 Area 的 id（用例按它查矩形）。
 pub const PANEL_ID: &str = "f27_mentions_panel";
@@ -730,47 +731,43 @@ pub fn resolve_jump_target(text: &str, term: &str, old_byte: usize, occ_idx: usi
 // ============================================================ 自绘小件
 
 fn x_button(ui: &mut egui::Ui, name: &str) -> (bool, Rect) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, name, a11y::clickable);
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+    let (rect, allocated) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
+    let resp = kit::icon_button(
+        ui,
+        rect,
+        allocated.id,
         "×",
         FontId::new(17.0, FontFamily::Proportional),
-        if resp.hovered() { theme::ink() } else { theme::ink_faint() },
+        theme::surface(),
+        true,
+        name,
     );
-    (resp.clicked(), rect)
+    (kit::activated(ui, &resp), rect)
 }
 
-/// 一块圆角的提示色块（错误：alert 字 + alert_wash 底；回执：ink_dim 字 + accent_wash 底）。
-fn note_block(ui: &mut egui::Ui, width: f32, text: &str, fg: Color32, bg: Color32, size: f32) {
-    let font = FontId::new(size, FontFamily::Proportional);
-    let galley = ui.painter().layout(text.to_string(), font, fg, (width - 20.0).max(80.0));
-    let h = galley.size().y + 12.0;
-    let (_, rect) = ui.allocate_space(Vec2::new(width, h));
-    let p = ui.painter();
-    p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), bg);
-    p.galley(egui::pos2(rect.left() + 10.0, rect.top() + 6.0), galley, fg);
-}
-
-/// 列表行（文件行 / 命中行）的底与焦点标记：hover 变深；焦点整块 accent_wash + 左缘 2pt accent 条。
+/// 列表行（文件行 / 命中行）的底与焦点标记：走 kit 同一套墨色状态——
+/// hover `mix(surface, ink, 7%)`，pressed 13%；键盘焦点整块 `accent_wash` + 2pt accent 左缘条。
 fn paint_row_bg(ui: &egui::Ui, rect: Rect, focused: bool, hovered: bool, down: bool) {
-    let p = ui.painter();
-    if focused {
-        p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::accent_wash());
-        p.rect_filled(
-            Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 3.0), Vec2::new(2.0, rect.height() - 6.0)),
-            egui::Rounding::same(1.0),
-            theme::accent(),
-        );
+    let state = if focused {
+        kit::State::Focus
     } else if down {
-        p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::mix(theme::surface(), theme::ink(), 0.11));
+        kit::State::Pressed
     } else if hovered {
-        p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
+        kit::State::Hover
+    } else {
+        kit::State::Rest
+    };
+    if state == kit::State::Rest {
+        return;
+    }
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        egui::Rounding::same(theme::RADIUS_SMALL),
+        kit::tint(theme::surface(), state),
+    );
+    if focused {
+        kit::focus_bar(p, rect);
     }
 }
 
@@ -912,70 +909,53 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     hits.add = add_rect;
 
                     let bad_input = st.feedback.as_ref().map(|f| f.marks_input()).unwrap_or(false);
-                    let hovered_pool = ctx.input(|i| i.pointer.hover_pos()).map(|p| pool_rect.contains(p)).unwrap_or(false);
-                    let pool_fill = if bad_input {
-                        theme::alert_wash()
-                    } else if st.enter_armed {
-                        theme::accent_wash()
-                    } else if hovered_pool {
-                        theme::mix(theme::surface_2(), theme::ink(), 0.04)
-                    } else {
-                        theme::surface_2()
-                    };
                     let was_armed = st.enter_armed;
-                    let mut enter_committed = false;
-                    let mut changed_input = false;
-                    let mut input_has_focus = false;
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(pool_rect), |ui| {
-                        egui::Frame::none()
-                            .fill(pool_fill)
-                            .rounding(egui::Rounding::same(theme::RADIUS_SMALL))
-                            .inner_margin(egui::Margin::symmetric(10.0, 7.0))
-                            .show(ui, |ui| {
-                                let edit = ui.add(
-                                    egui::TextEdit::singleline(&mut st.input)
-                                        .id(egui::Id::new(INPUT_ID))
-                                        .frame(false)
-                                        .margin(egui::Margin::symmetric(0.0, 0.0))
-                                        .desired_width(f32::INFINITY)
-                                        .font(FontId::new(13.0, FontFamily::Proportional))
-                                        .hint_text(input_placeholder(zh)),
-                                );
-                                a11y::name_input(ctx, edit.id, input_a11y(zh));
-                                if st.input_focus {
-                                    edit.request_focus();
-                                    st.input_focus = false;
-                                }
-                                input_has_focus = edit.has_focus();
-                                enter_committed = edit.lost_focus() && ui.input(|i| i.key_pressed(EKey::Enter));
-                                changed_input = edit.changed();
-                            });
-                    });
+                    // 墨池 → kit::ink_pool：rest surface_2、hover +4%、focus accent_wash、错误 alert_wash 压过焦点；
+                    // TextEdit 仍是原生那一个（同一 INPUT_ID、同一 Enter/IME 语义，不动 I1 的键盘归属）。
+                    let edit = kit::ink_pool(
+                        ui,
+                        pool_rect,
+                        &mut st.input,
+                        kit::Pool {
+                            id: egui::Id::new(INPUT_ID),
+                            hint: input_placeholder(zh),
+                            a11y: input_a11y(zh),
+                            font: FontId::new(13.0, FontFamily::Proportional),
+                            enabled: true,
+                            invalid: bad_input,
+                            error: None,
+                        },
+                    );
+                    if st.input_focus {
+                        edit.request_focus();
+                        st.input_focus = false;
+                    }
+                    let input_has_focus = edit.has_focus();
+                    let enter_committed = edit.lost_focus() && ui.input(|i| i.key_pressed(EKey::Enter));
+                    let changed_input = edit.changed();
                     st.enter_armed = input_has_focus;
                     if changed_input && bad_input {
                         st.feedback = None;
                     }
 
-                    let resp = a11y::interact(ui, add_rect, egui::Id::new("f27_mentions_add"), Sense::click(), Role::Button, add_lbl);
-                    let focused = resp.has_focus();
-                    let hovered = resp.hovered();
-                    let down = resp.is_pointer_button_down_on();
-                    if focused {
-                        ui.painter().rect_filled(add_rect.expand(2.5), egui::Rounding::same(theme::RADIUS_SMALL + 2.0), theme::accent_wash());
-                    }
-                    let fill = if down {
-                        theme::mix(theme::ink(), theme::paper(), 0.14)
-                    } else if hovered {
-                        theme::mix(theme::ink(), theme::paper(), 0.08)
-                    } else {
-                        theme::ink()
-                    };
-                    ui.painter().rect_filled(add_rect, egui::Rounding::same(theme::RADIUS_SMALL), fill);
-                    ui.painter().text(add_rect.center(), Align2::CENTER_CENTER, add_lbl, add_font, theme::paper());
-                    if hovered {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() || (focused && ((enter_now && !composing) || space_now)) {
+                    // 墨印「添加」→ kit::button(Primary)。激活守卫保持 I1 的 IME 规则：
+                    // 指针 clicked，或聚焦时（非组合输入）的 Enter / 空格；不直接套 kit::activated。
+                    let add_resp = kit::button(
+                        ui,
+                        add_rect,
+                        kit::Button {
+                            id: egui::Id::new("f27_mentions_add"),
+                            label: add_lbl,
+                            kind: kit::ButtonKind::Primary,
+                            on: theme::surface(),
+                            enabled: true,
+                            busy: None,
+                            a11y: add_lbl,
+                            font: add_font.clone(),
+                        },
+                    );
+                    let focused = add_resp.has_focus();
+                    if add_resp.clicked() || (focused && ((enter_now && !composing) || space_now)) {
                         acts.push(Act::Add);
                     }
                     // 输入框里回车 = 添加（输入法组合期间不提交）；用上一帧的焦点态认出「这一下回车属于输入框」
@@ -1011,24 +991,17 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                             let resp = a11y::interact(ui, rect, chip_id(&term), Sense::click(), Role::Button, remove_name(&term, zh));
                             let cfocus = resp.has_focus();
                             let chover = resp.hovered();
-                            let cdown = resp.is_pointer_button_down_on();
-                            let fill = if cfocus {
-                                theme::accent_wash()
-                            } else if cdown {
-                                theme::mix(theme::surface_2(), theme::ink(), 0.12)
-                            } else if chover {
-                                theme::mix(theme::surface_2(), theme::ink(), 0.06)
-                            } else {
-                                theme::surface_2()
-                            };
+                            let cst = kit::state_of(&resp, false);
                             let p = ui.painter();
+                            let fill = if cst == kit::State::Rest {
+                                theme::surface_2()
+                            } else {
+                                // Hover 中性墨 7% / Pressed 13% / Focus accent_wash（绝不给 hover 用 accent）
+                                kit::tint(theme::surface_2(), cst)
+                            };
                             p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL + 2.0), fill);
                             if cfocus {
-                                p.rect_filled(
-                                    Rect::from_min_size(egui::pos2(rect.left() + 3.0, rect.top() + 6.0), Vec2::new(2.0, CHIP_H - 12.0)),
-                                    egui::Rounding::same(1.0),
-                                    theme::accent(),
-                                );
+                                kit::focus_bar(p, rect);
                             }
                             let g = p.layout_no_wrap(term.clone(), chip_font.clone(), theme::ink());
                             let ty = rect.center().y - g.size().y * 0.5;
@@ -1053,8 +1026,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     // ---- 就地回执 / 报错（不自动消失，下一次动作替换） ----
                     if let Some(fb) = st.feedback.clone() {
                         ui.add_space(8.0);
-                        let (fg, bg) = if fb.is_error() { (theme::alert(), theme::alert_wash()) } else { (theme::ink_dim(), theme::accent_wash()) };
-                        note_block(ui, inner_w, &fb.text(zh), fg, bg, 12.0);
+                        let tone = if fb.is_error() { kit::Tone::Error } else { kit::Tone::Success };
+                        kit::notice(ui, inner_w, &fb.text(zh), tone);
                     }
                     // ---- 读词表的警告：坏 JSON 按空表，可重建 ----
                     if !st.load_warnings.is_empty() {
@@ -1062,7 +1035,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                         let mut msg = st.load_warnings.iter().map(|w| w.describe(zh)).collect::<Vec<_>>().join("\n");
                         msg.push('\n');
                         msg.push_str(if zh { "添加或移除任意一个词会重建词表文件。" } else { "Adding or removing a term rebuilds the term list file." });
-                        note_block(ui, inner_w, &msg, theme::alert(), theme::alert_wash(), 12.0);
+                        kit::notice(ui, inner_w, &msg, kit::Tone::Error);
                     }
 
                     // ---- 状态行（扫了几篇 / 用时 / 正在统计）+ 次按钮「刷新」 ----
@@ -1091,45 +1064,23 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                             if st.scanning { theme::ink_dim() } else { theme::ink_faint() },
                         );
                     }
-                    let rresp = a11y::interact(ui, refresh_rect, egui::Id::new("f27_mentions_refresh"), Sense::click(), Role::Button, refresh_a11y(zh));
-                    let r_disabled = st.scanning;
+                    let rresp = kit::button(
+                        ui,
+                        refresh_rect,
+                        kit::Button {
+                            id: egui::Id::new("f27_mentions_refresh"),
+                            label: refresh_lbl,
+                            kind: kit::ButtonKind::Secondary,
+                            on: theme::surface(),
+                            enabled: !st.scanning,
+                            busy: None,
+                            a11y: refresh_a11y(zh),
+                            font: rf_font,
+                        },
+                    );
                     let r_focus = rresp.has_focus();
-                    let r_hover = rresp.hovered() && !r_disabled;
-                    let r_down = rresp.is_pointer_button_down_on() && !r_disabled;
-                    let r_fill = if r_disabled {
-                        theme::surface_2()
-                    } else if r_focus {
-                        theme::accent_wash()
-                    } else if r_down {
-                        theme::mix(theme::surface_2(), theme::ink(), 0.12)
-                    } else if r_hover {
-                        theme::mix(theme::surface_2(), theme::ink(), 0.06)
-                    } else {
-                        theme::surface_2()
-                    };
-                    {
-                        let p = ui.painter();
-                        p.rect_filled(refresh_rect, egui::Rounding::same(theme::RADIUS_SMALL), r_fill);
-                        if r_focus && !r_disabled {
-                            p.rect_filled(
-                                Rect::from_min_size(egui::pos2(refresh_rect.left() + 1.0, refresh_rect.top() + 7.0), Vec2::new(2.0, 14.0)),
-                                egui::Rounding::same(1.0),
-                                theme::accent(),
-                            );
-                        }
-                        let text_color = if r_disabled {
-                            theme::ink_faint()
-                        } else if r_hover || r_focus {
-                            theme::ink()
-                        } else {
-                            theme::ink_dim()
-                        };
-                        p.text(refresh_rect.center(), Align2::CENTER_CENTER, refresh_lbl, rf_font, text_color);
-                    }
-                    if r_hover {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if !r_disabled && (rresp.clicked() || (r_focus && ((enter_now && !composing) || space_now))) {
+                    // 保持 I1 的 IME 守卫：聚焦时组合输入期间 Enter/Space 不触发刷新。
+                    if !st.scanning && (rresp.clicked() || (r_focus && ((enter_now && !composing) || space_now))) {
                         acts.push(Act::Refresh);
                     }
 
@@ -1141,7 +1092,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                             if i > 0 {
                                 ui.add_space(3.0);
                             }
-                            note_block(ui, inner_w, &w.describe(zh), theme::alert(), theme::alert_wash(), 11.5);
+                            let wmsg = w.describe(zh);
+                            kit::notice(ui, inner_w, &wmsg, kit::Tone::Error);
                         }
                         if st.warnings.len() > shown {
                             ui.add_space(3.0);
@@ -1157,6 +1109,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     // ---- 结果区：按词分组（只滚结果，标题与词表管理留在上面） ----
                     let used = (ui.cursor().top() - start_y).max(0.0);
                     let results_max = (max_h - PAD * 2.0 - used - 2.0).max(96.0);
+                    kit::solid_scroll(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt(SCROLL_ID)
                         .auto_shrink([false, true])
@@ -1352,6 +1305,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                                 }
                             }
                         });
+                    });
                 });
         });
 

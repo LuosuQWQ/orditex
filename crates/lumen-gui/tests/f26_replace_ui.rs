@@ -830,3 +830,102 @@ fn english_panel_has_no_chinese_and_applies_with_english_receipt() {
     assert_eq!(doc_text(d), "lin opens the door.\nlin sits down.\n");
     rm(&dir);
 }
+
+// ============================================================ P2 墨色 kit 面板级验收（2026-12-15）
+
+fn kit_painted_rects(out: &FullOutput) -> Vec<egui::epaint::RectShape> {
+    fn walk(shape: &egui::Shape, acc: &mut Vec<egui::epaint::RectShape>) {
+        match shape {
+            egui::Shape::Rect(r) => acc.push(*r),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    walk(s, acc);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut acc = Vec::new();
+    for cs in &out.shapes {
+        walk(&cs.shape, &mut acc);
+    }
+    acc
+}
+
+/// 项目内替换页的 kit 落地：
+/// - 墨池 rest surface_2 → hover +4%；失焦后不再误染 accent_wash；
+/// - 复选整行 hover 中性墨 7%（不是 accent）、focus accent_wash + accent 左条；选中块 accent 实心；
+/// - 预览主按钮 rest ink；未预览时「替换所选」禁用为向纸退 55% 的墨块；
+/// - 手动置 preview_pending：忙碌文案换掉、宽度/位置逐像素不变、底保持 ink、悬停不水化、点击不重入。
+#[test]
+fn kit_states_drive_pools_checkbox_and_busy_preview_button() {
+    let (dir, project) = fixture("kitstates");
+    let mut h = H::new(1280.0, 800.0);
+    with_project(&mut h, project);
+    h.app.replace_open_panel();
+    h.settle(3);
+    let pattern_id = egui::Id::new("f26_replace_pattern");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(pattern_id), "打开后焦点在查找框");
+    h.type_text("老周");
+    assert_eq!(h.app.replace_ui.pattern, "老周");
+    let surface = theme::surface();
+    let s2 = theme::surface_2();
+    let ink = theme::ink();
+    let paper = theme::paper();
+
+    // 焦点在查找框：池底 accent_wash
+    let pattern = h.app.replace_ui.hits.pattern;
+    let out = h.idle();
+    assert!(kit_painted_rects(&out).iter().any(|r| r.rect == pattern && r.fill == theme::accent_wash()), "聚焦的查找墨池应 accent_wash");
+    // 让出焦点、指针移开：回静止 surface_2；再悬停：只深 4%（墨池专用刻度）
+    h.ctx.memory_mut(|m| m.surrender_focus(pattern_id));
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    let out = h.idle();
+    assert!(kit_painted_rects(&out).iter().any(|r| r.rect == pattern && r.fill == s2), "失焦的查找墨池应回 surface_2");
+    let _ = h.frame(vec![Event::PointerMoved(pattern.center())]);
+    let out = h.idle();
+    assert!(kit_painted_rects(&out).iter().any(|r| r.rect == pattern && r.fill == theme::mix(s2, ink, 0.04)), "墨池 hover 应只深 4%");
+
+    // 复选「正则」：先置为已选，指针悬停整行 → 中性墨 7%，块本身 accent 实心 + paper 勾
+    h.app.replace_ui.regex = true;
+    let regex = h.app.replace_ui.hits.regex;
+    let _ = h.frame(vec![Event::PointerMoved(regex.center())]);
+    let out = h.idle();
+    assert!(kit_painted_rects(&out).iter().any(|r| r.rect == regex && r.fill == theme::mix(surface, ink, 0.07)), "复选整行 hover = mix(surface, ink, 7%)");
+    let chk = Rect::from_min_size(Pos2::new(regex.left() + 4.0, regex.center().y - 8.0), Vec2::splat(16.0));
+    assert!(kit_painted_rects(&out).iter().any(|r| r.rect == chk && r.fill == theme::accent()), "已选复选块 = accent 实心");
+    assert!(!kit_painted_rects(&out).iter().any(|r| r.rect == regex && r.fill == theme::accent_wash()), "悬停未聚焦时整行不应是 accent_wash");
+    // 键盘焦点压过悬停：整行 accent_wash + 2pt accent 左条（左条从 rect.left()+2 起，上下缩 3）
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::new("f26_replace_regex")));
+    let out = h.idle();
+    assert!(kit_painted_rects(&out).iter().any(|r| r.rect == regex && r.fill == theme::accent_wash()), "聚焦的复选整行应 accent_wash 托底");
+    let bar = Rect::from_min_size(Pos2::new(regex.left() + 2.0, regex.center().y - (regex.height() - 6.0) * 0.5), Vec2::new(2.0, regex.height() - 6.0));
+    assert!(kit_painted_rects(&out).iter().any(|r| r.rect == bar && r.fill == theme::accent()), "复选焦点应有 accent 左缘条");
+    // 空格仍能切换（键盘行为保持；aria toggled 由既有 a11y 用例守）
+    h.tap(Key::Space);
+    assert!(!h.app.replace_ui.regex, "聚焦复选按空格应切换");
+
+    // 按钮：未预览时预览为墨印主按钮（enabled），替换所选是禁用主按钮（向纸退 55%）
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    let out = h.idle();
+    let preview = h.app.replace_ui.hits.preview;
+    let apply = h.app.replace_ui.hits.apply;
+    assert!(kit_painted_rects(&out).iter().any(|r| r.rect == preview && r.fill == ink), "预览（未 fresh）应是可用墨印主按钮");
+    assert!(kit_painted_rects(&out).iter().any(|r| r.rect == apply && r.fill == theme::mix(ink, paper, 0.55)), "未预览时替换所选禁用 = mix(ink, paper, 55%)");
+
+    // 忙碌态：底保持 ink；hover 不水化；文案换「正在预览…」；rect 与静止完全一致；点击不重入
+    h.app.replace_ui.preview_pending = true;
+    let out = h.idle();
+    assert_eq!(h.app.replace_ui.hits.preview, preview, "进入忙碌前后预览按钮 rect 必须逐像素一致");
+    assert_eq!(h.app.replace_ui.hits.apply, apply, "忙碌时相邻按钮也不能被挤动");
+    assert!(panel_text(&h, &out).contains("正在预览…"), "忙碌时应改画「正在预览…」：{}", panel_text(&h, &out));
+    assert!(kit_painted_rects(&out).iter().any(|r| r.rect == preview && r.fill == ink), "忙碌主按钮底保持 ink（不灰不 hover）");
+    let _ = h.frame(vec![Event::PointerMoved(preview.center())]);
+    let out = h.idle();
+    assert!(kit_painted_rects(&out).iter().any(|r| r.rect == preview && r.fill == ink), "忙碌时悬停不应出现 hover 水化色");
+    h.click_at(preview.center());
+    assert!(h.app.replace_ui.preview_pending, "忙碌中点击不得重入/改变状态");
+    h.app.replace_ui.preview_pending = false;
+    let _ = h.settle(2);
+    rm(&dir);
+}

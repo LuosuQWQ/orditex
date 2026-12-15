@@ -1578,6 +1578,8 @@ pub struct LumenApp {
     pub sidebar: crate::sidebar::SidebarState,
     /// 打开的工程（有 project.json 才有）
     pub project: Option<lumen_store::Project>,
+    /// F-30：保存的搜索 / 收藏的 GUI 运行时（.lumen/saved-searches.json + .lumen/favorites.json）。
+    pub saved_rt: crate::ui::saved::SavedRuntime,
     /// 光标最近一次移动/输入的时刻（秒）。用于「刚动过就先实心显示，再开始闪」
     pub caret_epoch: f64,
     /// 上一帧看到的光标位置，用来检测移动
@@ -2100,6 +2102,7 @@ impl LumenApp {
             stats_open: false,
             stats_ui: crate::ui::stats::StatsUiState::default(),
             stats_rt: crate::ui::stats::StatsRuntime::default(),
+            saved_rt: crate::ui::saved::SavedRuntime::default(),
             config,
             prefs_open: false,
             shortcuts_open: false,
@@ -2515,6 +2518,7 @@ impl LumenApp {
             stats_open: false,
             stats_ui: crate::ui::stats::StatsUiState::default(),
             stats_rt: crate::ui::stats::StatsRuntime::default(),
+            saved_rt: crate::ui::saved::SavedRuntime::default(),
             config: crate::config::Config::default(),
             prefs_open: false,
             shortcuts_open: false,
@@ -3660,6 +3664,8 @@ pub fn default_save_name(doc: &Document) -> String {
 
     /// 重扫工程目录。查询为空只清结果，不扫盘。
     pub fn project_search_refresh(&mut self) {
+        // F-30：用户改了查询/开关，正在展示的已保存搜索标记失效（结果不再属于那条保存的搜索）。
+        self.saved_rt.active_search = None;
         self.project_results.clear();
         self.project_index = 0;
         self.project_truncated = false;
@@ -5127,7 +5133,11 @@ pub fn default_save_name(doc: &Document) -> String {
             }
         };
         add(self.about_open, ModalLayer::About);
-        add(self.sidebar.renaming.is_some(), ModalLayer::SidebarRename);
+        // F-30：保存的搜索行内重命名 / 侧栏虚拟节点持有键盘焦点时，同样归 SidebarRename 层（编辑器让出键盘）。
+        add(
+            self.sidebar.renaming.is_some() || self.saved_rt.rename.is_some() || self.saved_rt.sidebar_focus,
+            ModalLayer::SidebarRename,
+        );
         add(self.find_open, ModalLayer::Findbar);
         add(self.prefs_open, ModalLayer::Prefs);
         add(self.shortcuts_open, ModalLayer::Shortcuts);
@@ -6142,6 +6152,8 @@ impl LumenApp {
     /// 真正的每帧逻辑。抽出来是为了能在测试里用合成输入直接跑，不需要真的开窗口。
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.ui_now = ctx.input(|i| i.time);
+        // F-30：加载/刷新保存的搜索与收藏（工程根变化时重载并清掉上一个工程的查询/结果/草稿）。
+        self.saved_ensure();
         // F-25：写作统计——把活动文档的实时字数喂给 StatsStore（节流落盘）。
         // （键盘暂存已统一到 `key_frame_begin`：docs/44 I1，不再由 replace / stats 各自收事件。）
         self.stats_ui_frame(ctx);

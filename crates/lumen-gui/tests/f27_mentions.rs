@@ -1129,3 +1129,95 @@ fn panel_fits_a_small_window_and_still_offers_input_and_refresh() {
     assert!(h.area(PANEL_ID).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+// ============================================================ P2 墨色 kit 面板级验收（2026-12-15）
+
+/// 人物与设定页的 kit 落地：
+/// - 墨印「添加」hover 向纸 8%；次按钮「刷新」hover 是中性墨 7%（旧实现 6%）、pressed 13%（旧 12%）、
+///   focus 整块 accent_wash + 2pt accent 左条；disabled（扫描中）退纸 55%；
+/// - chip hover 走中性墨 7%（旧 6%），不再出现「hover 就是 accent_wash」；
+/// - 墨池静止 surface_2 / hover +4% / focus accent_wash。
+#[test]
+fn kit_states_drive_add_refresh_chip_and_scanning_disabled() {
+    let (dir, project) = zh_fixture("kitstates");
+    write_terms(&dir, &["沈青禾"]);
+    let mut h = H::new(1280.0, 800.0, "draft\n");
+    with_project(&mut h, project);
+    let out = open_panel(&mut h);
+    let add = h.app.mentions_ui.hits.add;
+    let refresh = h.app.mentions_ui.hits.refresh;
+    let input = h.app.mentions_ui.hits.input;
+    let chip = h.app.mentions_ui.hits.chips.iter().find(|(t, _)| t == "沈青禾").expect("沈青禾 chip").1;
+    let s2 = theme::surface_2();
+    let ink = theme::ink();
+    let paper = theme::paper();
+    let rects = &out;
+    let has = |rect: Rect, fill: egui::Color32| {
+        painted_rects(rects).iter().any(|r| r.rect == rect && r.fill == fill)
+    };
+
+    // 静止：添加 = 墨印；刷新 = 次按钮色块；chip = surface_2 实底；墨池按当前焦点是 accent_wash 或 surface_2。
+    assert!(has(add, ink), "添加按钮静止 = ink 实底");
+    assert!(has(refresh, s2), "刷新按钮静止 = surface_2 色块");
+    let input_id = egui::Id::new(INPUT_ID);
+    if h.ctx.memory(|m| m.has_focus(input_id)) {
+        assert!(has(input, theme::accent_wash()), "打开即聚焦的墨池应 accent_wash");
+    } else {
+        assert!(has(input, s2), "未聚焦的墨池静止 = surface_2 色块");
+    }
+    assert!(has(chip, s2), "chip 静止 = surface_2 实底色块");
+
+    // 明确让墨池失焦后再看两态：静止 surface_2；hover 只深 4%（不是按钮的 7%）。
+    h.ctx.memory_mut(|m| m.surrender_focus(input_id));
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    let out = h.idle();
+    assert!(painted_rects(&out).iter().any(|r| r.rect == input && r.fill == s2), "墨池静止 = surface_2 无框色块");
+    let _ = h.frame(vec![Event::PointerMoved(input.center())]);
+    let out = h.idle();
+    assert!(painted_rects(&out).iter().any(|r| r.rect == input && r.fill == theme::mix(s2, ink, 0.04)), "墨池 hover = mix(surface_2, ink, 4%)");
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+
+    // hover 添加：墨向纸水化 8%
+    let _ = h.frame(vec![Event::PointerMoved(add.center())]);
+    let out = h.idle();
+    assert!(painted_rects(&out).iter().any(|r| r.rect == add && r.fill == theme::mix(ink, paper, 0.08)), "添加 hover = mix(ink, paper, 8%)");
+
+    // hover 刷新：中性墨 7%，绝不是 accent_wash / accent_sel
+    let _ = h.frame(vec![Event::PointerMoved(refresh.center())]);
+    let out = h.idle();
+    assert!(painted_rects(&out).iter().any(|r| r.rect == refresh && r.fill == theme::mix(s2, ink, 0.07)), "刷新 hover = mix(surface_2, ink, 7%)");
+    assert!(!painted_rects(&out).iter().any(|r| r.rect == refresh && r.fill == theme::accent_wash()), "刷新 hover 不许是 accent_wash");
+
+    // pressed 刷新：再深到 13%；抬起结算 clicked → 触发一次刷新（旧行为保留）
+    let press = Event::PointerButton { pos: refresh.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    let out = h.frame(vec![press]);
+    assert!(painted_rects(&out).iter().any(|r| r.rect == refresh && r.fill == theme::mix(s2, ink, 0.13)), "刷新 pressed = mix(surface_2, ink, 13%)");
+    let release = Event::PointerButton { pos: refresh.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![release]);
+    let _ = h.settle(3);
+    assert!(h.app.mentions_ui.loaded, "点刷新后应重新统计完成");
+    let refresh = h.app.mentions_ui.hits.refresh; // 刷新回执插入后状态行下移，热区要重新读
+
+    // hover chip：中性墨 7%（旧实现 6%），不是 accent_wash
+    let chip2 = h.app.mentions_ui.hits.chips.iter().find(|(t, _)| t == "沈青禾").expect("刷新后 chip 仍在").1;
+    let _ = h.frame(vec![Event::PointerMoved(chip2.center())]);
+    let out = h.idle();
+    assert!(painted_rects(&out).iter().any(|r| r.rect == chip2 && r.fill == theme::mix(s2, ink, 0.07)), "chip hover = mix(surface_2, ink, 7%)");
+    assert!(!painted_rects(&out).iter().any(|r| r.rect == chip2 && r.fill == theme::accent_wash()), "chip hover 不许是 accent_wash");
+
+    // 键盘焦点给刷新：整块 accent_wash + 左缘 2pt accent 条（未选不画中性 hover 底）
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::new("f27_mentions_refresh")));
+    let out = h.idle();
+    assert!(painted_rects(&out).iter().any(|r| r.rect == refresh && r.fill == theme::accent_wash()), "刷新 focus = 整块 accent_wash 托底");
+    let bar = Rect::from_min_size(Pos2::new(refresh.left() + 2.0, refresh.center().y - (refresh.height() - 6.0) * 0.5), Vec2::new(2.0, refresh.height() - 6.0));
+    assert!(painted_rects(&out).iter().any(|r| r.rect == bar && r.fill == theme::accent()), "刷新 focus 应有 2pt accent 左缘条");
+
+    // 扫描中：刷新禁用 → 向纸退 55%，且不再响应点击（保持 scanning 状态由应用层决定）
+    h.app.mentions_ui.scanning = true;
+    let out = h.idle();
+    assert!(painted_rects(&out).iter().any(|r| r.rect == refresh && r.fill == theme::mix(s2, paper, 0.55)), "扫描中刷新按钮 disabled = mix(surface_2, paper, 55%)");
+    assert!(!painted_rects(&out).iter().any(|r| r.rect == refresh && r.fill == theme::accent_wash()), "禁用时不得仍画 focus accent_wash");
+    // 收尾：让状态回到可再统计，避免后台轮询悬着
+    h.app.mentions_ui.scanning = false;
+    let _ = h.idle();
+}

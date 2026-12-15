@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-use eframe::egui::accesskit::{Role, Toggled};
+use eframe::egui::accesskit::Role;
 use eframe::egui::{self, Align2, Key, Rect, Sense, Vec2};
 use lumen_core::{DocBuffer, TextBuffer, UndoStack};
 use lumen_store::replace::{
@@ -32,6 +32,8 @@ use crate::app::{Document, LumenApp};
 use crate::i18n::Lang;
 use crate::theme;
 use crate::ui::a11y;
+use crate::ui::kit;
+use crate::ui::kit::ButtonKind as BtnKind;
 use crate::ui::toast::Toast;
 
 const PANEL_ID: &str = "f26_replace_panel";
@@ -536,16 +538,6 @@ enum Act {
     ToggleFile(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BtnKind {
-    /// 墨印主按钮：ink 实底 + paper 字（一屏一层最多一个）。
-    Primary,
-    /// 次按钮：surface_2 实底 + ink 字。
-    Secondary,
-    /// 文字按钮：无底，悬停淡墨块。
-    Ghost,
-}
-
 const HIT_INDENT: f32 = 28.0;
 
 fn title_text(zh: bool) -> &'static str {
@@ -572,194 +564,55 @@ fn text_width(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f32 {
     ui.painter().layout_no_wrap(text.to_string(), font.clone(), theme::ink()).size().x
 }
 
-/// 点击或键盘激活（聚焦时 Enter / Space）。
-fn activated(ui: &egui::Ui, resp: &egui::Response) -> bool {
-    resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter)))
-}
-
-/// 自绘按钮：墨色状态 kit 的本地版（无描边，只用色块与墨色浓淡）。
+/// 自绘按钮 → `kit::button`（墨印/次按钮/幽灵三态 + hover/pressed/focus/disabled/busy）。
+/// `label` 是静止文案；`busy` 是加载中文案（宽度由调用方按两者较大者预留，切换不跳）。
+/// `on` 统一为浮层底面 `surface`（本面板所有按钮都在 surface 上）。
 fn paint_button(
     ui: &mut egui::Ui,
     rect: Rect,
     label: &str,
+    busy: Option<&str>,
     kind: BtnKind,
     enabled: bool,
     id: egui::Id,
     name: &str,
 ) -> bool {
-    let resp = a11y::interact_with(ui, rect, id, Sense::click(), Role::Button, name, |b| {
-        if !enabled {
-            b.set_disabled();
-        }
-    });
-    let focused = resp.has_focus();
-    let hovered = enabled && resp.hovered();
-    let pressed = enabled && resp.is_pointer_button_down_on();
-    let p = ui.painter().clone();
-    let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-    // 键盘焦点：整块外圈垫一层 accent_wash（色块，不是描边）。
-    if focused {
-        p.rect_filled(rect.expand(2.5), egui::Rounding::same(theme::RADIUS_SMALL + 2.0), theme::accent_wash());
-    }
-    let (fill, color) = match kind {
-        BtnKind::Primary => {
-            if !enabled {
-                (Some(theme::mix(theme::ink(), theme::paper(), 0.55)), theme::paper())
-            } else if pressed {
-                (Some(theme::mix(theme::ink(), theme::paper(), 0.16)), theme::paper())
-            } else if hovered {
-                (Some(theme::mix(theme::ink(), theme::paper(), 0.08)), theme::paper())
-            } else {
-                (Some(theme::ink()), theme::paper())
-            }
-        }
-        BtnKind::Secondary => {
-            if !enabled {
-                (Some(theme::mix(theme::surface_2(), theme::paper(), 0.5)), theme::ink_faint())
-            } else if pressed {
-                (Some(theme::mix(theme::surface_2(), theme::ink(), 0.12)), theme::ink())
-            } else if hovered {
-                (Some(theme::mix(theme::surface_2(), theme::ink(), 0.06)), theme::ink())
-            } else {
-                (Some(theme::surface_2()), theme::ink())
-            }
-        }
-        BtnKind::Ghost => {
-            if !enabled {
-                (None, theme::ink_faint())
-            } else if pressed {
-                (Some(theme::mix(theme::hover(), theme::ink(), 0.06)), theme::ink())
-            } else if hovered || focused {
-                (Some(if focused { theme::accent_wash() } else { theme::hover() }), if focused { theme::accent() } else { theme::ink() })
-            } else {
-                (None, theme::ink_dim())
-            }
-        }
-    };
-    if let Some(fill) = fill {
-        p.rect_filled(rect, rounding, fill);
-    }
-    let font = btn_font();
-    let g = p.layout_no_wrap(label.to_string(), font, color);
-    let pos = egui::pos2(rect.center().x - g.size().x * 0.5, rect.center().y - g.size().y * 0.5);
-    p.galley(pos, g, color);
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    enabled && activated(ui, &resp)
-}
-
-/// 复选色块（未选浅面实心 / 选中 accent 实心 + paper 勾 / 焦点整行 accent_wash 托底）。不需要描边。
-fn paint_check_mark(p: &egui::Painter, chk: Rect, checked: bool, hovered: bool, pressed: bool, enabled: bool) {
-    let rounding = egui::Rounding::same(3.0);
-    if checked {
-        let fill = if !enabled {
-            theme::mix(theme::accent(), theme::paper(), 0.5)
-        } else if pressed {
-            theme::mix(theme::accent(), theme::ink(), 0.12)
-        } else {
-            theme::accent()
-        };
-        p.rect_filled(chk, rounding, fill);
-        let w = chk.width();
-        let tick = egui::Stroke::new(1.8_f32, theme::paper());
-        let a = egui::pos2(chk.left() + w * 0.22, chk.top() + w * 0.52);
-        let b = egui::pos2(chk.left() + w * 0.43, chk.top() + w * 0.73);
-        let c = egui::pos2(chk.left() + w * 0.79, chk.top() + w * 0.28);
-        p.line_segment([a, b], tick);
-        p.line_segment([b, c], tick);
-    } else {
-        let fill = if !enabled {
-            theme::mix(theme::surface_2(), theme::paper(), 0.5)
-        } else if hovered || pressed {
-            theme::mix(theme::surface_2(), theme::ink(), if pressed { 0.10 } else { 0.06 })
-        } else {
-            theme::surface_2()
-        };
-        p.rect_filled(chk, rounding, fill);
-    }
-}
-
-fn paint_checkbox(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    label: &str,
-    checked: bool,
-    enabled: bool,
-    id: egui::Id,
-    name: &str,
-) -> bool {
-    let resp = a11y::interact_with(ui, rect, id, Sense::click(), Role::CheckBox, name, |b| {
-        b.set_toggled(if checked { Toggled::True } else { Toggled::False });
-        if !enabled {
-            b.set_disabled();
-        }
-    });
-    let focused = resp.has_focus();
-    let hovered = enabled && resp.hovered();
-    let pressed = enabled && resp.is_pointer_button_down_on();
-    let p = ui.painter().clone();
-    if focused {
-        p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::accent_wash());
-    } else if pressed {
-        p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::mix(theme::hover(), theme::ink(), 0.06));
-    } else if hovered {
-        p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
-    }
-    let chk = Rect::from_min_size(
-        egui::pos2(rect.left() + 4.0, rect.center().y - CHK_W * 0.5),
-        Vec2::splat(CHK_W),
+    let resp = kit::button(
+        ui,
+        rect,
+        kit::Button {
+            id,
+            label,
+            kind,
+            on: theme::surface(),
+            enabled,
+            busy,
+            a11y: name,
+            font: btn_font(),
+        },
     );
-    paint_check_mark(&p, chk, checked, hovered, pressed, enabled);
-    let color = if !enabled {
-        theme::ink_faint()
-    } else if checked || hovered || focused {
-        theme::ink()
-    } else {
-        theme::ink_dim()
-    };
-    let font = egui::FontId::new(12.5, egui::FontFamily::Proportional);
-    let g = p.layout_no_wrap(label.to_string(), font, color);
-    p.galley(egui::pos2(chk.right() + 8.0, rect.center().y - g.size().y * 0.5), g, color);
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    enabled && activated(ui, &resp)
+    enabled && kit::activated(ui, &resp)
 }
 
+/// ×：kit 图标幽灵（静止 ink_faint、hover 中性墨块、focus 才 accent_wash + 左条）。
 fn x_button(ui: &mut egui::Ui, name: &str) -> (bool, Rect) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, name, a11y::clickable);
-    let focused = resp.has_focus();
-    let hot = resp.hovered();
-    if focused {
-        ui.painter().rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::accent_wash());
-    } else if resp.is_pointer_button_down_on() {
-        ui.painter().rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::mix(theme::hover(), theme::ink(), 0.06));
-    } else if hot {
-        ui.painter().rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
-    }
-    if hot {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let color = if focused {
-        theme::accent()
-    } else if hot {
-        theme::ink()
-    } else {
-        theme::ink_faint()
-    };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+    let (rect, allocated) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
+    let resp = kit::icon_button(
+        ui,
+        rect,
+        allocated.id,
         "×",
         egui::FontId::new(17.0, egui::FontFamily::Proportional),
-        color,
+        theme::surface(),
+        true,
+        name,
     );
-    (activated(ui, &resp), rect)
+    (kit::activated(ui, &resp), rect)
 }
 
-/// 墨池输入框：`surface_2` 圆角色块无框；悬停加深 4%，焦点换 `accent_wash` 底；错在下面用红字块说明（不改池底）。
+/// 墨池输入框：左侧标签仍按 `LABEL_COL_W × INPUT_H` 占位（几何不变），右侧是 `kit::ink_pool`：
+/// 底由 kit 同帧画（rest surface_2 / hover +4% / focus accent_wash），无描边；旧的两个「上一帧」
+/// 参数保留在签名里只为少动调用点，kit 已不再需要它们。
 fn ink_pool(
     ui: &mut egui::Ui,
     label: &str,
@@ -767,8 +620,8 @@ fn ink_pool(
     a11y_name: &str,
     id: egui::Id,
     value: &mut String,
-    focused_now: bool,
-    hovered_last: bool,
+    _focused_now: bool,
+    _hovered_last: bool,
     row_w: f32,
 ) -> (egui::Response, Rect) {
     let label_font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
@@ -784,46 +637,24 @@ fn ink_pool(
             theme::ink_dim(),
         );
         let input_w = (row_w - LABEL_COL_W).max(120.0);
-        let fill = if focused_now {
-            theme::accent_wash()
-        } else if hovered_last {
-            theme::mix(theme::surface_2(), theme::ink(), 0.04)
-        } else {
-            theme::surface_2()
-        };
-        let inner = egui::Frame::none()
-            .fill(fill)
-            .rounding(egui::Rounding::same(theme::RADIUS_SMALL))
-            .inner_margin(egui::Margin::symmetric(10.0, 5.0))
-            .show(ui, |ui| {
-                ui.set_width((input_w - 20.0).max(80.0));
-                ui.add(
-                    egui::TextEdit::singleline(value)
-                        .id(id)
-                        .hint_text(hint)
-                        .desired_width(f32::INFINITY)
-                        .font(egui::FontId::new(13.0, egui::FontFamily::Proportional))
-                        .frame(false),
-                )
-            });
-        let e = inner.inner;
-        let rect = inner.response.rect;
-        a11y::name_input(ui.ctx(), e.id, a11y_name);
-        out = Some((e, rect));
+        let (pool, _) = ui.allocate_exact_size(Vec2::new(input_w, INPUT_H), Sense::hover());
+        let e = kit::ink_pool(
+            ui,
+            pool,
+            value,
+            kit::Pool {
+                id,
+                hint,
+                a11y: a11y_name,
+                font: egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                enabled: true,
+                invalid: false,
+                error: None,
+            },
+        );
+        out = Some((e, pool));
     });
     out.unwrap_or_else(|| (ui.allocate_response(Vec2::new(1.0, 1.0), Sense::hover()), Rect::NOTHING))
-}
-
-fn note_block(ui: &mut egui::Ui, inner_w: f32, text: &str, fg: egui::Color32, bg: egui::Color32) {
-    let w = inner_w.max(120.0);
-    egui::Frame::none()
-        .fill(bg)
-        .rounding(egui::Rounding::same(theme::RADIUS_SMALL))
-        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
-        .show(ui, |ui| {
-            ui.set_max_width((w - 20.0).max(80.0));
-            ui.label(egui::RichText::new(text).size(12.0).color(fg));
-        });
 }
 
 fn warning_kind_en(kind: &str) -> &'static str {
@@ -886,29 +717,19 @@ fn draw_file_group(
         format!("Select file {} ({} hits)", file.rel, file.hits.len())
     };
     let id = ui.id().with(("f26_replace_file_chk", file.rel.clone()));
-    let resp = a11y::interact_with(ui, chk_hit, id, Sense::click(), Role::CheckBox, name, |b| {
-        b.set_toggled(if checked { Toggled::True } else { Toggled::False });
-    });
-    let focused = resp.has_focus();
-    let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
-    let p = ui.painter().clone();
-    if focused {
-        p.rect_filled(chk_hit, egui::Rounding::same(theme::RADIUS_SMALL), theme::accent_wash());
-    } else if pressed {
-        p.rect_filled(chk_hit, egui::Rounding::same(theme::RADIUS_SMALL), theme::mix(theme::hover(), theme::ink(), 0.06));
-    } else if hovered {
-        p.rect_filled(chk_hit, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
-    }
-    let box_rect = Rect::from_center_size(chk_hit.center(), Vec2::splat(CHK_W));
-    paint_check_mark(&p, box_rect, checked, hovered, pressed, true);
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if activated(ui, &resp) {
+    if kit::checkbox(
+        ui,
+        chk_hit,
+        id,
+        "",
+        if checked { kit::Check::On } else { kit::Check::Off },
+        true,
+        &name,
+    ) {
         acts.push(Act::ToggleFile(file.rel.clone()));
     }
 
+    let p = ui.painter().clone();
     let title = if file.title.trim().is_empty() { file.rel.clone() } else { file.title.clone() };
     let count_text = if zh { format!("{} 处", file.hits.len()) } else { format!("{} hits", file.hits.len()) };
     let cf = egui::FontId::new(11.5, egui::FontFamily::Proportional);
@@ -1055,10 +876,26 @@ fn panel_ui(
     hits.case = case_rect;
     let regex_name = regex_label;
     let case_name = case_label;
-    if paint_checkbox(ui, regex_rect, regex_label, st.regex, options_enabled, egui::Id::new("f26_replace_regex"), regex_name) {
+    if kit::checkbox(
+        ui,
+        regex_rect,
+        egui::Id::new("f26_replace_regex"),
+        regex_label,
+        if st.regex { kit::Check::On } else { kit::Check::Off },
+        options_enabled,
+        regex_name,
+    ) {
         acts.push(Act::ToggleRegex);
     }
-    if paint_checkbox(ui, case_rect, case_label, st.case_sensitive, options_enabled, egui::Id::new("f26_replace_case"), case_name) {
+    if kit::checkbox(
+        ui,
+        case_rect,
+        egui::Id::new("f26_replace_case"),
+        case_label,
+        if st.case_sensitive { kit::Check::On } else { kit::Check::Off },
+        options_enabled,
+        case_name,
+    ) {
         acts.push(Act::ToggleCase);
     }
 
@@ -1080,46 +917,67 @@ fn panel_ui(
 
     // ---- 动作行：[预览] [替换所选（K 处）] ----
     ui.add_space(10.0);
-    let preview_label = if st.preview_pending {
-        if zh { "正在预览…".to_string() } else { "Previewing…".to_string() }
-    } else if zh {
-        "预览".to_string()
-    } else {
-        "Preview".to_string()
-    };
-    let apply_label = if st.apply_pending {
-        if zh { "正在替换…".to_string() } else { "Replacing…".to_string() }
-    } else if zh {
+    let preview_rest = if zh { "预览" } else { "Preview" };
+    let preview_busy_label = if zh { "正在预览…" } else { "Previewing…" };
+    let apply_rest = if zh {
         format!("替换所选（{selected_hits} 处）")
     } else {
         format!("Replace selected ({selected_hits})")
     };
+    let apply_busy_label = if zh { "正在替换…" } else { "Replacing…" };
     let preview_enabled = has_project && !st.pattern.is_empty() && !st.preview_pending && !st.apply_pending;
     let apply_enabled = has_project && fresh && selected_hits > 0 && !st.apply_pending && !st.preview_pending;
     let f_btn = btn_font();
-    let preview_w = (text_width(ui, &preview_label, &f_btn) + BTN_PAD_X * 2.0).max(76.0);
-    let apply_w = (text_width(ui, &apply_label, &f_btn) + BTN_PAD_X * 2.0).max(96.0);
+    // 固定宽度：静止文案与忙碌文案里取较宽者。忙碌只换文案，不挤动相邻按钮（kit 的 busy 约定）。
+    let preview_w = (text_width(ui, preview_rest, &f_btn) + BTN_PAD_X * 2.0)
+        .max(text_width(ui, preview_busy_label, &f_btn) + BTN_PAD_X * 2.0)
+        .max(76.0);
+    let apply_w = (text_width(ui, &apply_rest, &f_btn) + BTN_PAD_X * 2.0)
+        .max(text_width(ui, apply_busy_label, &f_btn) + BTN_PAD_X * 2.0)
+        .max(96.0);
     let (act_row, _) = ui.allocate_exact_size(Vec2::new(inner_w, BTN_H), Sense::hover());
     let apply_rect = Rect::from_min_size(egui::pos2(act_row.right() - apply_w, act_row.top()), Vec2::new(apply_w, BTN_H));
     let preview_rect = Rect::from_min_size(egui::pos2(apply_rect.left() - 12.0 - preview_w, act_row.top()), Vec2::new(preview_w, BTN_H));
     hits.preview = preview_rect;
     hits.apply = apply_rect;
     let preview_kind = if fresh { BtnKind::Secondary } else { BtnKind::Primary };
-    if paint_button(ui, preview_rect, &preview_label, preview_kind, preview_enabled, egui::Id::new("f26_replace_preview_btn"), &preview_label) {
+    let preview_busy = if st.preview_pending { Some(preview_busy_label) } else { None };
+    let preview_a11y = if st.preview_pending { preview_busy_label } else { preview_rest };
+    if paint_button(
+        ui,
+        preview_rect,
+        preview_rest,
+        preview_busy,
+        preview_kind,
+        preview_enabled,
+        egui::Id::new("f26_replace_preview_btn"),
+        preview_a11y,
+    ) {
         acts.push(Act::Preview);
     }
-    if paint_button(ui, apply_rect, &apply_label, BtnKind::Primary, apply_enabled, egui::Id::new("f26_replace_apply_btn"), &apply_label) {
+    let apply_busy = if st.apply_pending { Some(apply_busy_label) } else { None };
+    let apply_a11y: &str = if st.apply_pending { apply_busy_label } else { &apply_rest };
+    if paint_button(
+        ui,
+        apply_rect,
+        &apply_rest,
+        apply_busy,
+        BtnKind::Primary,
+        apply_enabled,
+        egui::Id::new("f26_replace_apply_btn"),
+        apply_a11y,
+    ) {
         acts.push(Act::Apply);
     }
 
     // ---- 就地反馈：错误 / 提醒 / 过期提示 / 成功报告 ----
     if let Some(err) = st.error.clone() {
         ui.add_space(10.0);
-        note_block(ui, inner_w, &err, theme::alert(), theme::alert_wash());
+        kit::notice(ui, inner_w, &err, kit::Tone::Error);
     }
     if let Some(warn) = st.warning.clone() {
         ui.add_space(8.0);
-        note_block(ui, inner_w, &warn, theme::alert(), theme::alert_wash());
+        kit::notice(ui, inner_w, &warn, kit::Tone::Error);
     }
     if stale && st.preview_pending == false && st.apply_pending == false && st.error.is_none() {
         ui.add_space(8.0);
@@ -1128,7 +986,7 @@ fn panel_ui(
         } else {
             "Options changed: these results are from the previous preview. Click Preview again before replacing."
         };
-        note_block(ui, inner_w, text, theme::alert(), theme::alert_wash());
+        kit::notice(ui, inner_w, text, kit::Tone::Error);
     }
     if let Some(report) = st.report.clone() {
         ui.add_space(12.0);
@@ -1138,7 +996,7 @@ fn panel_ui(
         } else {
             "Restore these files from Version history (Ctrl+Shift+H); each one has a before-replace snapshot."
         };
-        note_block(ui, inner_w, &summary, theme::ink(), theme::accent_wash());
+        kit::notice(ui, inner_w, &summary, kit::Tone::Success);
         ui.add_space(4.0);
         ui.label(egui::RichText::new(hint).size(11.5).color(theme::ink_dim()));
     }
@@ -1194,10 +1052,10 @@ fn panel_ui(
     hits.select_none = none_rect;
     let any_unchecked = preview.files.iter().any(|f| st.unchecked.contains(&f.rel));
     let can_select = !st.apply_pending && !st.preview_pending;
-    if paint_button(ui, all_rect, all_label, BtnKind::Ghost, can_select && any_unchecked, egui::Id::new("f26_replace_select_all"), all_label) {
+    if paint_button(ui, all_rect, all_label, None, BtnKind::Ghost, can_select && any_unchecked, egui::Id::new("f26_replace_select_all"), all_label) {
         acts.push(Act::SelectAll);
     }
-    if paint_button(ui, none_rect, none_label, BtnKind::Ghost, can_select && selected_hits > 0, egui::Id::new("f26_replace_select_none"), none_label) {
+    if paint_button(ui, none_rect, none_label, None, BtnKind::Ghost, can_select && selected_hits > 0, egui::Id::new("f26_replace_select_none"), none_label) {
         acts.push(Act::SelectNone);
     }
 
@@ -1221,6 +1079,7 @@ fn panel_ui(
     let used = (ui.cursor().top() - start_y).max(0.0);
     let list_max = (max_h - PAD * 2.0 - used - 6.0).max(120.0);
     let row_w = (ui.available_width() - SCROLL_RESERVE).max(240.0);
+    kit::solid_scroll(ui, |ui| {
     egui::ScrollArea::vertical()
         .id_salt(LIST_ID)
         .auto_shrink([false, true])
@@ -1242,6 +1101,7 @@ fn panel_ui(
                 draw_warnings(ui, &preview.warnings, zh);
             }
         });
+    });
 }
 
 /// 画「项目内替换」浮层（主窗 overlays 时由 `LumenApp::ui` 每帧调用；关闭后仍轮询后台结果）。

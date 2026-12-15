@@ -551,3 +551,137 @@ fn app_startup_wires_apply_config_after_mode_and_before_apply() {
     assert!(cfg_at < apply_at, "apply_config 必须在 theme::apply 之前：否则首帧还是旧预设");
     assert!(cfg_at - mode_at < 400, "接线应紧邻 set_mode，别漂到别的函数里");
 }
+// ==================================================================== 6. P2/P5 加法：英文气质句 + 结构化 ThemeIssue（2026-12-15，与 f43_kit 同批）
+
+#[test]
+fn presets_all_carry_an_english_blurb_for_appearance_cards() {
+    let _g = lock();
+    for p in theme::presets() {
+        assert!(!p.blurb_en.trim().is_empty(), "预设 {} 缺 blurb_en（P5 英文色卡）", p.id);
+        assert!(!p.name_en.trim().is_empty(), "预设 {} 缺 name_en", p.id);
+        assert!(
+            !p.blurb_en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "blurb_en 不能夹中文：{} → {}",
+            p.id,
+            p.blurb_en
+        );
+        assert_ne!(p.blurb_en, p.blurb_zh, "blurb_en 应是英文气质句，不是中文原样");
+    }
+}
+
+#[test]
+fn clean_presets_and_good_custom_have_empty_issues() {
+    let _g = lock();
+    for p in theme::presets() {
+        for m in [Mode::Light, Mode::Dark] {
+            let c = theme::validate(p.spec(m), m);
+            assert!(c.issues.is_empty(), "预设 {} {m:?} 不该有结构化问题：{:?}", p.id, c.issues);
+            assert!(c.warnings.is_empty());
+            assert_eq!(c.adjusted, None);
+        }
+    }
+    let good = spec("#FBF8F3", "#2A241E", "#2F5573", "#8E443D");
+    let c = theme::validate(good, Mode::Light);
+    assert!(c.ok());
+    assert!(c.issues.is_empty());
+}
+
+#[test]
+fn low_contrast_accent_reports_structured_issue_with_worst_ratio_and_adjusted_colors() {
+    let _g = lock();
+    let low = spec("#FBF8F3", "#2A241E", "#B8C8E8", "#8E443D");
+    let r = theme::validate(low, Mode::Light);
+    let fixed = r.adjusted.expect("低对比 accent 应给 adjusted");
+    // 旧字段/旧文案保持
+    assert!(r.warnings.iter().any(|w| w.contains("accent")), "旧 warnings 文案保持：{:?}", r.warnings);
+    assert_eq!(r.issues.len(), r.warnings.len(), "issues 与 warnings 一一对应、同顺序");
+    // 新结构：点名 AccentContrast，ratio_bp 取 paper/surface/sidebar 三块底里最差的那个 ×100
+    let pal = Pal::derive(low, Mode::Light);
+    let worst = theme::contrast(low.accent, low.paper)
+        .min(theme::contrast(low.accent, pal.surface))
+        .min(theme::contrast(low.accent, pal.sidebar));
+    let expect_bp = (worst * 100.0).round() as u32;
+    assert!(expect_bp < 450, "前提：这个 accent 最差对比度不足 4.50，实际 {expect_bp}");
+    assert!(
+        r.issues.iter().any(|i| matches!(i, theme::ThemeIssue::AccentContrast { ratio_bp, from, to } if *ratio_bp == expect_bp && *from == low.accent && *to == fixed.accent)),
+        "应有一条 AccentContrast 指出 accent 从哪到哪、最差对比度多少：{:?}",
+        r.issues
+    );
+    // set_custom 返回同一份带 issues 的报告（旧断言不受影响），生效值即 adjusted
+    let applied = theme::set_custom(low);
+    assert_eq!(applied.issues, r.issues);
+    assert_eq!(applied.adjusted, r.adjusted);
+    reset_theme();
+}
+
+#[test]
+fn low_contrast_alert_reports_structured_alert_issue() {
+    let _g = lock();
+    let low = spec("#FBF8F3", "#2A241E", "#2F5573", "#F0C0B0");
+    let r = theme::validate(low, Mode::Light);
+    let fixed = r.adjusted.expect("过浅的 alert 应被自动加深");
+    assert!(fixed.alert != low.alert);
+    assert_eq!(r.issues.len(), r.warnings.len());
+    let pal = Pal::derive(low, Mode::Light);
+    let worst = theme::contrast(low.alert, low.paper).min(theme::contrast(low.alert, pal.surface));
+    let expect_bp = (worst * 100.0).round() as u32;
+    assert!(expect_bp < 450, "前提：alert 在纸/浮层上不足 4.50，实际 {expect_bp}");
+    assert!(
+        r.issues.iter().any(|i| matches!(i, theme::ThemeIssue::AlertContrast { ratio_bp, from, to } if *ratio_bp == expect_bp && *from == low.alert && *to == fixed.alert)),
+        "应有一条 AlertContrast：{:?}",
+        r.issues
+    );
+}
+
+#[test]
+fn low_contrast_ink_reports_structured_ink_issue_with_fix() {
+    let _g = lock();
+    let dim = spec("#FBF8F3", "#999999", "#2F5573", "#8E443D");
+    let c0 = theme::contrast(dim.ink, dim.paper);
+    assert!(c0 < 7.0, "前提：这个墨色在纸上不到 7:1");
+    let r = theme::validate(dim, Mode::Light);
+    let fixed = r.adjusted.expect("过淡的墨应被自动加深");
+    assert!(theme::contrast(fixed.ink, fixed.paper) >= 7.0);
+    assert_eq!(fixed.paper, dim.paper, "纸本身没问题时不该动纸");
+    assert_eq!(r.issues.len(), r.warnings.len());
+    let expect_bp = (c0 * 100.0).round() as u32;
+    assert!(
+        r.issues.iter().any(|i| matches!(i, theme::ThemeIssue::InkContrast { ratio_bp, fixed_ink: Some((from, to)), fixed_paper: None } if *ratio_bp == expect_bp && *from == dim.ink && *to == fixed.ink)),
+        "应有一条 InkContrast 写明修正前对比度与 ink 前后值：{:?}",
+        r.issues
+    );
+}
+
+#[test]
+fn mid_gray_paper_reports_that_both_paper_and_ink_were_moved() {
+    let _g = lock();
+    let gray = spec("#808080", "#606060", "#2F5573", "#8E443D");
+    let c0 = theme::contrast(gray.ink, gray.paper);
+    let r = theme::validate(gray, Mode::Light);
+    let fixed = r.adjusted.expect("中灰纸必须连纸一起推");
+    assert!(theme::contrast(fixed.ink, fixed.paper) >= 7.0);
+    assert!(fixed.paper != gray.paper && fixed.ink != gray.ink);
+    assert_eq!(r.issues.len(), r.warnings.len());
+    let expect_bp = (c0 * 100.0).round() as u32;
+    assert!(
+        r.issues.iter().any(|i| matches!(i, theme::ThemeIssue::InkContrast { ratio_bp, fixed_ink: Some((fi, ti)), fixed_paper: Some((fp, tp)) } if *ratio_bp == expect_bp && *fi == gray.ink && *ti == fixed.ink && *fp == gray.paper && *tp == fixed.paper)),
+        "InkContrast 应同时报告 ink 与 paper 的修正前后：{:?}",
+        r.issues
+    );
+}
+
+#[test]
+fn too_close_accent_and_alert_is_reported_as_unfixable_issue_but_not_adjusted() {
+    let _g = lock();
+    let murky = spec("#FBF8F3", "#2A241E", "#8E443D", "#8A4039");
+    let r = theme::validate(murky, Mode::Light);
+    assert_eq!(r.adjusted, None, "两个色都能过对比度，不该自动改色");
+    assert!(r.warnings.iter().any(|w| w.contains("太接近")), "{:?}", r.warnings);
+    assert_eq!(r.issues.len(), r.warnings.len());
+    let dist_bp = (theme::rgb_distance(murky.accent, murky.alert) * 100.0).round() as u32;
+    assert!(
+        r.issues.iter().any(|i| matches!(i, theme::ThemeIssue::AccentAlertClose { distance_bp } if *distance_bp == dist_bp)),
+        "应有一条 AccentAlertClose，只报告不改色相：{:?}",
+        r.issues
+    );
+}

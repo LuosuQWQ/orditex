@@ -123,6 +123,8 @@ pub struct ThemePreset {
     pub name_zh: &'static str,
     pub name_en: &'static str,
     pub blurb_zh: &'static str,
+    /// 英文界面用的「一句气质」（P5 外观页色卡；与 blurb_zh 同义，不是逐字直译）。
+    pub blurb_en: &'static str,
     pub light: ThemeSpec,
     pub dark: ThemeSpec,
 }
@@ -155,6 +157,7 @@ static PRESETS: [ThemePreset; 6] = [
         name_zh: "宣纸·蓝黑",
         name_en: "Xuan Paper · Blue-Black",
         blurb_zh: "暖纸、蓝黑钢笔水、朱笔改稿——安静而有书卷气",
+        blurb_en: "Warm paper, blue-black fountain ink and vermilion corrections — quiet and bookish",
         light: spec4(0xFBF8F3, 0x2A241E, 0x2F5573, 0x8E443D),
         dark: spec4(0x1E1B18, 0xE8E1D5, 0x8FB4D0, 0xE08A7A),
     },
@@ -163,6 +166,7 @@ static PRESETS: [ThemePreset; 6] = [
         name_zh: "夜读·灯下",
         name_en: "Night Reading · Lamplight",
         blurb_zh: "深暖黑纸、象牙字、一盏琥珀台灯；浅色版是柔暖米纸配深琥珀",
+        blurb_en: "Deep warm black paper, ivory type and an amber desk lamp; the light variant is soft cream paper with deep amber",
         // 深色是它的本色（docs/43 色卡）。浅色版为 P1 补给：暖白纸 + 深琥珀强调。
         light: spec4(0xFBF6EA, 0x2B241B, 0x7F560C, 0xA6392E),
         dark: spec4(0x1E1B18, 0xE8E1D5, 0xD9A441, 0xE08A7A),
@@ -172,6 +176,7 @@ static PRESETS: [ThemePreset; 6] = [
         name_zh: "青瓷",
         name_en: "Celadon",
         blurb_zh: "冷调浅青纸、松烟墨、青绿批注——清凉干净",
+        blurb_en: "Cool pale celadon paper, pine-soot ink and green annotations — clear and clean",
         // 浅色微调：accent #3F6B5C→#3B6355、alert #A34A3A→#9B4232（在 chrome / accent_sel 上也要过 4.5）。
         light: spec4(0xEEF2EC, 0x1F2A26, 0x3B6355, 0x9B4232),
         dark: spec4(0x16201D, 0xDCE8E0, 0x86C2AC, 0xE68C78),
@@ -181,6 +186,7 @@ static PRESETS: [ThemePreset; 6] = [
         name_zh: "牛皮·铅笔",
         name_en: "Kraft · Pencil",
         blurb_zh: "牛皮本、石墨、蓝灰铅笔——手账感",
+        blurb_en: "Kraft paper, graphite and blue-grey pencil — a notebook feel",
         // 浅色微调：ink #2B2620→#29241E、accent #3D5A6C→#3B5769、alert #9B3F33→#973B2F
         // （让 ink_dim 在选中底上也 ≥4.5，accent / alert 在 chrome / 侧栏上够读）。
         light: spec4(0xE8DCC6, 0x29241E, 0x3B5769, 0x973B2F),
@@ -191,6 +197,7 @@ static PRESETS: [ThemePreset; 6] = [
         name_zh: "白纸·黑墨",
         name_en: "White Paper · Black Ink",
         blurb_zh: "类记事本：白纸近黑墨、低调灰蓝——原教旨 txt",
+        blurb_en: "Like a notepad: white paper, near-black ink and understated slate blue — plain-text purism",
         light: spec4(0xFFFFFF, 0x1A1A1A, 0x3E5F8A, 0xB23A2E),
         dark: spec4(0x151413, 0xECE9E3, 0x8FB0D6, 0xE07A6E),
     },
@@ -199,6 +206,7 @@ static PRESETS: [ThemePreset; 6] = [
         name_zh: "原稿·赭石",
         name_en: "Manuscript · Ochre",
         blurb_zh: "纯暖到底：赭石强调、砖红警示——旧书稿味",
+        blurb_en: "Warm all the way: ochre accent and brick-red alert — the feel of an old manuscript",
         light: spec4(0xFBF8F3, 0x2A241E, 0x7A4A32, 0xA12F25),
         // 深色版把赭石提亮成金赭、警示提成朱橘，二者 RGB 距离 47（需 ≥40）。
         dark: spec4(0x201A16, 0xEADFD0, 0xD6AA6B, 0xEA7F6C),
@@ -562,12 +570,71 @@ pub fn apply_config(config: &crate::config::Config) {
 
 // ==================================================================== 对比度护栏与校验
 
-/// `validate` 的报告。预设/合格的自定义：`warnings` 空、`adjusted` None。
-/// 不合格时：`adjusted` 给出可用的修正候选，`warnings` 逐条说明调了哪个色以及为什么。
+/// 四原色里的哪一支（P5 外观页做本地化说明 / 逐格标记用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeRole {
+    Paper,
+    Ink,
+    Accent,
+    Alert,
+}
+
+/// `InkDimFaint` 里「在哪块底上读不清」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceName {
+    Paper,
+    Surface,
+    Sidebar,
+}
+
+/// `SurfaceStepClose` 里相邻面色阶的一对（由浅到深的 order：paper → surface → surface_2 → chrome）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfacePair {
+    PaperSurface,
+    SurfaceSurface2,
+    Surface2Chrome,
+}
+
+/// `validate` 的结构化结果（加法式：`warnings` 仍保留原来的中文句子，`issues` 供 UI 本地化/逐色定位）。
+///
+/// 比例一律用 `ratio_bp = WCAG 对比度 × 100` 的整数（例如 4.50:1 → 450），色相距离用
+/// `distance_bp = RGB 欧氏距离 × 100` 的整数；不出现 f32，保持 `Eq` 可断言。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeIssue {
+    /// ink 在 paper 上不足 7:1。`ratio_bp` 是修正前实测；`fixed_ink` / `fixed_paper`
+    /// 为 `Some((修正前, 修正后))`。两者都 None 表示自动修正后仍到不了 7:1（需换纸）。
+    InkContrast {
+        ratio_bp: u32,
+        fixed_ink: Option<(Color32, Color32)>,
+        fixed_paper: Option<(Color32, Color32)>,
+    },
+    /// accent 在 paper / surface / sidebar 上不足 4.5:1；`ratio_bp` 取三块底里最差的那个。
+    /// 已朝 ink 按 8% 步进混合到过线（`from` → `to`）。
+    AccentContrast { ratio_bp: u32, from: Color32, to: Color32 },
+    /// alert 在 paper / surface 上不足 4.5:1；`ratio_bp` 取两块底里最差的那个。已朝 ink 修正。
+    AlertContrast { ratio_bp: u32, from: Color32, to: Color32 },
+    /// accent 与 alert 的色相太近（RGB 距离不足 40）。只报告，不改色相；配色仍可用。
+    AccentAlertClose { distance_bp: u32 },
+    /// 相邻面色阶差不足（RGB 距离 < 6）。只报告；配色仍可用。
+    SurfaceStepClose { pair: SurfacePair, distance_bp: u32 },
+    /// ink_dim 在某块底上不足 4.5:1（derive 的兜底后仍不够）。只报告。
+    InkDimFaint { bg: SurfaceName, ratio_bp: u32 },
+}
+
+/// 浮点对比度/距离 → 整数基点（×100，四舍五入）。只在本文件内部与单测用。
+fn ratio_bp(v: f32) -> u32 {
+    (v * 100.0).round().max(0.0) as u32
+}
+
+/// `validate` 的报告。预设/合格的自定义：`warnings` 空、`adjusted` None、`issues` 空。
+/// 不合格时：`adjusted` 给出可用的修正候选，`warnings` 逐条说明调了哪个色以及为什么；
+/// `issues` 是同一批问题的结构化版本（一一对应、同顺序），供 P5 外观页做本地化与逐格提示。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeCheck {
     pub warnings: Vec<String>,
     pub adjusted: Option<ThemeSpec>,
+    /// 与 `warnings` 一一对应的结构化问题；`warnings` 的旧字段/旧文案完整保留。
+    pub issues: Vec<ThemeIssue>,
 }
 
 impl ThemeCheck {
@@ -617,6 +684,7 @@ pub fn rgb_distance(a: Color32, b: Color32) -> f32 {
 /// 只剩"色相太近 / 阶差太小"这类不可自动改的：`adjusted` None 但 `warnings` 非空。
 pub fn validate(spec: ThemeSpec, mode: Mode) -> ThemeCheck {
     let mut warnings: Vec<String> = Vec::new();
+    let mut issues: Vec<ThemeIssue> = Vec::new();
     let mut out = spec;
 
     // ---- 1) 正文：ink / paper ≥ 7.0 ----
@@ -648,6 +716,9 @@ pub fn validate(spec: ThemeSpec, mode: Mode) -> ThemeCheck {
                 }
             }
         }
+        let fixed_ink = if out.ink != before.ink { Some((before.ink, out.ink)) } else { None };
+        let fixed_paper = if out.paper != before.paper { Some((before.paper, out.paper)) } else { None };
+        issues.push(ThemeIssue::InkContrast { ratio_bp: ratio_bp(c0), fixed_ink, fixed_paper });
         if contrast(out.ink, out.paper) >= 7.0 {
             warnings.push(format!(
                 "正文与纸面对比度只有 {:.2}:1（需 ≥7.0）：ink {} → {}，paper {} → {}，已自动修正",
@@ -672,6 +743,7 @@ pub fn validate(spec: ThemeSpec, mode: Mode) -> ThemeCheck {
     };
     if !accent_ok(out.accent) {
         let before = out.accent;
+        let worst = contrast(before, s_paper).min(contrast(before, s_surface)).min(contrast(before, s_sidebar));
         let mut hit: Option<(usize, Color32)> = None;
         for step in 1..=13 {
             let cand = mix(before, out.ink, (step as f32 * 0.08).min(1.0));
@@ -679,6 +751,7 @@ pub fn validate(spec: ThemeSpec, mode: Mode) -> ThemeCheck {
         }
         let (steps, cand) = hit.unwrap_or((13, out.ink));
         out.accent = cand;
+        issues.push(ThemeIssue::AccentContrast { ratio_bp: ratio_bp(worst), from: before, to: cand });
         warnings.push(format!(
             "强调色在纸面/浮层/侧栏上不足 4.5:1：accent {} → {}（朝 ink 按 8% 步进混合 {} 次）",
             color_to_hex(before), color_to_hex(cand), steps
@@ -689,6 +762,7 @@ pub fn validate(spec: ThemeSpec, mode: Mode) -> ThemeCheck {
     let alert_ok = |a: Color32| contrast(a, s_paper) >= 4.5 && contrast(a, s_surface) >= 4.5;
     if !alert_ok(out.alert) {
         let before = out.alert;
+        let worst = contrast(before, s_paper).min(contrast(before, s_surface));
         let mut hit: Option<(usize, Color32)> = None;
         for step in 1..=13 {
             let cand = mix(before, out.ink, (step as f32 * 0.08).min(1.0));
@@ -696,6 +770,7 @@ pub fn validate(spec: ThemeSpec, mode: Mode) -> ThemeCheck {
         }
         let (steps, cand) = hit.unwrap_or((13, out.ink));
         out.alert = cand;
+        issues.push(ThemeIssue::AlertContrast { ratio_bp: ratio_bp(worst), from: before, to: cand });
         warnings.push(format!(
             "警示色在纸面/浮层上不足 4.5:1：alert {} → {}（朝 ink 按 8% 步进混合 {} 次）",
             color_to_hex(before), color_to_hex(cand), steps
@@ -705,6 +780,7 @@ pub fn validate(spec: ThemeSpec, mode: Mode) -> ThemeCheck {
     // ---- 4) accent 与 alert 的色相可分性（RGB 距离；只报告，不自动改色相）----
     let d = rgb_distance(out.accent, out.alert);
     if d < 40.0 {
+        issues.push(ThemeIssue::AccentAlertClose { distance_bp: ratio_bp(d) });
         warnings.push(format!(
             "强调色与警示色太接近（RGB 距离 {:.0}，需 ≥40）：危险态可能和普通强调混在一起，建议换一个色相",
             d
@@ -713,28 +789,34 @@ pub fn validate(spec: ThemeSpec, mode: Mode) -> ThemeCheck {
 
     // ---- 5) 派生结果复核：相邻面色阶 + ink_dim ----
     let p = Pal::derive(out, mode);
-    for (na, a, nb, b) in [
-        ("paper", p.paper, "surface", p.surface),
-        ("surface", p.surface, "surface_2", p.surface_2),
-        ("surface_2", p.surface_2, "chrome", p.chrome),
+    for (pair, na, a, nb, b) in [
+        (SurfacePair::PaperSurface, "paper", p.paper, "surface", p.surface),
+        (SurfacePair::SurfaceSurface2, "surface", p.surface, "surface_2", p.surface_2),
+        (SurfacePair::Surface2Chrome, "surface_2", p.surface_2, "chrome", p.chrome),
     ] {
         let dist = rgb_distance(a, b);
         if dist < 6.0 {
+            issues.push(ThemeIssue::SurfaceStepClose { pair, distance_bp: ratio_bp(dist) });
             warnings.push(format!(
                 "相邻面色阶 {na} / {nb} 几乎一样（RGB 距离 {:.1}，需 ≥6）：纸/浮层/顶栏会塌成一块，请拉开 paper 与 ink 的明暗",
                 dist
             ));
         }
     }
-    for (name, bg) in [("paper", s_paper), ("surface", s_surface), ("sidebar", s_sidebar)] {
+    for (bg_name, name, bg) in [
+        (SurfaceName::Paper, "paper", s_paper),
+        (SurfaceName::Surface, "surface", s_surface),
+        (SurfaceName::Sidebar, "sidebar", s_sidebar),
+    ] {
         let r = contrast(p.ink_dim, bg);
         if r < 4.5 {
+            issues.push(ThemeIssue::InkDimFaint { bg: bg_name, ratio_bp: ratio_bp(r) });
             warnings.push(format!("次级墨色 ink_dim 在 {name} 上只有 {:.2}:1（需 ≥4.5）", r));
         }
     }
 
     let adjusted = if out != spec { Some(out) } else { None };
-    ThemeCheck { warnings, adjusted }
+    ThemeCheck { warnings, adjusted, issues }
 }
 
 // ==================================================================== 取色函数

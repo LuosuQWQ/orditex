@@ -1666,3 +1666,110 @@ fn ime_composition_keeps_board_open_on_esc_and_enter() {
     assert!(!h.app.board_open, "组合结束后 Esc 应正常关闭面板");
     rm(&dir);
 }
+
+// ============================================================ P2 墨色 kit 面板级验收（2026-12-15）
+
+fn kit_board_rects(out: &FullOutput) -> Vec<(Rect, egui::Color32)> {
+    fn walk(shape: &egui::Shape, acc: &mut Vec<(Rect, egui::Color32)>) {
+        match shape {
+            egui::Shape::Rect(r) => acc.push((r.rect, r.fill)),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    walk(s, acc);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut acc = Vec::new();
+    for cs in &out.shapes {
+        walk(&cs.shape, &mut acc);
+    }
+    acc
+}
+
+/// 卡片/大纲页的 kit 落地：
+/// - 页签（kit::capsule）：选中 cards = accent_sel（悬停仍是 accent_sel）；未选 outline hover 是中性墨 7%
+///   （旧实现是 accent_wash），focus 是 accent_wash + 左缘 2pt accent 条；
+/// - 「打开文档」墨印主按钮：无选中时禁用 = 向纸退 55%；选中存在文档后 = ink；键盘焦点外圈 accent_wash 光环；
+/// - 文字按钮（前移/后移/撤销 → kit Ghost）：静止无底 ink_dim；hover 中性墨 7%（旧实现 accent_wash）；
+///   pressed 13%；focus accent_wash + 条；不可用的前移只留字不画底。
+#[test]
+fn kit_states_drive_board_tabs_primary_and_text_buttons() {
+    let (dir, project) = fixture("kitstates");
+    let mut h = H::new(1280.0, 800.0);
+    with_project(&mut h, project);
+    h.app.board_open_panel();
+    let out = h.settle(4);
+    let surface = theme::surface();
+    let ink = theme::ink();
+    let paper = theme::paper();
+    let hits = h.app.board.hits.clone();
+    assert!(hits.tab_cards.width() > 0.0 && hits.tab_outline.width() > 0.0, "页签应已画出");
+    assert!(hits.open.width() > 0.0, "打开文档按钮应已画出");
+
+    // 静止：默认选中「卡片」→ accent_sel；未选「大纲」无底
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.tab_cards && *c == theme::accent_sel()), "选中页签静止 = accent_sel");
+    assert!(!kit_board_rects(&out).iter().any(|(r, c)| *r == hits.tab_outline && *c == theme::accent_sel()), "未选页签不应有选中底色");
+    // 悬停未选「大纲」：中性墨 7%，绝不再是 accent_wash
+    let out = h.hover_at(hits.tab_outline.center());
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.tab_outline && *c == theme::mix(surface, ink, 0.07)), "未选页签 hover = mix(surface, ink, 7%)");
+    assert!(!kit_board_rects(&out).iter().any(|(r, c)| *r == hits.tab_outline && *c == theme::accent_wash()), "未选页签 hover 不许是 accent_wash");
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.tab_cards && *c == theme::accent_sel()), "悬停别项不冲掉已选页签的 accent_sel");
+    // 悬停已选「卡片」：仍是 accent_sel（选中压过 hover）
+    let out = h.hover_at(hits.tab_cards.center());
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.tab_cards && *c == theme::accent_sel()), "已选页签被 hover 时仍是 accent_sel");
+    assert!(!kit_board_rects(&out).iter().any(|(r, c)| *r == hits.tab_cards && *c == theme::mix(surface, ink, 0.07)), "已选页签 hover 不换中性底");
+    // 键盘焦点给未选「大纲」：accent_wash + 左缘 accent 条
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::new("f23_board_tab_outline")));
+    let out = h.idle();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.tab_outline && *c == theme::accent_wash()), "未选页签 focus = accent_wash");
+    let bar = Rect::from_min_size(Pos2::new(hits.tab_outline.left() + 2.0, hits.tab_outline.center().y - (hits.tab_outline.height() - 6.0) * 0.5), Vec2::new(2.0, hits.tab_outline.height() - 6.0));
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == bar && *c == theme::accent()), "未选页签 focus 应有 2pt accent 左缘条");
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.tab_cards && *c == theme::accent_sel()), "焦点移到大纲不改变选中页签");
+
+    // 清掉默认选中（打开面板时会自动选上当前/首篇稿）：主按钮禁用（向纸退 55% 的墨块）；前移/后移/撤销都不可用（幽灵无底）
+    h.app.board.selected = None;
+    let out = h.idle();
+    let hits = h.app.board.hits.clone();
+    assert!(h.app.board.selected.is_none(), "前提：没有选中稿子");
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.open && *c == theme::mix(ink, paper, 0.55)), "无选中时打开文档禁用 = mix(ink, paper, 55%)");
+    for r in [hits.move_up, hits.move_down, hits.undo] {
+        assert!(!kit_board_rects(&out).iter().any(|(x, _)| *x == r && x.width() == r.width()), "禁用文字按钮不应画底：{r:?}");
+    }
+
+    // 点第一张卡选中它：「打开文档」变可用墨块；前移不可用、后移可用；撤销仍不可用
+    let first_card = card_rect(&h, "第一卷/第一章.md");
+    let _ = h.click_at(first_card.center());
+    let out = h.idle();
+    let hits = h.app.board.hits.clone();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.open && *c == ink), "选中存在的稿子后打开文档 = 可用墨印主按钮");
+    assert!(!kit_board_rects(&out).iter().any(|(r, _)| *r == hits.move_up), "第一张不能前移：幽灵禁用不画底");
+    // 悬停「后移」：中性墨 7% + ink 字；旧实现是 accent_wash
+    let out = h.hover_at(hits.move_down.center());
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.move_down && *c == theme::mix(surface, ink, 0.07)), "后移 hover = mix(surface, ink, 7%)");
+    assert!(!kit_board_rects(&out).iter().any(|(r, c)| *r == hits.move_down && *c == theme::accent_wash()), "后移 hover 不许是 accent_wash");
+    // pressed：13% 中性墨；抬起执行一次真实下移（既有行为）
+    let out = h.frame(vec![h.button(hits.move_down.center(), true)]);
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.move_down && *c == theme::mix(surface, ink, 0.13)), "后移 pressed = mix(surface, ink, 13%)");
+    let _ = h.frame(vec![h.button(hits.move_down.center(), false)]);
+    let _ = h.settle(4);
+    assert!(h.app.board.undo_move.is_some(), "真实点「后移」仍应生效并留下可撤销记录");
+
+    // 键盘焦点：给「打开文档」→ 墨底 ink + 外圈 accent_wash 光环（expand 2.0）；给可用文字按钮「撤销」→ accent_wash + 条
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    let hits = h.app.board.hits.clone();
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::new("f23_board_open")));
+    let out = h.idle();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.open && *c == ink), "主按钮 focus 时底仍为 ink");
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.open.expand(lumen_gui::ui::kit::HALO) && *c == theme::accent_wash()), "主按钮 focus 应有 accent_wash 外圈光环");
+    let hits = h.app.board.hits.clone();
+    assert!(hits.undo.width() > 0.0, "撤销按钮应仍在");
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::new("f23_board_undo")));
+    let out = h.idle();
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.undo && *c == theme::accent_wash()), "可用的撤销文字按钮 focus = accent_wash");
+    let bar = Rect::from_min_size(Pos2::new(hits.undo.left() + 2.0, hits.undo.center().y - (hits.undo.height() - 6.0) * 0.5), Vec2::new(2.0, hits.undo.height() - 6.0));
+    assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == bar && *c == theme::accent()), "文字按钮 focus 应有 2pt accent 左缘条");
+    rm(&dir);
+}

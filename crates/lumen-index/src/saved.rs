@@ -1146,6 +1146,10 @@ impl FileStamp {
     pub fn missing() -> Self {
         Self::default()
     }
+    /// 路径存在但读不出来（权限/被目录占着）：与「缺失」区分，refresh 才能发现「变得读不出」与「恢复可读」。
+    pub fn of_unreadable() -> Self {
+        Self { exists: true, len: 0, hash: 0 }
+    }
 }
 
 enum DiskRead {
@@ -1165,7 +1169,8 @@ fn read_disk(path: &Path) -> DiskRead {
 fn current_stamp(path: &Path) -> FileStamp {
     match std::fs::read(path) {
         Ok(b) => FileStamp::of_bytes(&b),
-        Err(_) => FileStamp::missing(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileStamp::missing(),
+        Err(_) => FileStamp::of_unreadable(),
     }
 }
 
@@ -1177,7 +1182,7 @@ fn load_searches_from(root: &Path) -> (Loaded<SavedSearches>, FileStamp) {
             let mut l: Loaded<SavedSearches> = Loaded::clean();
             l.warnings.push(SavedWarning::Unreadable(detail));
             l.damaged = true;
-            (l, FileStamp::missing())
+            (l, FileStamp::of_unreadable())
         }
         DiskRead::Bytes(b) => {
             let stamp = FileStamp::of_bytes(&b);
@@ -1194,7 +1199,7 @@ fn load_favorites_from(root: &Path) -> (Loaded<SavedFavorites>, FileStamp) {
             let mut l: Loaded<SavedFavorites> = Loaded::clean();
             l.warnings.push(SavedWarning::Unreadable(detail));
             l.damaged = true;
-            (l, FileStamp::missing())
+            (l, FileStamp::of_unreadable())
         }
         DiskRead::Bytes(b) => {
             let stamp = FileStamp::of_bytes(&b);

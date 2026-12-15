@@ -41,6 +41,7 @@ use crate::app::{Document, LumenApp};
 use crate::i18n::Lang;
 use crate::theme;
 use crate::ui::a11y;
+use crate::ui::kit;
 use crate::ui::inspector;
 use crate::ui::toast::Toast;
 
@@ -1536,132 +1537,79 @@ impl LumenApp {
 
 // ============================================================ 绘制：小部件（全部自绘 + a11y + 墨色六态）
 
-/// 右上角 ×：静止是淡墨，悬停变实并托一块很轻的墨色底；无描边。
+/// 右上角 ×：kit 图标幽灵（静止 ink_faint、hover 中性墨块、pressed 再深、键盘 focus 才 accent_wash + 左条）。
 fn x_button(ui: &mut egui::Ui, name: &str) -> (bool, Rect) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, name, a11y::clickable);
-    let hovered = resp.hovered();
-    let focused = resp.has_focus();
-    let p = ui.painter();
-    let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-    if hovered {
-        p.rect_filled(rect, rounding, theme::mix(theme::paper(), theme::ink(), 0.07));
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    } else if focused {
-        p.rect_filled(rect, rounding, theme::accent_wash());
-    }
-    let color = if hovered || focused { theme::ink() } else { theme::ink_faint() };
-    p.text(rect.center(), Align2::CENTER_CENTER, "×", FontId::new(17.0, FontFamily::Proportional), color);
-    (resp.clicked(), rect)
-}
-
-/// 文字按钮（前移 / 后移 / 撤销）：静止无底、墨色字；悬停或键盘焦点托 accent_wash，
-/// 按下 accent_sel；禁用退到 ink_faint 且不响应 hover / 光标（读屏仍可读到名字与 disabled）。
-fn text_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, label: &str, enabled: bool) -> bool {
-    let font = FontId::new(BTN_PX, FontFamily::Proportional);
-    let resp = a11y::interact_with(ui, rect, id, Sense::click(), Role::Button, label, |b| {
-        a11y::clickable(b);
-        if !enabled {
-            b.set_disabled();
-        }
-    });
-    let hovered = enabled && resp.hovered();
-    let pressed = hovered && resp.is_pointer_button_down_on();
-    let focused = enabled && resp.has_focus();
-    let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-    let p = ui.painter();
-    if pressed {
-        p.rect_filled(rect, rounding, theme::accent_sel());
-    } else if hovered || focused {
-        p.rect_filled(rect, rounding, theme::accent_wash());
-    }
-    let color = if !enabled {
-        theme::ink_faint()
-    } else if hovered || pressed || focused {
-        theme::ink()
-    } else {
-        theme::ink_dim()
-    };
-    let g = p.layout_no_wrap(label.to_string(), font, color);
-    p.galley(rect.center() - g.size() * 0.5, g, color);
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    enabled && resp.clicked()
-}
-
-/// 主按钮「打开文档」：一枚墨印（ink 实底 + paper 字），悬停墨被水化开一点，按下再多一点；
-/// 禁用向 paper 退到 55%；键盘焦点在墨块外托一圈 accent_wash 块（不用描边）。
-fn primary_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, label: &str, enabled: bool) -> bool {
-    let font = FontId::new(BTN_PX, FontFamily::Proportional);
-    let resp = a11y::interact_with(ui, rect, id, Sense::click(), Role::Button, label, |b| {
-        a11y::clickable(b);
-        if !enabled {
-            b.set_disabled();
-        }
-    });
-    let hovered = enabled && resp.hovered();
-    let pressed = hovered && resp.is_pointer_button_down_on();
-    let focused = enabled && resp.has_focus();
-    let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-    let p = ui.painter();
-    if focused {
-        p.rect_filled(rect.expand(2.0), rounding, theme::accent_wash());
-    }
-    let fill = if !enabled {
-        theme::mix(theme::ink(), theme::paper(), 0.55)
-    } else if pressed {
-        theme::mix(theme::ink(), theme::paper(), 0.16)
-    } else if hovered {
-        theme::mix(theme::ink(), theme::paper(), 0.08)
-    } else {
-        theme::ink()
-    };
-    p.rect_filled(rect, rounding, fill);
-    let color = theme::paper();
-    let g = p.layout_no_wrap(label.to_string(), font, color);
-    p.galley(rect.center() - g.size() * 0.5, g, color);
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    enabled && resp.clicked()
-}
-
-/// 分段切换的页签：选中态 = accent_sel 圆角色块 + 墨字 + 左侧一枚 accent 圆点；
-/// 未选中 = 墨字，悬停 / 焦点托 accent_wash。两态文字位置一致（圆点槽位始终留着），切换不跳。
-fn paint_tab(ui: &mut egui::Ui, rect: Rect, id: egui::Id, label: &str, selected: bool) -> bool {
-    let resp = a11y::interact_with(ui, rect, id, Sense::click(), Role::Tab, label, |b| {
-        b.set_selected(selected);
-        a11y::clickable(b);
-    });
-    let hovered = !selected && resp.hovered();
-    let pressed = hovered && resp.is_pointer_button_down_on();
-    let focused = !selected && resp.has_focus();
-    let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-    let p = ui.painter();
-    let font = FontId::new(TAB_PX, FontFamily::Proportional);
-    let color = if selected || hovered || focused { theme::ink() } else { theme::ink_dim() };
-    let text_w = p.layout_no_wrap(label.to_string(), font.clone(), color).size().x;
-    let content_w = TAB_DOT + TAB_DOT_GAP + text_w;
-    let start_x = rect.center().x - content_w * 0.5;
-    if selected {
-        p.rect_filled(rect, rounding, theme::accent_sel());
-        p.circle_filled(Pos2::new(start_x + TAB_DOT * 0.5, rect.center().y), TAB_DOT * 0.5, theme::accent());
-    } else if pressed {
-        p.rect_filled(rect, rounding, theme::accent_sel());
-    } else if hovered || focused {
-        p.rect_filled(rect, rounding, theme::accent_wash());
-    }
-    let g = p.layout_no_wrap(label.to_string(), font, color);
-    p.galley(
-        Pos2::new(start_x + TAB_DOT + TAB_DOT_GAP, rect.center().y - g.size().y * 0.5),
-        g,
-        color,
+    let (rect, allocated) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
+    let resp = kit::icon_button(
+        ui,
+        rect,
+        allocated.id,
+        "×",
+        FontId::new(17.0, FontFamily::Proportional),
+        theme::surface(),
+        true,
+        name,
     );
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp.clicked()
+    (kit::activated(ui, &resp), rect)
+}
+
+/// 文字按钮（前移 / 后移 / 撤销）→ `kit::button(Ghost, on=surface)`：
+/// 静止无底 ink_dim；hover 中性墨块 7% + ink（不再把 hover 画成 accent_wash）；pressed 13%；
+/// 键盘 focus accent_wash 整块 + 2pt accent 左缘条；disabled 只留 ink_faint、不响应、不出手型。
+fn text_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, label: &str, enabled: bool) -> bool {
+    let resp = kit::button(
+        ui,
+        rect,
+        kit::Button {
+            id,
+            label,
+            kind: kit::ButtonKind::Ghost,
+            on: theme::surface(),
+            enabled,
+            busy: None,
+            a11y: label,
+            font: FontId::new(BTN_PX, FontFamily::Proportional),
+        },
+    );
+    kit::activated(ui, &resp)
+}
+
+/// 主按钮「打开文档」→ `kit::button(Primary)`：墨印（ink 实底 + paper 字），hover 向纸 8%、pressed 16%、
+/// disabled 退纸 55%、键盘 focus 墨底不动 + 外圈 accent_wash 光环（半径 `RADIUS_SMALL+2` 的色块，不是描边）。
+fn primary_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, label: &str, enabled: bool) -> bool {
+    let resp = kit::button(
+        ui,
+        rect,
+        kit::Button {
+            id,
+            label,
+            kind: kit::ButtonKind::Primary,
+            on: theme::surface(),
+            enabled,
+            busy: None,
+            a11y: label,
+            font: FontId::new(BTN_PX, FontFamily::Proportional),
+        },
+    );
+    kit::activated(ui, &resp)
+}
+
+/// 分段切换的页签 → `kit::capsule(Role::Tab, on=surface)`：选中 = accent_sel 圆角色块 + 墨字 + 左侧 accent 点
+/// （点槽位始终预留，切换不跳字）；未选 hover 中性墨 7%、pressed 13%；键盘 focus accent_wash + 左缘条；
+/// 已选中的页签 hover 仍是 accent_sel。返回是否激活（指针 clicked 或聚焦时 Enter/Space）。
+fn paint_tab(ui: &mut egui::Ui, rect: Rect, id: egui::Id, label: &str, selected: bool) -> bool {
+    let resp = kit::capsule(
+        ui,
+        rect,
+        id,
+        label,
+        selected,
+        theme::surface(),
+        true,
+        Role::Tab,
+        label,
+    );
+    kit::activated(ui, &resp)
 }
 
 /// 单行文字放不下时按字符截断加省略号（卡片页脚的卷名用）。
@@ -1945,7 +1893,8 @@ fn draw_cards(
     let selected = app.board.selected.clone();
     let pitch = CARD_H + GRID_GAP;
 
-    let out = sa.show_viewport(ui, |ui, viewport| {
+    let out = kit::solid_scroll(ui, |ui| {
+    sa.show_viewport(ui, |ui, viewport| {
         ui.set_width(scroll_w);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(scroll_w, grid_h), Sense::hover());
         let origin = rect.min;
@@ -2058,6 +2007,7 @@ fn draw_cards(
         frame.cards_painted = hits.cards.len();
         frame.drag = new_drag;
         rows
+    })
     });
     let _ = out.inner;
     frame.cards_offset = out.state.offset.y;
@@ -2126,6 +2076,7 @@ fn draw_outline(
         .scope(|ui| {
             // 行距 = 0：行高严格等于 OUTLINE_ROW_H，show_rows 的窗口才对得上
             ui.spacing_mut().item_spacing.y = 0.0;
+            kit::solid_scroll(ui, |ui| {
             sa.show_rows(ui, OUTLINE_ROW_H, n, |ui, range| {
                 for i in range.clone() {
                     let d = &docs[i];
@@ -2169,6 +2120,7 @@ fn draw_outline(
                     hits.rows.push((rel, rect));
                 }
                 range
+            })
             })
         })
         .inner;

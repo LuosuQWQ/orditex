@@ -171,6 +171,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     // 这里给列表一个上限并让它自己滚动（面板本身仍按内容收缩，只是不再超出窗口）。
     let list_max_h = (screen.bottom() - top - 120.0).max(80.0);
     let zh = app.lang == crate::i18n::Lang::Zh;
+    // F-30：本帧「保存搜索」控件热区清零（没画就没有）。
+    app.saved_rt.search_ui = crate::ui::saved::SavedSearchUiHits::default();
 
     let mut close = false;
     let mut open_hit: Option<usize> = None;
@@ -196,7 +198,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                             egui::TextEdit::singleline(&mut app.project_query)
                                 .id_source("project_query")
                                 .hint_text(if zh { "在工程里查找（Ctrl+Shift+F）" } else { "Search in project" })
-                                .desired_width(ui.available_width() - 120.0),
+                                .desired_width((ui.available_width() - 205.0).max(120.0)),
                         );
                         crate::ui::a11y::name_input(
                             ui.ctx(),
@@ -208,6 +210,9 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                             app.project_focus_pending = false;
                         }
                         if edit.changed() {
+                            // F-30：用户手动改了查询 → 不再是某条保存的搜索的「正在展示」结果。
+                            app.saved_rt.active_search = None;
+                            app.saved_rt.save_notice = None;
                             // 打字时不要每帧全盘扫：0.35 秒静下来再扫（大工程扫一次几十毫秒）
                             let now = ui.input(|i| i.time);
                             if now - app.project_last_search > 0.35 {
@@ -231,7 +236,30 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                             app.project_case = !app.project_case;
                             app.project_search_refresh();
                         }
+                        // F-30：保存当前搜索的自然入口（就在现有工程搜索面板里，不新开浮层）。
+                        ui.separator();
+                        let save_label = if zh { "保存搜索" } else { "Save search" };
+                        let save_hint = if zh {
+                            "把当前搜索条件保存到左栏「保存的搜索」"
+                        } else {
+                            "Save the current search under Saved searches in the sidebar"
+                        };
+                        let save_btn = ui
+                            .selectable_label(app.saved_rt.save_prompt, save_label)
+                            .on_hover_text(save_hint);
+                        app.saved_rt.search_ui.save_button = Some(save_btn.rect);
+                        if save_btn.clicked() {
+                            app.saved_toggle_save_prompt();
+                        }
                     });
+
+                    // F-30：保存当前搜索的名称输入行 + 就地错误/成功说明。
+                    let (enter_for_save, esc_for_save) = if app.saved_rt.save_prompt {
+                        crate::ui::saved::draw_save_prompt_row(ui, app, zh, enter_early, esc_early)
+                    } else {
+                        (false, false)
+                    };
+                    crate::ui::saved::draw_save_feedback(ui, app, zh);
 
                     // 摘要行：扫了几个文件、多少处、有没有截断、有没有语法错
                     let mut summary = if app.project_error.is_some() {
@@ -253,6 +281,9 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     };
                     if let Some(e) = &app.project_error {
                         summary = e.clone();
+                    } else if let Some((_, name)) = &app.saved_rt.active_search {
+                        let tag = if zh { format!("已保存的搜索「{name}」") } else { format!("Saved search \"{name}\"") };
+                        summary = if summary.is_empty() { tag } else { format!("{summary} · {tag}") };
                     }
                     ui.add_space(2.0);
                     ui.label(
@@ -337,10 +368,10 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     if up && total > 0 && !composing {
                         app.project_index = (app.project_index + total - 1) % total;
                     }
-                    if enter && total > 0 && !composing {
+                    if enter && !enter_for_save && total > 0 && !composing {
                         open_hit = Some(app.project_index);
                     }
-                    if esc && !composing {
+                    if esc && !esc_for_save && !composing {
                         close = true;
                     }
                 });
@@ -355,7 +386,9 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                 .memory(|m| m.area_rect(egui::Id::new("project_search")))
                 .map(|r| r.contains(pos))
                 .unwrap_or(true);
-            if !inside {
+            // F-30: 点左栏「收藏/保存的搜索」虚拟节点不是点面板外面（点保存的搜索会立刻打开本面板）。
+            let in_saved_pane = app.saved_rt.pane_rect.is_positive() && app.saved_rt.pane_rect.contains(pos);
+            if !inside && !in_saved_pane {
                 close = true;
             }
         }
@@ -366,5 +399,13 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     }
     if close {
         app.project_open = false;
+        // F-30: 关面板时收起保存输入行并交还输入框焦点。
+        app.saved_rt.save_prompt = false;
+        app.saved_rt.save_error = None;
+        app.saved_rt.save_focus_pending = false;
+        if let Some(id) = app.saved_rt.search_ui.name_input_id {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        app.saved_rt.search_ui = crate::ui::saved::SavedSearchUiHits::default();
     }
 }

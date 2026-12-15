@@ -1222,3 +1222,62 @@ fn damaged_stats_file_falls_back_to_empty_and_recovers_on_save() {
     assert!(painted_text(&out).contains("今日 0 字"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+// ==================================================================== P2 墨色 kit 面板级验收（2026-12-15）
+
+/// 统计页的 kit 落地：× hover 是中性墨（不是旧 10% 的 theme::hover）；主按钮 hover/pressed/focus 光环走 kit 刻度；
+/// 非法目标字段**保持键盘焦点时池底仍是 alert_wash**（旧实现 focus 会把错误红底盖成 accent_wash，本用例直接抓回归）。
+#[test]
+fn kit_tokens_drive_stats_close_save_and_invalid_field_stays_alert_while_focused() {
+    let (dir, project) = fixture("kitstats");
+    let mut h = H::new();
+    with_project(&mut h, project);
+    open_doc(&mut h, &dir, "第一章.md");
+    h.idle();
+    h.app.stats_open_panel();
+    h.idle();
+    h.idle();
+    assert!(h.app.stats_open);
+    let hits = h.app.stats_ui.hits.clone();
+    let surface = theme::surface();
+    let ink = theme::ink();
+    let paper = theme::paper();
+
+    // ① ×：hover 底 = mix(surface, ink, 7%)，不再是旧的 theme::hover()（paper→ink 10%）。
+    let close = hits.close;
+    assert!(close.width() >= 24.0 && close.height() >= 24.0, "× 的命中区不应小于 24×24");
+    let _ = h.frame(vec![Event::PointerMoved(close.center())]);
+    let out = h.idle();
+    assert!(has_filled(&out, close, theme::mix(surface, ink, 0.07)), "× hover 应是所在 surface 上的中性墨 7%");
+    assert!(!has_filled(&out, close, theme::hover()), "× hover 不应再是旧 role hover（10%）");
+    // 移开指针：× 回静止（无底）
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    let out = h.idle();
+    assert!(!has_filled(&out, close, theme::mix(surface, ink, 0.07)));
+
+    // ② 墨印主按钮：rest ink → hover 向纸 8% → pressed 16% → focus 外圈 accent_wash 光环 + 底仍墨。
+    let save = hits.save.expect("保存按钮");
+    let out = h.idle();
+    assert!(has_filled(&out, save, ink), "静止：墨印主按钮 = ink 实底");
+    let _ = h.frame(vec![Event::PointerMoved(save.center())]);
+    let out = h.idle();
+    assert!(has_filled(&out, save, theme::mix(ink, paper, 0.08)), "主按钮 hover = mix(ink, paper, 8%)");
+    let press = Event::PointerButton { pos: save.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    let out = h.frame(vec![press]);
+    assert!(has_filled(&out, save, theme::mix(ink, paper, 0.16)), "主按钮 pressed = mix(ink, paper, 16%)");
+    let release = Event::PointerButton { pos: save.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![release]);
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(4.0, 4.0))]);
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::new("f25_stats_save_btn")));
+    let out = h.idle();
+    assert!(has_filled(&out, save, ink), "focus 时墨印底不变（仍是 ink）");
+    assert!(has_filled(&out, save.expand(lumen_gui::ui::kit::HALO), theme::accent_wash()), "focus 应在外圈垫 accent_wash 色块 halo=2");
+
+    // ③ 非法目标 + 仍是键盘焦点：池底 alert_wash，绝不能被 focus 的 accent_wash 盖掉。
+    h.app.stats_ui.daily = "12x".to_string();
+    let daily = h.app.stats_ui.hits.daily.expect("日目标输入框");
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::new(ID_DAILY)));
+    let out = h.idle();
+    assert!(has_filled(&out, daily, theme::alert_wash()), "非法目标字段聚焦时池底仍应是 alert_wash");
+    assert!(!has_filled(&out, daily, theme::accent_wash()), "invalid 必须压过 focus：不得染成 accent_wash");
+    assert!(!h.app.stats_ui.daily.is_empty());
+}
