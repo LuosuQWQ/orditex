@@ -3702,11 +3702,12 @@ pub fn default_save_name(doc: &Document) -> String {
         crate::dialog::spawn(kind, ctx.clone());
     }
 
-    /// 新建工程：直接弹 Windows 原生文件夹选择器（后台 rfd，Medium 权限可用）；选中目录后由 poll → `new_project_at` 自动建/开工程。
-    /// 原自绘 L4 `open_new_project_dialog` 仅保留兼容旧用例，不再是任何产品入口。
+    /// 新建工程（r2 精致自绘回归）：菜单/palette/欢迎/启动无最近统一打开单层 L4 `open_new_project_dialog`。
+    /// 建一个需验证命名/不能嵌套的 Lumen 工程由软件自己完成，不再先调原生 pick_folder/Save；
+    /// 原生对话框只负责「打开已存在对象」与 L4 内次级「选择其他位置…」仅选父目录。
     pub fn new_project(&mut self, ctx: &egui::Context) {
-        let zh = self.lang == Lang::Zh;
-        self.launch_native_dialog(crate::dialog::Kind::NewProjectParent { zh }, ctx);
+        self.open_new_project_dialog();
+        ctx.request_repaint();
     }
 
     /// 打开已有工程：原生选文件夹。必须真的含 `.lumen/project.json`；否则明确提示不是工程，绝不走 create、不碰磁盘。
@@ -3904,7 +3905,8 @@ pub fn default_save_name(doc: &Document) -> String {
         match lumen_store::Project::create(&dir, &title) {
             Ok(p) => self.attach_opened_project(p),
             Err(e) => {
-                let _ = std::fs::remove_dir(&dir);
+                // 目标目录是本次 create_dir 成功新建的，创建失败时连同可能的半截 .lumen 元数据一并回滚，绝不碰旧目录。
+                let _ = std::fs::remove_dir_all(&dir);
                 err(self, if zh { format!("新建工程失败：{e}") } else { format!("Could not create project: {e}") });
             }
         }

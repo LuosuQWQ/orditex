@@ -308,43 +308,61 @@ fn project_mode_is_fixed_binder_single_workspace_while_file_mode_keeps_sidebar_t
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ============================================================ 4. 批 C：新建工程走原生 pick_folder（同 poll 注入父目录）；自动默认名、真实空白稿、取消零副作用；旧自绘不打开
+// ============================================================ 4. r2：新建工程走单层精致自绘 L4，正常路径不先调原生；默认名/真实空白稿/取消零副作用
 #[test]
-fn new_project_uses_native_parent_picker_and_never_opens_legacy_dialog() {
-    assert_eq!(lumen_gui::dialog::new_project_default_basename(true), "未命名工程.lumen");
-    assert_eq!(lumen_gui::dialog::new_project_default_basename(false), "Untitled project.lumen");
-    let base = root("native-new-project");
+fn new_project_uses_self_drawn_dialog_and_never_calls_native_for_normal_path() {
+    assert_eq!(lumen_gui::ui::new_project::default_project_basename(true), "未命名工程.lumen");
+    assert_eq!(lumen_gui::ui::new_project::default_project_basename(false), "Untitled project.lumen");
+    let base = root("r2-new-project");
     let target = base.join("未命名工程.lumen");
     let mut h = H::new_editing();
     h.app.last_error = Some("旧错误".into());
-    h.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectParent { zh: true }, Some(base.clone())));
     h.app.new_project(&h.ctx);
-    assert!(!h.app.new_project_dlg.open && h.app.new_project_confirm.is_none(), "产品入口不得再打开旧自绘 L4，默认名可用无需确认");
-    let _ = h.settle(4);
+    let out = h.settle(4);
+    assert!(h.app.new_project_dlg.open, "菜单/palette 共用入口应直接打开自绘 L4");
+    assert!(h.app.native_dialog_test.is_none() && h.app.pending_dialog.is_none(), "不再先调用任何原生父目录/Save 选择器");
+    assert!(h.app.project.is_none(), "打开 L4 尚未创建任何工程");
+    let txt = painted(&out);
+    assert!(txt.contains("新建 Lumen 工程") && txt.contains("未命名工程") && txt.contains("新建工程") && txt.contains("取消"));
+    h.app.new_project_dlg.location = base.to_string_lossy().into_owned();
+    h.app.new_project_dlg.name = "未命名工程.lumen".into();
+    h.app.new_project_dlg.auto_suggested = None; h.app.new_project_dlg.notice = None;
+    let _ = h.settle(3);
+    assert!(h.app.new_project_dlg.can_submit && h.app.project.is_none());
+    h.tap(Key::Enter);
+    let _ = h.settle(5);
+    assert!(!h.app.new_project_dlg.open, "成功后 L4 关闭");
     assert!(h.app.project.as_ref().map(|p| p.root() == target.as_path()).unwrap_or(false), "应在所选父目录自动创建默认工程：{:?} err={:?}", h.app.project.as_ref().map(|p| p.root().to_path_buf()), h.app.last_error);
-    assert!(target.join(".lumen/project.json").is_file(), "manifest 应真实落盘在默认 .lumen 工程包");
+    assert!(target.join(".lumen/project.json").is_file(), "manifest 应真实落盘");
     assert!(h.app.last_error.is_none());
-    assert_eq!(h.app.project.as_ref().unwrap().manifest().title, "未命名工程", "标题为默认 basename 去 .lumen 后缀");
-    assert!(h.app.sidebar_open && h.app.sidebar.mode() == lumen_gui::sidebar::Mode::Binder);
+    assert_eq!(h.app.project.as_ref().unwrap().manifest().title, "未命名工程");
+    assert!(h.app.sidebar.mode() == lumen_gui::sidebar::Mode::Binder);
     assert!(!h.app.doc().show_welcome && h.app.doc().buffer.len_bytes() == 0 && !h.app.doc().readonly, "应给可写空白稿");
     assert!(h.app.doc().path.as_ref().map(|p| p.starts_with(&target) && p.is_file()).unwrap_or(false), "空白稿落进新工程");
-    let base_en = root("native-new-project-en");
+    assert_eq!(h.app.config.last_new_project_parent.as_deref(), Some(base.to_string_lossy().as_ref()));
+    // 英文：打开即 Untitled project.lumen（临时父目录覆盖上次记忆），Enter 成功。
+    let base_en = root("r2-new-project-en");
     let target_en = base_en.join("Untitled project.lumen");
     let mut d = H::new_editing();
     d.app.lang = lumen_gui::i18n::Lang::En;
-    d.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectParent { zh: false }, Some(base_en.clone())));
+    d.app.config.last_new_project_parent = Some(base_en.to_string_lossy().into_owned());
     d.app.new_project(&d.ctx);
-    let _ = d.settle(4);
+    let out = d.settle(4);
+    assert!(d.app.new_project_dlg.open && d.app.new_project_dlg.name == "Untitled project.lumen");
+    let txt = painted(&out);
+    for want in ["New Lumen project", "Untitled project.lumen", "New project", "Cancel"] { assert!(txt.contains(want), "英文自绘缺 {want}"); }
+    d.tap(Key::Enter); let _ = d.settle(5);
     assert!(target_en.join(".lumen/project.json").is_file(), "英文应建 Untitled project.lumen：{:?}", d.app.last_error);
     assert_eq!(d.app.project.as_ref().map(|p| p.manifest().title.clone()), Some("Untitled project".into()));
-    let base2 = root("native-cancel");
+    // 取消（Esc）：不创建任何东西、不报错、不改旧工程状态、不改记住的位置。
+    let base2 = root("r2-cancel");
     let mut c = H::new_editing();
-    c.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectParent { zh: true }, None));
-    c.app.new_project(&c.ctx);
-    let _ = c.settle(3);
-    assert!(c.app.project.is_none() && std::fs::read_dir(&base2).unwrap().next().is_none(), "取消不建任何东西");
-    assert!(!c.app.new_project_dlg.open && c.app.new_project_confirm.is_none() && c.app.last_error.is_none());
-    let _ = std::fs::remove_dir_all(&base);
-    let _ = std::fs::remove_dir_all(&base_en);
-    let _ = std::fs::remove_dir_all(&base2);
+    c.app.config.last_new_project_parent = None;
+    c.app.new_project(&c.ctx); let _ = c.settle(3);
+    c.app.new_project_dlg.location = base2.to_string_lossy().into_owned();
+    let _ = c.settle(2);
+    c.tap(Key::Escape);
+    assert!(!c.app.new_project_dlg.open && c.app.project.is_none() && std::fs::read_dir(&base2).unwrap().next().is_none(), "取消不建任何东西");
+    assert!(c.app.last_error.is_none() && c.app.config.last_new_project_parent.is_none(), "取消不改记住的父目录/配置");
+    let _ = std::fs::remove_dir_all(&base); let _ = std::fs::remove_dir_all(&base_en); let _ = std::fs::remove_dir_all(&base2);
 }

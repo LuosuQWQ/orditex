@@ -430,13 +430,17 @@ fn opened_project_never_lists_metadata_as_documents() {
 #[test]
 fn welcome_placeholder_never_becomes_ghost_tab_for_new_open_recent_or_empty_project() {
     let base = root("ghost-tabs");
-    // (a) 欢迎占位 + 原生 Save 新建工程。
+    // (a) 欢迎占位 + r2 单层自绘 L4 新建工程（临时父目录 + Enter）。
     let new_parent = base.join("new-parent"); std::fs::create_dir_all(&new_parent).unwrap();
     let newp = new_parent.join("未命名工程.lumen");
     let mut a = H::new();
     assert!(a.app.doc().show_welcome && a.app.doc().path.is_none() && a.app.docs.len() == 1);
-    a.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectParent { zh: true }, Some(new_parent.clone())));
-    a.app.new_project(&a.ctx);
+    a.app.new_project(&a.ctx); let _ = a.settle(3);
+    a.app.new_project_dlg.location = new_parent.to_string_lossy().into_owned();
+    a.app.new_project_dlg.name = "未命名工程.lumen".into();
+    a.app.new_project_dlg.auto_suggested = None; a.app.new_project_dlg.notice = None;
+    let _ = a.settle(3);
+    a.tap(Key::Enter);
     let _ = a.settle(5);
     assert_eq!(a.app.docs.len(), 1, "新建成功只应有一个真实工程标签");
     let d = a.app.doc();
@@ -501,8 +505,12 @@ fn welcome_placeholder_never_becomes_ghost_tab_for_new_open_recent_or_empty_proj
     {
         let d = k.app.doc_mut(); d.show_welcome = false; d.dirty = true; d.buffer = DocBuffer::from_text("绝不能丢的正文".into());
     }
-    k.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectParent { zh: true }, Some(keep_parent.clone())));
-    k.app.new_project(&k.ctx);
+    k.app.new_project(&k.ctx); let _ = k.settle(3);
+    k.app.new_project_dlg.location = keep_parent.to_string_lossy().into_owned();
+    k.app.new_project_dlg.name = "未命名工程.lumen".into();
+    k.app.new_project_dlg.auto_suggested = None; k.app.new_project_dlg.notice = None;
+    let _ = k.settle(3);
+    k.tap(Key::Enter);
     let _ = k.settle(5);
     let kept = k.app.docs.iter().find(|d| d.path.is_none() && d.buffer.slice(0..d.buffer.len_bytes()).to_string().contains("绝不能丢的正文"));
     assert!(kept.is_some(), "真正有内容的未保存草稿不得被 purge 误删：{:?}", k.app.docs.iter().map(|d| (&d.path, d.dirty, lumen_core::TextBuffer::len_bytes(&d.buffer))).collect::<Vec<_>>());

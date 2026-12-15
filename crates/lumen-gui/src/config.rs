@@ -138,6 +138,9 @@ pub struct Config {
     pub show_recent_projects: bool,
     /// 欢迎页显示「最近文件」卡片（默认开；旧配置缺省开）。
     pub show_recent_files: bool,
+    /// 上次成功新建工程所用父目录；下次打开新建对话框优先作为默认位置，缺失/失效回退 Documents。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_new_project_parent: Option<String>,
 }
 
 impl Default for Config {
@@ -161,6 +164,7 @@ impl Default for Config {
             motion: MotionPref::System,
             show_recent_projects: true,
             show_recent_files: true,
+            last_new_project_parent: None,
         }
     }
 }

@@ -79,5 +79,14 @@ fn recent_projects_and_files_persist_atomically_with_temp_localappdata_only_and_
     assert!(raw.trim_start().starts_with('[') && raw.contains("批量-9.md") && !raw.contains("plain-only.md"), "落盘 JSON 可读且无未授权测试条目");
     let leftovers: Vec<_> = std::fs::read_dir(&appdata).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("tmp") || n.ends_with(".part")).collect();
     assert!(leftovers.is_empty(), "原子写不应留临时半截文件：{leftovers:?}");
+    // r2：新建工程上次成功父目录是可选 config 字段；旧配置缺字段默认 None，写盘后重读保留（仅此临时 LOCALAPPDATA）。
+    let old_cfg: Config = serde_json::from_str("{}").unwrap();
+    assert_eq!(old_cfg.last_new_project_parent, None, "旧配置缺字段兼容默认 None");
+    app.config.last_new_project_parent = Some(books.to_string_lossy().into_owned());
+    assert!(app.persist_config(), "显式 allow-disk 写临时 config 应成功");
+    let reloaded = Config::load();
+    assert_eq!(reloaded.last_new_project_parent.as_deref(), Some(books.to_string_lossy().as_ref()), "下次启动应记住上次成功创建父目录");
+    let rt: Config = serde_json::from_str(&serde_json::to_string(&reloaded).unwrap()).unwrap();
+    assert_eq!(rt.last_new_project_parent, reloaded.last_new_project_parent);
     let _ = std::fs::remove_dir_all(&temp);
 }
