@@ -3398,29 +3398,28 @@ fn typewriter_mode_centers_the_caret_line() {
 }
 
 #[test]
-fn focus_mode_dims_text_outside_the_current_paragraph() {
+fn focus_mode_ui_is_removed_and_legacy_flag_no_longer_dims_text() {
+    // 批 A：专注模式入口全部撤除；底层旧字段即使被手改为 true 也不再降明度/生效。
     let mut h = Harness::new(1301.0, "first line\nsecond line\n\nsecond paragraph\nlast\n");
     h.app.doc_mut().cursor = 0;
     let out = h.frame(Vec::new());
     let normal = shape_text_colors(&out, "second paragraph");
-    assert!(normal.iter().any(|&c| c == theme::ink()), "正常模式第二段应是正文色：{normal:?}");
-
+    assert!(normal.iter().any(|&c| c == theme::ink()), "正常第二段应是正文色：{normal:?}");
     h.app.focus_mode = true;
     let out = h.frame(Vec::new());
     let first = shape_text_colors(&out, "first line");
     let second = shape_text_colors(&out, "second paragraph");
-    assert!(first.iter().any(|&c| c == theme::ink()), "当前段应保持正文色：{first:?}");
+    assert!(first.iter().any(|&c| c == theme::ink()), "旧标志位不得改变当前段：{first:?}");
     let want = theme::dimmed(theme::ink());
-    assert!(!second.is_empty(), "第二段没画出来？");
-    assert!(second.iter().all(|&c| c == want), "非当前段应降明度：{second:?} != {want:?}");
-
-    // 光标移到第二段 → 反转
-    let b = h.app.doc().buffer.line_to_byte(4).unwrap();
-    h.app.doc_mut().cursor = b;
-    let out = h.frame(Vec::new());
-    let first = shape_text_colors(&out, "first line");
-    assert!(!first.is_empty());
-    assert!(first.iter().all(|&c| c == want), "光标移走后第一段应变淡：{first:?}");
+    assert!(!second.is_empty());
+    assert!(second.iter().all(|&c| c != want), "旧标志位不得再降低其它段明度：{second:?}");
+    assert!(second.iter().any(|&c| c == theme::ink()), "第二段保持正文色：{second:?}");
+    // Ctrl+Shift+G 不再切换专注模式，也不留下 focus_mode=true 的产品状态。
+    let mut k = Harness::new(1301.0, "first\nsecond\n");
+    key_chord(&mut k, Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE }, Key::G);
+    let _ = k.frame(Vec::new());
+    assert!(!k.app.focus_mode, "Ctrl+Shift+G 专注快捷键已撤除");
+    assert!(!k.app.config.focus_mode, "旧配置字段不再被切换");
 }
 
 #[test]
@@ -3512,18 +3511,21 @@ fn new_writing_features_are_reachable() {
     };
     let view = labels(3);
     assert!(view.iter().any(|l| l.contains("打字机")), "视图菜单缺打字机模式：{view:?}");
-    assert!(view.iter().any(|l| l.contains("专注")), "视图菜单缺专注模式：{view:?}");
+    assert!(!view.iter().any(|l| l.contains("专注")), "批 A：视图菜单不再有专注模式：{view:?}");
     let edit = labels(2);
     assert!(edit.iter().any(|l| l.contains("整理中文排版")), "编辑菜单缺排版整理：{edit:?}");
     let pal: Vec<&str> = lumen_gui::ui::palette::all_items_for_test()
         .iter()
         .map(|i| i.0)
         .collect();
-    for id in ["ui.typewriter", "ui.focus", "edit.tidy_typography"] {
+    for id in ["ui.typewriter", "edit.tidy_typography"] {
         assert!(pal.contains(&id), "命令面板缺 {id}: {pal:?}");
     }
+    assert!(!pal.contains(&"ui.focus"), "批 A：命令面板不再有 ui.focus");
+    assert!(!pal.contains(&"view.inspector"), "批 A：命令面板不再有检查器通用入口");
     assert_eq!(lumen_gui::shortcuts::hint("view.typewriter"), "Ctrl+Shift+T");
-    assert_eq!(lumen_gui::shortcuts::hint("view.focus"), "Ctrl+Shift+G");
+    assert_eq!(lumen_gui::shortcuts::hint("view.focus"), "", "专注快捷键已从快捷键表撤除");
+    assert!(!lumen_gui::shortcuts::ALL.iter().any(|s| s.id == "view.focus"));
 }
 
 

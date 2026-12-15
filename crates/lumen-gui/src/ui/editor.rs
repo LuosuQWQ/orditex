@@ -944,12 +944,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             .unwrap_or(usize::MAX)
     };
 
-    // F-02 专注模式：光标所在段落（连续非空行）以外的文字降明度
-    let focus_para = if app.focus_mode {
-        cursor_line.map(|cl| paragraph_of(&lines, cl))
-    } else {
-        None
-    };
+    // F-02 专注模式已撤除：底层旧字段即便被手改为 true 也不再降其他段落明度（不参与排版/绘制）。
+    let focus_para: Option<(usize, usize)> = None;
+    let _ = cursor_line;
 
     // 有没有真正的粗体字体（决定粗体怎么画）
     let has_bold_font = crate::fonts::has_bold();

@@ -26,6 +26,13 @@ use eframe::egui::accesskit::Role;
 pub const SIDEBAR_TOGGLE_ROOM: f32 = 36.0;
 pub const SIDEBAR_TOGGLE_SIZE: f32 = 24.0;
 
+/// 批 A：活动/非活动标签左侧识别圆点与墨条/文字的呼吸间距（只调标签内部绘制基准，不改标签宽度/高度/命中）。
+pub const TAB_DOT_INSET: f32 = 16.0;
+pub const TAB_DOT_RADIUS: f32 = 3.5;
+/// 文字起点；与圆点右缘的净间距 = TAB_TEXT_X - (TAB_DOT_INSET + TAB_DOT_RADIUS) = 10.5pt。
+pub const TAB_TEXT_X: f32 = 30.0;
+pub const TAB_DOT_TEXT_GAP: f32 = TAB_TEXT_X - (TAB_DOT_INSET + TAB_DOT_RADIUS);
+
 const R_TOP: f32 = 8.0;
 const BAR_H: f32 = 3.0;
 const TAB_GAP: f32 = 2.0;
@@ -466,37 +473,32 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     let strip_fill = if app.drag_back_rect.is_some() { theme::accent_wash() } else { theme::tab_strip() };
     painter.rect_filled(rect, Rounding::ZERO, strip_fill);
 
-    // 最新方向：工程模式固定 Binder 单栏工作区，不再提供收起/展开/双栏切换，标签直接从条左缘排。
-    // 文件模式保留标签栏最左侧的侧栏收起/展开 kit 图标按钮；欢迎页不画标签栏故无按钮。
-    let rect = if app.project.is_some() {
-        app.sidebar_toggle_hit = Rect::NOTHING;
-        rect
-    } else {
-        let toggle_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + SIDEBAR_TOGGLE_ROOM * 0.5, rect.center().y),
-            Vec2::splat(SIDEBAR_TOGGLE_SIZE),
-        );
-        let toggle_name = if app.sidebar_open {
-            if app.lang == Lang::Zh { "收起侧栏" } else { "Collapse sidebar" }
-        } else if app.lang == Lang::Zh { "展开侧栏" } else { "Expand sidebar" };
-        let toggle_glyph = if app.sidebar_open { "‹" } else { "›" };
-        let toggle_resp = kit::icon_button(
-            ui,
-            toggle_rect,
-            egui::Id::new("tabs_sidebar_toggle"),
-            toggle_glyph,
-            egui::FontId::new(18.0, egui::FontFamily::Proportional),
-            strip_fill,
-            true,
-            toggle_name,
-        );
-        let toggle_resp = toggle_resp.on_hover_text(toggle_name);
-        if kit::activated(ui, &toggle_resp) {
-            app.sidebar_open = !app.sidebar_open;
-        }
-        app.sidebar_toggle_hit = toggle_rect;
-        Rect::from_min_max(Pos2::new(rect.left() + SIDEBAR_TOGGLE_ROOM, rect.top()), rect.max)
-    };
+    // 批 A：撤销「工程固定单栏」——工程与文件两模式统一用标签栏最左侧的侧栏按钮（欢迎页不画标签栏故无按钮）。
+    let toggle_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + SIDEBAR_TOGGLE_ROOM * 0.5, rect.center().y),
+        Vec2::splat(SIDEBAR_TOGGLE_SIZE),
+    );
+    let toggle_name = if app.sidebar_open {
+        if app.lang == Lang::Zh { "收起侧栏" } else { "Collapse sidebar" }
+    } else if app.lang == Lang::Zh { "展开侧栏" } else { "Expand sidebar" };
+    let toggle_glyph = if app.sidebar_open { "‹" } else { "›" };
+    let toggle_resp = kit::icon_button(
+        ui,
+        toggle_rect,
+        egui::Id::new("tabs_sidebar_toggle"),
+        toggle_glyph,
+        egui::FontId::new(18.0, egui::FontFamily::Proportional),
+        strip_fill,
+        true,
+        toggle_name,
+    );
+    let toggle_resp = toggle_resp.on_hover_text(toggle_name);
+    if kit::activated(ui, &toggle_resp) {
+        app.sidebar_open = !app.sidebar_open;
+    }
+    app.sidebar_toggle_hit = toggle_rect;
+    // 后续标签/加号/拖拽算法全部在按钮右侧的内容区运行，不遮挡第一标签。
+    let rect = Rect::from_min_max(Pos2::new(rect.left() + SIDEBAR_TOGGLE_ROOM, rect.top()), rect.max);
 
     let font = egui::FontId::new(13.5, egui::FontFamily::Proportional);
     let tab_h = rect.height();
@@ -772,17 +774,18 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
 
         // 标签识别点（莫兰迪色，按序轮换）
         painter.circle_filled(
-            Pos2::new(draw_rect.left() + 14.0, rect.center().y),
-            3.5,
+            Pos2::new(draw_rect.left() + TAB_DOT_INSET, rect.center().y),
+            TAB_DOT_RADIUS,
             theme::morandi(i),
         );
 
+        // 圆点右缘到文字起点留 10.5pt 呼吸（原 8.5pt 太挤）；文字裁剪起点随之前移，右缘/关闭键/标签宽完全不变。
         let text_clip = Rect::from_min_max(
-            Pos2::new(draw_rect.left() + 22.0, draw_rect.top()),
+            Pos2::new(draw_rect.left() + TAB_TEXT_X - 4.0, draw_rect.top()),
             Pos2::new(draw_rect.right() - 28.0, draw_rect.bottom()),
         );
         painter.with_clip_rect(text_clip).text(
-            Pos2::new(draw_rect.left() + 26.0, rect.center().y),
+            Pos2::new(draw_rect.left() + TAB_TEXT_X, rect.center().y),
             Align2::LEFT_CENTER,
             app.docs[i].title.clone(),
             font.clone(),

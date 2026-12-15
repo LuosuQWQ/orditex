@@ -194,6 +194,8 @@ pub struct SidebarState {
     /// 重命名输入框是否已经拿到过焦点（拿到过再丢 = 用户点了别处）
     pub rename_focused: bool,
     pub drag: Option<DragState>,
+    /// 批 A：本帧拖动 ghost 的绘制矩形（None=没有 ghost）；只读探针，供无头验证 1:1 跟手/取消清除。
+    pub drag_ghost_rect: Option<Rect>,
     pub scroll: f32,
     /// 行缓存（1 万节点时不每帧重建）
     pub rows: Vec<Row>,
@@ -257,6 +259,7 @@ impl Default for SidebarState {
             last_click_at: 0.0,
             rename_focused: false,
             drag: None,
+            drag_ghost_rect: None,
             scroll: 0.0,
             rows: Vec::new(),
             rows_dirty: false,

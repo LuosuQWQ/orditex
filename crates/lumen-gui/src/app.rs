@@ -1262,6 +1262,40 @@ pub enum OpenRoute {
     NewFileWindow,
 }
 
+/// 进入全屏前的可恢复窗口几何（逻辑点）。从全屏标题栏拖动退出时先恢复成可移动小窗，再 StartDrag。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FullscreenRestore {
+    pub inner_size: egui::Vec2,
+    pub outer_pos: Option<egui::Pos2>,
+}
+
+/// 纯逻辑：由进入全屏前视口几何生成恢复快照。正常窗口优先原 inner size/outer position；最大化或缺失时用合理小窗默认 1180×760。
+pub fn fullscreen_restore_from(inner: Option<egui::Rect>, outer: Option<egui::Rect>, maximized: bool) -> FullscreenRestore {
+    let fallback = egui::vec2(1180.0, 760.0);
+    let valid = |r: &egui::Rect| r.width().is_finite() && r.height().is_finite() && r.width() >= 420.0 && r.height() >= 300.0 && r.width() <= 2400.0 && r.height() <= 1600.0;
+    let inner_size = match inner {
+        Some(r) if !maximized && valid(&r) => r.size(),
+        _ => fallback,
+    };
+    let outer_pos = outer.map(|r| r.min);
+    FullscreenRestore { inner_size, outer_pos }
+}
+
+/// 纯逻辑：全屏标题栏按下拖动时的恢复命令序列（不含 StartDrag；StartDrag 留到窗口已退出全屏的下一帧，由 pending 状态发一次）。
+pub fn fullscreen_drag_restore_plan(restore: Option<&FullscreenRestore>) -> Vec<egui::ViewportCommand> {
+    let fallback = FullscreenRestore { inner_size: egui::vec2(1180.0, 760.0), outer_pos: None };
+    let r = restore.unwrap_or(&fallback);
+    let mut cmds = vec![
+        egui::ViewportCommand::Fullscreen(false),
+        egui::ViewportCommand::Maximized(false),
+        egui::ViewportCommand::InnerSize(r.inner_size),
+    ];
+    if let Some(pos) = r.outer_pos {
+        cmds.push(egui::ViewportCommand::OuterPosition(pos));
+    }
+    cmds
+}
+
 pub struct LumenApp {
     pub lang: Lang,
     pub docs: Vec<Document>,
@@ -1341,6 +1375,14 @@ pub struct LumenApp {
     pub motion_runtime: bool,
     /// 仅测试/截图 harness：显式指定 Policy（Some(Gentle) 才播动画；None 时 new_for_test 一律 Off）。
     pub motion_override: Option<crate::ui::motion::Policy>,
+    /// 无头测试注入：下一次原生目录对话框直接返回预设结果（Some=选中，None=取消），走与真实 rfd 同一个 poll 结果路径。
+    pub native_dialog_test: Option<(crate::dialog::Kind, Option<std::path::PathBuf>)>,
+    /// 进入全屏前几何快照（拖动退出/恢复用）；普通退出即丢弃。
+    pub fullscreen_restore: Option<FullscreenRestore>,
+    /// 全屏标题栏拖动：已发退出/恢复命令，下一帧若仍按住则发一次 StartDrag。
+    pub pending_drag_after_fullscreen: bool,
+    /// 已把拖动交给 Windows 原生标题栏：本次按住期间抑制重复 StartDrag，松开即清。
+    pub suppress_drag_until_release: bool,
     /// F-27：人物与设定（提及表）浮层开着没
     pub mentions_open: bool,
     /// F-27：提及表面板状态（词表 / 输入 / 缓存索引 / 回执 / 热区，见 `ui::mentions`）
@@ -2138,11 +2180,11 @@ impl LumenApp {
         // 首选项里选了 English 重启就变回中文。
         let lang = Lang::from_config(&config.lang).unwrap_or(Lang::Zh);
         let typewriter0 = config.typewriter;
-        let focus0 = config.focus_mode;
         let mut app = Self {
             lang,
             typewriter: typewriter0,
-            focus_mode: focus0,
+            // 产品批 A：专注模式 UI/快捷键撤除；旧配置 focus_mode 仍可反序列化（底层字段保留）但不再生效。
+            focus_mode: false,
             typewriter_seen: None,
             last_editor_rect: egui::Rect::NOTHING,
             image_cache: Default::default(),
@@ -2223,6 +2265,10 @@ impl LumenApp {
             deleted_file_undo: None,
             motion_runtime: true,
             motion_override: None,
+            native_dialog_test: None,
+            fullscreen_restore: None,
+            pending_drag_after_fullscreen: false,
+            suppress_drag_until_release: false,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -2465,7 +2511,7 @@ impl LumenApp {
         // 启动行为按配置（欢迎页 / 文件模式 / 工程模式）；命令行显式给文件或工程时以命令行优先。
         app.recent = crate::session::load_recent();
         if !explicit_start {
-            app.apply_startup_mode();
+            app.apply_startup_mode_with_ctx(&cc.egui_ctx);
         }
         if app.project.is_some() {
             app.touch_recent();
@@ -2662,6 +2708,10 @@ impl LumenApp {
             deleted_file_undo: None,
             motion_runtime: false,
             motion_override: None,
+            native_dialog_test: None,
+            fullscreen_restore: None,
+            pending_drag_after_fullscreen: false,
+            suppress_drag_until_release: false,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -3014,6 +3064,15 @@ pub fn default_save_name(doc: &Document) -> String {
     /// - File：默认文件模式，直接一张空白未命名文档（非欢迎页、无工程）。
     /// - Project：优先打开最近的可读工程（最近列表按时间倒序，取第一个目录与 manifest 仍在的）；没有可用最近工程则打开新建工程对话框。
     pub fn apply_startup_mode(&mut self) {
+        self.apply_startup_mode_inner(None);
+    }
+
+    /// 带 ctx 的真实启动入口：无最近工程时走原生新建工程目录选择器（不经旧自绘 L4）。
+    pub fn apply_startup_mode_with_ctx(&mut self, ctx: &egui::Context) {
+        self.apply_startup_mode_inner(Some(ctx));
+    }
+
+    fn apply_startup_mode_inner(&mut self, ctx: Option<&egui::Context>) {
         use crate::config::StartupMode;
         match self.config.startup() {
             StartupMode::Welcome | StartupMode::Unknown => {}
@@ -3041,7 +3100,10 @@ pub fn default_save_name(doc: &Document) -> String {
                     });
                     if let Some(root) = found {
                         self.open_folder_path(&root);
+                    } else if let Some(ctx) = ctx {
+                        self.new_project(ctx);
                     } else {
+                        // 兼容旧无 ctx 调用（仅个别旧单元夹具）；真实生产 new() 始终走上面的原生选择器。
                         self.open_new_project_dialog();
                     }
                 } else {
@@ -3488,9 +3550,85 @@ pub fn default_save_name(doc: &Document) -> String {
         self.touch_recent();
     }
 
-    /// 新建工程：打开 lumen 自绘 L4 对话框（不再调用 Windows 原生选文件夹框，不会触发桌面权限框）。
-    pub fn new_project(&mut self, _ctx: &egui::Context) {
-        self.open_new_project_dialog();
+    /// 启动一个原生文件对话框（生产走后台 rfd 线程；无头可用 `native_dialog_test` 注入同路径结果）。
+    pub fn launch_native_dialog(&mut self, kind: crate::dialog::Kind, ctx: &egui::Context) {
+        if let Some((k, picked)) = self.native_dialog_test.take() {
+            if k == kind {
+                // 注入结果直接走与 poll 相同的业务落点；不写进程全局 SLOT，避免同进程并行测试互相串结果。
+                match &kind {
+                    crate::dialog::Kind::NewProjectFolder { .. } => {
+                        if let Some(path) = picked { self.new_project_at(&path); }
+                        return;
+                    }
+                    crate::dialog::Kind::OpenProjectFolder { .. } => {
+                        if let Some(path) = picked { self.open_existing_project_at(&path); }
+                        return;
+                    }
+                    _ => { crate::dialog::inject_result(kind, picked, ctx); return; }
+                }
+            }
+            self.native_dialog_test = Some((k, picked));
+        }
+        crate::dialog::spawn(kind, ctx.clone());
+    }
+
+    /// 新建工程：直接弹 Windows 原生文件夹选择器（后台 rfd，Medium 权限可用）；选中目录后由 poll → `new_project_at` 自动建/开工程。
+    /// 原自绘 L4 `open_new_project_dialog` 仅保留兼容旧用例，不再是任何产品入口。
+    pub fn new_project(&mut self, ctx: &egui::Context) {
+        let zh = self.lang == Lang::Zh;
+        self.launch_native_dialog(crate::dialog::Kind::NewProjectFolder { zh }, ctx);
+    }
+
+    /// 打开已有工程：原生选文件夹。必须真的含 `.lumen/project.json`；否则明确提示不是工程，绝不走 create、不碰磁盘。
+    pub fn open_project_prompt(&mut self, ctx: &egui::Context) {
+        let zh = self.lang == Lang::Zh;
+        self.launch_native_dialog(crate::dialog::Kind::OpenProjectFolder { zh }, ctx);
+    }
+
+    /// 原生选中目录后的「打开已有工程」落点（不新建、不破坏）。返回是否成功。
+    pub fn open_existing_project_at(&mut self, dir: &std::path::Path) -> bool {
+        let zh = self.lang == Lang::Zh;
+        if !lumen_store::project::manifest_path(dir).exists() {
+            self.last_error = Some(if zh {
+                format!("这不是 Lumen 工程：{} 里没有 .lumen/project.json。没有新建或改动任何文件。", dir.display())
+            } else {
+                format!("This isn't a Lumen project: no .lumen/project.json in {}. Nothing was created or changed.", dir.display())
+            });
+            return false;
+        }
+        match lumen_store::Project::open(dir) {
+            Ok(p) => {
+                self.attach_opened_project(p);
+                true
+            }
+            Err(e) => {
+                self.last_error = Some(if zh { format!("打开工程失败：{e}") } else { format!("Could not open project: {e}") });
+                false
+            }
+        }
+    }
+
+    fn attach_opened_project(&mut self, p: lumen_store::Project) {
+        let root_dir = p.root().to_path_buf();
+        let first_doc = p.docs().into_iter().find(|rel| !lumen_store::project::is_archived_path(rel) && root_dir.join(rel).is_file());
+        self.project = Some(p);
+        self.last_error = None;
+        self.sidebar.browse = None;
+        self.sidebar.forward.clear();
+        self.sidebar.mode = Some(crate::sidebar::Mode::Binder);
+        self.sidebar.expanded.clear();
+        self.sidebar.invalidate();
+        self.sidebar_open = true; // 打开/新建工程默认展开 Binder
+        self.board.was_open = false;
+        self.sidebar.trash_reveal = false;
+        self.trash_confirm = None;
+        // 打开已有工程：优先打开首个已有文档（不改写 manifest/不新增空稿）；没有可用文档才给工程内未命名稿。
+        if let Some(rel) = first_doc {
+            self.open_file_tab_raw(root_dir.join(rel));
+        } else {
+            self.ensure_blank_editing_doc();
+        }
+        self.touch_recent();
     }
 
     /// 在指定目录建工程（「新建工程…」选完目录后的落点；无头/CLI 也直接调这里）。
@@ -3513,19 +3651,8 @@ pub fn default_save_name(doc: &Document) -> String {
         };
         match opened {
             Ok(p) => {
-                self.project = Some(p);
-                self.last_error = None;
-                // 浏览根交还给工程（否则会停在上一本文档所在的文件夹）；切到 Binder 并清旧展开态。
-                self.sidebar.browse = None;
-                self.sidebar.forward.clear();
-                self.sidebar.mode = Some(crate::sidebar::Mode::Binder);
-                self.sidebar.expanded.clear();
-                self.sidebar.invalidate();
-                // 上一工程的板式缓存/文件树热区失效，下一帧按新工程根重建；不预设成任何板式视图。
-                self.board.was_open = false;
-                self.sidebar.trash_reveal = false;
-                self.trash_confirm = None;
-                self.ensure_blank_editing_doc();
+                self.attach_opened_project(p);
+                return;
             }
             Err(e) => self.last_error = Some(format!("新建工程失败：{e}")),
         }
@@ -4194,12 +4321,68 @@ pub fn default_save_name(doc: &Document) -> String {
         self.persist_config();
     }
 
-    /// F-02：切换专注模式。写回 config。
+    /// F-02 专注模式已从产品撤除：底层 `focus_mode` 字段仅保留 serde 兼容，本方法不再启用任何效果。
     pub fn toggle_focus_mode(&mut self) {
-        self.focus_mode = !self.focus_mode;
-        self.config.focus_mode = self.focus_mode;
-        self.persist_config();
+        self.focus_mode = false;
     }
+
+    /// 进入全屏：记录进入前视口几何（正常窗口用原 size/pos；最大化/缺失用默认小窗），再请求原生全屏。
+    pub fn enter_fullscreen(&mut self, ctx: &egui::Context) {
+        if self.fullscreen { return; }
+        let (inner, outer, vp_max) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.inner_rect, vp.outer_rect, vp.maximized.unwrap_or(false))
+        });
+        self.fullscreen_restore = Some(fullscreen_restore_from(inner, outer, self.maximized || vp_max));
+        self.fullscreen = true;
+        self.pending_drag_after_fullscreen = false;
+        self.suppress_drag_until_release = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+    }
+
+    /// 正常退出全屏（F11/菜单/退出按钮）：交回系统恢复普通窗口；清拖动 pending，不发 StartDrag。
+    pub fn exit_fullscreen(&mut self, ctx: &egui::Context) {
+        if !self.fullscreen { return; }
+        self.fullscreen = false;
+        self.fullscreen_restore = None;
+        self.pending_drag_after_fullscreen = false;
+        self.suppress_drag_until_release = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+    }
+
+    /// F11 / 菜单切换全屏。
+    pub fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        if self.fullscreen { self.exit_fullscreen(ctx); } else { self.enter_fullscreen(ctx); }
+    }
+
+    /// 全屏时在标题栏空白处按下拖动：立刻退出全屏、取消最大化、恢复进入前 size/pos（或合理小窗默认），
+    /// 设 pending；下一帧窗口已普通化且指针仍按住才发 StartDrag（避免在仍全屏时 StartDrag 卡死）。
+    pub fn leave_fullscreen_for_drag(&mut self, ctx: &egui::Context) {
+        if !self.fullscreen { return; }
+        self.fullscreen = false;
+        self.maximized = false;
+        let plan = fullscreen_drag_restore_plan(self.fullscreen_restore.take().as_ref());
+        for cmd in plan { ctx.send_viewport_cmd(cmd); }
+        self.pending_drag_after_fullscreen = true;
+        self.suppress_drag_until_release = true;
+    }
+
+    /// 每帧开头处理全屏拖动后续：仍按住 → 发一次 StartDrag；已松开/取消 → 清 pending/suppress，不残留。
+    fn pump_fullscreen_drag(&mut self, ctx: &egui::Context) {
+        let (down, any) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.any_down()));
+        if self.pending_drag_after_fullscreen {
+            self.pending_drag_after_fullscreen = false;
+            if down {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            } else {
+                self.suppress_drag_until_release = false;
+            }
+        }
+        if self.suppress_drag_until_release && !any {
+            self.suppress_drag_until_release = false;
+        }
+    }
+
 
     /// F-04：整理当前文档的中文排版（菜单 / 命令面板入口）。反馈走 toast。
     pub fn tidy_typography(&mut self) {
@@ -6121,24 +6304,16 @@ pub fn default_save_name(doc: &Document) -> String {
             self.zoom = (self.zoom - 0.1).clamp(0.5, 3.0);
         }
 
-        // F-01 / F-02：打字机 / 专注（必须排在 Ctrl+K 之前消费 Ctrl+Shift+K 这类更具体的组合）
+        // F-01：打字机（必须排在 Ctrl+K 之前消费 Ctrl+Shift+K 这类更具体的组合）；F-02 专注快捷键已撤除。
         let del_line_key = ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::K)
         });
         if del_line_key && !self.palette_open {
             self.doc_mut().delete_lines();
         }
-        let (tw_key, focus_key) = ctx.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::T),
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::G),
-            )
-        });
+        let tw_key = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::T));
         if tw_key && !self.palette_open {
             self.toggle_typewriter();
-        }
-        if focus_key && !self.palette_open {
-            self.toggle_focus_mode();
         }
         // F-03：Alt+↑/↓ 上移/下移段落；Ctrl+D 复制行（Ctrl+Shift+D 主题在上面已消费）
         let (move_up, move_down) = ctx.input_mut(|i| {
@@ -6181,8 +6356,8 @@ pub fn default_save_name(doc: &Document) -> String {
             self.palette_just_opened = self.palette_open;
             self.palette_armed = false;
         }
-        if ctrl_b && self.project.is_none() {
-            // 工程模式固定 Binder 单栏工程工作区，不再收起/展开；文件模式保留 Ctrl+B。
+        if ctrl_b {
+            // 批 A：撤销「工程固定单栏」；工程/文件两模式统一 Ctrl+B。
             self.sidebar_open = !self.sidebar_open;
         }
         // 注意：Ctrl+B 已经绑定"折叠侧栏"，加粗必须用别的键，否则一次按键两件事
@@ -6213,8 +6388,7 @@ pub fn default_save_name(doc: &Document) -> String {
         }
         // F11 全屏（对齐视图菜单里的那一项）
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
-            self.fullscreen = !self.fullscreen;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            self.toggle_fullscreen(ctx);
         }
         if undo_key && !self.palette_open {
             if self.deleted_file_undo.is_some() {
@@ -6287,10 +6461,6 @@ impl LumenApp {
             use lumen_core::TextBuffer;
             main && self.doc().show_welcome && self.doc().buffer.len_bytes() == 0 && !self.palette_open && !self.board_open
         };
-        // 最新方向：工程模式固定 Binder 常显单栏工程工作区（欢迎页仍无家具）；文件模式保留侧栏开关。
-        if main && self.project.is_some() && !welcome_now {
-            self.sidebar_open = true;
-        }
         if main && self.sidebar_open && !welcome_now {
             // 可拖拽改宽度：**不能**用 `exact_width`（它会覆盖拖拽结果），
             // 用 default_width + width_range，拖完把新宽度记回 `sidebar_w`
@@ -6843,6 +7013,7 @@ impl LumenApp {
             self.find_capped = false;
             self.find_error = None;
         }
+        self.pump_fullscreen_drag(ctx);
         // Deferred open for project search from menu/palette (opening click belongs to the menu, not outside).
         if self.pending_project_search_open {
             self.pending_project_search_open = false;
@@ -7226,6 +7397,8 @@ impl LumenApp {
                         }
                     }
                     crate::dialog::Kind::SaveProjectFolder => self.save_into_project(&path),
+                    crate::dialog::Kind::NewProjectFolder { .. } => self.new_project_at(&path),
+                    crate::dialog::Kind::OpenProjectFolder { .. } => { self.open_existing_project_at(&path); }
                     crate::dialog::Kind::ExportWord => {
                         self.export_to(lumen_convert::Target::Docx, &path)
                     }

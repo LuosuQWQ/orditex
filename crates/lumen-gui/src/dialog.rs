@@ -33,6 +33,10 @@ pub enum Kind {
     SaveAs,
     /// 「保存为项目」：先选一个目录
     SaveProjectFolder,
+    /// 原生「新建工程」：直接选一个文件夹，选中后在该目录新建/打开工程（不再走自绘 L4）。
+    NewProjectFolder { zh: bool },
+    /// 原生「打开工程」：选已有工程文件夹，必须含 `.lumen/project.json`，否则明确提示不是工程。
+    OpenProjectFolder { zh: bool },
 }
 
 static SLOT: Mutex<Option<(Kind, Option<PathBuf>)>> = Mutex::new(None);
@@ -122,6 +126,12 @@ pub fn spawn_save_as(ctx: egui::Context, name: Option<String>) {
     spawn(Kind::SaveAs, ctx);
 }
 
+/// 无头测试注入：把一个已经决定的结果（Some 选中路径 / None 取消）放进同一结果槽，让 app 走与真实原生框完全相同的 poll 路径。
+pub fn inject_result(kind: Kind, picked: Option<PathBuf>, ctx: &egui::Context) {
+    *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some((kind, picked));
+    ctx.request_repaint();
+}
+
 /// 弹一个对话框（不阻塞）。`ctx` 用来在结果回来时唤醒重绘。
 pub fn spawn(kind: Kind, ctx: egui::Context) {
     if busy() {
@@ -142,6 +152,12 @@ pub fn spawn(kind: Kind, ctx: egui::Context) {
                 .pick_file(),
             Kind::OpenFolder => file_dialog().pick_folder(),
             Kind::SaveProjectFolder => file_dialog().pick_folder(),
+            Kind::NewProjectFolder { zh } => file_dialog()
+                .set_title(if zh { "选择新工程的存放文件夹" } else { "Choose a folder for the new project" })
+                .pick_folder(),
+            Kind::OpenProjectFolder { zh } => file_dialog()
+                .set_title(if zh { "选择已有 Lumen 工程文件夹" } else { "Choose an existing Lumen project folder" })
+                .pick_folder(),
             Kind::ImportDocx => file_dialog().add_filter("Word", &["docx"]).pick_file(),
             Kind::InsertImage | Kind::ReselectImage { .. } => {
                 file_dialog().add_filter("Images", &["png", "jpg", "jpeg"]).pick_file()

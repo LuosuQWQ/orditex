@@ -281,7 +281,8 @@ fn new_project_dialog_fades_in_without_moving_hits_or_delaying_close() {
     let mut h = H::new_editing();
     h.app.motion_override = Some(Policy::Gentle);
     let _ = h.idle();
-    h.app.new_project(&h.ctx);
+    // 批 A：产品新建工程改为原生选择器；这里直接打开保留的自绘组件，仅继续验证 L4 淡入动效能力。
+    h.app.open_new_project_dialog();
     let _ = h.idle();
     let o0 = h.idle();
     let hits0 = h.app.new_project_dlg.hits.panel;

@@ -173,14 +173,14 @@ fn project_mode_shows_archive_folder_and_tail_not_trash() {
     let mk = |key: &str, kind: lumen_gui::sidebar::RowKind, archived: bool, locked: bool| lumen_gui::sidebar::Row { key: key.into(), title: key.into(), depth: 0, kind, has_children: false, expanded: false, label: None, status: None, words: 0, favorite: false, path: None, prev_sibling: None, archived, locked };
     use lumen_gui::sidebar::actions::{menu_for, MenuAction, TailIcon};
     let plain = mk("丙.md", lumen_gui::sidebar::RowKind::Doc, false, false);
-    assert_eq!(menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Rename, MenuAction::Archive, MenuAction::Lock]);
+    assert_eq!(menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Rename, MenuAction::OpenInspector, MenuAction::Archive, MenuAction::Lock]);
     assert_eq!(TailIcon::Archive, hit.icon);
     let locked = mk("乙.md", lumen_gui::sidebar::RowKind::Doc, false, true);
-    assert_eq!(menu_for(&locked, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Unlock]);
+    assert_eq!(menu_for(&locked, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::OpenInspector, MenuAction::Unlock]);
     let arch_doc = mk(".lumen/archive/甲.md", lumen_gui::sidebar::RowKind::Doc, true, false);
-    assert_eq!(menu_for(&arch_doc, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive, MenuAction::Delete], "归档中的文档可还原或右键删除");
+    assert_eq!(menu_for(&arch_doc, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive, MenuAction::OpenInspector, MenuAction::Delete], "归档中的文档可还原、检查或右键删除");
     let arch_folder = mk(".lumen/archive", lumen_gui::sidebar::RowKind::Archive, false, false);
-    assert_eq!(menu_for(&arch_folder, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::ClearArchive, MenuAction::DeleteArchive]);
+    assert_eq!(menu_for(&arch_folder, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::ClearArchive], "归档箱只能清空，不提供删除文件夹");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -210,9 +210,9 @@ fn file_mode_has_no_tail_and_right_click_delete_is_undoable_in_app() {
     h.right_click_at(row.center());
     let menu_rect = h.app.sidebar.menu_hits.expect("右键应弹菜单");
     let menu = h.app.sidebar.menu.clone().expect("菜单状态");
-    assert_eq!(menu.items.iter().map(|i| i.action).collect::<Vec<_>>(), vec![lumen_gui::sidebar::actions::MenuAction::Open, lumen_gui::sidebar::actions::MenuAction::Rename, lumen_gui::sidebar::actions::MenuAction::Delete]);
-    assert_eq!(menu.items[2].action.label(true), "删除");
-    let first = Rect::from_min_size(egui::pos2(menu_rect.left() + 4.0, menu_rect.top() + 4.0 + 2.0 * lumen_gui::sidebar::actions::MENU_ROW_H), Vec2::new(lumen_gui::sidebar::actions::MENU_W - 8.0, lumen_gui::sidebar::actions::MENU_ROW_H));
+    assert_eq!(menu.items.iter().map(|i| i.action).collect::<Vec<_>>(), vec![lumen_gui::sidebar::actions::MenuAction::Open, lumen_gui::sidebar::actions::MenuAction::Rename, lumen_gui::sidebar::actions::MenuAction::OpenInspector, lumen_gui::sidebar::actions::MenuAction::Delete]);
+    assert_eq!(menu.items[3].action.label(true), "删除");
+    let first = Rect::from_min_size(egui::pos2(menu_rect.left() + 4.0, menu_rect.top() + 4.0 + 3.0 * lumen_gui::sidebar::actions::MENU_ROW_H), Vec2::new(lumen_gui::sidebar::actions::MENU_W - 8.0, lumen_gui::sidebar::actions::MENU_ROW_H));
     let _ = h.click_at(first.center());
     let hits = h.app.sidebar.confirm_hits.expect("删除应先确认");
     let _ = h.click_at(hits.ok.center());
@@ -265,7 +265,7 @@ fn project_mode_is_fixed_binder_single_workspace_while_file_mode_keeps_sidebar_t
     f.chord(ctrl(), Key::B);
     assert!(f.app.sidebar_open);
 
-    // 工程模式：Binder 常显，不画左侧切换按钮，Ctrl+B 不能隐藏成双栏/单栏切换。
+    // 批 A：工程模式恢复同款侧栏按钮 + Ctrl+B；默认展开，可折叠成正文占满，再展开。欢迎页仍无按钮。
     let dir = root("single-project");
     std::fs::write(dir.join("章.md"), "# 章\n").unwrap();
     let project = Project::create(&dir, "唯一工程").unwrap();
@@ -275,21 +275,27 @@ fn project_mode_is_fixed_binder_single_workspace_while_file_mode_keeps_sidebar_t
     h.app.sidebar_open = true;
     h.app.sidebar.invalidate();
     let out = h.settle(4);
-    assert!(h.app.sidebar_open, "工程模式 Binder 常显");
-    assert!(h.app.sidebar_toggle_hit == Rect::NOTHING, "工程模式不再画标签栏收起/展开按钮：{:?}", h.app.sidebar_toggle_hit);
-    assert!(!texts_in(&out, Rect::from_min_size(Pos2::new(theme::TITLE_BAR_H, theme::TITLE_BAR_H), Vec2::new(60.0, theme::TAB_BAR_H))).iter().any(|t| t == "‹" || t == "›"), "工程标签栏左侧不画切换箭头");
+    assert!(h.app.sidebar_open, "工程默认展开 Binder");
+    let th = h.app.sidebar_toggle_hit;
+    assert!(th.width() >= 24.0 && (th.left() - (h.app.sidebar_w + 6.0)).abs() < 1.5, "工程模式标签栏最左画同款侧栏按钮：{th:?}");
+    assert!(texts_in(&out, th.expand(2.0)).iter().any(|t| t == "‹"), "展开时按钮画收起箭头 ‹");
     assert_eq!(h.app.sidebar.footer_hits.ids(), vec!["new_file", "new_dir", "archive", "lock"], "工程 Binder 真实显示");
-    // 即使内部状态被旧快捷键/外部改成 false，工程渲染仍强制 Binder 常显。
-    h.app.sidebar_open = false;
+    let _ = h.click_at(th.center());
     let _ = h.settle(3);
-    assert!(h.app.sidebar_open, "工程模式应强制 Binder 常显");
+    assert!(!h.app.sidebar_open, "点工程侧栏按钮应折叠成正文占满");
+    let th2 = h.app.sidebar_toggle_hit;
+    assert!(th2.width() >= 24.0 && th2.left() < 40.0, "折叠后按钮仍在标签栏最左（窗口左缘）：{th2:?}");
+    let out = h.idle();
+    assert!(texts_in(&out, th2.expand(2.0)).iter().any(|t| t == "›"), "折叠后按钮画展开箭头 ›");
+    let nodes = a11y(&mut h, 4);
+    assert!(nodes.iter().any(|n| n.name == "展开侧栏"), "折叠后 a11y 提供展开侧栏：{nodes:?}");
+    let _ = h.click_at(th2.center());
+    let _ = h.settle(3);
+    assert!(h.app.sidebar_open, "再点工程侧栏按钮恢复 Binder");
     h.chord(ctrl(), Key::B);
-    h.settle(2);
-    assert!(h.app.sidebar_open, "工程模式 Ctrl+B 不再隐藏侧栏");
-    // 菜单/命令面板切换也没有工程模式入口：直接调仍是工程则不改。
-    let mut nodes = a11y(&mut h, 4);
-    assert!(!nodes.iter().any(|n| n.name == "收起侧栏" || n.name == "展开侧栏"), "工程模式 a11y 不应有侧栏收起/展开按钮：{nodes:?}");
-    let _ = &mut nodes;
+    assert!(!h.app.sidebar_open, "工程模式 Ctrl+B 折叠");
+    h.chord(ctrl(), Key::B);
+    assert!(h.app.sidebar_open, "工程模式 Ctrl+B 再展开");
     // 仍无旧悬浮 hover 把手。
     let old_edge = Pos2::new(h.app.sidebar_w - 2.0, 180.0);
     let _ = h.frame(vec![Event::PointerMoved(old_edge)]);
@@ -302,39 +308,45 @@ fn project_mode_is_fixed_binder_single_workspace_while_file_mode_keeps_sidebar_t
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ============================================================ 4. 新建工程：自绘对话框可视化「选择文件夹…」回填位置；取消不改输入；仍可直接编辑
+// ============================================================ 4. 批 A：新建工程走原生目录选择器（注入同 poll 路径）；选中自动建/开工程并给空白稿，取消无副作用；不再打开自绘 L4
 #[test]
-fn new_project_dialog_has_visual_folder_picker_that_fills_location_and_cancel_keeps_input() {
-    let base = root("pick-folder");
-    let picked = base.join("我选的文件夹");
+fn new_project_uses_native_folder_picker_and_never_opens_legacy_dialog() {
+    let base = root("native-new-project");
+    let picked = base.join("我选的新工程");
     std::fs::create_dir_all(&picked).unwrap();
     let mut h = H::new_editing();
+    h.app.last_error = Some("旧错误".into());
+    h.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectFolder { zh: true }, Some(picked.clone())));
     h.app.new_project(&h.ctx);
-    let out = h.settle(3);
-    let hits = h.app.new_project_dlg.hits.clone();
-    assert!(hits.pick_folder.width() >= 100.0 && hits.pick_folder.height() >= 26.0 && hits.panel.contains_rect(hits.pick_folder), "对话框应有清晰的『选择文件夹…』按钮：{:?} panel={:?}", hits.pick_folder, hits.panel);
-    assert!(painted(&out).contains("选择文件夹…"), "中文对话框应画选择文件夹按钮");
-    let nodes = a11y(&mut h, 5);
-    assert!(has_node(&nodes, "Button", "选择文件夹…"), "a11y 应有选择文件夹按钮：{nodes:?}");
-    // 注入选中目录 → 点按钮 → 位置回填、对话框仍在、尚未创建工程。
-    h.app.new_project_dlg.pick_folder_override = Some(Some(picked.clone()));
-    let _ = h.click_at(h.app.new_project_dlg.hits.pick_folder.center());
-    let _ = h.settle(3);
-    assert_eq!(h.app.new_project_dlg.location, picked.to_string_lossy(), "选中文件夹应回填位置文本框");
-    assert!(h.app.new_project_dlg.open && h.app.project.is_none(), "选择文件夹不等于创建工程");
-    assert!(h.app.new_project_dlg.pick_folder_override.is_none());
-    // 注入取消 → 不改已有输入。
-    h.app.new_project_dlg.location = "C:\\一些\\手动路径".to_string();
-    h.app.new_project_dlg.pick_folder_override = Some(None);
-    let _ = h.click_at(h.app.new_project_dlg.hits.pick_folder.center());
-    let _ = h.settle(3);
-    assert_eq!(h.app.new_project_dlg.location, "C:\\一些\\手动路径", "原生框取消不应改变已填路径");
-    assert!(h.app.new_project_dlg.open);
-    // 英文界面按钮也本地化且可访问。
-    h.app.lang = lumen_gui::i18n::Lang::En;
-    let out = h.settle(2);
-    assert!(painted(&out).contains("Choose folder…"));
-    let nodes = a11y(&mut h, 4);
-    assert!(has_node(&nodes, "Button", "Choose folder…"));
+    assert!(!h.app.new_project_dlg.open, "产品入口不得再打开旧自绘 L4");
+    let out = h.settle(4);
+    assert!(h.app.project.as_ref().map(|p| p.root() == picked.as_path()).unwrap_or(false), "选中目录后应自动建工程：{:?}", h.app.last_error);
+    assert!(picked.join(".lumen/project.json").is_file());
+    assert!(h.app.last_error.is_none());
+    assert!(h.app.sidebar_open && h.app.sidebar.mode() == lumen_gui::sidebar::Mode::Binder);
+    assert!(!h.app.doc().show_welcome && h.app.doc().buffer.len_bytes() == 0 && !h.app.doc().readonly, "应给可写空白稿");
+    assert!(h.app.doc().path.as_ref().map(|p| p.starts_with(&picked)).unwrap_or(false), "空白稿落进新工程");
+    // 取消（None）：不创建任何东西、不报错、不改旧工程状态。
+    let base2 = root("native-cancel");
+    let target = base2.join("取消不应创建");
+    let mut c = H::new_editing();
+    c.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectFolder { zh: true }, None));
+    c.app.new_project(&c.ctx);
+    let _ = c.settle(3);
+    assert!(c.app.project.is_none() && !target.exists(), "取消不建工程");
+    assert!(!c.app.new_project_dlg.open && c.app.last_error.is_none());
+    // 英文标题走同一个 Kind 本地化分支；注入选中已有工程目录则打开它（保留内容）。
+    let en = base.join("Existing En");
+    std::fs::create_dir_all(&en).unwrap();
+    std::fs::write(en.join("Chapter.md"), "# Keep me\n").unwrap();
+    let _ = Project::create(&en, "Existing En").unwrap();
+    let mut e = H::new_editing();
+    e.app.lang = lumen_gui::i18n::Lang::En;
+    e.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectFolder { zh: false }, Some(en.clone())));
+    e.app.new_project(&e.ctx);
+    let _ = e.settle(4);
+    assert!(e.app.project.as_ref().map(|p| p.root() == en.as_path()).unwrap_or(false));
+    assert!(en.join("Chapter.md").is_file() && std::fs::read_to_string(en.join("Chapter.md")).unwrap().contains("Keep me"));
     let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&base2);
 }

@@ -119,7 +119,8 @@ impl H {
     }
 
     fn open(&mut self) -> FullOutput {
-        self.app.new_project(&self.ctx);
+        // 批 A：产品入口已改为原生文件夹选择器；这批自绘 L4 用例保留为退役组件的回归，直接调旧打开器。
+        self.app.open_new_project_dialog();
         self.settle(3)
     }
 

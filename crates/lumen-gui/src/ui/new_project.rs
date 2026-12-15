@@ -179,7 +179,7 @@ fn open_existing_id() -> egui::Id { egui::Id::new("new_project_open_existing") }
 fn pick_folder_id() -> egui::Id { egui::Id::new("new_project_pick_folder") }
 impl LumenApp {
     /// 打开 L4 自绘新建工程对话框：默认名 `未命名工程.lumen`，默认位置真实文档目录，名称聚焦并全选。
-    pub(crate) fn open_new_project_dialog(&mut self) {
+    pub fn open_new_project_dialog(&mut self) {
         let mut st = NewProjectState::default();
         st.open = true;
         st.name = DEFAULT_NAME.to_string();

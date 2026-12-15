@@ -191,14 +191,15 @@ fn welcome_is_minimal_two_actions_without_templates_or_furniture_and_buttons_wor
     assert!(d.buffer.slice(0..d.buffer.len_bytes()).to_string().contains("直接写"), "编辑器应立即可写");
     assert!(a.app.welcome.new_text_hit == Rect::NOTHING, "离开欢迎页后热区应清空");
 
-    // 点「新建工程…」：打开 L4 自绘对话框，不走原生 picker。
+    // 批 A：点「新建工程…」走原生文件夹选择器（注入取消走同 poll 路径）；旧自绘 L4 不再出现。
     let mut b = H::new();
+    b.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectFolder { zh: true }, None));
     let r = b.app.welcome.new_project_hit;
     let _ = b.click_at(r.center());
     let _ = b.settle(3);
-    assert!(b.app.new_project_dlg.open, "欢迎页的新建工程按钮应打开自绘对话框");
-    assert!(b.app.pending_dialog.is_none() && b.app.project.is_none());
-    assert_eq!(b.app.new_project_dlg.name, "未命名工程.lumen");
+    assert!(!b.app.new_project_dlg.open, "欢迎页新建工程不再打开旧自绘对话框");
+    assert!(b.app.native_dialog_test.is_none(), "应请求了原生新建工程目录选择（注入结果已被同一 poll 消费）");
+    assert!(b.app.pending_dialog.is_none() && b.app.project.is_none() && b.app.last_error.is_none(), "取消选择无副作用");
 }
 
 // ============================================================ B. 启动模式配置：默认欢迎、三档读写、旧 show_welcome 兼容、真实 save/load
@@ -272,15 +273,16 @@ fn startup_modes_apply_to_real_app_state_welcome_file_project_recent_and_dialog_
     assert!(f.doc_text().contains("文件模式直接写"), "文件模式能立刻编辑");
     let _ = out;
 
-    // Project：没有可用最近工程 → 打开自绘新建工程对话框（不是原生 picker）。
+    // Project：没有可用最近工程 → 直接请求原生新建工程文件夹选择（注入取消）；不打开旧自绘 L4。
     let mut p = H::new();
+    p.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectFolder { zh: true }, None));
     p.app.config.set_startup(StartupMode::Project);
     p.app.recent = vec![];
-    p.app.apply_startup_mode();
+    p.app.apply_startup_mode_with_ctx(&p.ctx);
     let _ = p.settle(2);
-    assert!(p.app.project.is_none() && p.app.new_project_dlg.open, "无最近工程应打开新建工程对话框");
-    assert!(p.app.pending_dialog.is_none());
-    assert_eq!(p.app.new_project_dlg.name, "未命名工程.lumen");
+    assert!(p.app.project.is_none() && !p.app.new_project_dlg.open, "无最近工程应走原生新建选择、不弹旧自绘");
+    assert!(p.app.native_dialog_test.is_none(), "原生新建请求已发出");
+    assert!(p.app.pending_dialog.is_none() && p.app.last_error.is_none(), "取消无副作用");
 
     // Project：有可用最近工程（空工程无文档）→ 直接打开它，并给空白未命名稿；Ctrl+S 直接存进该工程。
     let dir = root("recent-empty");
@@ -308,11 +310,13 @@ fn startup_modes_apply_to_real_app_state_welcome_file_project_recent_and_dialog_
 
     // 最近记录只有死链 → 视作没有可用最近工程，落回新建工程对话框。
     let mut dead = H::new();
+    dead.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectFolder { zh: true }, None));
     dead.app.config.set_startup(StartupMode::Project);
     dead.app.recent = vec![lumen_gui::session::RecentProject { path: "Z:\\definitely-missing-lumen-dir".into(), title: "不在".into(), opened_at: 1, tabs: 0 }];
-    dead.app.apply_startup_mode();
+    dead.app.apply_startup_mode_with_ctx(&dead.ctx);
     let _ = dead.settle(2);
-    assert!(dead.app.project.is_none() && dead.app.new_project_dlg.open, "死链最近工程不应崩/卡住，应给新建对话框");
+    assert!(dead.app.project.is_none() && !dead.app.new_project_dlg.open, "死链最近工程不应崩/卡住，应请求原生新建选择");
+    assert!(dead.app.native_dialog_test.is_none() && dead.app.last_error.is_none(), "已请求原生选择；取消不报错");
 }
 
 // ============================================================ C. 新建工程成功 → active 立即空白未命名、非欢迎、可编辑、Ctrl+S 存进新工程
@@ -323,16 +327,15 @@ fn new_project_success_opens_blank_editable_active_doc_and_ctrl_s_saves_inside_p
     std::fs::create_dir_all(&loc).unwrap();
     let mut h = H::new(); // 欢迎起页
     assert!(h.app.doc().show_welcome);
+    // 批 A：原生选择器选中已有文件夹「我的新书」→ 自动在该目录创建工程并给空白稿（无需自绘名称/位置）。
+    let root_dir = loc.join("我的新书");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    h.app.native_dialog_test = Some((lumen_gui::dialog::Kind::NewProjectFolder { zh: true }, Some(root_dir.clone())));
     h.app.new_project(&h.ctx);
-    let _ = h.settle(3);
-    h.type_text("我的新书");
-    assert_eq!(h.app.new_project_dlg.name, "我的新书", "默认全选后直接键入改名");
-    h.app.new_project_dlg.location = loc.to_string_lossy().into_owned();
-    h.tap(Key::Enter);
-    let out = h.settle(4);
-    let root_dir = loc.join("我的新书.lumen");
-    assert!(h.app.project.as_ref().map(|p| p.root() == root_dir.as_path()).unwrap_or(false), "工程应建好");
-    assert!(!h.app.new_project_dlg.open);
+    let _ = h.settle(4);
+    let out = h.settle(2);
+    assert!(h.app.project.as_ref().map(|p| p.root() == root_dir.as_path()).unwrap_or(false), "工程应建好：{:?}", h.app.last_error);
+    assert!(!h.app.new_project_dlg.open && h.app.native_dialog_test.is_none(), "走原生选择路径，未打开旧 L4");
     // 直接是空白未命名编辑稿，不是欢迎页，也不是旧草稿。
     let d = h.app.doc();
     assert!(!d.show_welcome, "建完工程应清欢迎页");

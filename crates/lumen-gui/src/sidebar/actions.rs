@@ -858,6 +858,8 @@ pub enum MenuAction {
     Delete,
     /// F-24：把归档区里的文档还原回原相对位置
     RestoreArchive,
+    /// 批 A：检查器入口迁到侧栏文档右键（打开该文档并打开检查器浮层）。
+    OpenInspector,
 }
 
 impl MenuAction {
@@ -885,6 +887,8 @@ impl MenuAction {
             (MenuAction::Delete, false) => "Delete",
             (MenuAction::RestoreArchive, true) => "还原到原位置",
             (MenuAction::RestoreArchive, false) => "Restore to original location",
+            (MenuAction::OpenInspector, true) => "检查器…",
+            (MenuAction::OpenInspector, false) => "Inspector…",
         }
     }
     /// 会不会弹「确认 / 取消」卡片（删除类都要二次确认）。
@@ -905,24 +909,26 @@ pub struct MenuItem {
 ///   归档文件夹给「清空归档」「删除」。**没有删除文档这一项**（用户 #4）。
 /// - **文件模式**：给「删除」（和底栏那个删除按钮一致）。
 pub fn menu_for(row: &Row, project_mode: bool) -> Vec<MenuItem> {
+    let inspect = MenuItem { action: MenuAction::OpenInspector, enabled: true };
     if project_mode {
         match row.kind {
-            // 最新方向：工程模式是归档。归档中文档可还原，也可右键删除（从工程文件中真正移除）。
-            RowKind::Archive => vec![
-                MenuItem { action: MenuAction::ClearArchive, enabled: true },
-                MenuItem { action: MenuAction::DeleteArchive, enabled: true },
-            ],
+            // 批 A：归档箱只可清空；不可删除归档文件夹本身（底层 DeleteArchive 保留但 GUI 不再给出/调用）。
+            RowKind::Archive => vec![MenuItem { action: MenuAction::ClearArchive, enabled: true }],
+            // 归档中的文档：可还原、可检查、可右键真正删除。
             RowKind::Doc if row.archived => vec![
                 MenuItem { action: MenuAction::RestoreArchive, enabled: true },
+                inspect,
                 MenuItem { action: MenuAction::Delete, enabled: true },
             ],
             RowKind::Doc if row.locked => vec![
                 MenuItem { action: MenuAction::Open, enabled: true },
+                inspect,
                 MenuItem { action: MenuAction::Unlock, enabled: true },
             ],
             RowKind::Doc => vec![
                 MenuItem { action: MenuAction::Open, enabled: true },
                 MenuItem { action: MenuAction::Rename, enabled: true },
+                inspect,
                 MenuItem { action: MenuAction::Archive, enabled: true },
                 MenuItem { action: MenuAction::Lock, enabled: true },
             ],
@@ -938,6 +944,7 @@ pub fn menu_for(row: &Row, project_mode: bool) -> Vec<MenuItem> {
         vec![
             MenuItem { action: MenuAction::Open, enabled: true },
             MenuItem { action: MenuAction::Rename, enabled: true },
+            inspect,
             MenuItem { action: MenuAction::Delete, enabled: true },
         ]
     } else if row.kind == RowKind::Folder {
@@ -951,6 +958,17 @@ pub fn menu_for(row: &Row, project_mode: bool) -> Vec<MenuItem> {
     } else {
         Vec::new()
     }
+}
+
+/// 侧栏列表空白处（无行 key）的工程/文件浏览根动作：新建文件 / 新建文件夹。服务端用 ROOT_MENU_KEY 表示无行根。
+pub const ROOT_MENU_KEY: &str = "__sidebar_root__";
+
+pub fn root_menu_for(project_mode: bool) -> Vec<MenuItem> {
+    let _ = project_mode;
+    vec![
+        MenuItem { action: MenuAction::NewFile, enabled: true },
+        MenuItem { action: MenuAction::NewFolder, enabled: true },
+    ]
 }
 
 /// 菜单这一帧的状态（`Some` = 菜单开着）
@@ -1300,9 +1318,15 @@ pub fn run_menu_action(app: &mut LumenApp, key: &str, action: MenuAction, now: f
         }
         MenuAction::NewFile | MenuAction::NewFolder => {
             let is_dir = matches!(action, MenuAction::NewFolder);
+            let is_root = key == ROOT_MENU_KEY;
             let is_project_folder = app.project.is_some() && app.sidebar.mode() == Mode::Binder;
             let target_row = app.sidebar.rows.iter().find(|r| r.key == key && r.kind == RowKind::Folder).cloned();
-            let base: Option<std::path::PathBuf> = if is_project_folder {
+            let base: Option<std::path::PathBuf> = if is_root && is_project_folder {
+                app.project.as_ref().map(|p| p.root().to_path_buf())
+            } else if is_root {
+                // 文件模式空白处：建在当前浏览根；没有显式 browse 时用 sidebar_root 的兜底根。
+                app.sidebar.browse.clone().or_else(|| app.sidebar_root())
+            } else if is_project_folder {
                 app.project.as_ref().map(|p| p.root().join(key.replace('/', std::path::MAIN_SEPARATOR_STR)))
             } else {
                 target_row.and_then(|r| r.path).map(|p| if p.is_file() { p.parent().map(|x| x.to_path_buf()).unwrap_or(p) } else { p })
@@ -1323,14 +1347,32 @@ pub fn run_menu_action(app: &mut LumenApp, key: &str, action: MenuAction, now: f
         }
         MenuAction::Delete => ask_confirm(app, ConfirmKind::DeleteRow(key.to_string()), now),
         MenuAction::ClearArchive => ask_confirm(app, ConfirmKind::ClearArchive, now),
-        MenuAction::DeleteArchive => ask_confirm(app, ConfirmKind::DeleteArchive, now),
+        // 批 A：归档文件夹本身不可从 GUI 删除；即使旧测试/调用者直接派发也不触发确认或删盘。底层 Project::delete_archive 仍保留。
+        MenuAction::DeleteArchive => {}
         MenuAction::RestoreArchive => {
             app.restore_archived_row(key);
+        }
+        MenuAction::OpenInspector => {
+            // 先打开这份文档（标签路径同步），再打开现有检查器浮层；归档/锁定/文件模式文档同样可检查。
+            super::view::open_row(app, key);
+            app.inspector_open_panel();
         }
     }
 }
 
 /// 右键某一行：算出菜单内容并打开。
+/// 列表空白处右键：不带行 key 的根动作（工程根/文件浏览根 新建文件、新建文件夹）。
+pub fn open_root_menu(app: &mut LumenApp, at: egui::Pos2) {
+    let project_mode = app.project.is_some() && app.sidebar.mode() == Mode::Binder;
+    let has_root = if project_mode { app.project.is_some() } else if app.sidebar.mode() == Mode::Files { app.sidebar.browse.clone().or_else(|| app.sidebar_root()).map(|p| p.is_dir()).unwrap_or(false) } else { false };
+    if !has_root {
+        app.sidebar.menu = None;
+        return;
+    }
+    let items = root_menu_for(project_mode);
+    app.sidebar.menu = Some(MenuState { key: ROOT_MENU_KEY.to_string(), at, items });
+}
+
 pub fn open_menu(app: &mut LumenApp, row: &Row, at: egui::Pos2) {
     let project_mode = app.project.is_some() && app.sidebar.mode() == Mode::Binder;
     let items = menu_for(row, project_mode);

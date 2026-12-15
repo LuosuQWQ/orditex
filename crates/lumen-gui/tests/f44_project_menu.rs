@@ -228,7 +228,6 @@ const PROJECT_ONLY: &[Entry] = &[
     Entry { menu_zh: "项目内替换…", menu_en: "Replace in project…", pal_id: "edit.project_replace", pal_zh: "项目内替换（全库替换）", pal_en: "Replace in project (whole project)", shortcut: Some("edit.project_replace"), action: titlebar::MenuAction::ShowReplace },
     Entry { menu_zh: "版本历史…", menu_en: "Version history…", pal_id: "view.history", pal_zh: "版本历史（快照）", pal_en: "Version history (snapshots)", shortcut: Some("view.history"), action: titlebar::MenuAction::ShowHistory },
     Entry { menu_zh: "回收站…", menu_en: "Trash…", pal_id: "view.trash", pal_zh: "回收站", pal_en: "Trash", shortcut: None, action: titlebar::MenuAction::ShowTrash },
-    Entry { menu_zh: "检查器…", menu_en: "Inspector…", pal_id: "view.inspector", pal_zh: "检查器（文档元数据）", pal_en: "Inspector (document metadata)", shortcut: Some("view.inspector"), action: titlebar::MenuAction::ShowInspector },
     Entry { menu_zh: "连续预览…", menu_en: "Continuous preview…", pal_id: "view.collection", pal_zh: "连续预览", pal_en: "Continuous preview", shortcut: Some("view.collection"), action: titlebar::MenuAction::ShowCollection },
     Entry { menu_zh: "写作统计…", menu_en: "Writing stats…", pal_id: "view.stats", pal_zh: "写作统计", pal_en: "Writing stats", shortcut: None, action: titlebar::MenuAction::ShowStats },
     Entry { menu_zh: "卡片", menu_en: "Corkboard", pal_id: "view.board", pal_zh: "卡片", pal_en: "Corkboard", shortcut: Some("view.board"), action: titlebar::MenuAction::ShowBoard },
@@ -313,14 +312,14 @@ fn file_mode_hides_switch_project_menu_and_scoped_palette() {
     for e in PROJECT_ONLY {
         assert!(!ids.contains(&e.pal_id), "无工程时命令面板不该出现工程动作 {}：{ids:?}", e.pal_id);
     }
-    for keep in ["project.new", "doc.new", "doc.open", "doc.save", "fmt.bold", "fmt.heading", "fmt.quote", "fmt.list_bullet", "ui.detach", "ui.toggle_sidebar", "ui.toggle_lang", "ui.render_mode", "ui.theme", "ui.prefs", "ui.typewriter", "ui.focus", "edit.tidy_typography", "edit.insert_image", "doc.export_docx", "doc.import_docx"] {
+    for keep in ["project.new", "project.open", "doc.new", "doc.open", "doc.save", "fmt.bold", "fmt.heading", "fmt.quote", "fmt.list_bullet", "ui.detach", "ui.toggle_sidebar", "ui.toggle_lang", "ui.render_mode", "ui.theme", "ui.prefs", "ui.typewriter", "edit.tidy_typography", "edit.insert_image", "doc.export_docx", "doc.import_docx"] {
         assert!(ids.contains(&keep), "无工程时命令面板丢了通用动作 {keep}：{ids:?}");
     }
     let all_schema = palette::all_items_for_test();
     assert!(all_schema.iter().any(|(id, ..)| *id == "project.new"));
     assert!(all_schema.iter().any(|(id, ..)| *id == "view.board"), "完整命令表仍供模式/文档测试检查");
     // 产品简化批三：人物与设定、收藏/保存的搜索、大纲都不再有命令面板入口（连全量表也没有）。
-    for gone in ["view.mentions", "view.favorites", "view.saved_searches", "view.outline", "ui.favorite", "project.favorite"] {
+    for gone in ["view.mentions", "view.favorites", "view.saved_searches", "view.outline", "ui.favorite", "project.favorite", "ui.focus", "view.inspector"] {
         assert!(!all_schema.iter().any(|(id, ..)| *id == gone), "已撤功能不该留在命令表：{gone}");
     }
     assert!(!shortcuts::ALL.iter().any(|s| s.id == "view.mentions" || s.keys == "Ctrl+Shift+M"), "Ctrl+Shift+M 人物与设定快捷键已撤（Ctrl+M 换档仍保留）");
@@ -443,12 +442,14 @@ fn project_mode_menu_items_have_consistent_names_keys_and_two_state_view_switch(
             assert!(sc.en.contains(en_core), "{} shortcut en「{}」missing「{}」", sid, sc.en, en_core);
         }
     }
-    for keep in [MenuAction::CycleMode, MenuAction::ToggleToolbar, MenuAction::ToggleLineNumbers, MenuAction::ToggleSidebar, MenuAction::Palette, MenuAction::ToggleFullscreen, MenuAction::ToggleTypewriter, MenuAction::ToggleFocus, MenuAction::ToggleSpell, MenuAction::ToggleTheme] {
+    for keep in [MenuAction::CycleMode, MenuAction::ToggleToolbar, MenuAction::ToggleLineNumbers, MenuAction::ToggleSidebar, MenuAction::Palette, MenuAction::ToggleFullscreen, MenuAction::ToggleTypewriter, MenuAction::ToggleSpell, MenuAction::ToggleTheme] {
         assert!(view_actions.contains(&keep), "有工程时视图仍应保留通用项 {keep:?}");
     }
     for keep in [MenuAction::Undo, MenuAction::Redo, MenuAction::Find, MenuAction::Replace, MenuAction::NormalizeCjk, MenuAction::InsertImage] {
         assert!(edit_actions.contains(&keep), "有工程时编辑仍应保留通用项 {keep:?}");
     }
+    assert!(!view_actions.contains(&MenuAction::ToggleFocus), "批 A：专注模式入口已撤除");
+    assert!(!menu_items(&h.app, 4).iter().any(|i| i.3 == MenuAction::ShowInspector), "批 A：检查器迁到侧栏右键");
 
     // 中文 a11y：工程菜单节点 + 顶栏三枚 RadioButton 及选中态。
     let nodes = collect_a11y(&mut h, 6);
@@ -630,57 +631,57 @@ fn closing_or_switching_project_hides_then_restores_project_only_entries() {
     let _ = std::fs::remove_dir_all(&b);
 }
 
-// ============================================================ 5. 新建工程入口：文件菜单顶部 + palette project.new；走 L4 自绘对话框
+// ============================================================ 5. 批 A：新建工程入口→原生文件夹选择器（后台 rfd，经同 poll 结果注入）；旧自绘 L4 不再由产品入口打开
 
 #[test]
 fn new_project_entry_sits_atop_file_menu_and_creates_a_binder_project_from_file_mode() {
+    use lumen_gui::dialog::Kind;
     let base = root("new-via-menu");
     let loc = base.join("documents-like");
     std::fs::create_dir_all(&loc).unwrap();
     let mut h = H::new(1280.0, 800.0);
     assert!(h.app.project.is_none());
-    // 文件菜单第一项；无快捷键但可见；两种语言都命名清楚。
+    // 文件菜单：新建工程…居首，紧接「打开工程…」，再是原「新建」。
     let file = menu_items(&h.app, 1);
     assert_eq!(file[0].0, "新建工程…", "文件菜单顶部应是新建工程：{:?}", file.iter().map(|i| i.0).collect::<Vec<_>>());
     assert_eq!(file[0].3, MenuAction::NewProject);
-    assert_eq!(file[0].1, "");
-    assert_eq!(file[1].0, "新建", "原新建文本文件仍在且紧随其后");
+    assert_eq!(file[1].0, "打开工程…");
+    assert_eq!(file[1].3, MenuAction::OpenProject);
+    assert_eq!(file[2].0, "新建", "原新建文本文件仍在且紧随其后");
     let schema = palette::all_items_for_test();
     let pit = schema.iter().find(|(id, ..)| *id == "project.new").expect("palette 缺 project.new");
     assert_eq!((pit.1, pit.2), ("新建工程", "New project"));
+    let op = schema.iter().find(|(id, ..)| *id == "project.open").expect("palette 缺 project.open");
+    assert_eq!((op.1, op.2), ("打开工程…", "Open project…"));
     let ids = palette_ids(&h);
-    assert!(ids.contains(&"project.new"), "文件模式命令面板应有 project.new：{ids:?}");
+    assert!(ids.contains(&"project.new") && ids.contains(&"project.open"), "文件模式命令面板应有新建/打开工程：{ids:?}");
     h.app.lang = Lang::En;
     assert_eq!(menu_items(&h.app, 1)[0].0, "New project…");
-    assert_eq!(menu_items(&h.app, 1)[0].3, MenuAction::NewProject);
+    assert_eq!(menu_items(&h.app, 1)[1].0, "Open project…");
+    assert_eq!(menu_items(&h.app, 1)[1].3, MenuAction::OpenProject);
+    assert_eq!(palette::all_items_for_test().iter().find(|(id, ..)| *id == "project.open").unwrap().2, "Open project…");
     h.app.lang = Lang::Zh;
-    let _ = h.idle();
-
-    // 真点文件菜单顶部「新建工程…」：打开 lumen 自绘 L4 对话框，不弹原生 picker、不碰待弹 dialog。
+    let target = loc.join("My Novel");
+    std::fs::create_dir_all(&target).unwrap();
+    // 注入原生目录选择结果（Some=选中 target），走与真实 rfd poll 完全相同落点。
+    h.app.native_dialog_test = Some((Kind::NewProjectFolder { zh: true }, Some(target.clone())));
     h.click_menu_item(1, "新建工程…");
     let _ = h.settle(4);
-    assert!(h.app.new_project_dlg.open, "应打开自绘新建工程对话框");
-    assert!(h.app.project.is_none(), "对话框确认前不该先建工程");
-    assert!(h.app.pending_dialog.is_none(), "不再走原生文件夹选择框");
-    assert_eq!(h.app.new_project_dlg.name, "未命名工程.lumen");
-    // 默认焦点+全选：直接键入新名替换默认名；位置文本改到测试专用目录（不写真实文档目录）。
-    h.type_text("My Novel");
-    assert_eq!(h.app.new_project_dlg.name, "My Novel", "默认全选后键入应替换默认名");
-    h.app.new_project_dlg.location = loc.to_string_lossy().into_owned();
-    h.tap(Key::Enter);
-    let _ = h.settle(4);
-    assert!(!h.app.new_project_dlg.open, "创建成功后对话框应关闭");
+    assert!(!h.app.new_project_dlg.open, "不再打开旧自绘 L4");
+    assert!(h.app.native_dialog_test.is_none(), "已请求原生新建工程文件夹选择");
     assert!(h.app.last_error.is_none(), "新建工程不该报错：{:?}", h.app.last_error);
     assert!(h.app.pending_dialog.is_none());
-    let target = loc.join("My Novel.lumen");
-    let p = h.app.project.as_ref().expect("点新建工程并确认后应打开工程");
+    eprintln!("DBG f44 project={} err={:?} native={:?} dlg={} exists={}", h.app.project.is_some(), h.app.last_error, h.app.native_dialog_test, h.app.new_project_dlg.open, target.exists());
+    let p = h.app.project.as_ref().expect("选中目录后应自动建/开工程");
     assert_eq!(p.root(), target.as_path());
-    assert_eq!(p.manifest().title, "My Novel", "工程标题应取去掉 .lumen 后缀的显示名");
+    assert_eq!(p.manifest().title, "My Novel", "工程标题取所选文件夹名");
     assert_eq!(h.app.sidebar.mode(), Mode::Binder, "建完应切到工程 Binder");
+    assert!(h.app.sidebar_open, "新建后 Binder 默认展开");
     assert!(target.join(".lumen").join("project.json").is_file(), "manifest 应真实落盘");
     assert_eq!(Project::open(&target).unwrap().manifest().title, "My Novel", "重开工程标题仍正确");
+    assert!(!h.app.doc().show_welcome && { use lumen_core::TextBuffer; h.app.doc().buffer.len_bytes() == 0 }, "给可写空白稿不是自绘对话框");
     let out = h.settle(2);
-    assert!(!tray_empty(&h.app.view_switch_hits), "新建工程成功后顶栏三态立即出现");
+    assert!(!tray_empty(&h.app.view_switch_hits), "新建工程成功后顶栏工作视图立即出现");
     let top = title_text(&out, 1280.0).join("|");
     assert!(top.contains("工程") && top.contains("正文"), "新建工程后的标题栏：{top}");
     assert_eq!(menu_items(&h.app, PROJECT_MENU_SLOT).len(), PROJECT_ONLY.len());
@@ -692,65 +693,48 @@ fn new_project_entry_sits_atop_file_menu_and_creates_a_binder_project_from_file_
 
 #[test]
 fn palette_project_new_works_in_file_mode_and_reopens_existing_manifest_without_overwriting() {
+    use lumen_gui::dialog::Kind;
     let base = root("new-via-palette");
     let loc = base.join("documents-like");
     std::fs::create_dir_all(&loc).unwrap();
     let mut h = H::new(1280.0, 800.0);
     assert!(h.app.project.is_none());
+    let target = loc.join("Palette Novel");
+    std::fs::create_dir_all(&target).unwrap();
     h.chord(ctrl(), Key::K);
     assert!(h.app.palette_open);
     h.type_text("新建工程");
     let out = h.idle();
     assert!(painted_text(&out).contains("project.new"), "命令面板应列出 project.new：\n{}", painted_text(&out));
+    h.app.native_dialog_test = Some((Kind::NewProjectFolder { zh: true }, Some(target.clone())));
     h.tap(Key::Enter);
     let _ = h.settle(4);
     assert!(!h.app.palette_open, "执行后命令面板应收起");
-    assert!(h.app.new_project_dlg.open, "project.new 应打开同一个自绘对话框");
-    assert!(h.app.project.is_none(), "确认前不建工程");
-    h.type_text("Palette Novel");
-    assert_eq!(h.app.new_project_dlg.name, "Palette Novel");
-    h.app.new_project_dlg.location = loc.to_string_lossy().into_owned();
-    h.tap(Key::Enter);
-    let _ = h.settle(4);
-    assert!(!h.app.new_project_dlg.open);
+    assert!(!h.app.new_project_dlg.open, "project.new 走原生选择器，不再弹旧自绘");
+    assert!(h.app.native_dialog_test.is_none());
     assert!(h.app.last_error.is_none(), "{:?}", h.app.last_error);
-    let target = loc.join("Palette Novel.lumen");
-    let p = h.app.project.as_ref().expect("palette project.new 应建出工程");
+    let p = h.app.project.as_ref().expect("palette project.new 选中目录后应自动建工程");
     assert_eq!(p.root(), target.as_path());
     assert_eq!(p.manifest().title, "Palette Novel");
     assert_eq!(h.app.sidebar.mode(), Mode::Binder);
     assert!(target.join(".lumen").join("project.json").is_file());
-    assert!(!tray_empty(&h.app.view_switch_hits), "建成功后顶栏三态出现");
+    assert!(!tray_empty(&h.app.view_switch_hits), "建成功后顶栏出现");
     assert_eq!(menu_items(&h.app, PROJECT_MENU_SLOT).len(), PROJECT_ONLY.len());
 
-    // 已有 manifest：对话框同名冲突只给内联提示和「直接打开已有工程」按钮；不覆盖、不自动打开；点按钮才打开且保留原标题/内容。
-    let existing = loc.join("Existing Novel.lumen");
+    // 选中已有 manifest 的目录（新建工程的原生流程）：直接打开已有工程，保留原标题/旧稿/原 manifest 字节，不覆盖。
+    let existing = loc.join("Existing Novel");
     std::fs::create_dir_all(&existing).unwrap();
     std::fs::write(existing.join("旧稿.md"), "# 旧稿\n\n原有内容\n").unwrap();
     let _seed = Project::create(&existing, "已有标题").unwrap();
     let manifest_path = existing.join(".lumen").join("project.json");
     let manifest_before = std::fs::read(&manifest_path).unwrap();
     let mut h2 = H::new(1280.0, 800.0);
+    h2.app.native_dialog_test = Some((Kind::NewProjectFolder { zh: true }, Some(existing.clone())));
     h2.chord(ctrl(), Key::K);
     h2.type_text("新建工程");
     h2.tap(Key::Enter);
     let _ = h2.settle(4);
-    assert!(h2.app.new_project_dlg.open);
-    h2.type_text("Existing Novel");
-    h2.app.new_project_dlg.location = loc.to_string_lossy().into_owned();
-    h2.tap(Key::Enter);
-    let _ = h2.settle(3);
-    assert!(h2.app.new_project_dlg.open, "已有工程冲突应留在对话框内提示");
-    assert!(h2.app.project.is_none(), "冲突时不能自动覆盖或替用户切工程");
-    assert_eq!(h2.app.new_project_dlg.existing_project.as_deref(), Some(existing.as_path()));
-    assert!(h2.app.new_project_dlg.error.as_deref().unwrap_or("").contains("已有") || h2.app.new_project_dlg.error.as_deref().unwrap_or("").contains("工程"));
-    assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_before, "冲突不得重写已有 manifest");
-    let open_btn = h2.app.new_project_dlg.hits.open_existing;
-    assert!(open_btn.width() > 0.0, "提示里应出现直接打开已有工程按钮");
-    let _ = h2.fresh_click_at(open_btn.center());
-    let _ = h2.settle(4);
-    assert!(!h2.app.new_project_dlg.open, "打开已有工程后对话框关闭");
-    assert!(h2.app.last_error.is_none(), "已有 manifest 应打开而不是报错：{:?}", h2.app.last_error);
+    assert!(!h2.app.new_project_dlg.open && h2.app.last_error.is_none(), "已有 manifest 应直接打开：{:?}", h2.app.last_error);
     let p2 = h2.app.project.as_ref().expect("已有工程应被打开");
     assert_eq!(p2.root(), existing.as_path());
     assert_eq!(p2.manifest().title, "已有标题", "打开已有工程应保留原标题");

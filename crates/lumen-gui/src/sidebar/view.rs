@@ -342,8 +342,17 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     if rows_empty {
         app.sidebar.row_hits.clear();
         app.sidebar.tail_hits.clear();
+        app.sidebar.drag_ghost_rect = None;
         if trash_h <= 0.0 {
             empty_state(ui, area, app);
+            // 空列表空白处也允许根右键（新建文件/文件夹），但滚动条区域/头部/底栏除外。
+            let blank_right = ui.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, .. } => Some(*pos),
+                    _ => None,
+                })
+            }).filter(|p| area.contains(*p) && p.x < area.right() - 16.0);
+            if let Some(pos) = blank_right { super::actions::open_root_menu(app, pos); }
             return;
         }
     }
@@ -399,6 +408,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     // 本帧的行矩形 / 行尾图标热区（用例和截图脚本都按它定位，见 `SidebarState::row_hits`）
     app.sidebar.row_hits.clear();
     app.sidebar.tail_hits.clear();
+    app.sidebar.drag_ghost_rect = None;
     let binder_mode = app.sidebar.mode() == Mode::Binder && app.project.is_some();
     let mut tail_clicked: Option<String> = None;
     let mut right_clicked: Option<(Row, egui::Pos2)> = None;
@@ -808,14 +818,54 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                     || (matches!(row.kind, RowKind::Doc | RowKind::External) && !row.archived && !row.locked);
                 if valid_drop { drop_into = Some((row.key.clone(), into)); }
                 // 落点提示线
+                // 落点反馈可用 motion 短过渡：墨色线/框在 90ms 内加深到位；Off 立即满浓度。
+                let fb_id = egui::Id::new(("sb_drop_feedback", &row.key));
+                let fb_t = crate::ui::motion::enter(ui.ctx(), fb_id, true, crate::ui::motion::TICK);
+                let fb_alpha = 0.45 + 0.55 * fb_t;
+                let mut fp = painter.clone();
+                fp.multiply_opacity(fb_alpha);
                 if !into {
-                    painter.line_segment(
+                    fp.line_segment(
                         [egui::pos2(row_rect.left() + 8.0, row_rect.top()), egui::pos2(row_rect.right() - 8.0, row_rect.top())],
                         egui::Stroke::new(2.0, theme::morandi(0)),
                     );
                 } else {
-                    painter.rect_stroke(row_rect.shrink2(Vec2::new(6.0, 1.0)), egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.5, theme::morandi(0)));
+                    fp.rect_stroke(row_rect.shrink2(Vec2::new(6.0, 1.0)), egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.5, theme::morandi(0)));
                 }
+            }
+        }
+    }
+
+    // 批 A：拖动普通工程文档时绘制轻量纸片 ghost（仅绘制、不注册交互，永不挡命中）。
+    // 位置 = 当前指针 + 固定偏移 1:1 跟手，没有拖尾/缓动/回弹；Off 时仍完整可见（enter 直接 1），只不做淡入。
+    if let Some(drag) = app.sidebar.drag.clone() {
+        let pointer_down = ui.input(|i| i.pointer.any_down());
+        if drag.active && pointer_down && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
+                // 原行降淡（可选）：用底面墨色半透明覆盖源行，仅拖动期间。
+                if let Some((_, src)) = app.sidebar.row_hits.iter().find(|(k, _)| k == &drag.key) {
+                    let fade = theme::sidebar().gamma_multiply(0.62);
+                    painter.rect_filled(*src, egui::Rounding::same(theme::RADIUS_SMALL), fade);
+                }
+                let title = app.sidebar.rows.iter().find(|r| r.key == drag.key).map(|r| r.title.clone()).unwrap_or_else(|| drag.key.clone());
+                let ghost_id = egui::Id::new(("drag_ghost", drag.key.as_str()));
+                let grow = crate::ui::motion::enter(ui.ctx(), ghost_id, true, crate::ui::motion::TICK);
+                let mut gp = ui.painter_at(area);
+                gp.multiply_opacity(0.55 + 0.45 * grow); // 首帧已可见，90ms 内到完整纸片浓度
+                let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
+                let galley = gp.layout_no_wrap(title, font, theme::ink());
+                let gw = (galley.size().x + 50.0).clamp(104.0, (area.width() - 20.0).max(80.0));
+                let gh = ROW_H;
+                let gx = (ptr.x + 14.0).clamp(area.left() + 6.0, (area.right() - gw - 6.0).max(area.left() + 6.0));
+                let gy = (ptr.y - gh * 0.5).clamp(area.top() + 4.0, (area.bottom() - gh - 4.0).max(area.top() + 4.0));
+                let gr = Rect::from_min_size(egui::pos2(gx, gy), Vec2::new(gw, gh));
+                app.sidebar.drag_ghost_rect = Some(gr);
+                // 略抬层级：一层很淡的纸边落影 + paper 纸片；不是玻璃/没有渐变。
+                gp.rect_filled(gr.translate(Vec2::new(0.0, 2.0)).expand(1.0), egui::Rounding::same(theme::RADIUS_CARD), theme::scrim());
+                gp.rect_filled(gr, egui::Rounding::same(theme::RADIUS_SMALL), theme::paper());
+                gp.circle_filled(egui::pos2(gr.left() + 14.0, gr.center().y), 3.0, theme::morandi(0));
+                let mut tp = gp.with_clip_rect(Rect::from_min_max(egui::pos2(gr.left() + 24.0, gr.top()), egui::pos2(gr.right() - 6.0, gr.bottom())));
+                tp.galley(egui::pos2(gr.left() + 24.0, gr.center().y - galley.size().y * 0.5), galley, theme::ink());
             }
         }
     }
@@ -824,7 +874,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     if let Some(drag) = &app.sidebar.drag {
         if drag.active {
             if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-                if area.contains(p) && !app.sidebar.row_hits.iter().any(|(_, r)| r.contains(p)) {
+                if area.contains(p) && p.x < area.right() - 16.0 && !app.sidebar.row_hits.iter().any(|(_, r)| r.contains(p)) {
                     drop_into = Some((super::view::ROOT_DROP.to_string(), false));
                 }
             }
@@ -854,24 +904,30 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     if let Some((k, pos)) = drag_started {
         app.sidebar.drag = Some(DragState { key: k, start: pos, active: false, target: None, into: false });
     }
-    if let Some(d) = app.sidebar.drag.as_mut() {
-        if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-            if p.distance(d.start) > 6.0 {
-                d.active = true;
-            }
+    // Esc / 失焦 / 松键取消：拖拽状态与 ghost 当帧清除；正常松键只在按钮已松开时按当前有效落点提交。
+    let drag_escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let pointer_down = ui.input(|i| i.pointer.any_down());
+    let mut d = app.sidebar.drag.take();
+    if drag_escape { d = None; }
+    if let Some(mut d) = d.take() {
+        let mut cancel = false;
+        match ui.input(|i| i.pointer.interact_pos()) {
+            Some(p) => { if p.distance(d.start) > 6.0 { d.active = true; } }
+            None => { if d.active { cancel = true; } }
         }
-        if let Some((t, into)) = drop_into {
-            d.target = Some(t);
-            d.into = into;
-        }
-        if !ui.input(|i| i.pointer.any_down()) && d.active {
-            let drop = d.clone();
-            app.sidebar.drag = None;
-            if let Some(target) = drop.target {
-                if target != drop.key {
-                    crate::sidebar::view::apply_drop(app, &drop.key, &target, drop.into);
+        if let Some((t, into)) = drop_into { d.target = Some(t); d.into = into; } else { d.target = None; d.into = false; }
+        if cancel {
+            // 指针丢失：取消，不提交、不留 ghost。
+        } else if !pointer_down {
+            if d.active {
+                if let Some(target) = d.target.take() {
+                    if target != d.key {
+                        crate::sidebar::view::apply_drop(app, &d.key, &target, d.into);
+                    }
                 }
             }
+        } else {
+            app.sidebar.drag = Some(d);
         }
     }
 
@@ -906,10 +962,24 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         }
     }
 
-    // 右键：工程模式给打开/重命名/归档/锁定等，归档区给还原/清空/删除，文件模式给打开/重命名/删除。
+    // 右键：工程模式给打开/重命名/归档/锁定/检查器等，归档区给还原/清空/删除，文件模式给打开/重命名/删除。
     if let Some((row, pos)) = right_clicked {
         app.sidebar.selected = Some(row.key.clone());
         super::actions::open_menu(app, &row, pos);
+    } else {
+        // 批 A：列表空白处（无行命中，含行下方空白；排除滚动条 16px 轨道）右键 → 根菜单（新建文件/文件夹）。
+        let blank_right = ui.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, .. } => Some(*pos),
+                _ => None,
+            })
+        }).filter(|p| {
+            area.contains(*p)
+                && p.x < area.right() - 16.0
+                && !app.sidebar.row_hits.iter().any(|(_, r)| r.contains(*p))
+                && ui.rect_contains_pointer(area)
+        });
+        if let Some(pos) = blank_right { super::actions::open_root_menu(app, pos); }
     }
 
     if !tail_fired {

@@ -56,23 +56,45 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp, detached: bool) {
             if draw_btn(min_rect, "—", if zh { "最小化" } else { "Minimize" }, false) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
-            // 全屏/最大化时显示"还原"（两个叠框），否则"最大化"（单框）
-            let restore = app.maximized || app.fullscreen;
-            let restore_name = if restore {
-                if zh { "还原" } else { "Restore" }
-            } else if zh {
-                "最大化"
-            } else {
-                "Maximize"
-            };
-            if draw_btn(max_rect, if restore { "❐" } else { "▢" }, restore_name, false) {
-                if app.fullscreen {
-                    app.fullscreen = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                    return;
+            // 批 A：全屏与最大化明确区分——全屏时是常驻 accent_wash 按下色块 + 四向内收箭头矢量图标（非文字字形），
+            // tooltip/读屏名字「退出全屏 / Exit full screen」；退出全屏恢复普通最大化按钮（▢/❐ 与「最大化/还原」）。
+            if app.fullscreen {
+                let fs_name = if zh { "退出全屏" } else { "Exit full screen" };
+                let resp = a11y::interact(ui, max_rect, egui::Id::new("winbtn_exit_fullscreen"), Sense::click(), Role::Button, fs_name).on_hover_text(fs_name);
+                let hovered = resp.hovered();
+                ui.painter().rect_filled(
+                    max_rect.shrink2(Vec2::new(6.0, 5.0)),
+                    egui::Rounding::same(5.0),
+                    if hovered { theme::accent_sel() } else { theme::accent_wash() },
+                );
+                let c = max_rect.center();
+                let ink = theme::accent();
+                let st = Stroke::new(1.6_f32, ink);
+                for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let outer = egui::pos2(c.x + sx * 6.2, c.y + sy * 6.2);
+                    let tip = egui::pos2(c.x + sx * 1.6, c.y + sy * 1.6);
+                    ui.painter().line_segment([outer, tip], st);
+                    // 箭头尖朝中心；两根倒刺朝外回折，四角合起来是明确的「收起全屏」符号。
+                    ui.painter().line_segment([tip, egui::pos2(tip.x + sx * 2.7, tip.y)], st);
+                    ui.painter().line_segment([tip, egui::pos2(tip.x, tip.y + sy * 2.7)], st);
                 }
-                app.maximized = !app.maximized;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(app.maximized));
+                if resp.clicked() {
+                    app.exit_fullscreen(ctx);
+                }
+            } else {
+                // 非全屏：最大化显示单框 ▢，已最大化显示叠框 ❐ 与「还原」。
+                let restore = app.maximized;
+                let restore_name = if restore {
+                    if zh { "还原" } else { "Restore" }
+                } else if zh {
+                    "最大化"
+                } else {
+                    "Maximize"
+                };
+                if draw_btn(max_rect, if restore { "❐" } else { "▢" }, restore_name, false) {
+                    app.maximized = !app.maximized;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(app.maximized));
+                }
             }
             if draw_btn(close_rect, "×", if zh { "关闭窗口" } else { "Close window" }, true) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -202,11 +224,20 @@ fn drag_region(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut LumenApp, drag:
     // 实机修正：ViewportCommand::StartDrag 文档要求「左键刚按下时立即调用」；等 drag_started()
     // （指针先移过阈值才为真）再发，Windows 原生拖窗常已错过按下时机，表现为标题栏按着拖不动。
     // 按下沿立即发 StartDrag；drag_started 保留为兜底。双击仍由 release 后的 double_clicked 切换最大化。
+    // 批 A：全屏时按下标题栏空白不再是普通 StartDrag（会卡在全屏不可拖）——先退出全屏、恢复可移动小窗，
+    // 下一帧由 app.pump_fullscreen_drag 在仍按住时发一次 StartDrag。suppress 防同一按住周期重复发命令。
+    if app.suppress_drag_until_release {
+        return;
+    }
     let pressed_here = resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed());
     if pressed_here || resp.drag_started() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        if app.fullscreen {
+            app.leave_fullscreen_for_drag(ctx);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
     }
-    if resp.double_clicked() {
+    if resp.double_clicked() && !app.fullscreen {
         app.maximized = !app.maximized;
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(app.maximized));
     }
@@ -237,7 +268,8 @@ fn draw_view_switch(ui: &mut egui::Ui, app: &mut LumenApp, menus_end: f32, min_l
             .map(|v| {
                 let label = v.label(zh, compact);
                 let tw = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::ink()).size().x;
-                (tw + kit::CAPSULE_DOT + kit::CAPSULE_DOT_GAP + extra_pad).max(46.0)
+                // 正文/卡片两态去掉前置圆点：宽度只按文字+内距称量，不预留圆点槽，也不影响其它带点选择器。
+                (tw + extra_pad).max(46.0)
             })
             .collect()
     };
@@ -277,7 +309,7 @@ fn draw_view_switch(ui: &mut egui::Ui, app: &mut LumenApp, menus_end: f32, min_l
     for (i, view) in MainView::ALL.iter().enumerate() {
         let label = view.label(zh, compact);
         let r = Rect::from_min_size(egui::pos2(cx, tray.center().y - cap_h * 0.5), Vec2::new(widths[i], cap_h));
-        let resp = kit::capsule(
+        let resp = kit::capsule_no_dot(
             ui,
             r,
             egui::Id::new(("f43_view_switch", i)),
@@ -337,6 +369,7 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
         // 1 = 文件（完全通用：新建/打开/保存/导出/导入/关闭标签）
         1 => vec![
             (t("新建工程…", "New project…"), "", None, MenuAction::NewProject),
+            (t("打开工程…", "Open project…"), "", None, MenuAction::OpenProject),
             (t("新建", "New"), crate::shortcuts::hint("doc.new"), None, MenuAction::NewDoc),
             (t("打开文件…", "Open file…"), crate::shortcuts::hint("doc.open"), None, MenuAction::OpenFile),
             (t("打开文件夹…", "Open folder…"), "", None, MenuAction::OpenFolder),
@@ -386,12 +419,6 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
                 None,
                 MenuAction::ToggleTypewriter,
             ),
-            (
-                if app.focus_mode { t("关闭专注模式", "Focus off") } else { t("专注模式", "Focus mode") },
-                crate::shortcuts::hint("view.focus"),
-                None,
-                MenuAction::ToggleFocus,
-            ),
             (t("拼写检查", "Spell check"), "", None, MenuAction::ToggleSpell),
             (
                 if crate::theme::mode() == crate::theme::Mode::Dark {
@@ -410,7 +437,6 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
             (t("项目内替换…", "Replace in project…"), crate::shortcuts::hint("edit.project_replace"), None, MenuAction::ShowReplace),
             (t("版本历史…", "Version history…"), crate::shortcuts::hint("view.history"), None, MenuAction::ShowHistory),
             (t("回收站…", "Trash…"), "", None, MenuAction::ShowTrash),
-            (t("检查器…", "Inspector…"), crate::shortcuts::hint("view.inspector"), None, MenuAction::ShowInspector),
             (t("连续预览…", "Continuous preview…"), crate::shortcuts::hint("view.collection"), None, MenuAction::ShowCollection),
             (t("写作统计…", "Writing stats…"), crate::shortcuts::hint("view.stats"), None, MenuAction::ShowStats),
             (t("卡片", "Corkboard"), crate::shortcuts::hint("view.board"), None, MenuAction::ShowBoard),
@@ -456,6 +482,8 @@ pub enum MenuAction {
     NewDoc,
     /// 选一个文件夹当作新工程（已有 manifest 则直接打开；标题用文件夹名）
     NewProject,
+    /// 选一个已有工程文件夹；没有 manifest 明确报错，不新建
+    OpenProject,
     OpenFile,
     OpenFolder,
     ExportDocx,
@@ -564,6 +592,7 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
             MenuAction::Command => app.run_command(cmd),
             MenuAction::NewDoc => app.new_doc(),
             MenuAction::NewProject => app.new_project(ctx),
+            MenuAction::OpenProject => app.open_project_prompt(ctx),
             MenuAction::OpenFile => app.open_file_public(ctx),
             MenuAction::OpenFolder => app.open_folder(ctx),
             MenuAction::ExportDocx => app.export_as(lumen_convert::Target::Docx, ctx),
@@ -586,7 +615,7 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
             MenuAction::CycleMode => app.cycle_render_mode(),
             MenuAction::ToggleToolbar => app.toolbar_open = !app.toolbar_open,
             MenuAction::ToggleLineNumbers => app.line_numbers = !app.line_numbers,
-            MenuAction::ToggleSidebar => { if app.project.is_none() { app.sidebar_open = !app.sidebar_open; } },
+            MenuAction::ToggleSidebar => app.sidebar_open = !app.sidebar_open,
             MenuAction::ToggleSpell => {
                 app.spell_on = !app.spell_on;
                 if !app.spell_on {
@@ -601,10 +630,7 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
             MenuAction::SaveAsProject => {
                 app.pending_dialog = Some(crate::dialog::Kind::SaveProjectFolder);
             }
-            MenuAction::ToggleFullscreen => {
-                app.fullscreen = !app.fullscreen;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(app.fullscreen));
-            }
+            MenuAction::ToggleFullscreen => app.toggle_fullscreen(ctx),
             MenuAction::ShowCrashLog => {
                 app.crash_info = crate::ui::prefs::read_crash_log();
                 app.crash_open = true;

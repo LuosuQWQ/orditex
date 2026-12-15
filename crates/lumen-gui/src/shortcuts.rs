@@ -52,7 +52,6 @@ pub const ALL: &[Shortcut] = &[
     Shortcut { id: "view.theme", keys: "Ctrl+Shift+D", zh: "切换深浅主题", en: "Toggle light/dark theme", group: Group::View },
     Shortcut { id: "view.lang", keys: "Ctrl+Shift+L", zh: "切换界面语言", en: "Toggle language", group: Group::View },
     Shortcut { id: "view.typewriter", keys: "Ctrl+Shift+T", zh: "打字机模式（光标行居中）", en: "Typewriter mode", group: Group::View },
-    Shortcut { id: "view.focus", keys: "Ctrl+Shift+G", zh: "专注模式（其余段落变淡）", en: "Focus mode", group: Group::View },
     Shortcut { id: "view.history", keys: "Ctrl+Shift+H", zh: "版本历史（快照）", en: "Version history (snapshots)", group: Group::View },
     Shortcut { id: "view.collection", keys: "Ctrl+Shift+P", zh: "合集连续预览（只读）", en: "Continuous preview (read-only)", group: Group::View },
     Shortcut { id: "view.inspector", keys: "Ctrl+Shift+I", zh: "检查器（摘要 / 标签 / 关键词）", en: "Inspector (synopsis, label, keywords)", group: Group::View },

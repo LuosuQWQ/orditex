@@ -624,7 +624,7 @@ fn archive_folder_context_menu_has_clear_and_delete_with_confirm() {
     };
     let items = actions::menu_for(&archive_row, true);
     let names: Vec<MenuAction> = items.iter().map(|i| i.action).collect();
-    assert_eq!(names, vec![MenuAction::ClearArchive, MenuAction::DeleteArchive], "归档区右键菜单不对：{names:?}");
+    assert_eq!(names, vec![MenuAction::ClearArchive], "批 A：归档箱右键只清空，不可删除文件夹本身：{names:?}");
     assert_eq!(MenuAction::ClearArchive.label(true), "清空归档");
     assert_eq!(MenuAction::DeleteArchive.label(true), "删除");
     // 两个都要二次确认
@@ -632,7 +632,7 @@ fn archive_folder_context_menu_has_clear_and_delete_with_confirm() {
     assert!(MenuAction::DeleteArchive.needs_confirm());
     // 工程模式的普通文档：只给归档，**没有删除**（用户 #4）
     let doc_menu = actions::menu_for(&fake_row("封面.md", false, false), true);
-    assert_eq!(doc_menu.iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Rename, MenuAction::Archive, MenuAction::Lock]);
+    assert_eq!(doc_menu.iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Rename, MenuAction::OpenInspector, MenuAction::Archive, MenuAction::Lock]);
     assert!(
         !doc_menu.iter().any(|i| matches!(i.action, MenuAction::Delete)),
         "工程模式右键不许有删除（用户 #4）"
@@ -643,7 +643,7 @@ fn archive_folder_context_menu_has_clear_and_delete_with_confirm() {
             .iter()
             .map(|i| i.action)
             .collect::<Vec<_>>(),
-        vec![MenuAction::Open, MenuAction::Unlock]
+        vec![MenuAction::Open, MenuAction::OpenInspector, MenuAction::Unlock]
     );
 
     // ---- ② 点「清空归档」→ 弹确认卡片；点「取消」什么都不删 ----
@@ -660,7 +660,7 @@ fn archive_folder_context_menu_has_clear_and_delete_with_confirm() {
     let menu_rect = h.app.sidebar.menu_hits.expect("右键没弹出菜单");
     assert!(h.app.sidebar.menu.is_some(), "菜单状态没记下");
     let m = h.app.sidebar.menu.clone().unwrap();
-    assert_eq!(m.items.len(), 2, "归档区菜单应该是两项");
+    assert_eq!(m.items.len(), 1, "批 A：归档区菜单只有清空一项");
     // 点第一项（清空归档）
     let first = Rect::from_min_size(
         egui::pos2(menu_rect.left() + 4.0, menu_rect.top() + 4.0),
@@ -702,9 +702,9 @@ fn archive_folder_context_menu_has_clear_and_delete_with_confirm() {
     rm(&dir);
 }
 
-/// 「删除」归档文件夹：连文件夹一起删，manifest 节点也摘掉。
+/// 批 A：归档文件夹右键只可清空；GUI 不再调用 DeleteArchive，即使直接派发也无确认/不删盘；底层 Project API 仍兼容。
 #[test]
-fn delete_archive_folder_removes_dir_and_node() {
+fn archive_folder_gui_has_no_delete_entry_and_dispatching_it_is_noop() {
     let (dir, mut project) = fixture("delarch");
     project.archive("封面.md").unwrap();
     project.save().unwrap();
@@ -713,21 +713,21 @@ fn delete_archive_folder_removes_dir_and_node() {
     let row = h.row(".lumen/archive");
     h.right_click_at(row.center());
     h.idle();
-    let menu_rect = h.app.sidebar.menu_hits.expect("右键没弹出菜单");
-    // 第二项 = 删除
-    let second = Rect::from_min_size(
-        egui::pos2(menu_rect.left() + 4.0, menu_rect.top() + 4.0 + actions::MENU_ROW_H),
-        Vec2::new(actions::MENU_W - 8.0, actions::MENU_ROW_H),
-    );
-    h.click_at(second.center());
+    let menu = h.app.sidebar.menu.clone().expect("右键归档箱应弹菜单");
+    assert_eq!(menu.items.iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::ClearArchive], "只有清空归档，不再有删除项");
+    let menu_rect = h.app.sidebar.menu_hits.expect("菜单矩形");
+    assert!((menu_rect.height() - (actions::MENU_ROW_H + 8.0)).abs() < 0.5, "单行菜单高度");
+    // 即使旧调用方直接派发 DeleteArchive：GUI 入口是 no-op，不弹确认、不删目录、不摘节点。
+    actions::run_menu_action(&mut h.app, ".lumen/archive", MenuAction::DeleteArchive, h.t);
     h.idle();
-    let confirm = h.app.sidebar.confirm.clone().expect("「删除」也要二次确认");
-    assert_eq!(confirm.kind, ConfirmKind::DeleteArchive);
-    let hits = h.app.sidebar.confirm_hits.expect("确认卡片没画出来");
-    h.click_at(hits.ok.center());
-    h.idle();
-    assert!(!dir.join(".lumen/archive").exists(), "归档文件夹应该被删掉");
-    assert!(h.app.project.as_ref().unwrap().node(".lumen/archive").is_none(), "manifest 里还留着归档区节点");
+    assert!(h.app.sidebar.confirm.is_none(), "不再弹删除归档确认");
+    assert!(dir.join(".lumen/archive").is_dir(), "归档文件夹仍在");
+    assert!(h.app.project.as_ref().unwrap().node(".lumen/archive").is_some(), "manifest 归档节点仍在");
+    // 底层 lumen-store API 保留兼容：直接调用才可删。
+    let mut p = lumen_store::Project::open(&dir).unwrap();
+    let n = p.delete_archive().unwrap();
+    p.save().unwrap();
+    assert!(n >= 1 && !dir.join(".lumen/archive").exists(), "底层 delete_archive 仍可用");
     rm(&dir);
 }
 

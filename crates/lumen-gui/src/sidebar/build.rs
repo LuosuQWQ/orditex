@@ -68,6 +68,13 @@ fn binder_rows(app: &mut LumenApp) -> Vec<Row> {
     let mut out = Vec::new();
     let expanded = app.sidebar.expanded.clone();
     walk_manifest(&root, &project.manifest().roots, 0, &expanded, &mut out, None);
+    // 批 A：归档特殊文件夹固定在 Binder 最下方（所有普通文件夹/文档之后）；旧归档内部文档随其父节点仍可展开在其下。
+    // 稳定分区，不改普通节点的相对顺序；即使旧 manifest 把归档放在中间也归底。
+    {
+        let (archive_rows, ordinary): (Vec<Row>, Vec<Row>) = out.into_iter().partition(|r| r.kind == RowKind::Archive || r.archived);
+        out = ordinary;
+        out.extend(archive_rows);
+    }
     // OneDrive / 外部冲突：汇总成一行提示，不混进文件列表
     if let Some(summary) = project.report().conflict_summary() {
         out.insert(0, Row {

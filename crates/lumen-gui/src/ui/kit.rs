@@ -647,6 +647,37 @@ pub fn capsule(
     role: Role,
     a11y: &str,
 ) -> Response {
+    capsule_impl(ui, rect, id, label, selected, on, enabled, role, a11y, true)
+}
+
+/// 无前置圆点的胶囊（仅顶栏「正文 | 卡片」工作视图切换使用）：选中只靠底色/文字墨色，不堆叠圆点；
+/// 其它带点的页签/单选/列表仍用 [`capsule`]，不受影响。宽度由调用方按无点版重新称量。
+pub fn capsule_no_dot(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    label: &str,
+    selected: bool,
+    on: Color32,
+    enabled: bool,
+    role: Role,
+    a11y: &str,
+) -> Response {
+    capsule_impl(ui, rect, id, label, selected, on, enabled, role, a11y, false)
+}
+
+fn capsule_impl(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    label: &str,
+    selected: bool,
+    on: Color32,
+    enabled: bool,
+    role: Role,
+    a11y: &str,
+    show_dot: bool,
+) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let mut resp = a11y::interact_with(ui, rect, id, sense, role, a11y, |n| {
         n.set_selected(selected);
@@ -685,9 +716,10 @@ pub fn capsule(
         theme::ink_dim()
     };
     let g = p.layout_no_wrap(label.to_string(), font, fg);
-    let content_w = CAPSULE_DOT + CAPSULE_DOT_GAP + g.size().x;
+    let dot_w = if show_dot { CAPSULE_DOT + CAPSULE_DOT_GAP } else { 0.0 };
+    let content_w = dot_w + g.size().x;
     let start_x = rect.center().x - content_w * 0.5;
-    if selected && enabled {
+    if show_dot && selected && enabled {
         p.circle_filled(
             egui::pos2(start_x + CAPSULE_DOT * 0.5, rect.center().y),
             CAPSULE_DOT * 0.5,
@@ -695,10 +727,7 @@ pub fn capsule(
         );
     }
     p.galley(
-        egui::pos2(
-            start_x + CAPSULE_DOT + CAPSULE_DOT_GAP,
-            rect.center().y - g.size().y * 0.5,
-        ),
+        egui::pos2(start_x + dot_w, rect.center().y - g.size().y * 0.5),
         g,
         fg,
     );

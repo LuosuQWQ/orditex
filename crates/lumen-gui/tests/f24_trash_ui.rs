@@ -705,14 +705,14 @@ fn archived_doc_menu_offers_restore_but_archive_folder_does_not() {
         ..fake_row(".lumen/archive/第一卷/第一章.md", true, false)
     };
     // 最新方向：归档文档右键给「还原到原位置」+「删除」（从归档/工程中真正移除）；归档箱给清空/删除。
-    assert_eq!(actions::menu_for(&archived_doc, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive, MenuAction::Delete]);
+    assert_eq!(actions::menu_for(&archived_doc, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive, MenuAction::OpenInspector, MenuAction::Delete]);
     let arch_folder = Row { kind: RowKind::Archive, ..fake_row(".lumen/archive", false, false) };
-    assert_eq!(actions::menu_for(&arch_folder, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::ClearArchive, MenuAction::DeleteArchive]);
+    assert_eq!(actions::menu_for(&arch_folder, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::ClearArchive]);
     // 普通文档行：工程模式右键归档；锁定只能解锁。
     let plain = fake_row("封面.md", false, false);
-    assert_eq!(actions::menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Rename, MenuAction::Archive, MenuAction::Lock]);
+    assert_eq!(actions::menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Rename, MenuAction::OpenInspector, MenuAction::Archive, MenuAction::Lock]);
     let locked = Row { kind: RowKind::Doc, ..fake_row("封面.md", false, true) };
-    assert_eq!(actions::menu_for(&locked, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Unlock]);
+    assert_eq!(actions::menu_for(&locked, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::OpenInspector, MenuAction::Unlock]);
     assert_eq!(MenuAction::RestoreArchive.label(true), "还原到原位置");
     assert_eq!(MenuAction::Delete.label(true), "删除");
 }
@@ -735,7 +735,7 @@ fn archived_restore_backend_still_works_for_legacy_data_though_gui_hides_archive
     h.settle(3);
     let row = h.app.sidebar.rows.iter().find(|r| r.key == archived_rel).expect("侧栏归档特殊箱里应展示归档行").clone();
     assert!(row.archived, "归档里的文档行 archived 应为真");
-    assert_eq!(actions::menu_for(&row, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive, MenuAction::Delete]);
+    assert_eq!(actions::menu_for(&row, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive, MenuAction::OpenInspector, MenuAction::Delete]);
 
     // 打开着的归档文档标签：还原后应跟着挪回原路径
     let doc = Document::from_path(archived_abs.clone()).expect("打开归档文档");

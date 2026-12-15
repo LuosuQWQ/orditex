@@ -12,6 +12,7 @@ enum Action {
     NewDoc,
     /// 选一个文件夹当作新工程（已有 manifest 则打开）；工程/非工程模式都可用
     NewProject,
+    OpenProject,
     OpenFile,
     ToggleSidebar,
     ToggleLang,
@@ -89,6 +90,7 @@ fn items() -> Vec<Item> {
     use CommandId::*;
     let mut v = vec![
         Item { id: "project.new", zh: "新建工程", en: "New project", action: Action::NewProject },
+        Item { id: "project.open", zh: "打开工程…", en: "Open project…", action: Action::OpenProject },
         Item { id: "doc.new", zh: "新建文本文件", en: "New text file", action: Action::NewDoc },
         Item { id: "doc.open", zh: "打开文件", en: "Open file", action: Action::OpenFile },
         Item { id: "doc.save", zh: "保存", en: "Save", action: Action::Command(DocSave) },
@@ -125,12 +127,10 @@ fn items() -> Vec<Item> {
         Item { id: "ui.prefs", zh: "首选项（字号 / 会话恢复 / 自动保存）", en: "Preferences (font, session, autosave)", action: Action::OpenPrefs },
         Item { id: "ui.import_report", zh: "导入降级报告", en: "Import report", action: Action::ShowImportReport },
         Item { id: "ui.typewriter", zh: "打字机模式（光标行居中）", en: "Typewriter mode (caret centered)", action: Action::ToggleTypewriter },
-        Item { id: "ui.focus", zh: "专注模式（其余段落变淡）", en: "Focus mode (dim other paragraphs)", action: Action::ToggleFocus },
         Item { id: "edit.tidy_typography", zh: "整理中文排版", en: "Tidy typography", action: Action::TidyTypography },
         Item { id: "edit.insert_image", zh: "插入图片…", en: "Insert image…", action: Action::InsertImage },
         Item { id: "view.history", zh: "版本历史（快照）", en: "Version history (snapshots)", action: Action::ShowHistory },
         Item { id: "view.trash", zh: "回收站", en: "Trash", action: Action::ShowTrash },
-        Item { id: "view.inspector", zh: "检查器（文档元数据）", en: "Inspector (document metadata)", action: Action::ShowInspector },
         Item { id: "view.collection", zh: "连续预览", en: "Continuous preview", action: Action::ShowCollection },
         Item { id: "edit.project_replace", zh: "项目内替换（全库替换）", en: "Replace in project (whole project)", action: Action::ShowReplace },
         Item { id: "view.stats", zh: "写作统计", en: "Writing stats", action: Action::ShowStats },
@@ -322,8 +322,9 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
             Action::Command(id) => app.run_command(id),
             Action::NewDoc => app.new_doc(),
             Action::NewProject => app.new_project(ctx),
+            Action::OpenProject => app.open_project_prompt(ctx),
             Action::OpenFile => app.open_file_public(ctx),
-            Action::ToggleSidebar => { if app.project.is_none() { app.sidebar_open = !app.sidebar_open; } },
+            Action::ToggleSidebar => app.sidebar_open = !app.sidebar_open,
             Action::ToggleLang => app.lang = app.lang.toggled(),
             Action::CycleRenderMode => app.cycle_render_mode(),
             Action::ToggleTheme => {
