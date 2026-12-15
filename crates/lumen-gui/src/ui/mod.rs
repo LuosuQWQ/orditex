@@ -1,4 +1,5 @@
 pub mod a11y;
+pub mod appearance;
 pub mod about;
 pub mod collection;
 pub mod corkboard;

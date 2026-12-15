@@ -166,7 +166,7 @@ static PRESETS: [ThemePreset; 6] = [
         name_zh: "夜读·灯下",
         name_en: "Night Reading · Lamplight",
         blurb_zh: "深暖黑纸、象牙字、一盏琥珀台灯；浅色版是柔暖米纸配深琥珀",
-        blurb_en: "Deep warm black paper, ivory type and an amber desk lamp; the light variant is soft cream paper with deep amber",
+        blurb_en: "Deep warm black paper, ivory type and an amber lamp; its light variant is soft cream paper.",
         // 深色是它的本色（docs/43 色卡）。浅色版为 P1 补给：暖白纸 + 深琥珀强调。
         light: spec4(0xFBF6EA, 0x2B241B, 0x7F560C, 0xA6392E),
         dark: spec4(0x1E1B18, 0xE8E1D5, 0xD9A441, 0xE08A7A),

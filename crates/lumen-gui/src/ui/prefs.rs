@@ -30,247 +30,159 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut LumenApp) {
     let zh = app.lang == crate::i18n::Lang::Zh;
     let mut open = app.prefs_open;
     let mut changed = false;
-    // Esc = 关闭（G-23）。其余浮层（命令面板/查找条/工程搜索）都支持 Esc，
-    // 只有首选项不支持，用户按了没反应只能去够右上角的 ×。
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
+    let page_id = egui::Id::new("f43_prefs_page");
+    // Esc = 关闭；但拾色浮层开着时 Esc 只收拾色盘（由 appearance 消费），不关整个设置；IME 组合期不抢 Esc。
+    let picker_open = crate::ui::appearance::picker_open(ctx);
+    if !picker_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
         open = false;
     }
 
     // 用 Area + Frame，不用 egui::Window —— 实测 Window 在我们的绘制顺序里画不出来
     let screen = ctx.screen_rect();
-    let w = 400.0_f32;
-    // 面板最多吃到窗口高度的 80%：矮窗口（640×420）下原本底部 242px 连保存按钮都点不到，
-    // 现在超出的部分滚动（审计 A04-prefs-裁底）。
-    let max_h = (screen.height() * 0.8).max(160.0);
+    let w = (screen.width() - 24.0).clamp(320.0, crate::ui::appearance::MAX_W);
+    // 面板最多吃到窗口高度的 88%，上下居中；矮窗（640×420）内容滚动，底栏始终在窗内。
+    // （留 12pt 上下呼吸，1280×800 时刚好能一眼看到「自定四色」开头，其余靠滚轮。）
+    let max_h = (screen.height() * 0.88).max(160.0).min((screen.height() - 24.0).max(160.0));
+    let top = ((screen.height() - max_h) * 0.5).max(4.0);
+    let inner_w = w - 32.0;
+    let mut page: u8 = ctx.data(|d| d.get_temp::<u8>(page_id).unwrap_or(0)).min(3);
     egui::Area::new(egui::Id::new("prefs"))
         .order(egui::Order::Tooltip)
-        .fixed_pos(egui::pos2(screen.center().x - w * 0.5, screen.top() + 90.0))
+        .fixed_pos(egui::pos2(screen.center().x - w * 0.5, screen.top() + top))
         .show(ctx, |ui| {
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
-                .inner_margin(egui::Margin::same(14.0))
+                .inner_margin(egui::Margin::same(16.0))
                 .show(ui, |ui| {
-            // 面板里所有 egui 自带控件（ComboBox / Slider / selectable_label / radio）
-            // 都按 8 令牌那套画：不依赖"外面调过 theme::apply"，也不给默认蓝灰留口子。
-            ui.set_style(themed_style(ctx));
-            ui.set_width(w - 28.0);
-            egui::ScrollArea::vertical()
-                .max_height(max_h - 40.0)
-                .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(if zh { "首选项" } else { "Preferences" }).size(14.0).color(theme::ink()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("×").clicked() {
-                        open = false;
-                    }
-                });
-            });
-            ui.add_space(6.0);
+                    // 面板里所有 egui 自带控件（ComboBox / Slider / selectable_label / radio）都按 8 令牌那套画。
+                    ui.set_style(themed_style(ctx));
+                    ui.set_width(inner_w);
+                    let p = ui.painter().clone();
 
-            // 字体：接入系统字体目录（用户要求"中英字体可选"）
-            {
-                let fonts_list = crate::fonts::system_font_files();
-                ui.label(egui::RichText::new(if zh { "中文字体" } else { "CJK font" }).size(12.0).color(theme::ink_dim()));
-                egui::ComboBox::from_id_salt("font_cjk")
-                    .selected_text(if app.config.font_cjk.is_empty() {
-                        if zh { "自动".to_string() } else { "Auto".to_string() }
+                    // ---- 标题行：设置 + 右上角 ×（kit 图标幽灵，24×24，有键盘焦点态） ----------------
+                    ui.horizontal(|ui| {
+                        let title_g = p.layout_no_wrap(if zh { "设置" } else { "Settings" }.to_string(), egui::FontId::new(15.0, egui::FontFamily::Proportional), theme::ink());
+                        let (tr, _) = ui.allocate_exact_size(egui::vec2(title_g.size().x + 6.0, 24.0), egui::Sense::hover());
+                        p.galley(egui::pos2(tr.left(), tr.center().y - title_g.size().y * 0.5), title_g, theme::ink());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (rect, allocated) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                            let x_name = if zh { "关闭设置" } else { "Close settings" };
+                            let resp = crate::ui::kit::icon_button(
+                                ui,
+                                rect,
+                                allocated.id,
+                                "×",
+                                egui::FontId::new(17.0, egui::FontFamily::Proportional),
+                                theme::surface(),
+                                true,
+                                x_name,
+                            );
+                            if crate::ui::kit::activated(ui, &resp) {
+                                open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    // ---- 分类胶囊：外观 / 字体与字号 / 语言与启动 / 保存与恢复；窄窗自动折两行 ----
+                    let labels: [&str; 4] = if zh {
+                        ["外观", "字体与字号", "语言与启动", "保存与恢复"]
                     } else {
-                        std::path::Path::new(&app.config.font_cjk)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| app.config.font_cjk.clone())
-                    })
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(app.config.font_cjk.is_empty(), if zh { "自动" } else { "Auto" }).clicked() {
-                            app.config.font_cjk.clear();
+                        ["Appearance", "Fonts & size", "Language & startup", "Saving & recovery"]
+                    };
+                    let tab_font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
+                    let widths: Vec<f32> = labels
+                        .iter()
+                        .map(|l| {
+                            let tw = p.layout_no_wrap(l.to_string(), tab_font.clone(), theme::ink()).size().x;
+                            (tw + crate::ui::kit::CAPSULE_DOT + crate::ui::kit::CAPSULE_DOT_GAP + 28.0).max(64.0)
+                        })
+                        .collect();
+                    let mut placed: Vec<(f32, f32, f32)> = Vec::with_capacity(4);
+                    let (mut tx, mut ty) = (0.0_f32, 0.0_f32);
+                    for tw in &widths {
+                        if tx > 0.0 && tx + *tw > inner_w {
+                            tx = 0.0;
+                            ty += 28.0 + 8.0;
+                        }
+                        placed.push((tx, ty, *tw));
+                        tx += *tw + 8.0;
+                    }
+                    let tabs_h = ty + 28.0;
+                    let (_, tabs_rect) = ui.allocate_space(egui::vec2(inner_w, tabs_h));
+                    for (i, (l, (px, py, pw))) in labels.iter().zip(placed.iter()).enumerate() {
+                        let rect = egui::Rect::from_min_size(egui::pos2(tabs_rect.left() + *px, tabs_rect.top() + *py), egui::vec2(*pw, 28.0));
+                        let resp = crate::ui::kit::capsule(
+                            ui,
+                            rect,
+                            egui::Id::new(("f43_prefs_tab", i)),
+                            l,
+                            page as usize == i,
+                            theme::surface(),
+                            true,
+                            eframe::egui::accesskit::Role::Tab,
+                            l,
+                        );
+                        if crate::ui::kit::activated(ui, &resp) {
+                            page = i as u8;
+                        }
+                    }
+                    ui.add_space(8.0);
+
+                    // ---- 内容区：只滚当前页；标题/分类/底栏固定 ----
+                    let frame_inner_max = max_h - 32.0;
+                    let content_max_h = (frame_inner_max - 24.0 - 8.0 - tabs_h - 8.0 - 8.0 - 28.0).max(60.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("f43_prefs_content")
+                        .auto_shrink([false, true])
+                        .max_height(content_max_h)
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            match page {
+                                0 => crate::ui::appearance::draw_page(ui, app, ctx, zh, inner_w),
+                                1 => prefs_page_fonts(ui, app, zh, &mut changed),
+                                2 => prefs_page_language_startup(ui, app, zh, &mut changed),
+                                _ => prefs_page_save_recover(ui, app, zh, &mut changed),
+                            }
+                        });
+                    ui.add_space(8.0);
+
+                    // ---- 底栏：保存 / 恢复默认 / 配置路径（所有页共用） -----------------------------------
+                    ui.horizontal(|ui| {
+                        if ui.button(if zh { "保存" } else { "Save" }).clicked() {
+                            app.persist_config();
+                        }
+                        if ui.button(if zh { "恢复默认" } else { "Reset" }).clicked() {
+                            let keep_lang = app.config.lang.clone();
+                            app.config = crate::config::Config::default();
+                            app.config.lang = keep_lang;
+                            app.zoom = app.config.zoom;
+                            app.hot_exit = app.config.hot_exit != HotExit::Off;
+                            // P5：恢复默认也要把运行时主题/明暗/外观草稿一起复位（以前只改 config，屏幕不变到重启）。
+                            crate::ui::appearance::clear_state(ctx);
+                            theme::set_mode(app.config.theme_mode());
+                            theme::apply_config(&app.config);
+                            theme::apply(ctx);
+                            crate::win::set_border_color("lumen");
+                            ctx.request_repaint();
+                            page = 0;
                             changed = true;
                         }
-                        for (name, path) in fonts_list.iter() {
-                            let sel = app.config.font_cjk == path.to_string_lossy();
-                            if ui.selectable_label(sel, name).clicked() {
-                                app.config.font_cjk = path.to_string_lossy().to_string();
-                                changed = true;
-                            }
-                        }
+                        ui.label(
+                            egui::RichText::new(
+                                crate::config::Config::path().map(|p| p.display().to_string()).unwrap_or_default(),
+                            )
+                            .size(10.5)
+                            .color(theme::ink_faint()),
+                        );
                     });
-
-                ui.label(egui::RichText::new(if zh { "英文字体" } else { "Latin font" }).size(12.0).color(theme::ink_dim()));
-                egui::ComboBox::from_id_salt("font_latin")
-                    .selected_text(if app.config.font_latin.is_empty() {
-                        if zh { "自动".to_string() } else { "Auto".to_string() }
-                    } else {
-                        std::path::Path::new(&app.config.font_latin)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| app.config.font_latin.clone())
-                    })
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(app.config.font_latin.is_empty(), if zh { "自动" } else { "Auto" }).clicked() {
-                            app.config.font_latin.clear();
-                            changed = true;
-                        }
-                        for (name, path) in fonts_list.iter() {
-                            let sel = app.config.font_latin == path.to_string_lossy();
-                            if ui.selectable_label(sel, name).clicked() {
-                                app.config.font_latin = path.to_string_lossy().to_string();
-                                changed = true;
-                            }
-                        }
-                    });
-                ui.add_space(8.0);
-            }
-
-            // 启动行为：欢迎页 vs 直接开一个未命名.md
-            ui.label(egui::RichText::new(if zh { "启动时" } else { "On startup" }).size(12.0).color(theme::ink_dim()));
-            ui.horizontal(|ui| {
-                let mut welcome = app.config.show_welcome;
-                if ui.selectable_label(welcome, if zh { "显示欢迎页" } else { "Welcome page" }).clicked() {
-                    welcome = true;
-                }
-                if ui.selectable_label(!welcome, if zh { "直接新建未命名.md" } else { "Open Untitled.md" }).clicked() {
-                    welcome = false;
-                }
-                if welcome != app.config.show_welcome {
-                    app.config.show_welcome = welcome;
-                    changed = true;
-                }
-            });
-            ui.add_space(8.0);
-
-            // 界面语言（用户要求：从中英徽章/菜单挪到这里）
-            ui.label(egui::RichText::new(if zh { "界面语言" } else { "Language" }).size(12.0).color(theme::ink_dim()));
-            ui.horizontal(|ui| {
-                let cur = app.lang;
-                for (l, label) in [
-                    (crate::i18n::Lang::Zh, "中文"),
-                    (crate::i18n::Lang::En, "English"),
-                ] {
-                    if ui.selectable_label(cur == l, label).clicked() && cur != l {
-                        app.lang = l;
-                        // G-27/G-30：以前只改内存里的 `app.lang`，`config.json` 的 `lang`
-                        // 永远是空的 → 下次启动又变回中文（2026-12-15 复核发现）。
-                        app.config.lang = l.as_config().to_string();
-                        changed = true;
-                    }
-                }
-            });
-            ui.add_space(8.0);
-
-            // 正文字号
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(if zh { "正文字号" } else { "Font size" }).size(12.0).color(theme::ink_dim()));
-            let mut zoom = app.config.zoom;
-            ui.horizontal(|ui| {
-                if ui.button("A-").clicked() {
-                    zoom = (zoom - 0.1).max(0.7);
-                    changed = true;
-                }
-                ui.add(egui::Slider::new(&mut zoom, 0.7..=2.0).step_by(0.05).show_value(false));
-                if ui.button("A+").clicked() {
-                    zoom = (zoom + 0.1).min(2.0);
-                    changed = true;
-                }
-                ui.label(egui::RichText::new(format!("{:.0}%", zoom * 100.0)).size(11.5).color(theme::ink_faint()));
-            });
-            if (zoom - app.config.zoom).abs() > 0.001 {
-                app.config.zoom = zoom;
-                app.zoom = zoom;
-                changed = true;
-            }
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            // 主题：两档，点一下当场换（不用"保存"再重启）
-            ui.label(egui::RichText::new(if zh { "主题" } else { "Theme" }).size(12.0).color(theme::ink_dim()));
-            let cur = theme::mode();
-            ui.horizontal(|ui| {
-                if ui
-                    .radio(cur == theme::Mode::Light, if zh { "纸白" } else { "Light" })
-                    .clicked()
-                    && cur != theme::Mode::Light
-                {
-                    app.set_theme(theme::Mode::Light, ctx);
-                    changed = true;
-                }
-                if ui
-                    .radio(cur == theme::Mode::Dark, if zh { "深色" } else { "Dark" })
-                    .clicked()
-                    && cur != theme::Mode::Dark
-                {
-                    app.set_theme(theme::Mode::Dark, ctx);
-                    changed = true;
-                }
-            });
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            // 会话恢复三态
-            ui.label(egui::RichText::new(if zh { "关闭时" } else { "On exit" }).size(12.0).color(theme::ink_dim()));
-            for (mode, label) in [
-                (HotExit::Off, if zh { "不保存会话" } else { "Don't save" }),
-                (HotExit::OnExit, if zh { "保存会话（关窗也保存）" } else { "Save session" }),
-                (HotExit::OnExitAndWindowClose, if zh { "保存会话并保留窗口布局" } else { "Save session + layout" }),
-            ] {
-                if ui.radio(app.config.hot_exit == mode, label).clicked() {
-                    app.config.hot_exit = mode;
-                    app.hot_exit = mode != HotExit::Off;
-                    changed = true;
-                    if mode == HotExit::Off {
-                        // off 必须真的不写盘：顺手把已有的会话文件删掉
-                        if let Some(root) = app.session_root() {
-                            crate::session::clear(&root, std::process::id(), true);
-                        }
-                    }
-                }
-            }
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            // 自动保存
-            ui.label(egui::RichText::new(if zh { "自动保存" } else { "Autosave" }).size(12.0).color(theme::ink_dim()));
-            let mut secs = app.config.autosave_secs;
-            ui.horizontal(|ui| {
-                ui.add(egui::Slider::new(&mut secs, 0..=300).step_by(15.0).suffix(" s"));
-                if secs == 0 {
-                    ui.label(egui::RichText::new(if zh { "关" } else { "off" }).size(11.5).color(theme::ink_faint()));
-                }
-            });
-            if secs != app.config.autosave_secs {
-                app.config.autosave_secs = secs;
-                changed = true;
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui.button(if zh { "保存" } else { "Save" }).clicked() {
-                    app.persist_config();
-                }
-                if ui.button(if zh { "恢复默认" } else { "Reset" }).clicked() {
-                    let keep_lang = app.config.lang.clone();
-                    app.config = crate::config::Config::default();
-                    app.config.lang = keep_lang;
-                    app.zoom = app.config.zoom;
-                    changed = true;
-                }
-                ui.label(egui::RichText::new(
-                    crate::config::Config::path().map(|p| p.display().to_string()).unwrap_or_default(),
-                ).size(10.5).color(theme::ink_faint()));
-            });
                 });
-            });
         });
 
+    if ctx.data(|d| d.get_temp::<u8>(page_id)) != Some(page) {
+        ctx.data_mut(|d| d.insert_temp(page_id, page));
+    }
     if changed {
         // 改完立刻落盘：用户不会记得再点保存（写不进去要弹提示，ST-11）
         app.persist_config();
@@ -282,9 +194,147 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut LumenApp) {
     }
     if !open {
         app.prefs_open = false;
+        // 每次关闭设置清掉页签选择与外观草稿/拾色态：下次打开回到「外观」页、从当前生效四色重建。
+        ctx.data_mut(|d| d.remove::<u8>(page_id));
+        crate::ui::appearance::clear_state(ctx);
+    }
+}
+/// 「字体与字号」页：中/英文字体下拉 + 正文字号（旧首选项控件原样搬入，egui 原生控件走 themed_style）。
+fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, changed: &mut bool) {
+    let fonts_list = crate::fonts::system_font_files();
+    ui.label(egui::RichText::new(if zh { "中文字体" } else { "CJK font" }).size(12.0).color(theme::ink_dim()));
+    egui::ComboBox::from_id_salt("font_cjk")
+        .selected_text(if app.config.font_cjk.is_empty() {
+            if zh { "自动".to_string() } else { "Auto".to_string() }
+        } else {
+            std::path::Path::new(&app.config.font_cjk)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| app.config.font_cjk.clone())
+        })
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(app.config.font_cjk.is_empty(), if zh { "自动" } else { "Auto" }).clicked() {
+                app.config.font_cjk.clear();
+                *changed = true;
+            }
+            for (name, path) in fonts_list.iter() {
+                let sel = app.config.font_cjk == path.to_string_lossy();
+                if ui.selectable_label(sel, name).clicked() {
+                    app.config.font_cjk = path.to_string_lossy().to_string();
+                    *changed = true;
+                }
+            }
+        });
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(if zh { "英文字体" } else { "Latin font" }).size(12.0).color(theme::ink_dim()));
+    egui::ComboBox::from_id_salt("font_latin")
+        .selected_text(if app.config.font_latin.is_empty() {
+            if zh { "自动".to_string() } else { "Auto".to_string() }
+        } else {
+            std::path::Path::new(&app.config.font_latin)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| app.config.font_latin.clone())
+        })
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(app.config.font_latin.is_empty(), if zh { "自动" } else { "Auto" }).clicked() {
+                app.config.font_latin.clear();
+                *changed = true;
+            }
+            for (name, path) in fonts_list.iter() {
+                let sel = app.config.font_latin == path.to_string_lossy();
+                if ui.selectable_label(sel, name).clicked() {
+                    app.config.font_latin = path.to_string_lossy().to_string();
+                    *changed = true;
+                }
+            }
+        });
+    ui.add_space(16.0);
+    ui.label(egui::RichText::new(if zh { "正文字号" } else { "Body text size" }).size(12.0).color(theme::ink_dim()));
+    let mut zoom = app.config.zoom;
+    ui.horizontal(|ui| {
+        if ui.button("A-").clicked() {
+            zoom = (zoom - 0.1).max(0.7);
+            *changed = true;
+        }
+        ui.add(egui::Slider::new(&mut zoom, 0.7..=2.0).step_by(0.05).show_value(false));
+        if ui.button("A+").clicked() {
+            zoom = (zoom + 0.1).min(2.0);
+            *changed = true;
+        }
+        ui.label(egui::RichText::new(format!("{:.0}%", zoom * 100.0)).size(11.5).color(theme::ink_faint()));
+    });
+    if (zoom - app.config.zoom).abs() > 0.001 {
+        app.config.zoom = zoom;
+        app.zoom = zoom;
+        *changed = true;
     }
 }
 
+/// 「语言与启动」页：界面语言两选 + 启动时显示欢迎页 / 直接新建。
+fn prefs_page_language_startup(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, changed: &mut bool) {
+    ui.label(egui::RichText::new(if zh { "界面语言" } else { "Language" }).size(12.0).color(theme::ink_dim()));
+    ui.horizontal(|ui| {
+        let cur = app.lang;
+        for (l, label) in [(crate::i18n::Lang::Zh, "中文"), (crate::i18n::Lang::En, "English")] {
+            if ui.selectable_label(cur == l, label).clicked() && cur != l {
+                app.lang = l;
+                app.config.lang = l.as_config().to_string();
+                *changed = true;
+            }
+        }
+    });
+    ui.add_space(16.0);
+    ui.label(egui::RichText::new(if zh { "启动时" } else { "On startup" }).size(12.0).color(theme::ink_dim()));
+    ui.horizontal(|ui| {
+        let mut welcome = app.config.show_welcome;
+        if ui.selectable_label(welcome, if zh { "显示欢迎页" } else { "Show welcome page" }).clicked() {
+            welcome = true;
+        }
+        if ui.selectable_label(!welcome, if zh { "直接新建未命名.md" } else { "Open Untitled.md" }).clicked() {
+            welcome = false;
+        }
+        if welcome != app.config.show_welcome {
+            app.config.show_welcome = welcome;
+            *changed = true;
+        }
+    });
+}
+
+/// 「保存与恢复」页：关闭时会话三态 + 自动保存间隔。
+fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, changed: &mut bool) {
+    ui.label(egui::RichText::new(if zh { "关闭时" } else { "On exit" }).size(12.0).color(theme::ink_dim()));
+    for (mode, label) in [
+        (HotExit::Off, if zh { "不保存会话" } else { "Don't save" }),
+        (HotExit::OnExit, if zh { "保存会话（关窗也保存）" } else { "Save session" }),
+        (HotExit::OnExitAndWindowClose, if zh { "保存会话并保留窗口布局" } else { "Save session + layout" }),
+    ] {
+        if ui.radio(app.config.hot_exit == mode, label).clicked() {
+            app.config.hot_exit = mode;
+            app.hot_exit = mode != HotExit::Off;
+            *changed = true;
+            if mode == HotExit::Off {
+                // off 必须真的不写盘：顺手把已有的会话文件删掉
+                if let Some(root) = app.session_root() {
+                    crate::session::clear(&root, std::process::id(), true);
+                }
+            }
+        }
+    }
+    ui.add_space(16.0);
+    ui.label(egui::RichText::new(if zh { "自动保存" } else { "Autosave" }).size(12.0).color(theme::ink_dim()));
+    let mut secs = app.config.autosave_secs;
+    ui.horizontal(|ui| {
+        ui.add(egui::Slider::new(&mut secs, 0..=300).step_by(15.0).suffix(" s"));
+        if secs == 0 {
+            ui.label(egui::RichText::new(if zh { "关" } else { "off" }).size(11.5).color(theme::ink_faint()));
+        }
+    });
+    if secs != app.config.autosave_secs {
+        app.config.autosave_secs = secs;
+        *changed = true;
+    }
+}
 /// 导入降级报告：告诉用户"哪一段丢了什么"
 pub fn draw_import_report(ctx: &egui::Context, app: &mut LumenApp) {
     let Some((title, summary, detail)) = app.import_report.clone() else { return };
