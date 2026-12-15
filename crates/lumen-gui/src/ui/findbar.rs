@@ -13,6 +13,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     if !app.find_open {
         return;
     }
+    // docs/44 I1：本帧键盘事件只交给最上层（查找条打开时就是它）；输入框、Enter、Esc 都用这份。
+    app.replay_keys_for(crate::app::ModalLayer::Findbar, ctx);
     let zh = app.lang == crate::i18n::Lang::Zh;
     let screen = ctx.screen_rect();
     let w = 520.0_f32.min(screen.width() - 80.0);
@@ -153,6 +155,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     }
 
                     // ---- 键位 ----
+                    // 输入法组合期间 Enter/Esc 归 IME：不跳命中、不关闭（docs/44 J2）。
+                    let composing = !app.ime_preedit.is_empty();
                     let (enter, esc, shift) = ui.input(|i| {
                         (
                             i.key_pressed(egui::Key::Enter),
@@ -160,13 +164,13 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                             i.modifiers.shift,
                         )
                     });
-                    if enter {
+                    if enter && !composing {
                         if app.find_hits.is_empty() {
                             app.find_refresh();
                         }
                         app.find_step(!shift);
                     }
-                    if esc {
+                    if esc && !composing {
                         close = true;
                     }
                 });

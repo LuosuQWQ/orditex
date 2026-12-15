@@ -10,9 +10,9 @@
 //! 小工程（未归档稿件 ≤ [`SYNC_DOC_LIMIT`] 篇）同步统计，打开即出结果；更大的工程放到
 //! 后台线程，帧里轮询（状态行显示「正在统计…」），不冻结界面。
 //!
-//! 键盘归属（J1）：面板打开时 `app.rs::handle_shortcuts` 只留开关快捷键，
-//! `LumenApp::mentions_stash_events` 把本帧输入事件先收起，由本模块开头再放进浮层——
-//! 正文编辑器收不到文字 / 退格 / 回车，输入只属于面板里的输入框。
+//! 键盘归属（J1，docs/44 I1）：面板打开时统一键盘门控（`LumenApp::key_owner` / `key_stash`）
+//! 把本帧键盘事件只交给最上层；本模块开头 `replay_keys_for(Mentions)` 取回——
+//! 正文编辑器收不到文字 / 退格 / 回车，输入只属于面板里的输入框。不再有本模块专用的暂存。
 //! 点到一条命中即跳转并关闭面板，把光标交还正文（J1：键盘主人回到编辑器）。
 
 use std::path::PathBuf;
@@ -439,7 +439,6 @@ impl LumenApp {
         self.mentions_ui.scanning = false;
         self.mentions_ui.pending_refresh = false;
         self.mentions_ui.seq = self.mentions_ui.seq.wrapping_add(1);
-        self.mentions_deferred_events.clear();
     }
 
     /// 开 / 关切换（快捷键 Ctrl+Shift+M）。
@@ -448,17 +447,6 @@ impl LumenApp {
             self.mentions_close();
         } else {
             self.mentions_open_panel();
-        }
-    }
-
-    /// 面板开着时把本帧输入事件先收起来：正文编辑器这一帧收不到任何键盘 / 文本 / IME
-    /// 提交事件；[`ui::mentions::draw`] 开头再把它们放回输入队列，只给浮层里的控件。
-    pub fn mentions_stash_events(&mut self, ctx: &egui::Context) {
-        if self.mentions_open {
-            let evs = ctx.input_mut(|i| std::mem::take(&mut i.events));
-            self.mentions_deferred_events = evs;
-        } else if !self.mentions_deferred_events.is_empty() {
-            self.mentions_deferred_events.clear();
         }
     }
 
@@ -806,16 +794,13 @@ fn draw_term_header(ui: &mut egui::Ui, ti: usize, tm: &TermMentions, row_w: f32,
 
 // ============================================================ 画
 
-/// 画人物与设定浮层（由 `LumenApp::ui` 在浮层区每帧调用）。关着时只把暂存的输入事件放回。
+/// 画人物与设定浮层（由 `LumenApp::ui` 在浮层区每帧调用）。
 pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
-    // 打开时本帧的事件被 `mentions_stash_events` 收起来了：先放回输入队列，后面的控件才收得到
-    if !app.mentions_deferred_events.is_empty() {
-        let evs = std::mem::take(&mut app.mentions_deferred_events);
-        ctx.input_mut(|i| i.events.extend(evs));
-    }
     if !app.mentions_open {
         return;
     }
+    // docs/44 I1：本帧键盘事件只交给最上层；这里是它时取回（输入框 / Enter / Esc / 空格都用这份）。
+    app.replay_keys_for(crate::app::ModalLayer::Mentions, ctx);
     app.mentions_poll();
     // 工程换了：词表和索引跟着换（换工程才重算，不在每帧扫全文）
     let cur_root = app.project.as_ref().map(|p| p.root().to_path_buf());

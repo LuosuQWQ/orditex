@@ -154,6 +154,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     if !app.project_open {
         return;
     }
+    // docs/44 I1：本帧键盘事件只交给最上层（这里是它）。
+    app.replay_keys_for(crate::app::ModalLayer::ProjectSearch, ctx);
     // 后台搜索结果在这里收（PF-07）：扫盘不在 UI 线程上，结果没到就先画上一版
     app.project_search_poll();
     if app.project_searching {
@@ -327,18 +329,18 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                             i.key_pressed(EKey::Escape) || esc_early,
                         )
                     });
-                    if down && total > 0 {
+                    // 组合中的回车/方向键/Esc 归输入法：不选、不打开、不关闭
+                    let composing = !app.ime_preedit.is_empty();
+                    if down && total > 0 && !composing {
                         app.project_index = (app.project_index + 1) % total;
                     }
-                    if up && total > 0 {
+                    if up && total > 0 && !composing {
                         app.project_index = (app.project_index + total - 1) % total;
                     }
-                    // 组合中的回车是给输入法上屏的，不能当"打开结果"
-                    let composing = !app.ime_preedit.is_empty();
                     if enter && total > 0 && !composing {
                         open_hit = Some(app.project_index);
                     }
-                    if esc {
+                    if esc && !composing {
                         close = true;
                     }
                 });

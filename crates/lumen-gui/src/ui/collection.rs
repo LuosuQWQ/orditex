@@ -1452,6 +1452,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     if app.collection.loaded.is_empty() && !app.collection.selected.is_empty() && app.project.is_some() {
         app.collection_load_more();
     }
+    // docs/44 I1：本帧键盘事件只交给最上层（这里是它）；Esc 等键在这里消费，不漏到编辑器。
+    app.replay_keys_for(crate::app::ModalLayer::Collection, ctx);
     // Esc = 关闭（和首选项/关于/版本历史/回收站一致）；输入法组合期间不抢 Esc。
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
         app.collection_close();

@@ -63,8 +63,6 @@ pub struct StatsRuntime {
     pub stamp: Option<(u64, usize, usize)>,
     /// 上一次真正喂给 store 的 `(rel, words)`
     pub fed: Option<(String, u32)>,
-    /// 本帧从编辑区手里收下来的键盘事件（目标输入框持有键盘时），`draw` 开头原样还回去
-    pub stash: Vec<egui::Event>,
     /// 统计写盘失败的原因（面板里就地显示；不弹红条打扰写作）
     pub save_error: Option<String>,
     /// 上一帧面板是不是开着（识别外部直接把 `stats_open` 置真的打开动作）
@@ -547,41 +545,8 @@ impl LumenApp {
         if !focused {
             self.stats_maybe_save(true);
         }
-        self.stats_stash_keys(ctx);
-    }
-
-    /// 目标输入框持有键盘 → 把键盘类事件从本帧的 egui 输入队列里先收走，存进 `stats_rt.stash`。
-    /// `ui::stats::draw`（在编辑区之后绘制）开头原样还回去，只让输入框看到。
-    fn stats_stash_keys(&mut self, ctx: &egui::Context) {
-        if !self.stats_open || self.project.is_none() || !self.ime_preedit.is_empty() {
-            self.stats_rt.stash.clear();
-            return;
-        }
-        let holding = ctx
-            .memory(|m| m.focused())
-            .map(|id| id == egui::Id::new(ID_DAILY) || id == egui::Id::new(ID_SESSION) || id == egui::Id::new(ID_CHAPTER))
-            .unwrap_or(false);
-        if !holding {
-            self.stats_rt.stash.clear();
-            return;
-        }
-        let mut stashed: Vec<egui::Event> = Vec::new();
-        ctx.input_mut(|i| {
-            let mut keep: Vec<egui::Event> = Vec::with_capacity(i.events.len());
-            for ev in i.events.drain(..) {
-                match ev {
-                    egui::Event::Text(_)
-                    | egui::Event::Key { .. }
-                    | egui::Event::Paste(_)
-                    | egui::Event::Copy
-                    | egui::Event::Cut
-                    | egui::Event::Ime(_) => stashed.push(ev),
-                    other => keep.push(other),
-                }
-            }
-            i.events = keep;
-        });
-        self.stats_rt.stash = stashed;
+        // 键盘暂存已统一到 `LumenApp::key_frame_begin` / `replay_keys_for`（docs/44 I1）：
+        // 不再只在「目标输入框碰巧持有焦点」时才收键，也不再由本模块自己暂存。
     }
 
     /// F-25：把当前活动文档的字数喂给统计（只算这一篇，不扫工程；`day` 由调用方注入）。
@@ -654,7 +619,6 @@ impl LumenApp {
         let _ = self.stats_flush_store();
         self.stats_open = false;
         self.stats_rt.was_open = false;
-        self.stats_rt.stash.clear();
         self.stats_ui.note = None;
         self.stats_ui.rows.clear();
         self.stats_ui.hits = StatsHits::default();
@@ -778,14 +742,11 @@ impl LumenApp {
 pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     if !app.stats_open {
         app.stats_rt.was_open = false;
-        app.stats_rt.stash.clear();
         return;
     }
-    // 本帧开头收着的键盘事件在这里还给输入框：编辑区已经画完，不会再吃到这些键
-    if !app.stats_rt.stash.is_empty() {
-        let evs = std::mem::take(&mut app.stats_rt.stash);
-        ctx.input_mut(|i| i.events.extend(evs));
-    }
+    // docs/44 I1：本帧键盘事件暂存在键盘主人那里，只有最上层（这里是它）才在这里取回。
+    // 编辑区已经画完且被门控挡住，不会再吃到这些键；不再有本模块专用的 stash。
+    app.replay_keys_for(crate::app::ModalLayer::Stats, ctx);
     if !app.stats_rt.was_open {
         // 外部（菜单 / 用例）直接把 stats_open 置真：当作刚打开
         app.stats_open_panel();

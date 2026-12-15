@@ -25,12 +25,14 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut LumenApp) {
     if !app.prefs_open {
         return;
     }
+    // docs/44 I1：键盘事件只交给最上层（这里是它）。
+    app.replay_keys_for(crate::app::ModalLayer::Prefs, ctx);
     let zh = app.lang == crate::i18n::Lang::Zh;
     let mut open = app.prefs_open;
     let mut changed = false;
     // Esc = 关闭（G-23）。其余浮层（命令面板/查找条/工程搜索）都支持 Esc，
     // 只有首选项不支持，用户按了没反应只能去够右上角的 ×。
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
         open = false;
     }
 
@@ -286,8 +288,13 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut LumenApp) {
 /// 导入降级报告：告诉用户"哪一段丢了什么"
 pub fn draw_import_report(ctx: &egui::Context, app: &mut LumenApp) {
     let Some((title, summary, detail)) = app.import_report.clone() else { return };
+    // docs/44 I1：键盘事件只交给最上层（这里是它）；Esc = 知道了（IME 组合期间不抢）。
+    app.replay_keys_for(crate::app::ModalLayer::ImportReport, ctx);
     let zh = app.lang == crate::i18n::Lang::Zh;
     let mut open = true;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
+        open = false;
+    }
     // 和首选项/快捷键/崩溃日志**同一套面板**：无框线、surface 底、右上角 ×。
     // （原来用 `egui::Window`，自带系统灰底和标题栏，和本体完全两个画风）
     let screen = ctx.screen_rect();
@@ -355,10 +362,15 @@ pub fn draw_shortcuts(ctx: &egui::Context, app: &mut LumenApp) {
     if !app.shortcuts_open {
         return;
     }
+    // docs/44 I1：键盘事件只交给最上层（这里是它）；Esc = 关闭（IME 组合期间不抢）。
+    app.replay_keys_for(crate::app::ModalLayer::Shortcuts, ctx);
     let zh = app.lang == crate::i18n::Lang::Zh;
     let screen = ctx.screen_rect();
     let w = 520.0_f32;
     let mut open = true;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
+        open = false;
+    }
     egui::Area::new(egui::Id::new("shortcuts"))
         .order(egui::Order::Tooltip)
         .fixed_pos(egui::pos2(screen.center().x - w * 0.5, screen.top() + 70.0))
@@ -454,10 +466,15 @@ pub fn draw_crash(ctx: &egui::Context, app: &mut LumenApp) {
     if !app.crash_open {
         return;
     }
+    // docs/44 I1：键盘事件只交给最上层（这里是它）；Esc = 关闭（IME 组合期间不抢）。
+    app.replay_keys_for(crate::app::ModalLayer::Crash, ctx);
     let zh = app.lang == crate::i18n::Lang::Zh;
     let screen = ctx.screen_rect();
     let w = 620.0_f32;
     let mut open = true;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
+        open = false;
+    }
     egui::Area::new(egui::Id::new("crash"))
         .order(egui::Order::Tooltip)
         .fixed_pos(egui::pos2(screen.center().x - w * 0.5, screen.top() + 80.0))

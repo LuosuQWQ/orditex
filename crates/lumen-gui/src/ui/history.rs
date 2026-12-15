@@ -460,6 +460,9 @@ pub struct HistoryState {
     pub take_rect: Option<egui::Rect>,
     pub restore_rect: Option<egui::Rect>,
     pub close_rect: Option<egui::Rect>,
+    /// docs/44 I1：刚发生过一次快照恢复 → 历史层自己的 Ctrl+Z（撤销这次恢复）才可用。
+    /// 没有恢复时 Ctrl+Z 不归历史层，也不会漏给编辑器。撤销/重做后清零。
+    pub undo_restore_armed: bool,
 }
 
 fn normalize_path(p: &Path) -> PathBuf {
@@ -888,9 +891,15 @@ impl LumenApp {
     /// 恢复成功后把文本装回编辑器并让「文档状态」和磁盘一致。
     fn history_apply_restored(&mut self, outcome: &RestoreOutcome) {
         let new = outcome.text.clone();
+        let old = {
+            let d = self.doc();
+            let len = d.buffer.len_bytes();
+            d.buffer.slice(0..len).to_string()
+        };
+        // 只有真的换掉了正文，这一步撤销才存在；历史层的 Ctrl+Z 仅在这之后武装。
+        self.history.undo_restore_armed = old != new;
         let d = self.doc_mut();
         let len = d.buffer.len_bytes();
-        let old = d.buffer.slice(0..len).to_string();
         if old != new {
             match d.buffer.replace(0..len, &new) {
                 Ok(_) => {
@@ -1502,6 +1511,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     }
     app.history_refresh_diff(false);
 
+    // docs/44 I1：本帧键盘事件暂存在键盘主人那里，只有最上层（这里是它）才在这里取回。
+    app.replay_keys_for(crate::app::ModalLayer::History, ctx);
     let zh = app.lang == Lang::Zh;
     let mut open = true;
     // Esc = 关闭（和首选项/关于/命令面板一致）；输入法组合期间不抢 Esc。

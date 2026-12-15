@@ -119,6 +119,10 @@ fn items() -> Vec<Item> {
 }
 
 pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
+    // docs/44 I1：本帧键盘事件只交给最上层（命令面板打开时就是它）。
+    app.replay_keys_for(crate::app::ModalLayer::Palette, ctx);
+    // 组合中的回车是给输入法"上屏"的，不能当命令提交（用户验收 G-08）；方向键与 Esc 同样归 IME。
+    let composing = !app.ime_preedit.is_empty();
     // 必须在 TextEdit 之前取：单行 TextEdit 会把 Enter 从左键事件里消费掉
     let enter_early = ctx.input(|i| i.key_pressed(EKey::Enter));
     let esc_early = ctx.input(|i| i.key_pressed(EKey::Escape));
@@ -226,8 +230,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     }
 
                     // 键盘
-                    let down = ui.input(|i| i.key_pressed(EKey::ArrowDown));
-                    let up = ui.input(|i| i.key_pressed(EKey::ArrowUp));
+                    let down = ui.input(|i| i.key_pressed(EKey::ArrowDown)) && !composing;
+                    let up = ui.input(|i| i.key_pressed(EKey::ArrowUp)) && !composing;
                     let enter = ui.input(|i| i.key_pressed(EKey::Enter));
                     let esc = ui.input(|i| i.key_pressed(EKey::Escape));
                     if down && max > 0 {
@@ -239,7 +243,6 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                         app.palette_armed = true;
                     }
                     // 组合中的回车是给输入法"上屏"的，不能当命令提交（用户验收 G-08）
-                    let composing = !app.ime_preedit.is_empty();
                     // 用户验收 R04：查询为空、且用户没按过 ↓ 时，Enter 不该执行第一项
                     // （容易误触，比如刚打开面板想先看看）。必须先"进入待选"。
                     let has_query = !app.palette_query.trim().is_empty();
@@ -247,7 +250,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                     if (enter || enter_committed || enter_early) && max > 0 && !composing && armed {
                         chosen = Some(filtered[app.palette_index].action);
                     }
-                    if esc || esc_early {
+                    if (esc || esc_early) && !composing {
                         close = true;
                     }
                 });

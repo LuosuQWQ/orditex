@@ -1679,12 +1679,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     }
 
     // ---- 输入 ----
-    // 只挡命令面板；不要挡「有控件持有焦点」——那会让点击/拖动整段失效
-    if app.palette_open {
-        return;
-    }
     // IME 预编辑串：winit 的事件通路实测不通（0 次 Preedit），
     // 改成自己轮询 Windows 的组合串。只用于显示，上屏文字走正常文本事件。
+    // 放在键盘门控之前：任何层打开时组合状态也要保持新鲜，各层的 Esc/Enter IME 守卫才可靠。
     {
         // 组合串：先问 imm32（IMM32 输入法有），读不到就用 egui 事件里那份（TSF 输入法可能有）
         let mut composing = crate::ime::composition();
@@ -1699,19 +1696,12 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
             app.ime_preedit = composing;
         }
     }
-    // 侧栏正在内联重命名：键盘归输入框，这里不吃字（否则两边同时被输入）
-    if app.sidebar.renaming.is_some() {
+    // docs/44 I1：键盘主人统一门控。最上层不是编辑器时（任何模态浮层/面板/对话框/命令面板/查找/
+    // 侧栏重命名/确认框），这里整段不接收键入、编辑快捷键与指针——不再逐个浮层补 if。
+    if !app.editor_owns_keyboard() {
         return;
     }
-    // 查找面板开着：键盘归它（否则 Enter 会既跳命中又往正文插换行）
-    if app.find_open {
-        return;
-    }
-    // 有浮层（如「关于」窗口）压在上面时，指针事件不该穿透到正文（用户验收 D4）
-    if app.about_open {
-        return;
-    }
-    // 菜单开着的时候，那一下"点外面关菜单"也只该关菜单（用户验收 G-11：不能顺带移光标）
+    // 菜单展开时那一下"点外面关菜单"不能顺带移动光标（用户验收 G-11）；菜单不是独立层，仍按原样挡。
     if app.menu_open.is_some() {
         return;
     }

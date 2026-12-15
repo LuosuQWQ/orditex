@@ -24,11 +24,13 @@ pub fn draw_about(ctx: &egui::Context, app: &mut LumenApp) {
     if !app.about_open {
         return;
     }
+    // docs/44 I1：本帧键盘事件只交给最上层；关于打开时就是它。
+    app.replay_keys_for(crate::app::ModalLayer::About, ctx);
     let zh = app.lang == crate::i18n::Lang::Zh;
     let screen = ctx.screen_rect();
     let mut open = true;
     // Esc = 关（和首选项/查找条/命令面板一致；UI-13 之后浮层都要能 Esc 掉）
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
         open = false;
     }
     egui::Area::new(egui::Id::new("about"))

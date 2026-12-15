@@ -579,6 +579,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
         // 面板开着时换了活动文档 / 工程：表单跟着换，旧文档没保存的输入不会串到新文档上。
         app.inspector_load();
     }
+    // docs/44 I1：本帧键盘事件只交给最上层（这里是它）；Esc / Enter 保存与表单键入都在这里消费。
+    app.replay_keys_for(crate::app::ModalLayer::Inspector, ctx);
     // Esc = 关闭（和首选项 / 版本历史 / 回收站一致）；输入法组合期间不抢 Esc。
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
         app.inspector_close();

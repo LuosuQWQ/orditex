@@ -200,7 +200,9 @@ pub fn draw_close_confirm(ctx: &egui::Context, app: &mut LumenApp) {
     let mut action: Option<u8> = None; // 1 保存 / 2 不保存 / 3 × 或 Esc（都只是"取消"）
     // Esc = **取消这次关闭意图**（UI-28）。删掉「取消」按钮之后这是键盘用户的唯一退路，
     // 而且它绝不能落到"不保存关闭"上——那等于按一下 Esc 就丢数据。
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // 输入法组合期间 Esc 归 IME：不取消关闭、不误关这张确认框（docs/44 J2）。
+    // 确认框在最上层（`ModalLayer::CloseConfirm`）：键盘事件只在这里交给它。
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
         action = Some(3);
     }
 

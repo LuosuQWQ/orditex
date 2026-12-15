@@ -118,9 +118,7 @@ pub struct ReplaceUiState {
     /// 非致命提醒：哪些有未保存改动的标签没有自动刷新。
     pub warning: Option<String>,
     pub hits: ReplaceHits,
-    /// 浮层打开期间，`LumenApp::ui` 开头把这一帧的原始事件先收在这里（键盘只归浮层一个主人），
-    /// `draw` 开头再原样还回 egui 输入队列，只给浮层里的输入框 / 复选 / 按钮用。
-    pub stashed_events: Vec<egui::Event>,
+    // 键盘暂存已统一到 `LumenApp::key_stash`（docs/44 I1）；本结构不再自己存事件。
 }
 
 impl Default for ReplaceUiState {
@@ -144,7 +142,6 @@ impl Default for ReplaceUiState {
             report: None,
             warning: None,
             hits: ReplaceHits::default(),
-            stashed_events: Vec::new(),
         }
     }
 }
@@ -1249,12 +1246,9 @@ fn panel_ui(
 
 /// 画「项目内替换」浮层（主窗 overlays 时由 `LumenApp::ui` 每帧调用；关闭后仍轮询后台结果）。
 pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
-    // 浮层打开时 `LumenApp::ui` 先把这一帧的原始键盘/指针事件收走了（编辑区与全局快捷键都看不到）。
-    // 到这里原样还给 egui，只让浮层里的输入框 / 复选 / 按钮消费：J1「一个主人」。
-    if !app.replace_ui.stashed_events.is_empty() {
-        let evs = std::mem::take(&mut app.replace_ui.stashed_events);
-        ctx.input_mut(|i| i.events.extend(evs));
-    }
+    // docs/44 I1：本帧键盘事件暂存在键盘主人那里，只有最上层（这里是它）才在这里取回；
+    // 编辑区与全局快捷键这一帧都看不到它们。不再有本模块专用的 stashed_events。
+    app.replay_keys_for(crate::app::ModalLayer::Replace, ctx);
     // 即使面板关着也要收后台结果：写盘不会因为用户按了 Esc 就被丢下不管。
     app.replace_poll();
     if app.replace_ui.preview_pending || app.replace_ui.apply_pending {

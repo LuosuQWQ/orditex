@@ -410,6 +410,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
     if !app.trash_open {
         return;
     }
+    // docs/44 I1：本帧键盘事件只交给最上层（这里是它）；Esc 与表单键都在这里消费。
+    app.replay_keys_for(crate::app::ModalLayer::Trash, ctx);
     let zh = app.lang == Lang::Zh;
     // Esc = 关（和首选项/关于/命令面板一致）；输入法组合期间不抢 Esc。
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {

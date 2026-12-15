@@ -1128,6 +1128,120 @@ pub struct ImageResize {
     pub cur_w: f32,
 }
 
+// ============================================================ docs/44 I1：键盘主人与模态层栈
+
+/// 键盘主人（docs/44 J1「一个主人」）：任何时刻键盘输入只属于一个目标。
+///
+/// - [`KeyOwner::Editor`]：正文编辑器（含欢迎页）拥有键入与全部编辑快捷键；
+/// - [`KeyOwner::Layer`]：某个浮层/面板/对话框/确认框在最上层，键入与编辑快捷键都不得落到正文。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyOwner {
+    Editor,
+    Layer(ModalLayer),
+}
+
+impl KeyOwner {
+    /// 当前最上层是哪一层（编辑器返回 `None`）。
+    pub fn layer(self) -> Option<ModalLayer> {
+        match self {
+            KeyOwner::Editor => None,
+            KeyOwner::Layer(l) => Some(l),
+        }
+    }
+    pub fn is_editor(self) -> bool {
+        self == KeyOwner::Editor
+    }
+}
+
+/// 所有会抢键盘的表面，**声明顺序即优先级（从低到高）**：同一时刻开了多层时，
+/// 最靠后的那一层是唯一的键盘主人，Esc 也只交给它。
+///
+/// 顺序大致对应绘制层序（后画的在上），再加两条安全规则：
+/// 确认类（[`ModalLayer::ConflictConfirm`] / [`ModalLayer::ReplaceAllConfirm`] /
+/// [`ModalLayer::CloseConfirm`]）永远压在普通面板与命令面板之上——确认框开着时，
+/// Esc 只能回应确认框，绝不会顺手关掉下面的东西；
+/// 命令面板（[`ModalLayer::Palette`]）压在普通面板之上。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ModalLayer {
+    /// 「关于 lumen」
+    About,
+    /// 侧栏内联重命名输入框（家具里的文本字段，激活时独占键入）
+    SidebarRename,
+    /// 浮动查找 / 替换条（非模态，但键入归它）
+    Findbar,
+    /// 首选项
+    Prefs,
+    /// 快捷键一览
+    Shortcuts,
+    /// 崩溃日志
+    Crash,
+    /// 导入降级报告
+    ImportReport,
+    /// 版本历史（较老浮层）
+    History,
+    /// 回收站（较老浮层）
+    Trash,
+    /// 检查器（较老浮层）
+    Inspector,
+    /// 合集连续预览（较老浮层）
+    Collection,
+    /// 卡片与大纲
+    Corkboard,
+    /// 人物与设定（提及表）
+    Mentions,
+    /// 项目内替换（全库替换）
+    Replace,
+    /// 写作统计
+    Stats,
+    /// 工程内跨文件查找
+    ProjectSearch,
+    /// 命令面板
+    Palette,
+    /// 磁盘冲突三选一（保存时发现文件被外部改过）：必须明确选择，Esc 不关
+    ConflictConfirm,
+    /// 「全部替换」确认：Esc = 取消（停留在查找条）
+    ReplaceAllConfirm,
+    /// 关闭未保存三选一（保存 / 不保存）：Esc = 取消关闭，不动文档
+    CloseConfirm,
+}
+
+impl ModalLayer {
+    /// 从低到高的全部层（与声明顺序一致；诊断与回归用）。
+    pub const ORDER: [ModalLayer; 20] = [
+        ModalLayer::About,
+        ModalLayer::SidebarRename,
+        ModalLayer::Findbar,
+        ModalLayer::Prefs,
+        ModalLayer::Shortcuts,
+        ModalLayer::Crash,
+        ModalLayer::ImportReport,
+        ModalLayer::History,
+        ModalLayer::Trash,
+        ModalLayer::Inspector,
+        ModalLayer::Collection,
+        ModalLayer::Corkboard,
+        ModalLayer::Mentions,
+        ModalLayer::Replace,
+        ModalLayer::Stats,
+        ModalLayer::ProjectSearch,
+        ModalLayer::Palette,
+        ModalLayer::ConflictConfirm,
+        ModalLayer::ReplaceAllConfirm,
+        ModalLayer::CloseConfirm,
+    ];
+
+    /// 这一层是否让编辑器失去键盘（当前所有层都如此；独立成方法便于以后放非模态家具）。
+    pub fn blocks_editor(self) -> bool {
+        true
+    }
+
+    /// Esc 是否由本层关闭（或取消本层的确认）。`ConflictConfirm` 例外：磁盘冲突必须明确三选一。
+    /// 输入法组合期间（`ime_preedit` 非空）所有层都不响应 Esc——由各层处理器统一判断。
+    pub fn dismissible_on_esc(self) -> bool {
+        !matches!(self, ModalLayer::ConflictConfirm)
+    }
+}
+
 pub struct LumenApp {
     pub lang: Lang,
     pub docs: Vec<Document>,
@@ -1199,8 +1313,6 @@ pub struct LumenApp {
     pub mentions_open: bool,
     /// F-27：提及表面板状态（词表 / 输入 / 缓存索引 / 回执 / 热区，见 `ui::mentions`）
     pub mentions_ui: crate::ui::mentions::MentionsUiState,
-    /// F-27：浮层打开时本帧暂存的输入事件（只在浮层里放出来，正文编辑器收不到）
-    pub mentions_deferred_events: Vec<egui::Event>,
     /// F-26：项目内替换（全库替换）浮层开着没
     pub replace_open: bool,
     /// F-26：项目内替换的查询 / 预览 / 勾选 / 后台结果 / 报告（见 `ui::replace`）
@@ -1319,6 +1431,12 @@ pub struct LumenApp {
     /// 面板打开的时刻：0.2 秒内都不做"点外面关掉"（egui 一帧可能跑多趟，
     /// 单靠一个 bool 会在第二趟被清掉）
     pub palette_opened_time: f64,
+    /// I1：本帧被收起、只交给最上层键盘主人的键盘事件（见 `key_frame_begin`）。
+    pub key_stash: Option<(ModalLayer, Vec<egui::Event>)>,
+    /// `key_stash` 所属的视口（主视口）：拆出去的视口各有自己的事件队列，不共用暂存。
+    pub key_viewport: egui::ViewportId,
+    /// 上一帧结算时的键盘主人：从某层回到编辑器那一帧负责清掉层里残留的 egui 焦点。
+    pub last_key_owner: KeyOwner,
     /// 连击计数（自己数，不依赖 egui 的 double_clicked——它要求"同一个 widget"，
     /// 而编辑区是自绘的，没有 widget 响应）
     pub click_seq: u8,
@@ -2031,7 +2149,6 @@ impl LumenApp {
             board: crate::ui::corkboard::BoardState::default(),
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
-            mentions_deferred_events: Vec::new(),
             replace_open: false,
             replace_ui: crate::ui::replace::ReplaceUiState::default(),
             toasts: Vec::new(),
@@ -2084,6 +2201,9 @@ impl LumenApp {
             pending_intent: None,
             palette_just_opened: false,
             palette_opened_time: 0.0,
+            key_stash: None,
+            key_viewport: egui::ViewportId::ROOT,
+            last_key_owner: KeyOwner::Editor,
             click_seq: 0,
             click_at: -10.0,
             click_pos: egui::Pos2::ZERO,
@@ -2439,7 +2559,6 @@ impl LumenApp {
             board: crate::ui::corkboard::BoardState::default(),
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
-            mentions_deferred_events: Vec::new(),
             replace_open: false,
             replace_ui: crate::ui::replace::ReplaceUiState::default(),
             toasts: Vec::new(),
@@ -2492,6 +2611,9 @@ impl LumenApp {
             pending_intent: None,
             palette_just_opened: false,
             palette_opened_time: 0.0,
+            key_stash: None,
+            key_viewport: egui::ViewportId::ROOT,
+            last_key_owner: KeyOwner::Editor,
             click_seq: 0,
             click_at: -10.0,
             click_pos: egui::Pos2::ZERO,
@@ -2768,6 +2890,8 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 画法在 `dialog.rs::draw_close_confirm`：它和原生文件对话框同属"关之前先问"，
     /// 但浮层本身是自绘的（不用 `egui::Window`，那套系统灰底和纸面配色不搭）。
     pub fn draw_close_confirm(&mut self, ctx: &egui::Context) {
+        // 确认框在最高层：本帧键盘事件只交给它（Esc=取消关闭；IME 组合期间不响应）。
+        self.replay_keys_for(ModalLayer::CloseConfirm, ctx);
         crate::dialog::draw_close_confirm(ctx, self);
     }
 
@@ -4904,31 +5028,284 @@ pub fn default_save_name(doc: &Document) -> String {
         }
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        // F-27：人物与设定浮层是模态层——开着时键盘归它（J1 一个主人）：别的快捷键不生效，
-        // 只留开关 Ctrl+Shift+M；输入事件由 `mentions_stash_events` 收起、只在浮层里放出来。
-        if self.mentions_open {
-            let toggle = ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::M)
-            });
-            if toggle && !self.palette_open {
-                self.mentions_close();
+    fn key_frame_begin(&mut self, ctx: &egui::Context) {
+        self.key_viewport = ctx.viewport_id();
+        let owner = self.key_owner();
+        if owner.is_editor() && self.last_key_owner != KeyOwner::Editor {
+            // 层关掉了、键盘回到编辑器：层里残留的 egui 焦点（输入框 / 复选 / 按钮）一律交还，
+            // 否则下一次键入会被已经看不见的旧控件吃掉。
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
             }
+        }
+        self.last_key_owner = owner;
+        self.key_stash = match owner {
+            KeyOwner::Editor => None,
+            KeyOwner::Layer(layer) => {
+                let mut held = Vec::new();
+                ctx.input_mut(|i| {
+                    let mut keep = Vec::with_capacity(i.events.len());
+                    for ev in i.events.drain(..) {
+                        if Self::is_keyboard_event(&ev) {
+                            held.push(ev);
+                        } else {
+                            keep.push(ev);
+                        }
+                    }
+                    i.events = keep;
+                });
+                Some((layer, held))
+            }
+        };
+    }
+
+    fn key_frame_end(&mut self) {
+        // 没被任何层接走的键盘事件（例如这一帧里层被键盘关掉了）就此丢弃，绝不落到编辑器。
+        self.key_stash = None;
+    }
+
+    /// 键盘类事件：键入 / 按键 / 粘贴 / 复制剪切 / 输入法。指针事件不进暂存——
+    /// 指针归各层自己的遮罩与 Area 命中决定，不参与「键盘主人」。
+    fn is_keyboard_event(ev: &egui::Event) -> bool {
+        matches!(
+            ev,
+            egui::Event::Key { .. }
+                | egui::Event::Text(_)
+                | egui::Event::Paste(_)
+                | egui::Event::Copy
+                | egui::Event::Cut
+                | egui::Event::Ime(_)
+        )
+    }
+
+    /// 把本帧暂存的键盘事件交还给指定层（它必须正是本帧的键盘主人）。
+    /// 每帧每个事件只交付一次：下层（以及先画的编辑器）永远看不到它们。
+    pub fn replay_keys_for(&mut self, layer: ModalLayer, ctx: &egui::Context) {
+        if ctx.viewport_id() != self.key_viewport {
             return;
         }
-        // F-23：卡片与大纲浮层是模态层——开着时键盘归它（docs/44 J1 一个主人）：
-        // 导航键在 board_handle_keys 里结算，其余键入 / 粘贴被拿走，不再往下漏；
-        // 浮层关着时 Ctrl+Shift+O 打开（必须先于更宽的 Ctrl+O「打开文件」消费）。
-        if self.board_open && !self.palette_open {
-            self.board_handle_keys(ctx);
+        // 只有「暂存的主人 == 来取事件的层」才交出；别的层来问（比如每帧都会调用的 draw 入口）
+        // 一律不动暂存，否则会把它丢掉。
+        if self.key_stash.as_ref().map(|(l, _)| *l == layer).unwrap_or(false) {
+            if let Some((_, evs)) = self.key_stash.take() {
+                if !evs.is_empty() {
+                    ctx.input_mut(|i| i.events.extend(evs));
+                }
+            }
+        }
+    }
+
+    /// 层分发器只替该层消费了少数开关键（toggle / 导航）：把余下的键盘事件重新收好，
+    /// 等该层绘制时再 `replay_keys_for` 还给它的输入框与自绘控件。
+    fn restash_keys_for(&mut self, layer: ModalLayer, ctx: &egui::Context) {
+        if ctx.viewport_id() != self.key_viewport {
             return;
         }
-        if !self.palette_open
-            && !self.board_open
-            && ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::O)
-            })
-        {
+        let mut held = Vec::new();
+        ctx.input_mut(|i| {
+            let mut keep = Vec::with_capacity(i.events.len());
+            for ev in i.events.drain(..) {
+                if Self::is_keyboard_event(&ev) {
+                    held.push(ev);
+                } else {
+                    keep.push(ev);
+                }
+            }
+            i.events = keep;
+        });
+        if !held.is_empty() {
+            self.key_stash = Some((layer, held));
+        }
+    }
+
+    /// 当前开着的所有层，从低到高（诊断 / 回归用）。
+    pub fn modal_stack(&self) -> Vec<ModalLayer> {
+        let mut v = Vec::new();
+        let mut add = |on: bool, l: ModalLayer| {
+            if on {
+                v.push(l);
+            }
+        };
+        add(self.about_open, ModalLayer::About);
+        add(self.sidebar.renaming.is_some(), ModalLayer::SidebarRename);
+        add(self.find_open, ModalLayer::Findbar);
+        add(self.prefs_open, ModalLayer::Prefs);
+        add(self.shortcuts_open, ModalLayer::Shortcuts);
+        add(self.crash_open, ModalLayer::Crash);
+        add(self.import_report.is_some(), ModalLayer::ImportReport);
+        add(self.history_open, ModalLayer::History);
+        add(self.trash_open, ModalLayer::Trash);
+        add(self.inspector_open, ModalLayer::Inspector);
+        add(self.collection_open, ModalLayer::Collection);
+        add(self.board_open, ModalLayer::Corkboard);
+        add(self.mentions_open, ModalLayer::Mentions);
+        add(self.replace_open, ModalLayer::Replace);
+        add(self.stats_open, ModalLayer::Stats);
+        add(self.project_open, ModalLayer::ProjectSearch);
+        add(self.palette_open, ModalLayer::Palette);
+        add(
+            self.docs.get(self.active).map(|d| d.conflict).unwrap_or(false),
+            ModalLayer::ConflictConfirm,
+        );
+        add(self.find_confirm_all, ModalLayer::ReplaceAllConfirm);
+        add(
+            self.close_confirm.is_some() && self.pending_intent.is_none(),
+            ModalLayer::CloseConfirm,
+        );
+        v.sort();
+        v
+    }
+
+    /// 当前键盘归谁：最上层的那一个；一层都没有时是编辑器。
+    pub fn key_owner(&self) -> KeyOwner {
+        match self.modal_stack().last() {
+            Some(&l) => KeyOwner::Layer(l),
+            None => KeyOwner::Editor,
+        }
+    }
+
+    /// 编辑器此刻是否拥有键盘（键入、编辑快捷键、正文指针都看这一个答案）。
+    pub fn editor_owns_keyboard(&self) -> bool {
+        self.key_owner().is_editor()
+    }
+
+    /// Esc 在这一帧应该交给谁（`Some(层)` = 只由那一层处理；`None` = 没有层可关，Esc 不归浮层）。
+    pub fn esc_target(&self) -> Option<ModalLayer> {
+        self.key_owner().layer()
+    }
+
+    /// 收起浮动查找条并清理它的焦点（Ctrl+F/Ctrl+H 再按一次、Esc、点外面共用）。
+    fn close_findbar(&mut self, ctx: &egui::Context) {
+        if !self.find_open {
+            return;
+        }
+        self.find_open = false;
+        if !self.find_replaced {
+            self.doc_mut().cursor = self.find_origin;
+            self.doc_mut().anchor = None;
+        }
+        self.find_replaced = false;
+        ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("find_query")));
+        ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("find_replace")));
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // 用本帧开头结算的主人（`key_frame_begin`）：万一某一层在 handle_shortcuts 之前
+        // 就已经被自己的绘制处理器关掉（关于 / 关闭确认这类先画的层），余下的键盘事件也要
+        // 经过层分发器收好丢弃，不能因为「现在回到编辑器了」就在同一帧漏进正文。
+        match self.last_key_owner {
+            KeyOwner::Editor => self.handle_editor_shortcuts(ctx),
+            KeyOwner::Layer(layer) => self.handle_layer_shortcuts(ctx, layer),
+        }
+    }
+
+    /// 最上层是某个模态层时的全局快捷键入口（docs/44 I1 / J1）。
+    ///
+    /// 编辑器那一整条快捷键管线都不运行；这里只认**这一层自己的**开关/导航键，
+    /// 其余键一律留给该层自己的 draw（先 `replay_keys_for` 再消费），绝不漏到正文。
+    fn handle_layer_shortcuts(&mut self, ctx: &egui::Context, layer: ModalLayer) {
+        // 先把本帧暂存的键盘事件还给这一层：egui 的 consume_key / 自绘控件才看得到。
+        self.replay_keys_for(layer, ctx);
+        let cmd = egui::Modifiers::COMMAND;
+        let cmd_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        match layer {
+            // 命令面板：Ctrl+K 再按一次收起。
+            // 注意 egui 的 consume_key(COMMAND, K) 对 Shift 是宽松匹配：必须先把更具体的
+            // Ctrl+Shift+K（删行，编辑器快捷键）吃掉忽略，否则按删行会把命令面板关掉。
+            ModalLayer::Palette => {
+                let del_line = ctx.input_mut(|i| i.consume_key(cmd_shift, egui::Key::K));
+                if !del_line && ctx.input_mut(|i| i.consume_key(cmd, egui::Key::K)) {
+                    self.palette_open = false;
+                    self.palette_armed = false;
+                }
+            }
+            // 较老四个浮层：保留各自的开 ↔ 关快捷键（开着时再按一次收起）。
+            ModalLayer::History => {
+                if ctx.input_mut(|i| i.consume_key(cmd_shift, egui::Key::H)) {
+                    self.history_toggle();
+                }
+                // docs/44 §4 版本历史：「恢复后可 Ctrl+Z」——这是历史层**自己的**快捷键
+                // （撤销/重做刚发生的快照恢复），由层分发器结算，不是把键漏给编辑器。
+                let (redo, undo) = ctx.input_mut(|i| {
+                    (
+                        i.consume_key(cmd_shift, egui::Key::Z),
+                        i.consume_key(cmd, egui::Key::Z),
+                    )
+                });
+                if (undo || redo)
+                    && self.ime_preedit.is_empty()
+                    && self.history_open
+                    && self.history.undo_restore_armed
+                {
+                    if undo {
+                        self.doc_mut().undo();
+                    } else {
+                        self.doc_mut().redo();
+                    }
+                    self.history.undo_restore_armed = false;
+                }
+            }
+            ModalLayer::Inspector => {
+                if ctx.input_mut(|i| i.consume_key(cmd_shift, egui::Key::I)) {
+                    self.inspector_toggle();
+                }
+            }
+            ModalLayer::Collection => {
+                if ctx.input_mut(|i| i.consume_key(cmd_shift, egui::Key::P)) {
+                    self.collection_toggle();
+                }
+            }
+            ModalLayer::Mentions => {
+                if ctx.input_mut(|i| i.consume_key(cmd_shift, egui::Key::M)) {
+                    self.mentions_close();
+                }
+            }
+            // 卡片与大纲：导航键（Esc/Tab/方向/Enter/Alt+↑↓）由它自己的键盘主人函数结算，
+            // 它会把本帧键盘事件消费干净，同时尊重 IME 组合。
+            ModalLayer::Corkboard => {
+                self.board_handle_keys(ctx);
+            }
+            ModalLayer::Prefs => {
+                if ctx.input_mut(|i| i.consume_key(cmd, egui::Key::Comma)) {
+                    self.prefs_open = false;
+                }
+            }
+            ModalLayer::ProjectSearch => {
+                if ctx.input_mut(|i| i.consume_key(cmd_shift, egui::Key::F)) {
+                    self.project_open = false;
+                }
+            }
+            ModalLayer::Findbar => {
+                // 同样防 consume_key 的 Shift 宽松匹配：Ctrl+Shift+F/H 是别的动作的组合，
+                // 不得被当成 Ctrl+F / Ctrl+H 把查找条关掉（它们在模态查找期间也不触发）。
+                let _ = ctx.input_mut(|i| i.consume_key(cmd_shift, egui::Key::F));
+                let _ = ctx.input_mut(|i| i.consume_key(cmd_shift, egui::Key::H));
+                let (f, h) = ctx.input_mut(|i| {
+                    (
+                        i.consume_key(cmd, egui::Key::F),
+                        i.consume_key(cmd, egui::Key::H),
+                    )
+                });
+                if f || h {
+                    self.close_findbar(ctx);
+                }
+            }
+            // 其余层（版本历史以外的新旧面板 / 对话框 / 确认框）：面板特有键与 Esc
+            // 都由该层自己的 draw 在拿到本帧键盘事件后结算（如 Replace 的 Ctrl+Shift+R、
+            // CloseConfirm 的 Esc=取消、ReplaceAllConfirm 的 Esc=取消）。
+            _ => {}
+        }
+        // 本层已结算的键被 consume 掉了；剩下的键入/快捷键先收回来，等该层绘制时再还给它。
+        self.restash_keys_for(layer, ctx);
+    }
+
+    /// 编辑器拥有键盘时的完整快捷键管线（原 `handle_shortcuts`）。
+    fn handle_editor_shortcuts(&mut self, ctx: &egui::Context) {
+        // F-23：卡片与大纲浮层关着时 Ctrl+Shift+O 打开（必须先于更宽的 Ctrl+O「打开文件」消费）。
+        // 开着时的键盘归 `handle_layer_shortcuts` → `board_handle_keys`，不会走到这里。
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::O)
+        }) {
             self.board_open_panel();
             return;
         }
@@ -5042,14 +5419,7 @@ pub fn default_save_name(doc: &Document) -> String {
         if (ctrl_f || ctrl_h) && !self.palette_open {
             // 已经开着就收起（用户验收 S04：第二次 Ctrl+F 必须能关掉）
             if self.find_open {
-                self.find_open = false;
-                if !self.find_replaced {
-                    self.doc_mut().cursor = self.find_origin;
-                    self.doc_mut().anchor = None;
-                }
-                self.find_replaced = false;
-                ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("find_query")));
-                ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("find_replace")));
+                self.close_findbar(ctx);
             } else {
                 self.find_origin = self.doc().cursor;
                 self.find_open = true;
@@ -5258,6 +5628,8 @@ impl LumenApp {
                 .show_separator_line(false)
                 .frame(egui::Frame::none().fill(theme::sidebar()))
                 .show(ctx, |ui| {
+                    // 侧栏内联重命名持有键盘时（SidebarRename 层），事件只在这里交还给输入框。
+                    self.replay_keys_for(ModalLayer::SidebarRename, ctx);
                     crate::sidebar::draw(ui, self);
                 });
             // 拖拽条做成**跨在边界线上**的独立层：放在面板里会被裁到面板内侧，
@@ -5770,13 +6142,8 @@ impl LumenApp {
     /// 真正的每帧逻辑。抽出来是为了能在测试里用合成输入直接跑，不需要真的开窗口。
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.ui_now = ctx.input(|i| i.time);
-        // F-26：项目内替换浮层开着时，先把本帧原始事件收起来（编辑区 / 全局快捷键这一帧看不到），
-        // 由 `ui::replace::draw` 开头原样还给浮层——键盘只归浮层一个主人（docs/44 J1）。
-        if self.replace_open {
-            let evs = ctx.input_mut(|i| std::mem::take(&mut i.events));
-            self.replace_ui.stashed_events.extend(evs);
-        }
-        // F-25：写作统计——把活动文档的实时字数喂给 StatsStore（节流落盘）；目标输入框持有键盘时暂收键盘事件
+        // F-25：写作统计——把活动文档的实时字数喂给 StatsStore（节流落盘）。
+        // （键盘暂存已统一到 `key_frame_begin`：docs/44 I1，不再由 replace / stats 各自收事件。）
         self.stats_ui_frame(ctx);
         // ---- F-15 第二半：缺图占位块的重选请求 → 原生「选图片」对话框 ----
         // 点击发生在上一帧的 `ui::editor::draw` 里（它只记 `image_reselect_request`，不弹任何东西）。
@@ -5870,6 +6237,10 @@ impl LumenApp {
                 }
             }
         }
+
+        // docs/44 I1：本帧键盘事件统一归最上层（或编辑器）。先收起键盘事件，再让各层在绘制时
+        // `replay_keys_for` 取回；编辑器与全局快捷键这一帧都看不到它们。
+        self.key_frame_begin(ctx);
 
         // 单实例转发过来的"打开这个文件"（另一个 lumen 进程发来的 WM_COPYDATA）。
         //
@@ -6057,7 +6428,15 @@ impl LumenApp {
                 }
             }
         }
-        // 全部替换确认（命中太多时先问一句，避免 UI 僵住）
+        // 全部替换确认（命中太多时先问一句，避免 UI 僵住）。它在查找条之上：键盘先交给它。
+        self.replay_keys_for(ModalLayer::ReplaceAllConfirm, ctx);
+        if self.find_confirm_all
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && self.ime_preedit.is_empty()
+        {
+            // Esc = 取消这次全部替换，停留在查找条（不误触编辑器，也不关查找条）。
+            self.find_confirm_all = false;
+        }
         if self.find_confirm_all {
             let n = self.find_hits.len();
             let mut go: Option<bool> = None;
@@ -6098,7 +6477,8 @@ impl LumenApp {
             }
         }
 
-        // 磁盘冲突三选一（保存时发现文件被外部改过）
+        // 磁盘冲突三选一（保存时发现文件被外部改过）。必须明确选择：Esc 不关、不算取消。
+        self.replay_keys_for(ModalLayer::ConflictConfirm, ctx);
         if self.doc().conflict {
             let mut choice: Option<u8> = None;
             let path_label = self
@@ -6253,8 +6633,7 @@ impl LumenApp {
             self.sidebar.invalidate();
             self.last_active = self.active;
         }
-        // F-27：人物与设定浮层开着时，本帧输入事件先收起，只在浮层里放出来（J1 一个主人）
-        self.mentions_stash_events(ctx);
+        // 键盘事件暂存由 `key_frame_begin` 统一负责（docs/44 I1）；mentions 等各层在 draw 里取回。
         self.draw_window(ctx, WinMode::Main);
 
         // ── 验收探针（只读）：LUMEN_TRACE_LOG=1 时每帧追加一行状态，不改任何行为 ──
@@ -6302,7 +6681,9 @@ impl LumenApp {
                 let _ = writeln!(f, "  tabs=[{}]", tabs.join(", "));
                 let _ = writeln!(f, "  rows=[{}]", rows.join(", "));
             }
-        }                // 窗口外一圈的描边与圆角全部交给 DWM（见 win.rs），不在 UI 里画
+        }
+        // 本帧结束：没被接走的键盘事件丢弃，绝不残留到下一帧或落到编辑器。
+        self.key_frame_end();
     }
 }
 
