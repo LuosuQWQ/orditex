@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<title>Lumen · 灯芯 Wicklight — restrained revision of the original paper/ink icon</title>
+<desc>在原版浅纸、暖棕书脊、三行文字线与朱红短光标的基础上，只把光标改成一颗微亮的琥珀灯火：暖光极轻地落在纸面、第三行线与书脊下缘。几何与原版一致。</desc>
+<defs>
+  <linearGradient id="paperFace" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FAF7F1"/><stop offset="1" stop-color="#FAF7F1"/></linearGradient>
+  <radialGradient id="wickLight" gradientUnits="userSpaceOnUse" cx="381" cy="752" r="250"><stop offset="0" stop-color="#FFD29A" stop-opacity="0.275"/><stop offset="0.18" stop-color="#FFD29A" stop-opacity="0.243"/><stop offset="0.38" stop-color="#FFD29A" stop-opacity="0.156"/><stop offset="0.58" stop-color="#FFD29A" stop-opacity="0.075"/><stop offset="0.78" stop-color="#FFD29A" stop-opacity="0.024"/><stop offset="1" stop-color="#FFD29A" stop-opacity="0"/></radialGradient>
+  <radialGradient id="wickEmber" cx="0.5" cy="0.27" r="0.5" fx="0.5" fy="0.26"><stop offset="0" stop-color="#FFE9B4"/><stop offset="0.16" stop-color="#FFD58E"/><stop offset="0.34" stop-color="#F9B36E"/><stop offset="0.52" stop-color="#EC935A"/><stop offset="0.68" stop-color="#DC744B"/><stop offset="0.84" stop-color="#CD6040"/><stop offset="1" stop-color="#C45C3E"/></radialGradient>
+  <clipPath id="tileClip"><rect x="0" y="0" width="1024" height="1024" rx="225"/></clipPath>
+</defs>
+<rect x="0" y="0" width="1024" height="1024" rx="225" fill="#DFD4C0"/>
+<rect x="16" y="16" width="992" height="992" rx="209" fill="#FAF7F1"/>
+<rect x="163" y="204" width="104" height="616" rx="21" fill="#8C6F52"/>
+<rect x="368" y="307" width="472" height="57" rx="16" fill="#786858"/>
+<rect x="368" y="471" width="472" height="57" rx="16" fill="#786858"/>
+<rect x="368" y="634" width="308" height="58" rx="16" fill="#786858"/>
+<g clip-path="url(#tileClip)"><circle cx="381" cy="752" r="250" fill="url(#wickLight)"/></g>
+<rect x="368" y="716" width="22" height="124" rx="10" fill="url(#wickEmber)"/>
+</svg>
