@@ -98,7 +98,7 @@ mod imp {
 
     thread_local! {
         /// 当前线程（= 窗口线程 = egui 主线程）上被输入法以 VK_PROCESSKEY 接管的 keydown，按到达顺序排队。
-        static CONSUMED_KEYS: std::cell::RefCell<std::collections::VecDeque<u32>> =
+        static CONSUMED_KEYS: std::cell::RefCell<std::collections::VecDeque<u64>> =
             const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     }
 
@@ -106,16 +106,35 @@ mod imp {
     pub fn note_ime_consumed_key(vk: u32) {
         CONSUMED_KEYS.with(|q| {
             let mut q = q.borrow_mut();
-            // 防止异常情况下无限堆积（正常每帧都被应用取空）。
             if q.len() < 64 {
-                q.push_back(vk);
+                q.push_back(vk as u64);
             }
         });
     }
 
-    /// 应用每帧取走本帧之前累积的、被输入法接管的按键（虚拟键码，按到达顺序）。
+    const RAW_PROCESSKEY_FLAG: u64 = 1 << 32;
+
+    /// 窗口观察者只登记原始 lParam，绝不在窗口过程里调用键盘布局/输入法 API。
+    pub fn note_ime_raw_processkey(lp: isize) {
+        CONSUMED_KEYS.with(|q| {
+            let mut q = q.borrow_mut();
+            if q.len() < 64 {
+                q.push_back(RAW_PROCESSKEY_FLAG | (lp as u32 as u64));
+            }
+        });
+    }
+
+    /// 应用在 UI 线程取走队列：原始 lParam 在这里（窗口过程之外）才换算成虚拟键码。
     pub fn take_ime_consumed_keys() -> Vec<u32> {
-        let out: Vec<u32> = CONSUMED_KEYS.with(|q| q.borrow_mut().drain(..).collect());
+        let raw: Vec<u64> = CONSUMED_KEYS.with(|q| q.borrow_mut().drain(..).collect());
+        let mut out = Vec::with_capacity(raw.len());
+        for e in raw {
+            if e & RAW_PROCESSKEY_FLAG != 0 {
+                out.push(unsafe { resolve_processkey_vk((e as u32) as isize) });
+            } else {
+                out.push(e as u32);
+            }
+        }
         if !out.is_empty() && std::env::var_os("LUMEN_IME_LOG").is_some() {
             os_log(&format!("take-consumed {out:x?}"));
         }
@@ -137,8 +156,13 @@ mod imp {
         fn DefWindowProcW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
     }
 
+    fn os_log_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LUMEN_IME_LOG").is_some())
+    }
+
     fn os_log(msg: &str) {
-        if std::env::var("LUMEN_IME_LOG").is_err() {
+        if !os_log_enabled() {
             return;
         }
         use std::io::Write;
@@ -202,17 +226,10 @@ mod imp {
             0x0110 => "WM_IME_KEYDOWN",
             _ => "WM_",
         };
-        let cur = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
-        let extra = if wp == VK_PROCESSKEY && matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
-            format!(" processkey_vk={:#x}", unsafe { resolve_processkey_vk(lp) })
-        } else {
-            String::new()
-        };
+        // 诊断也在 UI 线程外只记原始消息；不再在窗口过程里调 GetWindowLongPtrW / MapVirtualKey。
         os_log(&format!(
-            "raw t={t} hwnd={hwnd} {name}({msg:#06x}) wp={wp:#x} lp={lp:#x} hooked={} active={} observer={:#x}{extra}",
-            cur == os_observer_proc as *const () as usize as isize,
-            OS_COMPOSING.load(Ordering::SeqCst),
-            os_observer_proc as *const () as usize
+            "raw t={t} hwnd={hwnd} {name}({msg:#06x}) wp={wp:#x} lp={lp:#x} active={}",
+            OS_COMPOSING.load(Ordering::SeqCst)
         ));
     }
 
@@ -221,14 +238,14 @@ mod imp {
         unsafe {
             if super::is_ime_processkey_keydown(msg, wp) {
                 // 输入法接管了这一下按键（搜狗 TSF 的字母/退格/回车/空格都走这里）。
-                // 只记录「谁被接管」，不改消息本身：照常交给 winit 与输入法处理。
-                let vk = resolve_processkey_vk(lp);
-                if std::env::var_os("LUMEN_IME_LOG").is_some() {
-                    os_log(&format!("enqueue hwnd={hwnd} wp={wp:#x} lp={lp:#x} vk={vk:#x}"));
+                // **这里只做内存入队**：不调用 MapVirtualKey / IMM / GetWindowLongPtr 等任何系统 API，
+                // 换算虚拟键码推迟到 UI 线程 take_ime_consumed_keys() 里做。
+                note_ime_raw_processkey(lp);
+                if os_log_enabled() {
+                    os_log(&format!("enqueue_raw hwnd={hwnd} wp={wp:#x} lp={lp:#x}"));
                 }
-                note_ime_consumed_key(vk);
             }
-            if std::env::var_os("LUMEN_IME_LOG").is_some() {
+            if os_log_enabled() {
                 raw_log(hwnd, msg, wp, lp);
             }
             match msg {
@@ -285,6 +302,7 @@ mod imp {
         if hwnd == 0 {
             return;
         }
+        let _ = os_log_enabled();
         let mut hooked = OS_HOOKED.lock().unwrap_or_else(|e| e.into_inner());
         if hooked.iter().any(|(h, _)| *h == hwnd) {
             return;
@@ -493,7 +511,7 @@ pub fn is_ime_processkey_keydown(msg: u32, wp: usize) -> bool {
 
 #[cfg(windows)]
 pub use imp::{
-    cancel_composition, composition, note_ime_consumed_key, os_composing, os_end_seq, os_start_seq, set_position,
+    cancel_composition, composition, note_ime_consumed_key, note_ime_raw_processkey, os_composing, os_end_seq, os_start_seq, set_position,
     set_suppressed, suppressed, take_ime_consumed_keys, watch_hwnd,
 };
 
@@ -603,6 +621,9 @@ pub fn os_start_seq() -> u64 {
 
 #[cfg(not(windows))]
 pub fn note_ime_consumed_key(_vk: u32) {}
+
+#[cfg(not(windows))]
+pub fn note_ime_raw_processkey(_lp: isize) {}
 
 #[cfg(not(windows))]
 pub fn take_ime_consumed_keys() -> Vec<u32> {

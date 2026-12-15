@@ -744,3 +744,15 @@ fn queue_matching_skips_non_key_entries_and_finds_backspace() {
     let mut q = std::collections::VecDeque::from(vec![0x25, 0x08]);
     assert!(ime_consumed_key_matches(&mut q, Key::Backspace), "未知/不匹配条目不阻塞后续匹配");
 }
+
+/// 第五轮：窗口观察者只入队原始 lParam；虚拟键码必须在 UI 线程取队列时才换算。
+/// 这里直接验证原始扫描码路径：Backspace=扫描码0x0E，N=0x31。
+#[test]
+fn raw_processkey_lparam_is_translated_outside_window_proc() {
+    use lumen_gui::ime::{note_ime_raw_processkey, take_ime_consumed_keys};
+    let _ = take_ime_consumed_keys();
+    note_ime_raw_processkey(0x000E_0001); // Backspace keydown, repeat=1
+    note_ime_raw_processkey(0x0031_0001); // N keydown
+    assert_eq!(take_ime_consumed_keys(), vec![0x08, 0x4E], "原始 lParam 在取队列时换算为 VK_BACK/VK_N");
+    assert!(take_ime_consumed_keys().is_empty(), "取走后队列清空");
+}
