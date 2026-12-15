@@ -239,6 +239,10 @@ pub struct SidebarState {
     /// F-22：筛选行本帧四个选项的热区（`(筛选项, 矩形)`，顺序：全部 / 草稿 / 修订 / 定稿）。
     /// 没有画筛选行（非工程 / 文件模式 / 目录模式）时为空。
     pub filter_hits: Vec<(MetaFilter, Rect)>,
+    /// P3b：下一帧把 Binder 滚到回收站节点（`open_trash` 调出时置位；列表量完内容高后消费）。
+    pub trash_reveal: bool,
+    /// P3b：键盘焦点此刻是否落在回收站段的某个自绘控件上（只有这时 Trash 层才暂收键盘）。
+    pub trash_keyboard_focus: bool,
 }
 
 impl Default for SidebarState {
@@ -273,6 +277,8 @@ impl Default for SidebarState {
             confirm_hits: None,
             filter: MetaFilter::All,
             filter_hits: Vec::new(),
+            trash_reveal: false,
+            trash_keyboard_focus: false,
         }
     }
 }

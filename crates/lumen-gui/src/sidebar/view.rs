@@ -335,22 +335,48 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     let top = rect.top() + theme::TAB_BAR_H + 6.0 + if show_filter { FILTER_H } else { 0.0 };
     let area = Rect::from_min_max(egui::pos2(rect.left(), top), rect.max);
 
-    // 空态
-    if app.sidebar.rows.is_empty() {
+    // P3b：回收站是工程 Binder 树里的最后一个文件夹样式节点（不是独立浮层/固定区）。
+    // 先量出它这一帧的高度（展开时同时按需从磁盘读条目），再接在普通行之后一起滚。
+    let show_trash = app.sidebar.mode() == Mode::Binder && app.project.is_some();
+    let trash_plan = if show_trash {
+        Some(crate::ui::trash::plan(ui, app, area.width()))
+    } else {
+        crate::ui::trash::sidebar_hidden(app);
+        None
+    };
+    let trash_h = trash_plan.as_ref().map(|p| p.height).unwrap_or(0.0);
+    let rows_empty = app.sidebar.rows.is_empty();
+
+    // 空态：没有任何 Binder 行时照旧显示空态；若回收站节点在，就给它让出顶部一行（下面仍画空态提示）。
+    if rows_empty {
         app.sidebar.row_hits.clear();
         app.sidebar.tail_hits.clear();
-        if show_filter {
-            if let MetaFilter::Status(want) = app.sidebar.filter {
-                filtered_empty_state(ui, area, want, app);
-                return;
+        if trash_h <= 0.0 {
+            if show_filter {
+                if let MetaFilter::Status(want) = app.sidebar.filter {
+                    filtered_empty_state(ui, area, want, app);
+                    return;
+                }
             }
+            empty_state(ui, area, app);
+            return;
         }
-        empty_state(ui, area, app);
-        return;
     }
 
-    let total_h = app.sidebar.rows.len() as f32 * ROW_H;
+    // 没有任何 manifest 行时，空态提示（文案 + 打开/新建或「显示全部文档」）仍从原来的位置开始；
+    // 回收站节点排在空态提示之后（仍在同一滚动流里），不遮按钮、不改既有空态的点击几何。
+    let trash_top_rel = if rows_empty && trash_h > 0.0 {
+        (area.height() * 0.18).clamp(24.0, 96.0) + 112.0
+    } else {
+        app.sidebar.rows.len() as f32 * ROW_H
+    };
+    let total_h = trash_top_rel + trash_h;
     let max_scroll = (total_h - area.height()).max(0.0);
+    // P3b：视图菜单/命令面板/快捷键调出回收站时，把节点顶到可视区（展开内容多也先看到节点和最新几条）。
+    if app.sidebar.trash_reveal && show_trash {
+        app.sidebar.scroll = trash_top_rel.min(max_scroll);
+        app.sidebar.trash_reveal = false;
+    }
     let pointer_here = ui.rect_contains_pointer(area)
         || ui.input(|i| i.pointer.interact_pos().map(|p| area.contains(p)).unwrap_or(false));
     if pointer_here {
@@ -376,6 +402,16 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
 
     let painter = ui.painter_at(area);
     painter.rect_filled(area, egui::Rounding::ZERO, theme::sidebar());
+    if rows_empty && trash_h > 0.0 {
+        // 空工程/筛选无命中：空态照旧画在整个列表区（文案与按钮位置不变）；回收站节点排在它下面（见 trash_top_rel）。
+        if show_filter {
+            if let MetaFilter::Status(want) = app.sidebar.filter {
+                filtered_empty_state(ui, area, want, app);
+            }
+        } else {
+            empty_state(ui, area, app);
+        }
+    }
 
     let mut clicked: Option<String> = None;
     let mut toggled: Option<String> = None;
@@ -815,6 +851,12 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         }
     }
 
+    // P3b：回收站段接在所有 manifest 行之后（同一视口、同一滚动偏移；不是浮层）。
+    if let Some(plan) = &trash_plan {
+        let ty = area.top() + trash_top_rel - scroll;
+        crate::ui::trash::draw_embedded(ui, area, ty, app, plan);
+    }
+
     // 处理交互结果
     if std::env::var("LUMEN_SIDEBAR_LOG").is_ok() {
         use std::io::Write;
@@ -1046,7 +1088,7 @@ pub(crate) fn commit_rename(app: &mut LumenApp, key: &str, new_name: &str) {
     }
 }
 /// 小三角：字体里没有 ▸/▾ 的字形，直接画
-fn chevron(p: &egui::Painter, c: egui::Pos2, open: bool, color: egui::Color32) {
+pub(crate) fn chevron(p: &egui::Painter, c: egui::Pos2, open: bool, color: egui::Color32) {
     let s = 3.6;
     let pts = if open {
         vec![

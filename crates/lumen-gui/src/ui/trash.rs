@@ -1,50 +1,62 @@
-//! 回收站浮层（F-24）：删掉的稿子先落到这里，可以恢复、换名恢复、永久删除或清空。
+//! 回收站（F-24 · P3b 归位）：不再是一张居中的退稿登记簿浮层，而是**左栏 Binder 里最后一个
+//! 文件夹样式虚拟节点**（固定排在 manifest 所有文件夹/文档之后；只在工程 Binder 模式出现）。
 //!
-//! 版式立意（frontend-design skill + docs/42）：lumen 是给中文写作者的安静稿纸，回收站
-//! 就做成一张**退稿登记簿**——每条左边是窄窄的日期栏（删除时间在上、大小在下），
-//! 一条铅笔似的竖线把它和正文分开；右边是标题与原位置，细线分行，不给每条套卡片。
-//! 全篇只留这一个花样，其余全用 theme 的纸 / 墨 / 莫兰迪令牌；等到要永久删除时，
-//! 被问的那一行像被铅笔按住一样换成悬停底色，按钮自己变成问句，再点一次才动手。
-//!
-//! 状态都挂在 `LumenApp` 上（`trash_open` / `trash_entries` / `trash_confirm` /
-//! `trash_error` / `trash_conflict` / `trash_hits`），无头用例可以直接驱动按钮；
-//! 这里只负责画，以及把点到的动作交回 App 层方法（`trash_restore_entry` 等）。
+//! 视觉/交互口径（docs/45 §0.5/§1/§2/§4 · docs/25 拍板）：
+//! - 节点本身就像 Binder 的文件夹行：折叠三角 + 小文件夹图标 +「回收站」+ 条目数；点它展开/收起。
+//! - 展开后缩进列出 TrashStore 条目：每张「退稿签」用 `theme::surface()` 小纸片托住——
+//!   标题（右缘标原大小）/ 原路径 / 删除时间 / 异常条目的 problem 说明（alert_wash 小块）/
+//!   紧凑动作（恢复·永久删除；撞名后换名恢复；两段式确认问句+取消）。
+//! - 窄至 180pt 仍可用：按钮用 kit 的短标签自适应（宽了显示全称，放不下先缩成短词，再放不下就竖排）；
+//!   英文不夹中文；所有文案/回执沿用 `title_text/count_text/empty_copy/state_note/error_reason`。
+//! - 空态、读盘失败（+重试）、恢复/删除/换名/清空的回执或错误都在左栏就地显示；
+//!   成功仍有全局 Toast（旧行为不变），同时 `trash_notice` 留一条页内回执直到下次动作。
+//! - 状态机沿用 `LumenApp` 上的 `trash_open`（此节点展开）/`trash_entries`（缓存）/`trash_confirm`（两段式）/
+//!   `trash_error`/`trash_conflict`/`trash_hits`，另加 `trash_notice`（成功回执）。只负责画与收集动作，
+//!   文件/manifest/侧栏刷新的真正逻辑仍走 `trash_restore_entry / trash_purge_entry / trash_empty_all`。
+//! - I1：L1 家具本身不拦键盘（展开着也能照常写正文）。只有两段式确认态、或键盘焦点真的落在
+//!   回收站控件上（Tab/点击进入，供 Enter/Space 激活）时，才由 `ModalLayer::Trash` 暂收键盘；
+//!   Esc 先退出确认/控件焦点（作废未确认的删除），不收起节点、不关侧栏；再回编辑器。
+
+use std::sync::Arc;
 
 use eframe::egui::accesskit::Role;
-use eframe::egui::{self, Align2, Rect, Sense, Vec2};
+use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Id, Painter, Pos2, Rect, Sense, Vec2};
 use lumen_core::ErrCode;
 use lumen_store::{RestoreOptions, TrashEntry, TrashState, TrashStore};
 
-use crate::app::{Document, LumenApp};
+use crate::app::{Document, LumenApp, ModalLayer};
 use crate::i18n::Lang;
 use crate::theme;
 use crate::ui::a11y;
 use crate::ui::kit;
 use crate::ui::toast::Toast;
 
-/// 面板宽（pt）：够放下一行「日期栏 + 标题 + 两个动作」，又不至于变成表格。
-pub const PANEL_W: f32 = 680.0;
-const PAD: f32 = 16.0;
-const ROW_PAD_X: f32 = 8.0;
-const ROW_PAD_V: f32 = 11.0;
-/// 日期栏宽：`YYYY-MM-DD HH:MM` 在 11.5pt 下完整放下，行行对齐。
-const DATE_COL_W: f32 = 118.0;
-const RULE_GAP_L: f32 = 10.0;
-const RULE_GAP_R: f32 = 14.0;
-const ACTION_GAP: f32 = 12.0;
-const BTN_H: f32 = 24.0;
-const BTN_GAP: f32 = 4.0;
-const LINE_GAP: f32 = 3.0;
-const BLOCK_GAP: f32 = 5.0;
-const SCROLL_RESERVE: f32 = 12.0;
-const LIST_ID: &str = "f24_trash_list";
-const PANEL_ID: &str = "f24_trash_panel";
-const SCRIM_ID: &str = "f24_trash_scrim";
+/// 虚拟节点的稳定 key（`sidebar.selected` / 用例里定位它；不会与 manifest 路径冲突）。
+pub const TRASH_KEY: &str = "__trash__";
+const NODE_H: f32 = 36.0;
+const EDGE_L: f32 = 10.0;
+const EDGE_R: f32 = 20.0;
+const CARD_PAD_X: f32 = 6.0;
+const CARD_PAD_T: f32 = 7.0;
+const CARD_PAD_B: f32 = 8.0;
+const TITLE_H: f32 = 18.0;
+const PATH_H: f32 = 15.0;
+const TIME_H: f32 = 14.0;
+const CARD_GAP: f32 = 8.0;
+const BTN_H: f32 = 26.0;
+const BTN_PAD_X: f32 = 7.0;
+const BTN_MIN_W: f32 = 42.0;
+const BTN_GAP: f32 = 6.0;
+const BTN_ROW_GAP: f32 = 4.0;
+const BTN_FONT: f32 = 11.5;
+const NOTICE_FONT: f32 = 11.5;
+const NOTICE_PAD_X: f32 = 8.0;
+const NOTICE_PAD_Y: f32 = 6.5;
 /// 删除时间是 UTC（`lumen_store::clock` 只认 UTC）。和版本历史同一约定：按 UTC+8 近似
 /// 本地时间显示到分钟，国内用户看到的钟点是对的，不引时区库。
 const LOCAL_OFFSET_SECS: i64 = 8 * 3600;
 
-/// 两段式确认：面板里正在等第二次点击的动作。
+/// 两段式确认：回收站节点里正在等第二次点击的动作（切走/点别处/Esc 都作废）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrashConfirm {
     /// 永久删除某一条：第一次点「永久删除」只把按钮换成「确认永久删除？」，再点才动手。
@@ -53,10 +65,15 @@ pub enum TrashConfirm {
     Empty,
 }
 
-/// 面板这一帧的按钮热区（用例 / 截图脚本按它点）。
+/// 回收站这一帧的按钮热区（用例 / 截图脚本按它点）。
+/// P3b 后 `panel` 是左栏里这一整段（节点+展开内容）的屏幕矩形；`node` 是文件夹节点行。
 #[derive(Clone, Debug)]
 pub struct TrashHits {
+    /// 整段回收站区域（节点 + 展开后的提示/条目/动作）。
     pub panel: Rect,
+    /// 文件夹节点行（点它展开/收起）。
+    pub node: Rect,
+    /// 旧浮层的关闭按钮；L1 归位后不再有，保留字段只为兼容（恒为 NOTHING）。
     pub close: Rect,
     /// 「恢复」
     pub restore: Vec<(String, Rect)>,
@@ -66,7 +83,7 @@ pub struct TrashHits {
     pub purge: Vec<(String, Rect)>,
     /// 行内确认的「取消」
     pub cancel: Vec<(String, Rect)>,
-    /// 底栏「清空回收站」
+    /// 「清空回收站」（展开且有可删条目时）
     pub empty: Rect,
     /// 清空确认态的「确认清空回收站？」
     pub empty_confirm: Rect,
@@ -74,12 +91,15 @@ pub struct TrashHits {
     pub empty_cancel: Rect,
     /// 读取失败时的「重试」
     pub retry: Rect,
+    /// 每条目卡片的矩形（可见性/几何断言用）
+    pub entries: Vec<(String, Rect)>,
 }
 
 impl Default for TrashHits {
     fn default() -> Self {
         Self {
             panel: Rect::NOTHING,
+            node: Rect::NOTHING,
             close: Rect::NOTHING,
             restore: Vec::new(),
             restore_rename: Vec::new(),
@@ -89,6 +109,7 @@ impl Default for TrashHits {
             empty_confirm: Rect::NOTHING,
             empty_cancel: Rect::NOTHING,
             retry: Rect::NOTHING,
+            entries: Vec::new(),
         }
     }
 }
@@ -109,8 +130,10 @@ impl TrashHits {
     pub fn cancel_of(&self, id: &str) -> Option<Rect> {
         Self::find(&self.cancel, id)
     }
+    pub fn entry_of(&self, id: &str) -> Option<Rect> {
+        Self::find(&self.entries, id)
+    }
 }
-
 // ============================================================ 文案（中英两套，纯函数，用例直接钉）
 
 pub fn title_text(zh: bool) -> &'static str {
@@ -142,42 +165,6 @@ pub fn no_project_copy(zh: bool) -> (&'static str, &'static str) {
         ("回收站只在工程里可用", "打开一个工程后，从侧栏删除的文档会先来到这里。")
     } else {
         ("Trash is only available in a project", "Open a project, and docs you delete from the sidebar will come here first.")
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BtnKind {
-    Restore,
-    RestoreRenamed,
-    Delete,
-    ConfirmDelete,
-    Cancel,
-}
-
-impl BtnKind {
-    fn tag(self) -> &'static str {
-        match self {
-            BtnKind::Restore => "restore",
-            BtnKind::RestoreRenamed => "restore_rename",
-            BtnKind::Delete => "purge",
-            BtnKind::ConfirmDelete => "confirm_purge",
-            BtnKind::Cancel => "cancel",
-        }
-    }
-    /// 按钮名 = 动作名 = 结果 toast 里的那个词（「恢复」→「已恢复到 …」）。
-    fn label(self, zh: bool) -> &'static str {
-        match (self, zh) {
-            (BtnKind::Restore, true) => "恢复",
-            (BtnKind::Restore, false) => "Restore",
-            (BtnKind::RestoreRenamed, true) => "换个名字恢复",
-            (BtnKind::RestoreRenamed, false) => "Restore with a new name",
-            (BtnKind::Delete, true) => "永久删除",
-            (BtnKind::Delete, false) => "Delete permanently",
-            (BtnKind::ConfirmDelete, true) => "确认永久删除？",
-            (BtnKind::ConfirmDelete, false) => "Delete permanently?",
-            (BtnKind::Cancel, true) => "取消",
-            (BtnKind::Cancel, false) => "Cancel",
-        }
     }
 }
 
@@ -294,657 +281,806 @@ pub fn error_reason(e: &lumen_core::LumenError, zh: bool) -> String {
     }
 }
 
-// ============================================================ 画：浮层
 
-#[derive(Clone, Debug)]
-enum PanelAct {
-    Close,
+// ============================================================ 布局计划（相对整段顶部；量字高/按钮宽都走真 Painter）
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TrashAct {
+    ToggleNode,
     Restore { id: String, as_new: bool },
     AskPurge(String),
-    Purge(String),
-    Cancel,
-    AskEmpty,
-    Empty,
+    ConfirmPurge(String),
+    CancelPurge,
     Retry,
+    AskEmpty,
+    ConfirmEmpty,
+    CancelEmpty,
 }
 
-/// 按钮的克制配色：平时只是墨字；悬停才出现手形光标和一条莫兰迪下横线（和确认卡片同一手法）。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tone {
-    /// 主操作（恢复）
-    Primary,
-    /// 次要 / 取消
-    Quiet,
-    /// 破坏性操作：平时低调，悬停变 danger 色
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BtnVisual {
+    Secondary,
+    Ghost,
     Danger,
-    /// 已经进入确认态：danger 字 + 常驻 danger 下横线（不只靠颜色表意）
-    DangerArmed,
 }
 
-fn btn_font() -> egui::FontId {
-    egui::FontId::new(12.5, egui::FontFamily::Proportional)
+#[derive(Clone)]
+struct ActSpec {
+    act: TrashAct,
+    kind: BtnVisual,
+    full: String,
+    short: String,
+    a11y: String,
 }
 
-/// 文字按钮：自绘（不用系统按钮底框），有 hover / pressed 态、手形光标、a11y 名字。
-fn text_button(
-    ui: &mut egui::Ui,
+#[derive(Clone)]
+struct ActionButton {
+    act: TrashAct,
+    kind: BtnVisual,
+    label: String,
+    a11y: String,
     rect: Rect,
-    label: &str,
-    font: &egui::FontId,
-    tone: Tone,
-    armed: bool,
-    id: egui::Id,
-    a11y_name: &str,
-) -> bool {
-    let resp = a11y::interact(ui, rect, id, Sense::click(), Role::Button, a11y_name);
-    // 普通语气（恢复 / 取消 / 重试）→ kit Ghost：静止 ink_dim、hover 中性墨 7% + ink、pressed 13%、
-    // focus accent_wash + 2pt accent 左缘条、手型只给可用控件。
-    if matches!(tone, Tone::Primary | Tone::Quiet) {
-        // 用同一个已分配的 rect / id 重新登记成 kit 按钮会撞 id；这里直接沿用 kit 的纯色/状态函数画在原生 Response 上，
-        // 保留原 a11y 节点与命中区（旧登记簿里所有按钮共用一个命中尺寸算法，不改几何）。
-        let state = kit::state_of(&resp, false);
-        let p = ui.painter();
-        let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-        match state {
-            kit::State::Hover | kit::State::Pressed => {
-                p.rect_filled(rect, rounding, kit::tint(theme::surface(), state));
-            }
-            kit::State::Focus => {
-                p.rect_filled(rect, rounding, theme::accent_wash());
-                kit::focus_bar(p, rect);
-            }
-            _ => {}
+}
+
+#[derive(Clone)]
+struct ActionLayout {
+    buttons: Vec<ActionButton>,
+    height: f32,
+}
+
+impl ActionLayout {
+    fn empty() -> Self {
+        Self { buttons: Vec::new(), height: 0.0 }
+    }
+}
+
+struct NoticePlan {
+    tone: kit::Tone,
+    galley: Arc<egui::Galley>,
+    rect: Rect,
+}
+
+struct EmptyPlan {
+    title: Arc<egui::Galley>,
+    hint: Arc<egui::Galley>,
+    rect: Rect,
+}
+
+struct EntryPlan {
+    id: String,
+    rect: Rect,
+    height: f32,
+    /// 读屏念的整条记录摘要：标题、原位置、删除时间、大小（+ 异常说明，若有）。
+    a11y: String,
+    title: Arc<egui::Galley>,
+    size: Arc<egui::Galley>,
+    path: Arc<egui::Galley>,
+    time: Arc<egui::Galley>,
+    /// (异常说明的折行 galley, alert_wash 小块矩形)
+    note: Option<(Arc<egui::Galley>, Rect)>,
+    actions: ActionLayout,
+}
+
+/// 这一帧回收站段的完整几何计划（相对整段左上角；`height` 已包含所有展开内容）。
+pub struct TrashPlan {
+    pub height: f32,
+    expanded: bool,
+    notices: Vec<NoticePlan>,
+    retry: Option<ActionLayout>,
+    caption: Option<(String, Pos2)>,
+    empty: Option<EmptyPlan>,
+    entries: Vec<EntryPlan>,
+    footer: Option<ActionLayout>,
+}
+
+fn prop(px: f32) -> FontId {
+    FontId::new(px, FontFamily::Proportional)
+}
+
+fn ellipsis(p: &Painter, text: &str, font: FontId, color: Color32, max_w: f32) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(12.0));
+    p.layout_job(job)
+}
+
+fn wrap_text(p: &Painter, text: &str, font: FontId, color: Color32, max_w: f32) -> Arc<egui::Galley> {
+    p.layout(text.to_string(), font, color, max_w.max(24.0))
+}
+
+fn text_w(p: &Painter, text: &str, font: FontId) -> f32 {
+    p.layout_no_wrap(text.to_string(), font, theme::ink()).size().x
+}
+
+fn act_id(act: &TrashAct) -> Id {
+    match act {
+        TrashAct::ToggleNode => Id::new("f43_trash_node"),
+        TrashAct::Restore { id, .. } => Id::new(("f43_trash_restore", id.as_str())),
+        TrashAct::AskPurge(id) | TrashAct::ConfirmPurge(id) => Id::new(("f43_trash_purge", id.as_str())),
+        TrashAct::CancelPurge => Id::new("f43_trash_cancel_purge"),
+        TrashAct::Retry => Id::new("f43_trash_retry"),
+        TrashAct::AskEmpty | TrashAct::ConfirmEmpty => Id::new("f43_trash_empty"),
+        TrashAct::CancelEmpty => Id::new("f43_trash_empty_cancel"),
+    }
+}
+
+/// 自适应按钮排版：先试全部全称一行 → 再试短词一行 → 还放不下就每个动作单独一行
+/// （单行时全称自己放得下就用全称，否则用短词）。每行在 `x_left..x_left+max_w` 内右对齐。
+fn layout_actions(p: &Painter, specs: Vec<ActSpec>, x_left: f32, max_w: f32, y_top: f32) -> ActionLayout {
+    if specs.is_empty() {
+        return ActionLayout::empty();
+    }
+    let font = prop(BTN_FONT);
+    let nat = |s: &str| -> f32 { (text_w(p, s, font.clone()) + BTN_PAD_X * 2.0).max(BTN_MIN_W) };
+    let fw: Vec<f32> = specs.iter().map(|s| nat(&s.full)).collect();
+    let sw: Vec<f32> = specs.iter().map(|s| nat(&s.short)).collect();
+    let n = specs.len();
+    let fits = |ws: &[f32]| -> bool { ws.iter().sum::<f32>() + BTN_GAP * (n.saturating_sub(1)) as f32 <= max_w + 0.01 };
+    let mut rows: Vec<Vec<(usize, f32, String)>> = Vec::new();
+    if fits(&fw) {
+        rows.push((0..n).map(|i| (i, fw[i], specs[i].full.clone())).collect());
+    } else if fits(&sw) {
+        rows.push((0..n).map(|i| (i, sw[i], specs[i].short.clone())).collect());
+    } else {
+        for i in 0..n {
+            let (label, w) = if fw[i] <= max_w + 0.01 {
+                (specs[i].full.clone(), fw[i])
+            } else {
+                (specs[i].short.clone(), sw[i].min(max_w))
+            };
+            rows.push(vec![(i, w, label)]);
         }
-        let color = match state {
-            kit::State::Rest => theme::ink_dim(),
-            _ => theme::ink(),
-        };
-        let galley = p.layout_no_wrap(label.to_string(), font.clone(), color);
-        let pos = egui::pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5);
-        p.galley(pos, galley, color);
-        if state != kit::State::Rest {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let row_count = rows_len_hint(&specs, &fw, &sw, max_w);
+    let mut buttons = Vec::new();
+    let mut y = y_top;
+    for (ri, row) in rows.iter().enumerate() {
+        let total: f32 = row.iter().map(|(_, w, _)| *w).sum::<f32>() + BTN_GAP * (row.len().saturating_sub(1)) as f32;
+        let mut x = x_left + (max_w - total).max(0.0);
+        for (si, w, label) in row {
+            let s = &specs[*si];
+            buttons.push(ActionButton {
+                act: s.act.clone(),
+                kind: s.kind,
+                label: label.clone(),
+                a11y: s.a11y.clone(),
+                rect: Rect::from_min_size(Pos2::new(x, y), Vec2::new(*w, BTN_H)),
+            });
+            x += *w + BTN_GAP;
         }
-        return kit::activated(ui, &resp);
+        y += BTN_H;
+        if ri + 1 < row_count {
+            y += BTN_ROW_GAP;
+        }
     }
-    // 危险语气（永久删除 / 删除确认 / 清空回收站）保持「朱批下划线」这一登记簿特有的警示声部：
-    // 颜色只准用 alert，hover 变朱并加一条 alert 短横，armed 时短横常驻加粗；focus 用 kit 的 accent_wash + 左条。
-    let state = kit::state_of(&resp, false);
-    let hot = matches!(state, kit::State::Hover | kit::State::Pressed | kit::State::Focus);
-    let color = if hot || armed { theme::danger() } else { theme::ink_dim() };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), color);
-    let pos = egui::pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5);
-    let p = ui.painter();
-    if state == kit::State::Focus {
-        p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::accent_wash());
-        kit::focus_bar(p, rect);
-    } else if state == kit::State::Pressed {
-        p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), kit::tint(theme::surface(), state));
-    }
-    p.galley(pos, galley.clone(), color);
-    let line = if armed || hot { Some(theme::danger()) } else { None };
-    if let Some(lc) = line {
-        let thick = if armed { 2.0 } else { 1.5 };
-        let ly = pos.y + galley.size().y + 1.0;
-        p.rect_filled(
-            Rect::from_min_size(egui::pos2(pos.x, ly), egui::vec2(galley.size().x, thick)),
-            egui::Rounding::same(thick * 0.5),
-            lc,
-        );
-    }
-    if hot {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    kit::activated(ui, &resp)
+    ActionLayout { buttons, height: y - y_top }
 }
 
-fn x_button(ui: &mut egui::Ui, name: &str) -> (bool, Rect) {
-    let (rect, allocated) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
-    let resp = kit::icon_button(
-        ui,
-        rect,
-        allocated.id,
-        "×",
-        egui::FontId::new(17.0, egui::FontFamily::Proportional),
-        theme::surface(),
-        true,
-        name,
-    );
-    (kit::activated(ui, &resp), rect)
+/// 与 `layout_actions` 的排法保持一致，仅用于知道行数（决定行间 gap）。抽出来避免在循环里重复借用。
+fn rows_len_hint(specs: &[ActSpec], fw: &[f32], sw: &[f32], max_w: f32) -> usize {
+    let n = specs.len();
+    let fits = |ws: &[f32]| -> bool { ws.iter().sum::<f32>() + BTN_GAP * (n.saturating_sub(1)) as f32 <= max_w + 0.01 };
+    if fits(fw) || fits(sw) {
+        1
+    } else {
+        n
+    }
 }
 
-/// 就地错误条 → `kit::notice(Tone::Error)`：alert_wash 淡底 + alert 字（哪里不对、怎么改），不自动消失。
-fn draw_error(ui: &mut egui::Ui, text: &str, width: f32) {
-    kit::notice(ui, width, text, kit::Tone::Error);
+fn push_notice(p: &Painter, notices: &mut Vec<NoticePlan>, text: &str, tone: kit::Tone, avail_w: f32, y: f32) -> f32 {
+    let (_, fg) = kit::notice_colors(tone);
+    let g = wrap_text(p, text, prop(NOTICE_FONT), fg, avail_w - NOTICE_PAD_X * 2.0);
+    let h = g.size().y + NOTICE_PAD_Y * 2.0;
+    notices.push(NoticePlan {
+        tone,
+        galley: g,
+        rect: Rect::from_min_size(Pos2::new(EDGE_L, y), Vec2::new(avail_w, h)),
+    });
+    h
 }
 
-/// 画回收站面板（仅主窗 overlays 时由 `LumenApp::ui` 调用）。
-///
-/// - 半透明遮罩盖住整窗并吃掉点击（点击面板外 = 关闭，不会点穿到正文）；
-/// - 面板本身是 `surface` 底、圆角、无边框，内部列表超高时滚动；
-/// - Esc / × 关闭；销毁类动作两段式确认（状态在 `app.trash_confirm`，用例可断言）。
-pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
-    if !app.trash_open {
-        return;
-    }
-    // docs/44 I1：本帧键盘事件只交给最上层（这里是它）；Esc 与表单键都在这里消费。
-    app.replay_keys_for(crate::app::ModalLayer::Trash, ctx);
-    let zh = app.lang == Lang::Zh;
-    // Esc = 关（和首选项/关于/命令面板一致）；输入法组合期间不抢 Esc。
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
-        app.close_trash();
-        return;
-    }
-    // 打开后的第一帧（或上一次动作成功把缓存清掉之后）才读盘，避免每帧 stat 一遍。
+fn ensure_loaded(app: &mut LumenApp) {
     if app.project.is_some() && app.trash_entries.is_none() && app.trash_error.is_none() {
         app.trash_reload();
     }
-    let has_project = app.project.is_some();
-    let entries: Option<Vec<TrashEntry>> = if has_project { app.trash_entries.clone() } else { None };
-    let error_text: Option<String> = app.trash_error.clone();
-    let confirm: Option<TrashConfirm> = app.trash_confirm.clone();
-    let conflict: Option<String> = app.trash_conflict.clone();
+}
 
-    let screen = ctx.screen_rect();
-    let w = PANEL_W.min((screen.width() - 40.0).max(280.0));
-    let top = (screen.height() * 0.08).clamp(12.0, 56.0);
-    let max_h = (screen.height() - top - 14.0).max(180.0);
-    let inner_w = w - PAD * 2.0;
+fn sep(zh: bool) -> &'static str {
+    if zh { "：" } else { ": " }
+}
 
-    // ---- 遮罩：Foreground 层的一整块可点区域，挡住下面所有窗口/正文的指针事件 ----
-    let mut scrim_clicked = false;
-    egui::Area::new(egui::Id::new(SCRIM_ID))
-        .order(egui::Order::Foreground)
-        .fade_in(false)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(rect, egui::Rounding::ZERO, theme::scrim());
-            if resp.clicked() {
-                scrim_clicked = true;
-            }
-        });
-
-    let mut acts: Vec<PanelAct> = Vec::new();
-    let mut hits = TrashHits::default();
-
-    let area = egui::Area::new(egui::Id::new(PANEL_ID))
-        .order(egui::Order::Tooltip)
-        .fade_in(false)
-        .fixed_pos(egui::pos2(screen.center().x - w * 0.5, screen.top() + top))
-        .show(ctx, |ui| {
-            egui::Frame::none()
-                .fill(theme::surface())
-                .rounding(egui::Rounding::same(theme::RADIUS_CARD))
-                .inner_margin(egui::Margin::same(PAD))
-                .show(ui, |ui| {
-                    ui.set_style(crate::ui::prefs::themed_style(ctx));
-                    ui.set_width(inner_w);
-                    ui.set_max_height(max_h - PAD * 2.0);
-                    // 读屏器：整张面板是一个有名字的对话框，里面的行 / 按钮各有名字与角色
-                    a11y::region(ui, ui.max_rect(), egui::Id::new("f24_trash_dialog"), Role::Dialog, title_text(zh));
-                    let start_y = ui.cursor().top();
-
-                    // 标题行：标题 + 右上角 ×
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(title_text(zh)).size(15.0).color(theme::ink()));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (clicked, rect) = x_button(ui, if zh { "关闭回收站" } else { "Close trash" });
-                            hits.close = rect;
-                            if clicked {
-                                acts.push(PanelAct::Close);
-                            }
-                        });
-                    });
-
-                    if !has_project {
-                        let (head, hint) = no_project_copy(zh);
-                        ui.add_space(12.0);
-                        ui.label(egui::RichText::new(head).size(13.5).color(theme::ink()));
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(hint).size(12.0).color(theme::ink_dim()));
-                        ui.add_space(6.0);
-                        return;
-                    }
-
-                    // 副标题 = 条目数（读出来了才写，读失败不编数字）
-                    if let Some(list) = &entries {
-                        if !list.is_empty() {
-                            ui.add_space(1.0);
-                            ui.label(
-                                egui::RichText::new(count_text(list.len(), zh))
-                                    .size(11.5)
-                                    .color(theme::ink_faint()),
-                            );
-                        }
-                    }
-
-                    // 错误就地显示（读取失败 / 恢复撞名 / 删不掉 …）
-                    if let Some(err) = &error_text {
-                        ui.add_space(8.0);
-                        draw_error(ui, err, inner_w);
-                    }
-
-                    match &entries {
-                        // 读盘失败：原因已经画在上面了，这里只给「重试」
-                        None => {
-                            if error_text.is_some() {
-                                ui.add_space(8.0);
-                                let (_, row) = ui.allocate_space(Vec2::new(inner_w, BTN_H));
-                                let lbl = if zh { "重试" } else { "Try again" };
-                                let font = btn_font();
-                                let tw = ui
-                                    .painter()
-                                    .layout_no_wrap(lbl.to_string(), font.clone(), theme::ink())
-                                    .size()
-                                    .x;
-                                let bw = (tw + 16.0).max(36.0);
-                                let brect = Rect::from_min_size(
-                                    egui::pos2(row.right() - bw, row.top()),
-                                    Vec2::new(bw, BTN_H),
-                                );
-                                hits.retry = brect;
-                                if text_button(ui, brect, lbl, &font, Tone::Primary, false, egui::Id::new(("f24_trash_btn", "retry")), lbl) {
-                                    acts.push(PanelAct::Retry);
-                                }
-                            }
-                        }
-                        Some(list) if list.is_empty() => {
-                            let (head, hint) = empty_copy(zh);
-                            ui.add_space(10.0);
-                            ui.label(egui::RichText::new(head).size(14.5).color(theme::ink()));
-                            ui.add_space(5.0);
-                            ui.label(egui::RichText::new(hint).size(12.0).color(theme::ink_dim()));
-                            ui.add_space(6.0);
-                        }
-                        Some(list) => {
-                            let used = (ui.cursor().top() - start_y).max(0.0);
-                            // 给底栏留足：add_space(8) + 按钮 24 + 垂直布局的 item_spacing 余量
-                            let footer_h = 8.0 + BTN_H + 8.0;
-                            let list_max = (max_h - PAD * 2.0 - used - footer_h).max(96.0);
-                            let mut row_act: Option<PanelAct> = None;
-                            kit::solid_scroll(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt(LIST_ID)
-                                // 竖向按内容收缩（只有超过 max_height 才滚动），别把面板撑到满屏
-                                .auto_shrink([false, true])
-                                .max_height(list_max)
-                                .show(ui, |ui| {
-                                    let row_w = (ui.available_width() - SCROLL_RESERVE).max(220.0);
-                                    ui.set_min_width(row_w);
-                                    for e in list.iter() {
-                                        let is_confirm = confirm.as_ref() == Some(&TrashConfirm::Purge(e.id.clone()));
-                                        let is_conflict = conflict.as_deref() == Some(e.id.as_str());
-                                        if let Some(a) = draw_entry(ui, e, row_w, zh, is_confirm, is_conflict, &mut hits) {
-                                            row_act = Some(a);
-                                        }
-                                    }
-                                });
-                            });
-                            if let Some(a) = row_act {
-                                acts.push(a);
-                            }
-                            ui.add_space(8.0);
-                            draw_footer(ui, inner_w, zh, confirm.as_ref() == Some(&TrashConfirm::Empty), &mut hits, &mut acts);
-                        }
-                    }
-                });
-        });
-
-    let panel_rect = area.response.rect;
-    hits.panel = panel_rect;
-    app.trash_hits = hits;
-
-    // 点遮罩（面板外）= 关；点在面板里的空白处不算
-    let inside_panel = ctx
-        .input(|i| i.pointer.interact_pos())
-        .map(|q| panel_rect.contains(q))
-        .unwrap_or(false);
-    let mut close = scrim_clicked && !inside_panel;
-    for act in acts {
-        match act {
-            PanelAct::Close => close = true,
-            PanelAct::Restore { id, as_new } => {
-                app.trash_restore_entry(&id, as_new);
-            }
-            PanelAct::AskPurge(id) => {
-                // 第一次点「永久删除」：只把这一行的按钮换成问句，磁盘一个字节都不动
-                app.trash_confirm = Some(TrashConfirm::Purge(id));
-                app.trash_error = None;
-            }
-            PanelAct::Purge(id) => {
-                app.trash_purge_entry(&id);
-            }
-            PanelAct::Cancel => {
-                app.trash_confirm = None;
-                app.trash_error = None;
-            }
-            PanelAct::AskEmpty => {
-                app.trash_confirm = Some(TrashConfirm::Empty);
-                app.trash_error = None;
-            }
-            PanelAct::Empty => {
-                app.trash_empty_all();
-            }
-            PanelAct::Retry => {
-                app.trash_error = None;
-                app.trash_reload();
-            }
+fn entry_specs(entry: &TrashEntry, app: &LumenApp, zh: bool) -> Vec<ActSpec> {
+    let mut specs = Vec::new();
+    let title = if entry.title.trim().is_empty() { entry.id.clone() } else { entry.title.clone() };
+    let id = entry.id.clone();
+    let armed = matches!(app.trash_confirm, Some(TrashConfirm::Purge(ref p)) if p == &entry.id);
+    // 确认态只留「确认永久删除？」+「取消」：不让「恢复」和不可逆确认并排，降低手滑。
+    if can_restore(entry) && !armed {
+        let is_conflict = app.trash_conflict.as_deref() == Some(entry.id.as_str());
+        if is_conflict {
+            let full = if zh { "换个名字恢复" } else { "Restore with a new name" }.to_string();
+            let short = if zh { "换名恢复" } else { "Restore as new" }.to_string();
+            specs.push(ActSpec {
+                act: TrashAct::Restore { id: id.clone(), as_new: true },
+                kind: BtnVisual::Secondary,
+                a11y: format!("{full}{}{title}", sep(zh)),
+                full,
+                short,
+            });
+        } else {
+            let full = if zh { "恢复" } else { "Restore" }.to_string();
+            specs.push(ActSpec {
+                act: TrashAct::Restore { id: id.clone(), as_new: false },
+                kind: BtnVisual::Secondary,
+                a11y: format!("{full}{}{title}", sep(zh)),
+                short: full.clone(),
+                full,
+            });
         }
     }
-    if close {
-        app.close_trash();
+    if armed {
+        let confirm = if zh { "确认永久删除？" } else { "Delete permanently?" }.to_string();
+        let cancel = if zh { "取消" } else { "Cancel" }.to_string();
+        specs.push(ActSpec {
+            act: TrashAct::ConfirmPurge(id.clone()),
+            kind: BtnVisual::Danger,
+            a11y: if zh { format!("确认永久删除「{title}」？") } else { format!("Delete \"{title}\" permanently?") },
+            short: confirm.clone(),
+            full: confirm,
+        });
+        specs.push(ActSpec {
+            act: TrashAct::CancelPurge,
+            kind: BtnVisual::Ghost,
+            a11y: format!("{cancel}{}{title}", sep(zh)),
+            short: cancel.clone(),
+            full: cancel,
+        });
+    } else {
+        let full = if zh { "永久删除" } else { "Delete permanently" }.to_string();
+        let short = if zh { "删除" } else { "Delete" }.to_string();
+        specs.push(ActSpec {
+            act: TrashAct::AskPurge(id.clone()),
+            kind: BtnVisual::Danger,
+            a11y: format!("{full}{}{title}", sep(zh)),
+            short,
+            full,
+        });
+    }
+    specs
+}
+
+fn plan_entry(p: &Painter, entry: &TrashEntry, app: &LumenApp, zh: bool, card_x: f32, card_w: f32, top: f32) -> EntryPlan {
+    let inner_w = (card_w - CARD_PAD_X * 2.0).max(60.0);
+    let inner_x = card_x + CARD_PAD_X;
+    let title_text = if entry.title.trim().is_empty() { entry.id.clone() } else { entry.title.clone() };
+    let size_text = format_size(entry.bytes);
+    let size_font = prop(10.5);
+    let size_g = p.layout_no_wrap(size_text.clone(), size_font, theme::ink_dim());
+    let size_w = size_g.size().x;
+    let title = ellipsis(p, &title_text, prop(13.0), theme::ink(), (inner_w - size_w - 6.0).max(24.0));
+    let path_raw = if entry.original_path.trim().is_empty() { "—".to_string() } else { entry.original_path.clone() };
+    let path = ellipsis(p, &path_raw, prop(11.0), theme::ink_dim(), inner_w);
+    let time_text = format_deleted_at(&entry.deleted_at);
+    let time = ellipsis(p, &time_text, prop(10.5), theme::ink_faint(), inner_w);
+    let mut cy = top + CARD_PAD_T + TITLE_H + PATH_H + TIME_H;
+    let note = state_note(entry, zh).map(|text| {
+        let g = wrap_text(p, &text, prop(10.5), theme::alert(), inner_w - 12.0);
+        let h = g.size().y + 10.0;
+        cy += 5.0;
+        let rect = Rect::from_min_size(Pos2::new(inner_x, cy), Vec2::new(inner_w, h));
+        cy += h;
+        (g, rect)
+    });
+    cy += 7.0;
+    let actions = layout_actions(p, entry_specs(entry, app, zh), inner_x, inner_w, cy);
+    cy += actions.height + CARD_PAD_B;
+    let mut a11y = if zh {
+        format!("{}，原位置：{}，删除时间：{}，大小：{}", title_text, path_raw, time_text, size_text)
+    } else {
+        format!("{}, originally {}, deleted {}, size {}", title_text, path_raw, time_text, size_text)
+    };
+    if let Some((_, _)) = &note {
+        if let Some(n) = state_note(entry, zh) {
+            a11y.push_str(if zh { "。" } else { ". " });
+            a11y.push_str(n.trim_end_matches(['。', '.']));
+        }
+    }
+    EntryPlan {
+        id: entry.id.clone(),
+        rect: Rect::from_min_size(Pos2::new(card_x, top), Vec2::new(card_w, cy - top)),
+        height: cy - top,
+        a11y,
+        title,
+        size: size_g,
+        path,
+        time,
+        note,
+        actions,
     }
 }
 
-// ============================================================ 画：底栏
-
-fn draw_footer(
-    ui: &mut egui::Ui,
-    inner_w: f32,
-    zh: bool,
-    confirming_empty: bool,
-    hits: &mut TrashHits,
-    acts: &mut Vec<PanelAct>,
-) {
-    let (_, row) = ui.allocate_space(Vec2::new(inner_w, BTN_H));
-    let font = btn_font();
-    // 底栏只放一件东西：「清空回收站」（自检时把原来的「合计 32 B」摘要删了——
-    // 每条的大小已经写在日期栏下面，这个合计不帮人做任何决定，只是装饰）。
-
-    // 右侧动作：[取消] [确认清空回收站？]；平时只有 [清空回收站]。
-    // 「确认」永远落在「清空回收站」原来的位置上，手不用挪。
-    // kind: 0 = 取消，1 = 确认清空，2 = 清空
-    let specs: Vec<(u8, &'static str)> = if confirming_empty {
-        vec![(0, cancel_label(zh)), (1, empty_confirm_label(zh))]
-    } else {
-        vec![(2, empty_label(zh))]
+/// 给 `sidebar::view::list` 用：量出这一帧回收站段占多高（并保证展开时条目已从磁盘读入）。
+pub fn plan(ui: &egui::Ui, app: &mut LumenApp, width: f32) -> TrashPlan {
+    ensure_loaded(app);
+    let p = ui.painter();
+    let zh = app.lang == Lang::Zh;
+    let w = width.max(120.0);
+    let avail = (w - EDGE_L - EDGE_R).max(80.0);
+    let mut out = TrashPlan {
+        height: NODE_H,
+        expanded: false,
+        notices: Vec::new(),
+        retry: None,
+        caption: None,
+        empty: None,
+        entries: Vec::new(),
+        footer: None,
     };
-    let ink = theme::ink_dim();
-    let widths: Vec<f32> = specs
-        .iter()
-        .map(|(_, l)| {
-            (ui.painter().layout_no_wrap(l.to_string(), font.clone(), ink).size().x + 16.0).max(36.0)
+    if !app.trash_open {
+        return out;
+    }
+    out.expanded = true;
+    let mut y = NODE_H + 4.0;
+    if let Some(list) = app.trash_entries.as_ref() {
+        if !list.is_empty() {
+            out.caption = Some((count_text(list.len(), zh), Pos2::new(EDGE_L + 2.0, y)));
+            y += 18.0 + 2.0;
+        }
+    }
+    if let Some(err) = app.trash_error.clone() {
+        y += push_notice(p, &mut out.notices, &err, kit::Tone::Error, avail, y) + 6.0;
+        if app.trash_entries.is_none() {
+            let label = if zh { "重试" } else { "Retry" }.to_string();
+            let retry = layout_actions(
+                p,
+                vec![ActSpec { act: TrashAct::Retry, kind: BtnVisual::Secondary, a11y: label.clone(), short: label.clone(), full: label }],
+                EDGE_L,
+                avail,
+                y,
+            );
+            y += retry.height + 6.0;
+            out.retry = Some(retry);
+        }
+    }
+    if let Some(note) = app.trash_notice.clone().filter(|s| !s.is_empty()) {
+        y += push_notice(p, &mut out.notices, &note, kit::Tone::Success, avail, y) + 6.0;
+    }
+    if let Some(list) = app.trash_entries.as_ref() {
+        if list.is_empty() {
+            let (main, hint) = empty_copy(zh);
+            let title = p.layout_no_wrap(main.to_string(), prop(12.0), theme::ink_dim());
+            let hint_g = wrap_text(p, hint, prop(11.0), theme::ink_faint(), avail - 16.0);
+            let h = 8.0 + title.size().y + 3.0 + hint_g.size().y + 8.0;
+            out.empty = Some(EmptyPlan {
+                title,
+                hint: hint_g,
+                rect: Rect::from_min_size(Pos2::new(EDGE_L, y), Vec2::new(avail, h)),
+            });
+            y += h;
+        } else {
+            for entry in list {
+                let ep = plan_entry(p, entry, app, zh, EDGE_L, avail, y);
+                y += ep.height + CARD_GAP;
+                out.entries.push(ep);
+            }
+            y -= CARD_GAP;
+            y += 6.0;
+            let empty_armed = matches!(app.trash_confirm, Some(TrashConfirm::Empty));
+            let footer = if empty_armed {
+                let confirm = empty_confirm_label(zh).to_string();
+                let cancel = cancel_label(zh).to_string();
+                layout_actions(
+                    p,
+                    vec![
+                        ActSpec { act: TrashAct::ConfirmEmpty, kind: BtnVisual::Danger, a11y: confirm.clone(), short: confirm.clone(), full: confirm },
+                        ActSpec { act: TrashAct::CancelEmpty, kind: BtnVisual::Ghost, a11y: cancel.clone(), short: cancel.clone(), full: cancel },
+                    ],
+                    EDGE_L + CARD_PAD_X,
+                    avail - CARD_PAD_X * 2.0,
+                    y,
+                )
+            } else {
+                let label = empty_label(zh).to_string();
+                layout_actions(
+                    p,
+                    vec![ActSpec { act: TrashAct::AskEmpty, kind: BtnVisual::Danger, a11y: label.clone(), short: label.clone(), full: label }],
+                    EDGE_L + CARD_PAD_X,
+                    avail - CARD_PAD_X * 2.0,
+                    y,
+                )
+            };
+            y += footer.height;
+            if !footer.buttons.is_empty() {
+                out.footer = Some(footer);
+            }
+        }
+    }
+    out.height = (y + 6.0).max(NODE_H);
+    out
+}
+// ============================================================ 画：左栏 Binder 里的回收站段
+
+/// 不在工程 Binder / 侧栏收起 / 切去 Files/Toc 时：清掉上一帧热区、确认态与键盘归属。
+pub fn sidebar_hidden(app: &mut LumenApp) {
+    app.trash_hits = TrashHits::default();
+    app.trash_confirm = None;
+    app.sidebar.trash_keyboard_focus = false;
+}
+
+fn is_keyboard_event(ev: &egui::Event) -> bool {
+    matches!(
+        ev,
+        egui::Event::Key { .. }
+            | egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Copy
+            | egui::Event::Cut
+            | egui::Event::Ime(_)
+    )
+}
+
+fn surrender_if_trash_focus(ctx: &egui::Context, ids: &[Id]) {
+    if let Some(f) = ctx.memory(|m| m.focused()) {
+        if ids.contains(&f) {
+            ctx.memory_mut(|m| m.surrender_focus(f));
+        }
+    }
+}
+
+/// 破坏性文字按钮：平时是 alert 墨字、无底；悬停/按下垫中性墨块；键盘焦点垫 accent_wash + 左条；
+/// 进入确认态后常驻 `alert_wash` 底 + 问句文案（不只靠颜色表意）。不抢墨印主按钮的视觉分量。
+fn danger_button(ui: &mut egui::Ui, p: &Painter, rect: Rect, id: Id, label: &str, armed: bool, a11y: &str) -> egui::Response {
+    let extra: &str = if armed { "再按一次确认；Esc 取消 / Press again to confirm; Esc cancels" } else { "" };
+    let resp = a11y::interact_with(ui, rect, id, Sense::click(), Role::Button, a11y, |n| {
+        if !extra.is_empty() {
+            n.set_description(extra);
+        }
+    });
+    let st = kit::state_of(&resp, false);
+    let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
+    let fill: Option<Color32> = if armed {
+        Some(match st {
+            kit::State::Hover => kit::tint(theme::alert_wash(), kit::State::Hover),
+            kit::State::Pressed => kit::tint(theme::alert_wash(), kit::State::Pressed),
+            _ => theme::alert_wash(),
         })
-        .collect();
-    let mut rects = vec![Rect::NOTHING; specs.len()];
-    let mut x = row.right();
-    for i in (0..specs.len()).rev() {
-        let bw = widths[i];
-        rects[i] = Rect::from_min_size(egui::pos2(x - bw, row.top()), Vec2::new(bw, BTN_H));
-        x -= bw + BTN_GAP;
-    }
-    for (i, (kind, label)) in specs.iter().enumerate() {
-        let tone = match kind {
-            0 => Tone::Quiet,
-            1 => Tone::DangerArmed,
-            _ => Tone::Danger,
-        };
-        let id = egui::Id::new(("f24_trash_btn", "footer", *kind));
-        if text_button(ui, rects[i], label, &font, tone, *kind == 1, id, label) {
-            match kind {
-                0 => acts.push(PanelAct::Cancel),
-                1 => acts.push(PanelAct::Empty),
-                _ => acts.push(PanelAct::AskEmpty),
-            }
+    } else {
+        match st {
+            kit::State::Hover | kit::State::Pressed => Some(kit::tint(theme::sidebar(), st)),
+            kit::State::Focus => Some(theme::accent_wash()),
+            _ => None,
         }
-        match kind {
-            0 => hits.empty_cancel = rects[i],
-            1 => hits.empty_confirm = rects[i],
-            _ => hits.empty = rects[i],
-        }
+    };
+    if let Some(c) = fill {
+        p.rect_filled(rect, rounding, c);
     }
+    if st == kit::State::Focus {
+        kit::focus_bar(p, rect);
+    }
+    let fg = theme::danger();
+    let g = p.layout_no_wrap(label.to_string(), prop(BTN_FONT), fg);
+    p.galley(rect.center() - g.size() * 0.5, g, fg);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
-// ============================================================ 画：一条登记
-
-/// 画一条回收站记录（登记簿的一行），返回这一帧被点中的动作。
-///
-/// 版式（宽度够时）：
-/// ```text
-///   2026-12-15 15:05 │ 第一章                              恢复   永久删除
-///   1.2 KB           │ 第一卷/第一章.md
-/// ```
-/// 左边日期栏 + 竖线是这套界面唯一的「花样」；其余是纸面上的字和细线。
-fn draw_entry(
-    ui: &mut egui::Ui,
-    e: &TrashEntry,
-    row_w: f32,
-    zh: bool,
-    confirm: bool,
-    conflict: bool,
-    hits: &mut TrashHits,
-) -> Option<PanelAct> {
-    let ink = theme::ink();
-    let title_font = egui::FontId::new(13.5, egui::FontFamily::Proportional);
-    let path_font = egui::FontId::new(11.5, egui::FontFamily::Proportional);
-    let note_font = egui::FontId::new(11.5, egui::FontFamily::Proportional);
-    let meta_font = egui::FontId::new(11.5, egui::FontFamily::Proportional);
-    let size_font = egui::FontId::new(11.0, egui::FontFamily::Proportional);
-    let reason_font = egui::FontId::new(11.0, egui::FontFamily::Proportional);
-    let btn_font = btn_font();
-
-    let title = if e.title.trim().is_empty() {
-        if !e.original_path.is_empty() {
-            e.original_path.clone()
-        } else {
-            e.id.clone()
+fn draw_action_button(ui: &mut egui::Ui, p: &Painter, ab: &ActionButton, origin: Pos2) -> bool {
+    let rect = ab.rect.translate(origin.to_vec2());
+    let id = act_id(&ab.act);
+    let resp = match ab.kind {
+        BtnVisual::Secondary | BtnVisual::Ghost => {
+            let kind = if matches!(ab.kind, BtnVisual::Secondary) { kit::ButtonKind::Secondary } else { kit::ButtonKind::Ghost };
+            kit::button(
+                ui,
+                rect,
+                kit::Button {
+                    id,
+                    label: ab.label.as_str(),
+                    kind,
+                    on: theme::sidebar(),
+                    enabled: true,
+                    busy: None,
+                    a11y: ab.a11y.as_str(),
+                    font: prop(BTN_FONT),
+                },
+            )
         }
-    } else {
-        e.title.clone()
+        BtnVisual::Danger => {
+            let armed = matches!(ab.act, TrashAct::ConfirmPurge(_) | TrashAct::ConfirmEmpty);
+            danger_button(ui, p, rect, id, &ab.label, armed, &ab.a11y)
+        }
     };
-    let path_text = if e.original_path.is_empty() {
-        "—".to_string()
-    } else {
-        e.original_path.clone()
+    kit::activated(ui, &resp)
+}
+
+/// 把计划落到左栏的 `area` 里：`top_y` 是整段顶部这一帧的屏幕 y（已含滚动）。
+/// 顺序绘制节点→提示→条目→底部动作；点击动作在绘制末尾立即走 App 层既有方法。
+pub fn draw_embedded(ui: &mut egui::Ui, area: Rect, top_y: f32, app: &mut LumenApp, plan: &TrashPlan) {
+    let owned_for_keys = app.trash_confirm.is_some() || app.sidebar.trash_keyboard_focus || app.key_owner() == crate::app::KeyOwner::Layer(ModalLayer::Trash);
+    if owned_for_keys {
+        app.replay_keys_for(ModalLayer::Trash, ui.ctx());
+    }
+    let prev = app.trash_hits.clone();
+    // 确认态下点到别处（另一条、普通 Binder 行、编辑器、工具栏）→ 立即作废这次确认；不拦截这次指针。
+    if let Some(confirm) = app.trash_confirm.clone() {
+        let (pressed, pos) = ui.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos()));
+        if pressed {
+            if let Some(pos) = pos {
+                let inside = match &confirm {
+                    TrashConfirm::Purge(id) => prev
+                        .purge_of(id)
+                        .map(|r| r.contains(pos))
+                        .unwrap_or(false)
+                        || prev.cancel_of(id).map(|r| r.contains(pos)).unwrap_or(false),
+                    TrashConfirm::Empty => prev.empty_confirm.contains(pos) || prev.empty_cancel.contains(pos),
+                };
+                if !inside {
+                    app.trash_confirm = None;
+                    app.sidebar.trash_keyboard_focus = false;
+                }
+            }
+        }
+    }
+    let mut hits = TrashHits::default();
+    let mut focus_ids: Vec<Id> = Vec::new();
+    let mut activated: Vec<TrashAct> = Vec::new();
+    let origin = Pos2::new(area.left(), top_y);
+    let section = Rect::from_min_size(origin, Vec2::new(area.width(), plan.height));
+    hits.panel = section;
+    let zh = app.lang == Lang::Zh;
+    let p = ui.painter_at(area);
+    let expanded = plan.expanded;
+    let selected = app.sidebar.selected.as_deref() == Some(TRASH_KEY);
+    let sidebar_bg = theme::sidebar();
+
+    // ---------------- 文件夹节点行 ----------------
+    let node_rect = Rect::from_min_size(origin, Vec2::new(area.width(), NODE_H));
+    hits.node = node_rect;
+    let node_id = act_id(&TrashAct::ToggleNode);
+    focus_ids.push(node_id);
+    let count_part = match (&app.trash_entries, &app.trash_error) {
+        (Some(list), _) => format!("，{}", count_text(list.len(), zh)),
+        (None, Some(_)) => if zh { "，读取失败".to_string() } else { ", could not read".to_string() },
+        _ => String::new(),
     };
-    let date = format_deleted_at(&e.deleted_at);
-    let size_txt = format_size(e.bytes);
-    let note = state_note(e, zh);
-    let reason_txt = e
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .map(|r| if zh { format!("原因：{r}") } else { format!("Reason: {r}") });
-    let restorable = can_restore(e);
-
-    // ---- 动作按钮：先量字宽，算出右侧动作区占多宽；标题/路径只在这个宽度内折行，绝不压到按钮上 ----
-    let mut specs: Vec<(BtnKind, &'static str)> = Vec::new();
-    if confirm {
-        specs.push((BtnKind::Cancel, cancel_label(zh)));
-        specs.push((BtnKind::ConfirmDelete, BtnKind::ConfirmDelete.label(zh)));
-    } else if restorable {
-        if conflict {
-            specs.push((BtnKind::RestoreRenamed, BtnKind::RestoreRenamed.label(zh)));
-        } else {
-            specs.push((BtnKind::Restore, BtnKind::Restore.label(zh)));
-        }
-        specs.push((BtnKind::Delete, BtnKind::Delete.label(zh)));
+    let open_part = if expanded {
+        if zh { "已展开" } else { "expanded" }
+    } else if zh {
+        "已折叠"
     } else {
-        specs.push((BtnKind::Delete, BtnKind::Delete.label(zh)));
-    }
-    let btn_w: Vec<f32> = specs
-        .iter()
-        .map(|(_, l)| (ui.painter().layout_no_wrap(l.to_string(), btn_font.clone(), ink).size().x + 16.0).max(36.0))
-        .collect();
-    let total_btn_w: f32 = btn_w.iter().sum::<f32>() + BTN_GAP * (specs.len().saturating_sub(1)) as f32;
-
-    let text_x_rel = ROW_PAD_X + DATE_COL_W + RULE_GAP_L + 1.0 + RULE_GAP_R;
-    let content_right_rel = row_w - ROW_PAD_X;
-    let text_w = (content_right_rel - total_btn_w - ACTION_GAP - text_x_rel).max(96.0);
-
-    // ---- 排字：标题 / 原位置 / 状态说明 / 原因，都按 text_w 折行（长标题换行，不截断） ----
-    let title_g = ui.painter().layout(title.clone(), title_font.clone(), ink, text_w);
-    let path_color = theme::ink_faint();
-    let path_g = ui.painter().layout(path_text.clone(), path_font.clone(), path_color, text_w);
-    let note_color = if e.state == TrashState::Pending { theme::ink_dim() } else { theme::danger() };
-    let note_g = note.as_ref().map(|n| ui.painter().layout(n.clone(), note_font.clone(), note_color, text_w));
-    let reason_g = reason_txt
-        .as_ref()
-        .map(|r| ui.painter().layout(r.clone(), reason_font.clone(), theme::ink_faint(), text_w));
-
-    let title_line_h = ui.painter().layout_no_wrap("回".to_string(), title_font.clone(), ink).size().y;
-    let path_line_h = ui.painter().layout_no_wrap("回".to_string(), path_font.clone(), path_color).size().y;
-
-    let mut text_h = title_g.size().y + LINE_GAP + path_g.size().y;
-    if let Some(g) = &note_g {
-        text_h += BLOCK_GAP + g.size().y;
-    }
-    if let Some(g) = &reason_g {
-        text_h += BLOCK_GAP + g.size().y;
-    }
-    let row_h = (ROW_PAD_V * 2.0 + text_h).max(60.0);
-
-    let (_, row_rect) = ui.allocate_space(Vec2::new(row_w, row_h));
-    let content_left = row_rect.left() + ROW_PAD_X;
-    let content_right = row_rect.right() - ROW_PAD_X;
-    let rule_x = content_left + DATE_COL_W + RULE_GAP_L;
-    let text_x = row_rect.left() + text_x_rel;
-    let title_y = row_rect.top() + ROW_PAD_V;
-    let title_cy = title_y + title_line_h * 0.5;
-    let path_y = title_y + title_g.size().y + LINE_GAP;
-
-    // 动作按钮的矩形：从右往左排（最后一个最靠右），和文字区互不重叠
-    let mut btn_rects: Vec<Rect> = vec![Rect::NOTHING; specs.len()];
-    {
-        let mut x = content_right;
-        for i in (0..specs.len()).rev() {
-            let bw = btn_w[i];
-            btn_rects[i] = Rect::from_min_size(egui::pos2(x - bw, title_cy - BTN_H * 0.5), Vec2::new(bw, BTN_H));
-            x -= bw + BTN_GAP;
-        }
-    }
-    let group_left = btn_rects.first().map(|r| r.left()).unwrap_or(content_right);
-
-    let hovered = ui.rect_contains_pointer(row_rect);
-    let p = ui.painter().clone();
-    // 悬停 / 正在确认的这一行：一块很轻的 hover 底（没有卡片外框、没有阴影）
-    if hovered || confirm {
-        p.rect_filled(row_rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover());
-    }
-    // 登记簿的竖线：日期栏与正文的分界，全行唯一一条竖线
-    let rule_color = theme::mix(theme::line_soft(), theme::ink_faint(), 0.45);
-    p.rect_filled(
-        Rect::from_min_size(
-            egui::pos2(rule_x, row_rect.top() + ROW_PAD_V - 1.0),
-            Vec2::new(1.0, row_h - (ROW_PAD_V - 1.0) * 2.0),
-        ),
-        egui::Rounding::ZERO,
-        rule_color,
-    );
-    // 日期栏：上面是删除时间（与标题同一行），下面是大小（与路径同一行）
-    p.text(egui::pos2(content_left, title_cy), Align2::LEFT_CENTER, &date, meta_font.clone(), theme::ink_dim());
-    p.text(
-        egui::pos2(content_left, path_y + path_line_h * 0.5),
-        Align2::LEFT_CENTER,
-        &size_txt,
-        size_font.clone(),
-        theme::ink_faint(),
-    );
-    // 正文
-    let clip = Rect::from_min_max(
-        egui::pos2(text_x - 1.0, row_rect.top() + 1.0),
-        egui::pos2(text_x + text_w + 1.0, row_rect.bottom() - 1.0),
-    );
-    let cp = p.with_clip_rect(clip);
-    cp.galley(egui::pos2(text_x, title_y), title_g.clone(), ink);
-    cp.galley(egui::pos2(text_x, path_y), path_g.clone(), path_color);
-    let mut y = path_y + path_g.size().y;
-    if let Some(g) = &note_g {
-        y += BLOCK_GAP;
-        cp.galley(egui::pos2(text_x, y), g.clone(), note_color);
-        y += g.size().y;
-    }
-    if let Some(g) = &reason_g {
-        y += BLOCK_GAP;
-        cp.galley(egui::pos2(text_x, y), g.clone(), theme::ink_faint());
-    }
-    // 行底细线：只用一条线分行，不给每条套一张卡片
-    p.rect_filled(
-        Rect::from_min_size(
-            egui::pos2(content_left, row_rect.bottom() - 0.5),
-            Vec2::new(content_right - content_left, 1.0),
-        ),
-        egui::Rounding::ZERO,
-        theme::line_soft(),
-    );
-
-    // 读屏与悬浮：行本身不是按钮，只登记成列表项；标题或路径被裁/折时，悬停给全文。
-    let hover_rect = Rect::from_min_max(
-        egui::pos2(content_left - 2.0, row_rect.top()),
-        egui::pos2((text_x + text_w + 2.0).min(group_left - 2.0), row_rect.bottom()),
-    );
-    let rid = egui::Id::new(("f24_trash_row", e.id.as_str()));
-    let resp = ui.interact(hover_rect, rid, Sense::hover());
-    let a11y_name = if zh {
-        format!("{title}；原位置 {path_text}；{date} 删除；{size_txt}")
-    } else {
-        format!("{title}; was at {path_text}; deleted {date}; {size_txt}")
+        "collapsed"
     };
-    a11y::region_with(ui, row_rect, rid, Role::ListItem, a11y_name, |_| {});
-    let title_unwrapped_w = p.layout_no_wrap(title.clone(), title_font.clone(), ink).size().x;
-    let path_unwrapped_w = p.layout_no_wrap(path_text.clone(), path_font.clone(), path_color).size().x;
-    if title_unwrapped_w > text_w + 0.5 || path_unwrapped_w > text_w + 0.5 {
-        let tip = if zh {
-            format!("{title}\n原位置：{path_text}")
-        } else {
-            format!("{title}\nWas at: {path_text}")
-        };
-        let _ = resp.on_hover_text(tip);
+    let node_name = format!("{}{count_part}，{open_part}", title_text(zh));
+    let node_hint = if zh {
+        "工程目录的最后一个文件夹；点它展开或收起回收站"
+    } else {
+        "The last folder in the project binder; click to open or close Trash"
+    };
+    let resp = a11y::interact_with(ui, node_rect, node_id, Sense::click(), Role::Button, node_name, |b| {
+        b.set_expanded(expanded);
+        b.set_description(node_hint);
+    });
+    let st = kit::state_of(&resp, selected);
+    let fill = kit::tint(sidebar_bg, st);
+    let inner = node_rect.shrink2(Vec2::new(4.0, 1.0));
+    p.rect_filled(inner, egui::Rounding::same(theme::RADIUS_SMALL), fill);
+    if selected {
+        kit::selected_bar(&p, inner);
+    }
+    if resp.has_focus() {
+        kit::focus_bar(&p, inner);
+    }
+    let cy = node_rect.center().y;
+    let fg_main = if selected { theme::ink() } else { theme::ink_dim() };
+    let chev_color = if selected || resp.hovered() || resp.has_focus() { theme::ink() } else { theme::ink_faint() };
+    crate::sidebar::view::chevron(&p, Pos2::new(node_rect.left() + 18.0, cy), expanded, chev_color);
+    // 小文件夹图标（实心色块，不用描边；选中/热态提墨）
+    let icon_col = if selected || resp.hovered() || resp.has_focus() { theme::ink() } else { theme::ink_dim() };
+    let icx = node_rect.left() + 38.0;
+    p.rect_filled(Rect::from_min_size(Pos2::new(icx - 7.0, cy - 6.0), Vec2::new(7.0, 4.5)), egui::Rounding::same(1.5), icon_col);
+    p.rect_filled(Rect::from_min_size(Pos2::new(icx - 7.0, cy - 3.5), Vec2::new(14.0, 9.5)), egui::Rounding::same(2.0), icon_col);
+    let title_x = node_rect.left() + 53.0;
+    let badge_w = 26.0;
+    let title_max = (node_rect.right() - EDGE_R - badge_w - title_x).max(30.0);
+    let title_g = ellipsis(&p, title_text(zh), prop(13.5), fg_main, title_max);
+    let th = title_g.size().y;
+    p.galley(Pos2::new(title_x, cy - th * 0.5), title_g, fg_main);
+    match (&app.trash_entries, &app.trash_error) {
+        (Some(list), _) if !list.is_empty() => {
+            p.text(Pos2::new(node_rect.right() - EDGE_R, cy), Align2::RIGHT_CENTER, format!("{}", list.len()), prop(10.5), theme::ink_dim());
+        }
+        (None, Some(_)) => {
+            p.text(Pos2::new(node_rect.right() - EDGE_R, cy), Align2::RIGHT_CENTER, "!", prop(11.0), theme::danger());
+        }
+        _ => {}
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if kit::activated(ui, &resp) {
+        activated.push(TrashAct::ToggleNode);
     }
 
-    // ---- 动作按钮 ----
-    let mut act: Option<PanelAct> = None;
-    for (i, (kind, label)) in specs.iter().enumerate() {
-        let rect = btn_rects[i];
-        let (tone, armed) = match kind {
-            BtnKind::Restore | BtnKind::RestoreRenamed => (Tone::Primary, false),
-            BtnKind::Delete => (Tone::Danger, false),
-            BtnKind::ConfirmDelete => (Tone::DangerArmed, true),
-            BtnKind::Cancel => (Tone::Quiet, false),
-        };
-        let a11y_name = if zh {
-            format!("{label}：{title}")
-        } else {
-            format!("{label}: {title}")
-        };
-        let id = egui::Id::new(("f24_trash_btn", e.id.as_str(), kind.tag()));
-        let clicked = text_button(ui, rect, label, &btn_font, tone, armed, id, &a11y_name);
-        match kind {
-            BtnKind::Restore => {
-                hits.restore.push((e.id.clone(), rect));
-                if clicked {
-                    act = Some(PanelAct::Restore { id: e.id.clone(), as_new: false });
+    // ---------------- 展开内容 ----------------
+    if expanded {
+        for n in &plan.notices {
+            let r = n.rect.translate(origin.to_vec2());
+            let (bg, fg) = kit::notice_colors(n.tone);
+            p.rect_filled(r, egui::Rounding::same(theme::RADIUS_SMALL), bg);
+            p.galley(Pos2::new(r.left() + NOTICE_PAD_X, r.top() + NOTICE_PAD_Y), n.galley.clone(), fg);
+        }
+        if let Some((text, pos)) = &plan.caption {
+            let g = p.layout_no_wrap(text.clone(), prop(10.5), theme::ink_faint());
+            p.galley(origin + pos.to_vec2(), g, theme::ink_faint());
+        }
+        if let Some(retry) = &plan.retry {
+            for ab in &retry.buttons {
+                focus_ids.push(act_id(&ab.act));
+                if draw_action_button(ui, &p, ab, origin) {
+                    activated.push(ab.act.clone());
                 }
             }
-            BtnKind::RestoreRenamed => {
-                hits.restore_rename.push((e.id.clone(), rect));
-                if clicked {
-                    act = Some(PanelAct::Restore { id: e.id.clone(), as_new: true });
+        }
+        if let Some(empty) = &plan.empty {
+            let r = empty.rect.translate(origin.to_vec2());
+            p.rect_filled(r, egui::Rounding::same(theme::RADIUS_SMALL), theme::surface_2());
+            let tx = r.left() + 8.0;
+            let ty = r.top() + 8.0;
+            p.galley(Pos2::new(tx, ty), empty.title.clone(), theme::ink_dim());
+            p.galley(Pos2::new(tx, ty + empty.title.size().y + 3.0), empty.hint.clone(), theme::ink_faint());
+        }
+        for ep in &plan.entries {
+            let card = ep.rect.translate(origin.to_vec2());
+            p.rect_filled(card, egui::Rounding::same(theme::RADIUS_SMALL), theme::surface());
+            let ix = card.left() + CARD_PAD_X;
+            let iy = card.top() + CARD_PAD_T;
+            p.galley(Pos2::new(ix, iy), ep.title.clone(), theme::ink());
+            let sy = iy + (TITLE_H - ep.size.size().y) * 0.5;
+            p.galley(Pos2::new(card.right() - CARD_PAD_X - ep.size.size().x, sy), ep.size.clone(), theme::ink_dim());
+            let py = iy + TITLE_H;
+            p.galley(Pos2::new(ix, py + (PATH_H - ep.path.size().y) * 0.5), ep.path.clone(), theme::ink_dim());
+            let ty2 = py + PATH_H;
+            p.galley(Pos2::new(ix, ty2 + (TIME_H - ep.time.size().y) * 0.5), ep.time.clone(), theme::ink_faint());
+            if let Some((g, r)) = &ep.note {
+                let nr = r.translate(origin.to_vec2());
+                p.rect_filled(nr, egui::Rounding::same(theme::RADIUS_SMALL), theme::alert_wash());
+                p.galley(Pos2::new(nr.left() + 6.0, nr.top() + 5.0), g.clone(), theme::alert());
+            }
+            hits.entries.push((ep.id.clone(), card));
+            let _ = a11y::interact_with(
+                ui,
+                card,
+                Id::new(("f43_trash_entry", ep.id.as_str())),
+                Sense::hover(),
+                Role::ListItem,
+                ep.a11y.as_str(),
+                |_| {},
+            );
+            for ab in &ep.actions.buttons {
+                focus_ids.push(act_id(&ab.act));
+                if draw_action_button(ui, &p, ab, origin) {
+                    activated.push(ab.act.clone());
                 }
             }
-            BtnKind::Delete => {
-                hits.purge.push((e.id.clone(), rect));
-                if clicked {
-                    act = Some(PanelAct::AskPurge(e.id.clone()));
-                }
-            }
-            BtnKind::ConfirmDelete => {
-                hits.purge.push((e.id.clone(), rect));
-                if clicked {
-                    act = Some(PanelAct::Purge(e.id.clone()));
-                }
-            }
-            BtnKind::Cancel => {
-                hits.cancel.push((e.id.clone(), rect));
-                if clicked {
-                    act = Some(PanelAct::Cancel);
+        }
+        if let Some(footer) = &plan.footer {
+            for ab in &footer.buttons {
+                focus_ids.push(act_id(&ab.act));
+                if draw_action_button(ui, &p, ab, origin) {
+                    activated.push(ab.act.clone());
                 }
             }
         }
     }
-    act
+
+    // ---------------- 结算动作（沿用 App 层原方法；成功回执/错误由它们写状态） ----------------
+    for act in activated {
+        match act {
+            TrashAct::ToggleNode => {
+                app.sidebar.selected = Some(TRASH_KEY.to_string());
+                app.trash_toggle();
+                surrender_if_trash_focus(ui.ctx(), &[node_id]);
+            }
+            TrashAct::Restore { id, as_new } => {
+                app.trash_restore_entry(&id, as_new);
+                surrender_if_trash_focus(ui.ctx(), &focus_ids);
+            }
+            TrashAct::AskPurge(id) => {
+                app.trash_notice = None;
+                app.trash_confirm = Some(TrashConfirm::Purge(id.clone()));
+                ui.ctx().memory_mut(|m| m.request_focus(act_id(&TrashAct::ConfirmPurge(id))));
+            }
+            TrashAct::ConfirmPurge(id) => {
+                app.trash_purge_entry(&id);
+                surrender_if_trash_focus(ui.ctx(), &focus_ids);
+            }
+            TrashAct::CancelPurge => {
+                app.trash_confirm = None;
+                surrender_if_trash_focus(ui.ctx(), &focus_ids);
+            }
+            TrashAct::Retry => {
+                app.trash_error = None;
+                app.trash_notice = None;
+                app.trash_reload();
+                surrender_if_trash_focus(ui.ctx(), &focus_ids);
+            }
+            TrashAct::AskEmpty => {
+                app.trash_notice = None;
+                app.trash_confirm = Some(TrashConfirm::Empty);
+                ui.ctx().memory_mut(|m| m.request_focus(act_id(&TrashAct::AskEmpty)));
+            }
+            TrashAct::ConfirmEmpty => {
+                app.trash_empty_all();
+                surrender_if_trash_focus(ui.ctx(), &focus_ids);
+            }
+            TrashAct::CancelEmpty => {
+                app.trash_confirm = None;
+                surrender_if_trash_focus(ui.ctx(), &focus_ids);
+            }
+        }
+    }
+    // 从计划回填 hits 的按钮矩形：按动作类型分桶。
+    fn record_hit(hits: &mut TrashHits, ab: &ActionButton, origin: Pos2) {
+        let r = ab.rect.translate(origin.to_vec2());
+        match &ab.act {
+            TrashAct::Restore { id, as_new } => {
+                if *as_new {
+                    hits.restore_rename.push((id.clone(), r));
+                } else {
+                    hits.restore.push((id.clone(), r));
+                }
+            }
+            TrashAct::AskPurge(id) | TrashAct::ConfirmPurge(id) => hits.purge.push((id.clone(), r)),
+            TrashAct::CancelPurge => hits.cancel.push((String::new(), r)),
+            TrashAct::Retry => hits.retry = r,
+            TrashAct::AskEmpty => hits.empty = r,
+            TrashAct::ConfirmEmpty => hits.empty_confirm = r,
+            TrashAct::CancelEmpty => hits.empty_cancel = r,
+            _ => {}
+        }
+    }
+    for ep in &plan.entries {
+        for ab in &ep.actions.buttons {
+            record_hit(&mut hits, ab, origin);
+        }
+    }
+    // 确认态的取消按条目 id 归档（与旧 TrashHits::cancel_of 对齐）。
+    if let Some(TrashConfirm::Purge(id)) = &app.trash_confirm {
+        if let Some(ep) = plan.entries.iter().find(|e| &e.id == id) {
+            if let Some(ab) = ep.actions.buttons.iter().find(|b| matches!(b.act, TrashAct::CancelPurge)) {
+                hits.cancel = vec![(id.clone(), ab.rect.translate(origin.to_vec2()))];
+            }
+        }
+    }
+    if let Some(retry) = &plan.retry {
+        for ab in &retry.buttons {
+            record_hit(&mut hits, ab, origin);
+        }
+    }
+    if let Some(footer) = &plan.footer {
+        for ab in &footer.buttons {
+            record_hit(&mut hits, ab, origin);
+        }
+    }
+    // 点到这段家具以外（正文、普通 Binder 行、标题/底栏）：立刻把键盘焦点从回收站控件交还，
+    // 不等下一帧——否则同一帧的编辑器点击刚拿到焦点、我们却还拿着旧焦点，会多扣一帧键。
+    let pressed_outside = ui.input(|i| {
+        i.pointer.any_pressed() && i.pointer.interact_pos().map(|p| !section.contains(p)).unwrap_or(false)
+    });
+    if pressed_outside {
+        surrender_if_trash_focus(ui.ctx(), &focus_ids);
+    }
+    // 键盘归属：只有焦点真的落在这段家具的控件上，下一帧才由 Trash 层暂收键盘（供 Enter/Space）。
+    let focused = ui.memory(|m| m.focused());
+    app.sidebar.trash_keyboard_focus = focused.map(|f| focus_ids.contains(&f)).unwrap_or(false);
+    app.trash_hits = hits;
+    // 本层若在本帧开始时拥有键盘（焦点在控件上/确认态），绘制完把余下键盘事件收走，绝不漏进同一帧的正文。
+    if owned_for_keys {
+        ui.ctx().input_mut(|i| {
+            i.events.retain(|ev| !is_keyboard_event(ev));
+        });
+    }
 }
 // ============================================================ App 层动作（面板按钮 / 右键菜单 / 无头用例共用）
 
@@ -953,25 +1089,64 @@ fn rel_abs(root: &std::path::Path, rel: &str) -> std::path::PathBuf {
 }
 
 impl LumenApp {
-    /// 打开回收站面板：清掉上一次的确认 / 错误 / 冲突状态，条目下次画面板时重新读盘。
+    /// 调出回收站（视图菜单 / 命令面板 / 用例的兼容入口）：切回工作室态左栏、确保工程 Binder 模式，
+    /// 展开 Binder 末尾的回收站文件夹节点、选中它并滚动到可视区；条目下一帧从磁盘重读。
+    /// 没有工程时左栏不显示这个节点：给一句下文的错误 Toast（不假装回收站是空的、也不弹居中面板）。
+    /// L1 家具：这里**不**请求键盘焦点、不进 Esc 层栈；编辑器键盘仍归正文。
     pub fn open_trash(&mut self) {
+        let zh = self.lang == Lang::Zh;
+        if self.project.is_none() {
+            let (main, hint) = no_project_copy(zh);
+            let msg = if zh { format!("{main}：{hint}") } else { format!("{main}. {hint}") };
+            self.trash_open = false;
+            self.trash_confirm = None;
+            self.trash_error = None;
+            self.trash_conflict = None;
+            self.trash_notice = None;
+            self.trash_hits = TrashHits::default();
+            self.sidebar.trash_reveal = false;
+            self.sidebar.trash_keyboard_focus = false;
+            self.last_error = Some(msg.clone());
+            self.toasts.push(Toast::error(msg, self.ui_now));
+            return;
+        }
+        self.sidebar_open = true;
+        self.sidebar.mode = Some(crate::sidebar::Mode::Binder);
+        self.sidebar.selected = Some(TRASH_KEY.to_string());
+        self.sidebar.trash_reveal = true;
         self.trash_open = true;
         self.trash_entries = None;
         self.trash_confirm = None;
         self.trash_error = None;
         self.trash_conflict = None;
+        self.trash_notice = None;
     }
 
-    /// 关掉回收站面板（Esc / × / 点遮罩）：没确认的永久删除不会执行。
+    /// 收起左栏回收站节点（点节点收起 / 兼容旧 close_trash）：没确认的永久删除、页内错误与回执一并作废。
     pub fn close_trash(&mut self) {
         self.trash_open = false;
         self.trash_confirm = None;
         self.trash_error = None;
         self.trash_conflict = None;
+        self.trash_notice = None;
+        self.sidebar.trash_keyboard_focus = false;
+        self.sidebar.trash_reveal = false;
+        if self.sidebar.selected.as_deref() == Some(TRASH_KEY) {
+            self.sidebar.selected = None;
+        }
     }
 
-    /// 从磁盘重读回收站列表（打开面板、重试、每次恢复/永久删除/清空之后）。
-    /// 读失败时保留 `None` 并在面板里给出原因与「重试」，不假装回收站是空的。
+    /// 点文件夹节点：折叠 ↔ 展开（展开走 open_trash 的完整调出语义）。
+    pub fn trash_toggle(&mut self) {
+        if self.trash_open {
+            self.close_trash();
+        } else {
+            self.open_trash();
+        }
+    }
+
+    /// 从磁盘重读回收站列表（展开节点、重试、每次恢复/永久删除/清空之后）。
+    /// 读失败时保留 `None` 并在节点里给出原因与「重试」，不假装回收站是空的。
     pub fn trash_reload(&mut self) {
         let zh = self.lang == Lang::Zh;
         let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
@@ -979,9 +1154,13 @@ impl LumenApp {
             return;
         };
         match TrashStore::new(&root).list() {
-            Ok(list) => self.trash_entries = Some(list),
+            Ok(list) => {
+                self.trash_entries = Some(list);
+                self.trash_error = None;
+            }
             Err(e) => {
                 self.trash_entries = None;
+                self.trash_notice = None;
                 let msg = if zh {
                     format!("没有读出回收站：{}", error_reason(&e, true))
                 } else {
@@ -993,10 +1172,13 @@ impl LumenApp {
         }
     }
 
-    /// 失败：错误既进面板的红字（`trash_error`，不自动消失），也进全局错误提示（`last_error` → 红色 toast）。
+    /// 失败：错误既进节点里的红字（`trash_error`，不自动消失），也进全局错误提示（`last_error` → 红色 toast）；
+    /// 上一条成功回执作废，键盘焦点还给编辑器。
     fn trash_fail(&mut self, msg: String) {
         self.last_error = Some(msg.clone());
         self.trash_error = Some(msg);
+        self.trash_notice = None;
+        self.sidebar.trash_keyboard_focus = false;
     }
 
     /// 在侧栏里选中并展开到某个工程相对路径（仅工程 / Binder 模式）。
@@ -1124,6 +1306,8 @@ impl LumenApp {
                 } else {
                     format!("Restored to {}", report.path)
                 };
+                self.trash_notice = Some(msg.clone());
+                self.sidebar.trash_keyboard_focus = false;
                 self.toasts.push(Toast::info(msg, self.ui_now));
                 true
             }
@@ -1183,6 +1367,8 @@ impl LumenApp {
                 } else {
                     format!("Deleted permanently: {title}")
                 };
+                self.trash_notice = Some(msg.clone());
+                self.sidebar.trash_keyboard_focus = false;
                 self.toasts.push(Toast::info(msg, self.ui_now));
                 true
             }
@@ -1230,6 +1416,8 @@ impl LumenApp {
                 } else {
                     format!("Trash emptied ({} items)", report.removed)
                 };
+                self.trash_notice = Some(msg.clone());
+                self.sidebar.trash_keyboard_focus = false;
                 self.toasts.push(Toast::info(msg, self.ui_now));
                 true
             }

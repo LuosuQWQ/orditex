@@ -229,11 +229,12 @@ fn assert_no_leak(h: &H, layer: ModalLayer, before: &(Vec<u8>, usize, Option<usi
     assert_eq!(after.2, before.2, "{layer:?} 打开时底层选区被改了");
 }
 
-const OLD_FOUR: [ModalLayer; 4] = [
+/// 仍是临时浮层/面板的三位老成员（History/Inspector/Collection）。回收站 P3b 已搬到左栏 L1，
+/// 不再是模态层；它的键盘规则改由下面 `trash_furniture_is_l1_confirm_is_gated_and_escape_returns_keyboard` 覆盖。
+const OLDER_PANELS: [ModalLayer; 3] = [
     ModalLayer::History,
     ModalLayer::Inspector,
     ModalLayer::Collection,
-    ModalLayer::Trash,
 ];
 
 const NEW_LAYERS: [ModalLayer; 12] = [
@@ -251,11 +252,12 @@ const NEW_LAYERS: [ModalLayer; 12] = [
     ModalLayer::ImportReport,
 ];
 
-/// 1) 较老四浮层（历史/检查器/合集/回收站）：打开后底层光标不再跟着方向键走，
+/// 1) 较老三浮层（历史/检查器/合集）：打开后底层光标不再跟着方向键走，
 ///    编辑输入与快捷键全部被挡住；Esc 关闭；关闭后键入回到编辑器。
+///    （回收站已归位为 L1 左栏家具，不在此列——见下方专门用例。）
 #[test]
-fn old_four_overlays_gate_editor_and_return_focus() {
-    for layer in OLD_FOUR {
+fn older_panels_gate_editor_and_return_focus() {
+    for layer in OLDER_PANELS {
         let mut h = H::fresh(&format!("old4-{layer:?}"));
         h.open(layer);
         assert!(h.is_open(layer), "{layer:?} 应已打开");
@@ -454,7 +456,7 @@ fn conflict_confirm_is_topmost_and_not_dismissed_by_esc() {
 /// 7) IME 组合期间 Esc 不误关任何自绘层；组合结束后 Esc 恢复关闭。
 #[test]
 fn ime_composition_blocks_esc_on_every_layer() {
-    let mut layers: Vec<ModalLayer> = OLD_FOUR.to_vec();
+    let mut layers: Vec<ModalLayer> = OLDER_PANELS.to_vec();
     layers.extend(NEW_LAYERS.iter().copied());
     for layer in layers {
         let mut h = H::fresh(&format!("ime-{layer:?}"));
@@ -518,6 +520,70 @@ fn input_layers_take_focus_and_return_it_to_editor() {
 
 /// 9) 历史层自己的 Ctrl+Z（撤销刚发生的快照恢复，docs/44 §4）保留，但不恢复成全局泄漏：
 ///    历史开着、没有发生恢复时 Ctrl+Z 不碰文档；恢复之后同一条 Ctrl+Z 才撤销这次恢复。
+/// 9) P3b：回收站归位为左栏 Binder 文件夹节点（L1 家具）。
+///    - 仅展开节点：不占 modal_stack / 仍是 Editor 键盘主人，正文照常键入；Esc 不收起节点；
+///    - 进入两段式永久删除确认：才暂由 Trash 层困住编辑输入（文档逐字节不变）；IME 组合期 Esc 不误退；
+///    - Esc 只退确认（节点仍开、磁盘不动），下一帧键盘回编辑器，键入照常落到正文。
+#[test]
+fn trash_furniture_is_l1_confirm_is_gated_and_escape_returns_keyboard() {
+    use lumen_gui::sidebar::actions;
+    use lumen_gui::ui::trash::TrashConfirm;
+    use lumen_store::TrashStore;
+
+    let mut h = H::fresh("trash-l1");
+    assert!(actions::delete_row(&mut h.app, "第二章.md", 2.0), "夹具：先删一篇让回收站有条目：{:?}", h.app.last_error);
+    let entry_id = TrashStore::new(&h.dir).list().unwrap()[0].id.clone();
+    h.app.open_trash();
+    h.settle(4);
+    assert!(h.app.trash_open, "open_trash 应展开左栏节点");
+    assert!(h.app.sidebar_open && h.app.sidebar.mode() == lumen_gui::sidebar::Mode::Binder, "open_trash 应调出工程左栏");
+    assert_eq!(h.app.modal_stack(), Vec::<ModalLayer>::new(), "L1 家具展开本身不进模态/Esc 栈");
+    assert_eq!(h.app.key_owner(), KeyOwner::Editor, "打开回收站不抢编辑器键盘");
+    assert_eq!(h.app.esc_target(), None);
+
+    // 展开着照常写作：键入/粘贴/撤销/方向都归编辑器
+    h.type_text("写");
+    h.idle();
+    assert_eq!(h.text(), format!("{BASE}起写"), "回收站展开时编辑器应照常接收键入");
+    // Esc 在 L1 无浮层可退时不收起节点、不夺键盘
+    h.tap(Key::Escape);
+    assert!(h.app.trash_open, "L1 的 Esc 不该收起回收站节点");
+    assert_eq!(h.app.key_owner(), KeyOwner::Editor);
+
+    // 进入两段式永久删除确认：只有这时暂收键盘
+    h.app.trash_confirm = Some(TrashConfirm::Purge(entry_id.clone()));
+    h.settle(2);
+    assert_eq!(h.app.modal_stack(), vec![ModalLayer::Trash], "确认态暂由 Trash 层持有键盘");
+    assert_eq!(h.app.key_owner(), KeyOwner::Layer(ModalLayer::Trash));
+    assert_eq!(h.app.esc_target(), Some(ModalLayer::Trash));
+    let before = h.snapshot();
+    inject_edit_keys(&mut h);
+    assert_no_leak(&h, ModalLayer::Trash, &before);
+    assert_eq!(h.app.trash_confirm, Some(TrashConfirm::Purge(entry_id.clone())), "编辑键不该动确认态");
+    assert!(h.app.trash_open);
+
+    // IME 组合期间 Esc 不误退确认；组合结束后 Esc 才取消确认并归还键盘，节点仍开、磁盘条目仍在
+    h.app.ime_preedit = "yu'ye".to_string();
+    h.app.ime_preedit_egui = "yu'ye".to_string();
+    h.tap(Key::Escape);
+    assert_eq!(h.app.trash_confirm, Some(TrashConfirm::Purge(entry_id.clone())), "IME 组合期 Esc 不该取消确认");
+    assert_eq!(h.app.key_owner(), KeyOwner::Layer(ModalLayer::Trash));
+    h.tap(Key::ArrowDown);
+    h.tap(Key::Backspace);
+    assert_no_leak(&h, ModalLayer::Trash, &before);
+    h.app.ime_preedit.clear();
+    h.app.ime_preedit_egui.clear();
+    h.settle(1);
+    h.tap(Key::Escape);
+    assert!(h.app.trash_confirm.is_none(), "Esc 应先退掉未确认的永久删除");
+    assert!(h.app.trash_open, "Esc 只退确认，不收起回收站节点、不关侧栏");
+    assert_eq!(h.app.key_owner(), KeyOwner::Editor, "退确认后键盘应回编辑器");
+    assert_eq!(h.app.modal_stack(), Vec::<ModalLayer>::new());
+    assert_eq!(TrashStore::new(&h.dir).list().unwrap().len(), 1, "取消掉的永久删除不得删盘");
+    h.type_text("Z");
+    assert_eq!(h.text(), format!("{BASE}起写Z"), "退确认后键入应回到编辑器");
+}
+
 #[test]
 fn history_undo_restore_shortcut_is_layer_owned() {
     let mut h = H::fresh("history-undo-armed");

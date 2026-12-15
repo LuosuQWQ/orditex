@@ -1179,7 +1179,7 @@ pub enum ModalLayer {
     ImportReport,
     /// 版本历史（较老浮层）
     History,
-    /// 回收站（较老浮层）
+    /// P3b：回收站 L1 家具上的临时键盘归属（两段式确认态 / 键盘焦点停在回收站控件时；展开本身不是模态）
     Trash,
     /// 检查器（较老浮层）
     Inspector,
@@ -1480,17 +1480,20 @@ pub struct LumenApp {
     /// F-15 第二半：缺图占位块被点了「重新选择」——(逻辑行号 0 起, 当时行里的 src 原文)。
     /// editor 只写这里；`ui()` 在**下一帧开头**把它转成 `pending_dialog` 的 `ReselectImage`。
     pub image_reselect_request: Option<(usize, String)>,
-    /// F-24：回收站浮层是否打开（标题栏视图菜单 / 命令面板 / 用例都设它）
+    /// F-24 · P3b：左栏 Binder 的回收站文件夹节点是否**展开**（`open_trash` 会调出侧栏并展开它；
+    /// 它已是 L1 家具，不再作为居中模态浮层进 modal_stack；只有确认态/控件持有键盘焦点时才暂收键盘）
     pub trash_open: bool,
-    /// F-24：回收站条目缓存（`None` = 下次画面板时从磁盘重读）
+    /// F-24：回收站条目缓存（`None` = 下次画左栏节点时从磁盘重读）
     pub trash_entries: Option<Vec<lumen_store::TrashEntry>>,
-    /// F-24：回收站里正在等第二次确认的动作（永久删除一条 / 清空回收站）
+    /// F-24：回收站里正在等第二次确认的动作（永久删除一条 / 清空回收站）；只有此时才由 Trash 层暂收键盘
     pub trash_confirm: Option<crate::ui::trash::TrashConfirm>,
-    /// F-24：回收站面板里就地显示的错误（同时进 `last_error` → 全局错误提示，不自动消失）
+    /// F-24：回收站节点里就地显示的错误（同时进 `last_error` → 全局错误提示，不自动消失）
     pub trash_error: Option<String>,
-    /// F-24：恢复时撞到同名文件的条目 id（面板据此把「恢复」换成「换个名字恢复」）
+    /// F-24：恢复时撞到同名文件的条目 id（节点据此把「恢复」换成「换个名字恢复」）
     pub trash_conflict: Option<String>,
-    /// F-24：回收站面板本帧的按钮热区（用例 / 截图脚本用）
+    /// P3b：最近一次恢复/换名/删除/清空的页内回执（与 toast 同一句话；下次动作/编辑或重开时替换，不自动消失）
+    pub trash_notice: Option<String>,
+    /// F-24：回收站节点本帧的按钮热区（用例 / 截图脚本用）
     pub trash_hits: crate::ui::trash::TrashHits,
     /// 本帧的 egui 时间（`ui()` 开头更新）：拿不到 ctx 的 App 层动作（回收站恢复等）用它给信息提示计时
     pub ui_now: f64,
@@ -2103,6 +2106,7 @@ impl LumenApp {
             trash_confirm: None,
             trash_error: None,
             trash_conflict: None,
+            trash_notice: None,
             trash_hits: crate::ui::trash::TrashHits::default(),
             ui_now: 0.0,
             // F-25：写作统计默认关闭；store 在第一次 stats_tick / 打开面板时按工程载入
@@ -2522,6 +2526,7 @@ impl LumenApp {
             trash_confirm: None,
             trash_error: None,
             trash_conflict: None,
+            trash_notice: None,
             trash_hits: crate::ui::trash::TrashHits::default(),
             ui_now: 0.0,
             // F-25：写作统计默认关闭；store 在第一次 stats_tick / 打开面板时按工程载入
@@ -5049,6 +5054,11 @@ pub fn default_save_name(doc: &Document) -> String {
 
     fn key_frame_begin(&mut self, ctx: &egui::Context) {
         self.key_viewport = ctx.viewport_id();
+        // P3b：回收站家具不可见（侧栏收起/切到文件或目录/没工程）时，它的确认态与控件键盘焦点一律作废。
+        if !(self.sidebar_open && self.project.is_some() && self.sidebar.mode() == crate::sidebar::Mode::Binder) {
+            self.sidebar.trash_keyboard_focus = false;
+            self.trash_confirm = None;
+        }
         let owner = self.key_owner();
         if owner.is_editor() && self.last_key_owner != KeyOwner::Editor {
             // 层关掉了、键盘回到编辑器：层里残留的 egui 焦点（输入框 / 复选 / 按钮）一律交还，
@@ -5157,7 +5167,12 @@ pub fn default_save_name(doc: &Document) -> String {
         add(self.crash_open, ModalLayer::Crash);
         add(self.import_report.is_some(), ModalLayer::ImportReport);
         add(self.history_open, ModalLayer::History);
-        add(self.trash_open, ModalLayer::Trash);
+        // P3b：回收站是左栏 L1 家具，展开本身不拦键盘；只有两段式确认、或键盘焦点真的停在
+        // 回收站控件上（供 Enter/Space 激活）时才暂由 Trash 层持有键盘，Esc 先退它再回编辑器。
+        add(
+            self.trash_confirm.is_some() || (self.sidebar.trash_keyboard_focus && self.sidebar_open),
+            ModalLayer::Trash,
+        );
         add(self.inspector_open, ModalLayer::Inspector);
         add(self.collection_open, ModalLayer::Collection);
         add(self.board_open, ModalLayer::Corkboard);
@@ -5243,7 +5258,20 @@ pub fn default_save_name(doc: &Document) -> String {
                     self.palette_armed = false;
                 }
             }
-            // 较老四个浮层：保留各自的开 ↔ 关快捷键（开着时再按一次收起）。
+            // P3b：回收站 L1 家具上的临时键盘归属。Esc 先退两段式确认或退出控件焦点（作废未确认的删除），
+            // 不收起节点、不关侧栏；下一帧键盘回编辑器。IME 组合期间不抢 Esc；其他键留给控件（收起余下事件）。
+            ModalLayer::Trash => {
+                if self.ime_preedit.is_empty() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    let had_confirm = self.trash_confirm.take().is_some();
+                    if had_confirm || self.sidebar.trash_keyboard_focus {
+                        if let Some(f) = ctx.memory(|m| m.focused()) {
+                            ctx.memory_mut(|m| m.surrender_focus(f));
+                        }
+                    }
+                    self.sidebar.trash_keyboard_focus = false;
+                }
+            }
+            // 较老浮层：保留各自的开 ↔ 关快捷键（开着时再按一次收起）。
             ModalLayer::History => {
                 if ctx.input_mut(|i| i.consume_key(cmd_shift, egui::Key::H)) {
                     self.history_toggle();
@@ -5728,7 +5756,7 @@ impl LumenApp {
             crate::ui::prefs::draw_import_report(ctx, self);
             // F-20：版本历史浮层（和首选项/关于同一套 Area 卡片，画在浮层区）
             crate::ui::history::draw(ctx, self);
-            crate::ui::trash::draw(ctx, self);
+            // P3b：回收站不再在这里画居中浮层；它住在左栏 Binder 列表末尾（sidebar::view::list → ui::trash::draw_embedded）。
             // F-22：检查器浮层（文档元数据，稿纸边注；和版本历史 / 回收站同一套 Area 卡片）
             crate::ui::inspector::draw(ctx, self);
             // F-29：合集连续预览浮层（只读；和首选项 / 版本历史 / 回收站同一套 Area 卡片）

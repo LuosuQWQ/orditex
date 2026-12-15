@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use egui::{Event, FullOutput, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, Vec2};
 use lumen_core::{DocBuffer, TextBuffer};
-use lumen_gui::app::{Document, LumenApp};
+use lumen_gui::app::{Document, KeyOwner, LumenApp, ModalLayer};
 use lumen_gui::i18n::Lang;
 use lumen_gui::sidebar::actions::{self, MenuAction};
 use lumen_gui::sidebar::{Mode, Row, RowKind};
@@ -879,29 +879,6 @@ fn archive_restore_refuses_when_original_path_has_an_unsaved_tab() {
 }
 // ============================================================ 面板：可达、空态、条目录、点按钮
 
-fn rects_filled_with(out: &FullOutput, area: Rect, color: egui::Color32) -> usize {
-    fn walk(shape: &egui::Shape, area: Rect, color: egui::Color32, n: &mut usize) {
-        match shape {
-            egui::Shape::Rect(r) => {
-                if r.fill == color && r.rect.intersects(area) {
-                    *n += 1;
-                }
-            }
-            egui::Shape::Vec(v) => {
-                for s in v {
-                    walk(s, area, color, n);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut n = 0;
-    for cs in &out.shapes {
-        walk(&cs.shape, area, color, &mut n);
-    }
-    n
-}
-
 #[test]
 fn trash_is_reachable_from_view_menu_and_command_palette() {
     let mut app = LumenApp::new_for_test();
@@ -924,7 +901,7 @@ fn trash_is_reachable_from_view_menu_and_command_palette() {
     assert_eq!(item.2, "Trash");
     assert!(!has_cjk(item.2), "命令面板英文名夹了中文");
 
-    // 命令面板真执行：搜「回收站」→ Enter → 面板打开（没工程也能开，看到提示而不是崩）
+    // 没工程：命令面板真执行「回收站」→ 不假装有节点/空回收站；给可见错误 Toast + last_error。
     let mut h = H::new(1280.0, 800.0);
     h.app.palette_open = true;
     h.app.palette_query = "回收站".into();
@@ -935,22 +912,50 @@ fn trash_is_reachable_from_view_menu_and_command_palette() {
     h.settle(2);
     h.tap(Key::Enter);
     h.settle(3);
-    assert!(h.app.trash_open, "命令面板执行「回收站」应打开面板");
-    assert!(!h.app.palette_open, "执行后面板应收起");
-    let out = h.settle(2);
-    let pt = panel_text(&h, &out);
-    assert!(pt.contains("回收站只在工程里可用"), "没工程时应给出提示：\n{pt}");
-    assert!(!pt.contains("回收站是空的") && !pt.contains("随时恢复"), "没工程时不该显示空回收站的文案");
-    assert!(h.app.trash_hits.restore.is_empty() && h.app.trash_hits.empty == Rect::NOTHING);
-    // Esc 关
-    h.tap(Key::Escape);
-    assert!(!h.app.trash_open, "Esc 应关闭回收站面板");
-    // 关掉后画面里不该再有面板
+    assert!(!h.app.palette_open, "执行后命令面板应收起");
+    assert!(!h.app.trash_open, "没工程时左栏不该出现回收站节点（文件模式不显示）");
+    assert!(h.app.trash_hits.node == Rect::NOTHING && h.app.trash_hits.panel == Rect::NOTHING);
+    let ts = toasts(&h);
+    assert!(ts.iter().any(|t| t.contains("回收站只在工程里可用") && t.contains("打开一个工程后")), "没工程时要给可见回执：{ts:?}");
     let out = h.settle(3);
-    assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f24_trash_panel"))).is_none() || !texts_in(&out, h.app.trash_hits.panel).iter().any(|t| t == "回收站只在工程里可用"));
+    assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f24_trash_panel"))).is_none(), "旧居中浮层已退役，不该再有 f24_trash_panel");
+    let _ = out;
 
-    // 英文命令面板：搜 Trash → Enter
+    // 有工程：哪怕此刻是文件模式且侧栏收起，命令面板执行也能切回工作室左栏、工程 Binder、展开节点并聚焦到它。
+    let (dir, project) = fixture("reach");
+    with_project(&mut h, project);
+    assert!(actions::delete_row(&mut h.app, "封面.md", 1.0));
+    h.app.sidebar_open = false;
+    h.app.sidebar.mode = Some(Mode::Files);
+    h.app.sidebar.selected = None;
+    h.app.palette_open = true;
+    h.app.palette_query = "回收站".into();
+    h.app.palette_index = 0;
+    h.app.palette_armed = true;
+    h.app.palette_just_opened = false;
+    h.app.palette_focus_pending = false;
+    h.settle(2);
+    h.tap(Key::Enter);
+    let out = h.settle(4);
+    assert!(!h.app.palette_open, "执行后面板应收起");
+    assert!(h.app.trash_open, "有工程时命令面板执行「回收站」应展开左栏节点");
+    assert!(h.app.sidebar_open && h.app.sidebar.mode() == Mode::Binder, "应调出左栏并切回工程 Binder");
+    assert_eq!(h.app.sidebar.selected.as_deref(), Some(trash::TRASH_KEY), "节点应被选中（聚焦）");
+    let hit = h.app.trash_hits.clone();
+    assert!(hit.node.width() > 0.0 && h.app.sidebar.panel_rect.contains_rect(hit.node), "节点应真实画在左栏内：{:?} vs {:?}", hit.node, h.app.sidebar.panel_rect);
+    let pt = texts_in(&out, hit.panel).join("\n");
+    assert!(pt.contains("回收站") && pt.contains("封面"), "展开后应列出回收站条目：\n{pt}");
+    assert_eq!(h.app.key_owner(), KeyOwner::Editor, "open_trash 是 L1 家具：调出不抢键盘");
+
+    // 英文命令面板：搜 Trash → Enter；展开的仍是同一个左栏节点，文案全英文（换 ASCII 工程/文件名，免得把稿件标题当界面文案）。
+    rm(&dir);
+    let (dir, project) = fixture_ascii("reach-en");
+    with_project(&mut h, project);
     h.app.lang = Lang::En;
+    h.app.close_trash();
+    assert!(actions::delete_row(&mut h.app, "notes.md", 1.0));
+    h.app.sidebar_open = false;
+    h.app.sidebar.mode = Some(Mode::Files);
     h.app.palette_open = true;
     h.app.palette_query = "Trash".into();
     h.app.palette_index = 0;
@@ -959,36 +964,43 @@ fn trash_is_reachable_from_view_menu_and_command_palette() {
     h.app.palette_focus_pending = false;
     h.settle(2);
     h.tap(Key::Enter);
-    h.settle(3);
-    assert!(h.app.trash_open, "英文命令面板执行 Trash 应打开面板");
+    let out = h.settle(4);
+    assert!(h.app.trash_open && h.app.sidebar_open && h.app.sidebar.mode() == Mode::Binder);
+    let pt = texts_in(&out, h.app.trash_hits.panel).join("\n");
+    for want in ["Trash", "1 item", "Restore", "Delete", "Empty trash"] {
+        assert!(pt.contains(want), "英文回收站节点缺「{want}」：\n{pt}");
+    }
+    assert!(!has_cjk(&pt), "英文回收站节点夹了中文：\n{pt}");
+    h.app.close_trash();
     h.tap(Key::Escape);
-    assert!(!h.app.trash_open);
+    h.settle(2);
+    rm(&dir);
 }
 
 #[test]
 fn panel_shows_empty_and_no_project_copy_in_both_languages() {
-    // ---- 中文 · 有工程 · 空回收站 ----
+    // ---- 中文 · 有工程 · 空回收站：左栏节点展开，就地空态 ----
     let (dir, project) = fixture("panel");
     let mut h = H::new(1280.0, 800.0);
     with_project(&mut h, project);
     h.app.open_trash();
     let out = h.settle(4);
     let hit = h.app.trash_hits.clone();
-    let area = h.ctx.memory(|m| m.area_rect(egui::Id::new("f24_trash_panel"))).expect("回收站 Area 没建出来");
-    assert!(area.width() > 300.0 && area.height() > 80.0, "面板尺寸异常：{area:?}");
-    assert!((area.width() - hit.panel.width()).abs() < 1.0, "hits.panel 应等于实际面板：{area:?} vs {:?}", hit.panel);
-    assert!(Rect::from_min_size(Pos2::ZERO, h.size).contains_rect(hit.panel), "面板跑出窗口：{:?}", hit.panel);
+    assert!(hit.node.width() > 0.0 && hit.node.height() >= 32.0, "节点尺寸异常：{:?}", hit.node);
+    assert!(h.app.sidebar.panel_rect.contains_rect(hit.node), "节点必须在左栏内：{:?} vs {:?}", hit.node, h.app.sidebar.panel_rect);
+    assert!(hit.node.width() <= 400.0 && hit.node.left() >= h.app.sidebar.panel_rect.left() - 0.5, "节点宽度应随左栏（180–400），不是居中浮层");
+    assert!(hit.panel.contains_rect(hit.node) && hit.panel.height() > hit.node.height(), "展开段应包含节点和下面的空态");
+    assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f24_trash_panel"))).is_none(), "旧回收站浮层应已退役");
     let pt = panel_text(&h, &out);
-    assert!(pt.contains("回收站"), "面板缺标题：\n{pt}");
+    assert!(pt.contains("回收站"), "节点缺标题：\n{pt}");
     assert!(pt.contains("回收站是空的"), "空回收站应显示空状态主句：\n{pt}");
     assert!(pt.contains("从侧栏删除的文档会先来到这里，可以随时恢复。"), "空状态应给下一步说明：\n{pt}");
     assert!(hit.restore.is_empty() && hit.purge.is_empty() && hit.restore_rename.is_empty(), "空回收站不该有条目按钮");
     assert!(hit.empty == Rect::NOTHING, "空回收站不该有「清空回收站」按钮");
-    assert!(hit.close != Rect::NOTHING && hit.panel.contains_rect(hit.close), "缺关闭按钮：{:?}", hit.close);
-    let _ = out;
+    assert!(hit.close == Rect::NOTHING, "L1 节点没有浮层关闭按钮");
     rm(&dir);
 
-    // ---- 英文 · 有工程 · 空回收站 → 再看有条目时的英文标签 ----
+    // ---- 英文 · 有工程 · 空回收站 → 再看有条目时的英文标签（侧栏收起也会被 open_trash 调出） ----
     let (dir, project) = fixture_ascii("panel-en");
     let mut h = H::new(1280.0, 800.0);
     h.app.lang = Lang::En;
@@ -997,29 +1009,30 @@ fn panel_shows_empty_and_no_project_copy_in_both_languages() {
     h.app.toolbar_open = false;
     h.app.open_trash();
     let out = h.settle(4);
+    assert!(h.app.sidebar_open, "open_trash 要把收起的侧栏调出来");
     let pt = panel_text(&h, &out);
-    assert!(pt.contains("Trash"), "英文面板缺标题：\n{pt}");
+    assert!(pt.contains("Trash"), "英文节点缺标题：\n{pt}");
     assert!(pt.contains("Trash is empty"), "英文空状态主句缺失：\n{pt}");
     assert!(pt.contains("Docs you delete from the sidebar come here first, and you can restore them anytime."), "英文空状态说明缺失：\n{pt}");
-    assert!(!has_cjk(&pt), "英文空面板夹了中文：\n{pt}");
+    assert!(!has_cjk(&pt), "英文空节点夹了中文：\n{pt}");
     h.app.close_trash();
     h.settle(2);
     assert!(actions::delete_row(&mut h.app, "notes.md", 1.0));
     h.app.open_trash();
     let out = h.settle(4);
     let pt = panel_text(&h, &out);
-    for want in ["Trash", "1 item", "notes", "notes.md", "Restore", "Delete permanently", "Empty trash"] {
-        assert!(pt.contains(want), "英文条目面板缺「{want}」：\n{pt}");
+    for want in ["Trash", "1 item", "notes", "notes.md", "Restore", "Delete", "Empty trash"] {
+        assert!(pt.contains(want), "英文条目节点缺「{want}」：\n{pt}");
     }
     assert!(!pt.contains("恢复") && !pt.contains("永久删除") && !pt.contains("清空回收站"), "英文界面混入了中文按钮：\n{pt}");
-    assert!(!has_cjk(&pt), "英文条目面板夹了中文：\n{pt}");
+    assert!(!has_cjk(&pt), "英文条目节点夹了中文：\n{pt}");
     let e = only_entry(&dir);
     assert!(h.app.trash_hits.restore_of(&e.id).is_some(), "英文界面也应有「Restore」按钮热区");
     h.app.close_trash();
     h.settle(2);
     rm(&dir);
 
-    // ---- 中文 / 英文 · 没有工程 ----
+    // ---- 中文 / 英文 · 没有工程：文件模式不显示该节点；调出只给错误回执，不画空态/浮层 ----
     for (lang, head, hint) in [
         (Lang::Zh, "回收站只在工程里可用", "打开一个工程后，从侧栏删除的文档会先来到这里。"),
         (Lang::En, "Trash is only available in a project", "Open a project, and docs you delete from the sidebar will come here first."),
@@ -1031,16 +1044,17 @@ fn panel_shows_empty_and_no_project_copy_in_both_languages() {
         h.app.toolbar_open = false;
         h.app.open_trash();
         let out = h.settle(4);
-        let pt = panel_text(&h, &out);
-        assert!(pt.contains(head), "没工程提示缺主句（{lang:?}）：\n{pt}");
-        assert!(pt.contains(hint), "没工程提示缺下一步（{lang:?}）：\n{pt}");
+        assert!(!h.app.trash_open && !h.app.sidebar_open, "没工程不该打开节点/侧栏");
+        assert!(h.app.trash_hits.node == Rect::NOTHING && h.app.trash_hits.panel == Rect::NOTHING);
+        let ts = toasts(&h);
+        assert!(ts.iter().any(|t| t.contains(head) && t.contains(hint)), "没工程错误 Toast 缺主句/下一步（{lang:?}）：{ts:?}");
         if lang == Lang::En {
-            assert!(!has_cjk(&pt), "英文没工程提示夹了中文：\n{pt}");
+            assert!(ts.iter().all(|t| !has_cjk(t)), "英文错误 Toast 夹了中文：{ts:?}");
         }
-        assert!(h.app.trash_hits.restore.is_empty() && h.app.trash_hits.empty == Rect::NOTHING);
+        assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f24_trash_panel"))).is_none());
+        let _ = out;
         rm(&dir);
     }
-    let _ = dir;
 }
 
 #[test]
@@ -1057,9 +1071,8 @@ fn panel_lists_an_entry_and_restore_button_works() {
     let date = format_deleted_at(&e.deleted_at);
     let size = format_size(e.bytes);
     for want in ["回收站", "共 1 条", "第一章", "第一卷/第一章.md", "恢复", "永久删除", "清空回收站", date.as_str(), size.as_str()] {
-        assert!(pt.contains(want), "面板里缺「{want}」：\n{pt}");
+        assert!(pt.contains(want), "左栏节点里缺「{want}」：\n{pt}");
     }
-    // 删除时间显示成 YYYY-MM-DD HH:MM（不是原始 RFC3339）
     assert_eq!(date.len(), 16, "日期格式应为 YYYY-MM-DD HH:MM：{date:?}");
     assert_eq!(&date[4..5], "-");
     assert_eq!(&date[7..8], "-");
@@ -1067,39 +1080,45 @@ fn panel_lists_an_entry_and_restore_button_works() {
     assert_eq!(&date[13..14], ":");
     assert!(!pt.contains("T00:") && !pt.contains("Z\n"), "不该把 RFC3339 原样画出来：\n{pt}");
 
-    // 按钮热区：都在面板内、互不重叠、命中高度 ≥ 24
+    // 几何：节点是左栏的一行；条目卡片缩进在节点下；按钮在各自卡片里、互不重叠、高 26
+    let sidebar = h.app.sidebar.panel_rect;
+    assert!(sidebar.contains_rect(hit.node) && sidebar.contains_rect(hit.panel), "回收站段应在左栏内：{:?} / {:?}", hit.node, hit.panel);
+    let card = hit.entry_of(&e.id).expect("应有条目卡片矩形");
+    assert!(hit.panel.contains_rect(card) && card.top() >= hit.node.bottom(), "条目卡片应在节点下方：{card:?} vs {:?}", hit.node);
     let restore = hit.restore_of(&e.id).expect("应有「恢复」按钮");
     let purge = hit.purge_of(&e.id).expect("应有「永久删除」按钮");
-    assert!(hit.panel.contains_rect(restore) && hit.panel.contains_rect(purge), "按钮跑到面板外了：{restore:?} {purge:?} vs {:?}", hit.panel);
-    assert!(restore.height() >= 24.0 - 0.01 && purge.height() >= 24.0 - 0.01, "命中高度不足 24：{restore:?} {purge:?}");
+    assert!(card.contains_rect(restore) && card.contains_rect(purge), "按钮应在各自条目的退稿签内：{restore:?} {purge:?} vs {card:?}");
+    assert!(restore.height() >= 25.9 && purge.height() >= 25.9, "命中高度不足 26：{restore:?} {purge:?}");
     assert!(!restore.intersects(purge), "「恢复」与「永久删除」热区重叠了");
     assert!(restore.left() < purge.left(), "「恢复」应在「永久删除」左边");
-    assert!(hit.empty != Rect::NOTHING && hit.panel.contains_rect(hit.empty), "底栏应有「清空回收站」：{:?}", hit.empty);
+    assert!(hit.empty != Rect::NOTHING && hit.panel.contains_rect(hit.empty), "应画「清空回收站」：{:?}", hit.empty);
     assert!(hit.rename_of(&e.id).is_none() && hit.cancel_of(&e.id).is_none(), "普通条目不该有换名 / 取消按钮");
-    assert!(hit.close != Rect::NOTHING && hit.panel.contains_rect(hit.close));
+    assert!(hit.close == Rect::NOTHING, "L1 没有 × 浮层关闭");
 
-    // 悬停「恢复」：整行用 theme::hover 令牌高亮（全篇唯一的高亮，克制、不分卡片）
-    let before = rects_filled_with(&h.idle(), hit.panel, theme::hover());
+    // 悬停「恢复」：kit Secondary 底色 surface_2 → 向 ink 7%（不再靠整行 theme::hover 的浮层高亮）
+    let rest_fill = theme::surface_2();
+    let hover_fill = theme::mix(theme::surface_2(), theme::ink(), 0.07);
+    assert!(kit_trash_rects(&out).iter().any(|(r, c)| *r == restore && *c == rest_fill), "恢复按钮静止应是 kit Secondary surface_2 实底");
     let out_h = h.hover_at(restore.center());
-    let after = rects_filled_with(&out_h, hit.panel, theme::hover());
-    assert!(after > before, "悬停按钮时整行应出现 hover 底色（before={before} after={after}）");
+    assert!(kit_trash_rects(&out_h).iter().any(|(r, c)| *r == restore && *c == hover_fill), "恢复按钮 hover 应变为 mix(surface_2, ink, 7%)");
 
-    // 点「恢复」：文件回原处、回收站空、面板还开着并变成空状态
+    // 点「恢复」：文件回原处、回收站空、节点仍展开并就地变空状态 + 成功回执
     h.click_at(restore.center());
     h.settle(3);
     assert!(dir.join("第一卷/第一章.md").exists(), "点「恢复」后文件没回到原位置");
     assert!(TrashStore::new(&dir).list().unwrap().is_empty(), "恢复后回收站应为空");
-    assert!(h.app.trash_open, "恢复后面板应还开着");
+    assert!(h.app.trash_open, "恢复后左栏节点应还展开着");
     assert!(h.app.trash_conflict.is_none() && h.app.trash_error.is_none() && h.app.last_error.is_none(), "{:?}", h.app.last_error);
     let ts = toasts(&h);
     assert!(ts.iter().any(|t| t.contains("已恢复到") && t.contains("第一卷/第一章.md")), "恢复成功提示：{ts:?}");
+    assert!(h.app.trash_notice.as_deref().unwrap_or("").contains("已恢复到"), "页内回执也应保留同一句：{:?}", h.app.trash_notice);
     let out2 = h.settle(3);
     let pt2 = panel_text(&h, &out2);
-    assert!(pt2.contains("回收站是空的"), "恢复完最后一条，面板应显示空状态：\n{pt2}");
+    assert!(pt2.contains("回收站是空的"), "恢复完最后一条，节点应显示空状态：\n{pt2}");
+    assert!(pt2.contains("已恢复到"), "页内成功回执应清楚可见：\n{pt2}");
     assert!(h.app.trash_hits.restore.is_empty() && h.app.trash_hits.purge.is_empty() && h.app.trash_hits.empty == Rect::NOTHING, "空状态不该还有条目 / 清空按钮");
     rm(&dir);
 }
-
 #[test]
 fn panel_purge_is_two_step_and_cancel_keeps_the_entry() {
     let (dir, project) = fixture("panelpurge");
@@ -1110,12 +1129,15 @@ fn panel_purge_is_two_step_and_cancel_keeps_the_entry() {
     let entry_dir = dir.join(".lumen/trash").join(&e.id);
     let payload = entry_dir.join("payload").join("封面.md");
     h.app.open_trash();
-    h.settle(4);
+    let first = h.settle(4);
     let purge = h.app.trash_hits.purge_of(&e.id).expect("应有「永久删除」按钮");
+    let card = h.app.trash_hits.entry_of(&e.id).expect("条目卡片");
+    // 普通态：危险文字按钮无底（alert 墨字），确认态才有 alert_wash 常驻底。
+    assert!(!kit_trash_rects(&first).iter().any(|(r, c)| *r == purge && *c == theme::alert_wash()), "普通删除按钮不该常驻红底");
 
-    // 第一次点：只把按钮变成问句，磁盘一个字节都不动
+    // 第一次点：只把按钮变成问句，磁盘一个字节都不动；「恢复」让位给确认/取消
     h.click_at(purge.center());
-    h.settle(2);
+    h.settle(3);
     assert_eq!(h.app.trash_confirm, Some(TrashConfirm::Purge(e.id.clone())), "第一次点「永久删除」应进入确认态");
     assert!(entry_dir.is_dir() && payload.exists(), "第一次点不该删任何东西");
     assert_eq!(TrashStore::new(&dir).list().unwrap().len(), 1);
@@ -1128,36 +1150,41 @@ fn panel_purge_is_two_step_and_cancel_keeps_the_entry() {
     let cancel_btn = hit.cancel_of(&e.id).expect("确认态下「取消」的矩形");
     assert!(!confirm_btn.intersects(cancel_btn), "确认与取消热区重叠了");
     assert!(hit.restore_of(&e.id).is_none(), "确认态下不再画「恢复」");
-    assert!((confirm_btn.right() - purge.right()).abs() < 0.5, "确认按钮应落在原来「永久删除」的右缘上：{confirm_btn:?} vs {purge:?}");
-    assert!(hit.panel.contains_rect(confirm_btn) && hit.panel.contains_rect(cancel_btn));
-    assert!(confirm_btn.height() >= 24.0 - 0.01 && cancel_btn.height() >= 24.0 - 0.01);
+    assert!(hit.entry_of(&e.id).expect("卡片仍在").contains_rect(confirm_btn) && hit.entry_of(&e.id).unwrap().contains_rect(cancel_btn), "确认/取消应仍在条目卡片内");
+    assert!(confirm_btn.height() >= 25.9 && cancel_btn.height() >= 25.9);
+    assert!(kit_trash_rects(&out).iter().any(|(r, c)| *r == confirm_btn && *c == theme::alert_wash()), "armed 确认按钮应常驻 alert_wash 底 + 问句，不只靠颜色表意");
 
     // 点「取消」：回到普通态，条目原封不动
     h.click_at(cancel_btn.center());
-    h.settle(2);
+    h.settle(3);
     assert!(h.app.trash_confirm.is_none(), "取消后应退出确认态");
     assert!(entry_dir.is_dir() && payload.exists(), "取消后条目应原封不动");
     let out = h.settle(2);
     let pt = panel_text(&h, &out);
     assert!(pt.contains("永久删除") && !pt.contains("确认永久删除？"), "取消后应回到普通态：\n{pt}");
     assert!(h.app.trash_hits.cancel_of(&e.id).is_none());
+    assert!(h.app.trash_hits.restore_of(&e.id).is_some(), "取消后「恢复」应回来");
 
     // 再来一次：点「永久删除」→ 点「确认永久删除？」→ 才真的删
     let purge = h.app.trash_hits.purge_of(&e.id).expect("普通态的「永久删除」");
     h.click_at(purge.center());
-    h.settle(2);
+    h.settle(3);
     assert_eq!(h.app.trash_confirm, Some(TrashConfirm::Purge(e.id.clone())));
     assert!(entry_dir.is_dir(), "第二次点「永久删除」也只是进确认态");
     let confirm_btn = h.app.trash_hits.purge_of(&e.id).expect("确认按钮");
     h.click_at(confirm_btn.center());
-    h.settle(3);
+    h.settle(4);
     assert!(!entry_dir.exists(), "确认后条目目录（含原件）应被永久删除");
     assert!(TrashStore::new(&dir).list().unwrap().is_empty());
     assert!(h.app.trash_confirm.is_none());
     let ts = toasts(&h);
     assert!(ts.iter().any(|t| t.contains("已永久删除") && t.contains("封面")), "永久删除提示：{ts:?}");
+    assert!(h.app.trash_notice.as_deref().unwrap_or("").contains("已永久删除"), "页内回执：{:?}", h.app.trash_notice);
     let out = h.settle(3);
-    assert!(panel_text(&h, &out).contains("回收站是空的"), "删完最后一条应显示空状态");
+    let pt = panel_text(&h, &out);
+    assert!(pt.contains("回收站是空的"), "删完最后一条应显示空状态：\n{pt}");
+    assert!(h.app.trash_open, "永久删除后节点仍留在左栏展开");
+    let _ = card;
     rm(&dir);
 }
 
@@ -1171,10 +1198,12 @@ fn panel_empty_trash_is_two_step_and_cancel_keeps_entries() {
     h.app.open_trash();
     let out = h.settle(4);
     let pt = panel_text(&h, &out);
-    assert!(pt.contains("共 2 条"), "副标题应显示条目数：\n{pt}");
-    let empty = h.app.trash_hits.empty;
-    assert!(empty != Rect::NOTHING, "有条目时底栏应有「清空回收站」");
-    assert!(h.app.trash_hits.panel.contains_rect(empty));
+    assert!(pt.contains("共 2 条"), "节点展开后的计数行应显示条目数：\n{pt}");
+    let hit = h.app.trash_hits.clone();
+    let empty = hit.empty;
+    assert!(empty != Rect::NOTHING, "有条目时展开段底部应有「清空回收站」");
+    assert!(hit.panel.contains_rect(empty), "清空按钮应在这段家具的范围内");
+    assert!(hit.entries.len() == 2 && hit.restore.len() == 2, "两条都应画出退稿签与恢复动作");
 
     // 第一次点：只问，不清
     h.click_at(empty.center());
@@ -1190,8 +1219,9 @@ fn panel_empty_trash_is_two_step_and_cancel_keeps_entries() {
     let cancel = hit.empty_cancel;
     assert!(confirm != Rect::NOTHING && cancel != Rect::NOTHING, "确认态应画出确认与取消两个按钮");
     assert!(hit.panel.contains_rect(confirm) && hit.panel.contains_rect(cancel));
-    assert!((confirm.right() - empty.right()).abs() < 0.5, "确认按钮应落在原来「清空回收站」的右缘：{confirm:?} vs {empty:?}");
-    assert!(confirm.height() >= 24.0 - 0.01 && cancel.height() >= 24.0 - 0.01);
+    assert!(!confirm.intersects(cancel), "确认与取消不该重叠");
+    assert!(confirm.height() >= 25.9 && cancel.height() >= 25.9);
+    assert!(kit_trash_rects(&out).iter().any(|(r, c)| *r == confirm && *c == theme::alert_wash()), "确认清空按钮 armed 时 alert_wash 底");
 
     // 取消：两个条目都还在
     h.click_at(cancel.center());
@@ -1201,7 +1231,7 @@ fn panel_empty_trash_is_two_step_and_cancel_keeps_entries() {
     assert!(h.app.trash_hits.empty != Rect::NOTHING, "取消后应回到普通态");
     assert!(h.app.trash_hits.empty_confirm == Rect::NOTHING && h.app.trash_hits.empty_cancel == Rect::NOTHING);
 
-    // 再来一次并确认：清空，面板回到空状态、底栏按钮消失
+    // 再来一次并确认：清空，节点回到空状态、底部按钮消失，回执带条数
     let empty = h.app.trash_hits.empty;
     h.click_at(empty.center());
     h.settle(3);
@@ -1214,10 +1244,12 @@ fn panel_empty_trash_is_two_step_and_cancel_keeps_entries() {
     assert!(h.app.trash_confirm.is_none());
     let ts = toasts(&h);
     assert!(ts.iter().any(|t| t.contains("回收站已清空") && t.contains("2 条")), "清空提示应带条数：{ts:?}");
+    assert!(h.app.trash_notice.as_deref().unwrap_or("").contains("回收站已清空"), "页内回执：{:?}", h.app.trash_notice);
     let out = h.settle(3);
     let pt = panel_text(&h, &out);
     assert!(pt.contains("回收站是空的"), "清空后应显示空状态：\n{pt}");
-    assert!(h.app.trash_hits.empty == Rect::NOTHING && h.app.trash_hits.empty_confirm == Rect::NOTHING, "空时底栏不该再画清空按钮");
+    assert!(h.app.trash_hits.empty == Rect::NOTHING && h.app.trash_hits.empty_confirm == Rect::NOTHING, "空时不该再画清空按钮");
+    assert!(h.app.trash_open, "清空后节点仍在左栏");
     rm(&dir);
 }
 
@@ -1234,27 +1266,29 @@ fn panel_conflict_swaps_restore_for_restore_with_a_new_name() {
     std::fs::write(&abs, new_text).unwrap();
 
     h.app.open_trash();
-    h.settle(4);
+    let _ = h.settle(4);
     let restore = h.app.trash_hits.restore_of(&e.id).expect("应有「恢复」");
     h.click_at(restore.center());
     h.settle(3);
-    // 没覆盖、条目还在、冲突记下了、原因就地显示
+    // 没覆盖、条目还在、冲突记下了、原因就地显示在上方通知块里
     assert_eq!(std::fs::read_to_string(&abs).unwrap(), new_text, "点「恢复」不该覆盖原位置的新文件");
     assert_eq!(TrashStore::new(&dir).list().unwrap().len(), 1, "冲突后条目应还在");
     assert_eq!(h.app.trash_conflict.as_deref(), Some(e.id.as_str()), "应记下冲突条目");
-    assert!(h.app.last_error.is_none(), "错误已转成提示 / 面板红字，不该还挂在 last_error：{:?}", h.app.last_error);
-    let terr = h.app.trash_error.clone().expect("面板内应有错误说明");
-    assert!(terr.contains("没有覆盖") && terr.contains("换个名字恢复"), "面板错误要讲清原因与下一步：{terr}");
+    assert!(h.app.last_error.is_none(), "错误已转成提示 / 节点红字，不该还挂在 last_error：{:?}", h.app.last_error);
+    let terr = h.app.trash_error.clone().expect("节点内应有错误说明");
+    assert!(terr.contains("没有覆盖") && terr.contains("换个名字恢复"), "错误要讲清原因与下一步：{terr}");
     let out = h.settle(2);
     let pt = panel_text(&h, &out);
     assert!(pt.contains("换个名字恢复"), "冲突后应给出「换个名字恢复」：\n{pt}");
-    assert!(pt.contains(terr.as_str()), "面板里应就地画出错误原因：\n{pt}");
+    assert!(pt.contains(terr.as_str()), "节点里应就地画出错误原因：\n{pt}");
     let hit = h.app.trash_hits.clone();
     assert!(hit.restore_of(&e.id).is_none(), "冲突后「恢复」应换成「换个名字恢复」");
     let rename = hit.rename_of(&e.id).expect("应有「换个名字恢复」按钮");
-    assert!(hit.panel.contains_rect(rename), "换名按钮跑出面板：{rename:?}");
+    let card = hit.entry_of(&e.id).expect("冲突条目的卡片");
+    assert!(card.contains_rect(rename), "换名按钮应在条目卡片内：{rename:?} vs {card:?}");
     assert!(hit.purge_of(&e.id).is_some(), "「永久删除」应还在");
     assert!(hit.cancel_of(&e.id).is_none());
+    assert!(kit_trash_rects(&out).iter().any(|(r, c)| *r == rename && *c == theme::surface_2()), "换名恢复是 kit Secondary 实底按钮");
 
     // 点「换个名字恢复」：生成 第一章-2.md，原冲突文件不动
     h.click_at(rename.center());
@@ -1268,7 +1302,7 @@ fn panel_conflict_swaps_restore_for_restore_with_a_new_name() {
     assert!(ts.iter().any(|t| t.contains("已换名恢复到") && t.contains("第一卷/第一章-2.md")), "换名恢复提示：{ts:?}");
     let out = h.settle(3);
     let pt = panel_text(&h, &out);
-    assert!(pt.contains("回收站是空的"), "恢复完面板应回到空状态：\n{pt}");
+    assert!(pt.contains("回收站是空的"), "恢复完节点应回到空状态：\n{pt}");
     assert!(!pt.contains("换个名字恢复"), "空状态不该还挂着换名按钮：\n{pt}");
     rm(&dir);
 }
@@ -1304,18 +1338,22 @@ fn panel_shows_a_damaged_entry_problem_and_offers_only_permanent_delete() {
     assert!(pt.contains(note.trim()), "应显示存储层给的 problem 文案：\nwant: {note}\ngot:\n{pt}");
     // 文件副本还在（没有被顺手删掉）
     assert!(dir.join(".lumen/trash").join(&d.id).join("payload").is_dir());
+    // 异常说明块是 alert_wash 淡底，不用描边卡片
+    assert!(kit_trash_rects(&out).iter().any(|(r, c)| *c == theme::alert_wash() && hit.entry_of(&d.id).map(|card| card.contains_rect(*r)).unwrap_or(false)), "problem 应在卡片内用 alert_wash 块标出");
 
     // 绕过按钮直接调 App 层也被拒绝，并说明为什么
     let ok = h.app.trash_restore_entry(&d.id, false);
     assert!(!ok, "Damaged 条目直接调恢复也应被拒绝");
     let err = h.app.last_error.clone().expect("要给出拒绝原因");
     assert!(err.contains("不能恢复"), "{err}");
-    assert!(h.app.trash_error.is_some(), "面板内也应显示原因");
+    assert!(h.app.trash_error.is_some(), "节点内也应显示原因");
+    let out = h.settle(2);
+    let pt = panel_text(&h, &out);
+    assert!(pt.contains(err.as_str()), "App 层拒绝原因应显示在节点内：\n{pt}");
     assert_eq!(TrashStore::new(&dir).list().unwrap().len(), 1, "被拒绝的恢复不该动条目");
-
     rm(&dir);
 
-    // 英文界面 + ASCII 文件名：说明改成英文，不把中文的 problem 混进英文面板
+    // 英文界面 + ASCII 文件名：说明改成英文，不把中文的 problem 混进英文节点
     let (dir, project) = fixture_ascii("damaged-en");
     let mut h = H::new(1280.0, 800.0);
     h.app.lang = Lang::En;
@@ -1332,67 +1370,474 @@ fn panel_shows_a_damaged_entry_problem_and_offers_only_permanent_delete() {
     let pt = panel_text(&h, &out);
     let note_en = state_note(&d, false).expect("Damaged 英文说明");
     assert!(pt.contains(note_en.trim()), "英文界面应显示英文说明：\nwant: {note_en}\ngot:\n{pt}");
-    assert!(pt.contains("Delete permanently") && pt.contains("1 item"), "英文 Damaged 面板缺英文按钮 / 条数：\n{pt}");
-    assert!(!has_cjk(&pt), "英文 Damaged 面板夹了中文：\n{pt}");
+    assert!(pt.contains("Delete permanently") && pt.contains("1 item"), "英文 Damaged 节点缺英文按钮 / 条数：\n{pt}");
+    assert!(!has_cjk(&pt), "英文 Damaged 节点夹了中文：\n{pt}");
     assert!(!pt.contains("恢复") && !pt.contains("永久删除"), "英文界面不该出现中文按钮：\n{pt}");
     assert!(h.app.trash_hits.restore_of(&d.id).is_none() && h.app.trash_hits.purge_of(&d.id).is_some());
     rm(&dir);
 }
-
 #[test]
-fn panel_closes_on_close_button_outside_click_and_escape_without_leaking_input() {
+fn furniture_stays_open_while_editing_and_escape_cancels_confirm_only() {
     let (dir, project) = fixture("panelclose");
     let mut h = H::new(1280.0, 800.0);
     with_project(&mut h, project);
     assert!(actions::delete_row(&mut h.app, "封面.md", 1.0));
     let e = only_entry(&dir);
+    let entry_dir = dir.join(".lumen/trash").join(&e.id);
     h.app.open_trash();
-    h.settle(4);
-    let panel = h.app.trash_hits.panel;
+    let _ = h.settle(4);
+    let sidebar = h.app.sidebar.panel_rect;
+    let node = h.app.trash_hits.node;
 
-    // 点面板里的空白处（底栏左侧的合计文字附近）：不关
-    let inside = Pos2::new(panel.left() + 34.0, panel.bottom() - 24.0);
-    assert!(panel.contains(inside));
-    h.click_at(inside);
+    // 点节点/条目间的空白（计数行附近）：只是普通 L1 家具，不会像浮层那样吞掉整窗点击。
+    h.click_at(Pos2::new(node.left() + 34.0, node.bottom() + 11.0));
     h.settle(1);
-    assert!(h.app.trash_open, "点面板内部不该关闭回收站");
+    assert!(h.app.trash_open, "点节点内容空白处不该关闭/收起回收站");
 
-    // 点面板外（编辑区）：关闭回收站，且这一下不穿透到正文（光标不动）
-    let cur = h.app.doc().cursor;
-    let outside = Pos2::new((panel.right() + 40.0).min(h.size.x - 20.0), 420.0);
-    assert!(!panel.contains(outside), "测试点应在面板外：{outside:?} vs {panel:?}");
+    // 点编辑器：左栏仍开着（老浮层的点外关闭已退役），正文照常拿到指针/键盘。
+    let outside = Pos2::new((sidebar.right() + 160.0).min(h.size.x - 40.0), 360.0);
+    assert!(!sidebar.contains(outside));
     h.click_at(outside);
-    assert!(!h.app.trash_open, "点面板外的遮罩应关闭回收站");
-    assert_eq!(h.app.doc().cursor, cur, "关面板的这一下不该点穿到正文把光标挪走");
-    let out = h.settle(3);
-    assert!(!panel_text(&h, &out).contains("清空回收站"), "关掉后面板不该还在画");
+    let before = doc_text(h.app.doc());
+    h.frame(vec![Event::Text("写".to_string())]);
+    let _ = h.settle(2);
+    assert!(h.app.trash_open, "左栏回收站展开时点正文/写正文，节点不该自动收起");
+    assert!(doc_text(h.app.doc()) != before || h.app.doc().cursor != 0, "回收站展开时编辑器仍应能输入（L1 不阻塞工作流）");
+    assert_eq!(h.app.key_owner(), KeyOwner::Editor, "无确认/无控件焦点时键盘归编辑器");
 
-    // × 关闭
-    h.app.open_trash();
-    h.settle(4);
-    let close = h.app.trash_hits.close;
-    assert!(close != Rect::NOTHING && h.app.trash_hits.panel.contains_rect(close));
-    h.click_at(close.center());
-    assert!(!h.app.trash_open, "点 × 应关闭回收站");
-    h.settle(2);
-
-    // Esc 关闭，并作废尚未确认的永久删除
-    h.app.open_trash();
-    h.settle(4);
+    // 点「永久删除」进入两段式：只有这时才暂收键盘，Esc 只取消确认（节点仍展开、条目原封不动）
     let purge = h.app.trash_hits.purge_of(&e.id).expect("「永久删除」按钮");
     h.click_at(purge.center());
-    h.settle(2);
+    h.settle(3);
     assert_eq!(h.app.trash_confirm, Some(TrashConfirm::Purge(e.id.clone())), "夹具应进入确认态");
+    assert!(entry_dir.is_dir(), "第一下只问不删");
+    assert_eq!(h.app.key_owner(), KeyOwner::Layer(ModalLayer::Trash), "确认态才由 Trash 层暂收键盘");
     h.tap(Key::Escape);
-    assert!(!h.app.trash_open, "Esc 应关闭回收站");
-    assert!(h.app.trash_confirm.is_none(), "关掉面板时未确认的永久删除应作废");
-    assert_eq!(TrashStore::new(&dir).list().unwrap().len(), 1, "Esc 关面板不该删掉条目");
-    h.settle(2);
-    assert!(h.app.toasts.iter().all(|t| !t.text.contains("已永久删除")), "取消掉的永久删除不该弹成功提示：{:?}", toasts(&h));
+    let _ = h.settle(2);
+    assert!(h.app.trash_confirm.is_none(), "Esc 应先退掉未确认的永久删除");
+    assert_eq!(h.app.key_owner(), KeyOwner::Editor, "Esc 退确认后键盘应回编辑器");
+    assert!(h.app.trash_open, "Esc 只退确认，不收起节点/不关侧栏");
+    assert!(entry_dir.is_dir(), "Esc 取消不该删条目");
+    assert!(toasts(&h).iter().all(|t| !t.contains("已永久删除")), "取消掉的永久删除不该弹成功提示：{:?}", toasts(&h));
+
+    // 没有确认时再按 Esc：L1 不进 Esc 层栈，节点保持展开，键盘仍归编辑器。
+    h.tap(Key::Escape);
+    let _ = h.settle(2);
+    assert!(h.app.trash_open, "没有可退的确认/焦点时，Esc 不该收起回收站节点");
+    assert_eq!(h.app.key_owner(), KeyOwner::Editor);
+
+    // 点文件夹节点本身：折叠（仍留在左栏末尾可见）→ 再点展开并重读条目。
+    h.click_at(h.app.trash_hits.node.center());
+    let out = h.settle(3);
+    assert!(!h.app.trash_open, "点节点应收起");
+    let hit = h.app.trash_hits.clone();
+    assert!(hit.node.width() > 0.0 && hit.panel == hit.node, "收起后只剩一行文件夹节点：panel={:?} node={:?}", hit.panel, hit.node);
+    assert!(hit.restore.is_empty() && hit.purge.is_empty() && hit.empty == Rect::NOTHING, "收起态不该残留条目动作");
+    assert!(panel_text(&h, &out).contains("回收站"));
+    h.click_at(h.app.trash_hits.node.center());
+    let _ = h.settle(4);
+    assert!(h.app.trash_open, "再点节点应重新展开");
+    assert!(h.app.trash_hits.restore_of(&e.id).is_some(), "重新展开应重读并列出条目");
     rm(&dir);
 }
 
-// ============================================================ 纯函数：时间 / 大小 / 文案 / 状态
+#[test]
+fn trash_panel_controls_have_accessible_names() {
+    let (dir, project) = fixture("a11y");
+    let mut h = H::new(1280.0, 800.0);
+    with_project(&mut h, project);
+    assert!(actions::delete_row(&mut h.app, "封面.md", 1.0));
+    h.app.open_trash();
+    h.settle(4);
+    h.ctx.enable_accesskit();
+    h.idle();
+    let out = h.idle();
+    let upd = out.platform_output.accesskit_update.clone().expect("accesskit 没生成树");
+    let nodes: Vec<(String, String)> = upd
+        .nodes
+        .iter()
+        .map(|(_, n)| (format!("{:?}", n.role()), n.name().unwrap_or_default().to_string()))
+        .collect();
+    let find = |role: &str, needle: &str| nodes.iter().find(|(r, n)| r == role && n.contains(needle)).cloned();
+    let node = nodes
+        .iter()
+        .find(|(r, n)| r == "Button" && n.starts_with("回收站"))
+        .cloned()
+        .unwrap_or_else(|| panic!("折叠节点应是有名字的 Button：{nodes:?}"));
+    assert!(node.1.contains("共 1 条") && node.1.contains("已展开"), "节点名字应读出展开态与条数：{}", node.1);
+    assert!(find("Button", "恢复：封面").is_some(), "恢复应是 Button：{nodes:?}");
+    assert!(find("Button", "永久删除：封面").is_some(), "永久删除应是 Button：{nodes:?}");
+    assert!(find("Button", "清空回收站").is_some(), "清空应是 Button：{nodes:?}");
+    let row = find("ListItem", "封面").unwrap_or_else(|| panic!("每条回收记录应是有名字的 ListItem：{nodes:?}"));
+    for want in ["封面.md", "删除时间", "大小"] {
+        assert!(row.1.contains(want), "条目 ListItem 名字应含标题、原路径、时间、大小；缺「{want}」：{}", row.1);
+    }
+    assert!(nodes.iter().all(|(_, n)| !n.contains("关闭回收站")), "L1 没有浮层关闭按钮：{nodes:?}");
+    assert!(!nodes.iter().any(|(r, _)| r == "Dialog"), "回收站不再是 Dialog 浮层：{nodes:?}");
+
+    // 确认态：同一个位置的按钮，名字变成问句（读屏器也能听出「再点一次才删」），恢复让位
+    let id = only_entry(&dir).id;
+    h.app.trash_confirm = Some(TrashConfirm::Purge(id));
+    let mut got = None;
+    for _ in 0..5 {
+        let out = h.idle();
+        if let Some(u) = out.platform_output.accesskit_update.clone() {
+            got = Some(u);
+        }
+    }
+    let upd = got.expect("确认态 accesskit 树");
+    let names: Vec<String> = upd.nodes.iter().filter_map(|(_, n)| n.name().map(|s| s.to_string())).collect();
+    assert!(names.iter().any(|n| n.contains("确认永久删除「封面」？")), "确认态的可访问名字应是完整问句：{names:?}");
+    assert!(names.iter().any(|n| n == "取消：封面"), "确认态应有具名的「取消：封面」：{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("恢复：")), "确认态不该还有「恢复」：{names:?}");
+    rm(&dir);
+}
+
+#[test]
+fn long_trash_scrolls_with_binder_instead_of_growing_a_modal() {
+    let dir = tmpdir("many");
+    for i in 0..24 {
+        std::fs::write(dir.join(format!("稿{:02}.md", i + 1)), format!("# 稿{}\n\n正文\n", i + 1)).unwrap();
+    }
+    let mut project = Project::create(&dir, "F-24 many").unwrap();
+    project.rescan().unwrap();
+    project.save().unwrap();
+    let mut h = H::new(1280.0, 800.0);
+    with_project(&mut h, project);
+    for i in 0..24 {
+        let rel = format!("稿{:02}.md", i + 1);
+        assert!(actions::delete_row(&mut h.app, &rel, 1.0 + i as f64), "删除 {rel} 失败：{:?}", h.app.last_error);
+    }
+    let list = TrashStore::new(&dir).list().unwrap();
+    assert_eq!(list.len(), 24);
+    h.app.open_trash();
+    let out = h.settle(5);
+    let hit = h.app.trash_hits.clone();
+    let pt = panel_text(&h, &out);
+    assert!(pt.contains("共 24 条"), "展开后的计数行应显示 24 条：\n{pt}");
+    let sidebar = h.app.sidebar.panel_rect;
+    assert!(hit.panel.height() > sidebar.height(), "24 条退稿签应让 Binder 内容比可视区高，由左栏自身滚动：panel_h={} sidebar_h={}", hit.panel.height(), sidebar.height());
+    assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f24_trash_panel"))).is_none(), "不该再出现独立回收站 Area");
+    assert_eq!(hit.entries.len(), 24, "计划里应排出 24 条记录");
+    let first_id = list[0].id.clone();
+    let top0 = hit.node.top();
+    let scroll0 = h.app.sidebar.scroll;
+    assert!(top0 >= sidebar.top() && top0 < sidebar.top() + 300.0, "open_trash 应把节点滚到可视区上方：{top0} in {sidebar:?}");
+
+    // 在左栏列表上滚轮往下：整段回收站与普通行一起上移（同一个 Binder 滚动偏移）
+    let center = Pos2::new(sidebar.center().x, sidebar.top() + 220.0);
+    h.frame(vec![Event::PointerMoved(center)]);
+    let mut out = h.idle();
+    for _ in 0..16 {
+        out = h.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Line, delta: Vec2::new(0.0, -4.0), modifiers: Modifiers::NONE }]);
+    }
+    h.idle();
+    let hit2 = h.app.trash_hits.clone();
+    let scroll1 = h.app.sidebar.scroll;
+    assert!(scroll1 > scroll0 + 1.0, "滚轮应推动左栏自己的滚动偏移（{scroll0} → {scroll1}）；输出文字 {} 条", texts_in(&out, sidebar).len());
+    assert!(hit2.node.top() < top0 - 10.0, "内容应随滚动上移：node.top {top0} → {}", hit2.node.top());
+    assert_eq!(hit2.panel.height(), hit.panel.height(), "滚动只移动位置，不改变内容总高");
+    // 一直滚到底：最老那条的按钮与「清空回收站」都落进左栏可视区，可点
+    for _ in 0..60 {
+        h.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Line, delta: Vec2::new(0.0, -8.0), modifiers: Modifiers::NONE }]);
+    }
+    let _ = h.settle(2);
+    let hit3 = h.app.trash_hits.clone();
+    let last_id = list.last().unwrap().id.clone();
+    let last_btn = hit3.purge_of(&last_id).expect("最后一条（最老）的永久删除按钮");
+    assert!(sidebar.contains_rect(last_btn), "滚到底后最后一条应可见、可点：{last_btn:?} vs {sidebar:?}");
+    assert!(hit3.empty != Rect::NOTHING && sidebar.contains_rect(hit3.empty), "滚到底后清空按钮应可见：{:?} vs {sidebar:?}", hit3.empty);
+    assert!(hit3.purge_of(&first_id).is_some(), "最新一条的命中仍在计划里（滚出屏幕而已）");
+    rm(&dir);
+}
+
+#[test]
+fn narrow_sidebar_180_fits_actions_and_conflict_copy_in_both_languages() {
+    // 中文 · 640×800 · 左栏拉到最小 180：条目、恢复/永久删除、换名/清空都排得下，不横向溢出。
+    let (dir, project) = fixture("small");
+    let mut h = H::new(640.0, 800.0);
+    with_project(&mut h, project);
+    h.app.sidebar_w = 180.0;
+    assert!(actions::delete_row(&mut h.app, "第一卷/第一章.md", 1.0));
+    let e = only_entry(&dir);
+    h.app.open_trash();
+    let out = h.settle(5);
+    let hit = h.app.trash_hits.clone();
+    let sidebar = h.app.sidebar.panel_rect;
+    assert!((sidebar.width() - 180.0).abs() < 0.6, "侧栏应真的在最小宽 180：{sidebar:?}");
+    let screen = Rect::from_min_size(Pos2::ZERO, h.size);
+    assert!(screen.contains_rect(hit.panel) && sidebar.contains_rect(hit.node), "窄栏里节点不应横向/纵向溢出");
+    let pt = panel_text(&h, &out);
+    for want in ["回收站", "第一章", "恢复", "永久删除", "清空回收站"] {
+        assert!(pt.contains(want), "180pt 中文节点缺「{want}」：\n{pt}");
+    }
+    let card = hit.entry_of(&e.id).expect("条目卡片");
+    for (name, r) in [("恢复", hit.restore_of(&e.id)), ("永久删除", hit.purge_of(&e.id)), ("清空回收站", Some(hit.empty))] {
+        let r = r.unwrap_or_else(|| panic!("180pt 里找不到「{name}」按钮"));
+        assert!(screen.contains_rect(r) && hit.panel.contains_rect(r), "180pt 里「{name}」挤出面板/窗口：{r:?} vs panel {:?} screen {screen:?}", hit.panel);
+        assert!(r.left() >= sidebar.left() && r.right() <= sidebar.right() + 0.01, "180pt 里「{name}」横向越出左栏：{r:?} vs {sidebar:?}");
+    }
+    assert!(card.contains_rect(hit.restore_of(&e.id).unwrap()) && card.contains_rect(hit.purge_of(&e.id).unwrap()));
+    assert!(!hit.restore_of(&e.id).unwrap().intersects(hit.purge_of(&e.id).unwrap()), "180pt 里两个动作重叠了");
+    rm(&dir);
+
+    // 英文 · 180 · 撞名冲突长句：折行后仍留在栏内；窄时动作自动用短词（Restore as new / Delete），点得动。
+    let (dir, project) = fixture_ascii("small-en");
+    let mut h = H::new(640.0, 800.0);
+    h.app.lang = Lang::En;
+    with_project(&mut h, project);
+    h.app.sidebar_w = 180.0;
+    h.app.toolbar_open = false;
+    assert!(actions::delete_row(&mut h.app, "notes.md", 1.0));
+    let id = only_entry(&dir).id;
+    std::fs::write(dir.join("notes.md"), "new notes\n").unwrap();
+    h.app.open_trash();
+    h.settle(4);
+    h.app.trash_restore_entry(&id, false);
+    let out = h.settle(3);
+    let hit = h.app.trash_hits.clone();
+    let sidebar = h.app.sidebar.panel_rect;
+    let pt = panel_text(&h, &out);
+    for want in ["Trash", "Restore as new", "Delete", "Empty trash", "Nothing was overwritten"] {
+        assert!(pt.contains(want), "180pt 英文冲突节点缺「{want}」：\n{pt}");
+    }
+    assert!(!has_cjk(&pt), "英文冲突节点夹了中文：\n{pt}");
+    let rename = hit.rename_of(&id).expect("应有换名恢复");
+    let purge = hit.purge_of(&id).expect("应有永久删除");
+    let card = hit.entry_of(&id).expect("冲突卡片");
+    assert!(sidebar.contains_rect(card), "窄栏里冲突卡片越出左栏：{card:?} vs {sidebar:?}");
+    assert!(card.contains_rect(rename) && card.contains_rect(purge), "窄栏里换名/删除挤出卡片：{rename:?} {purge:?} vs {card:?}");
+    assert!(!rename.intersects(purge), "窄栏里两个按钮重叠了：{rename:?} {purge:?}");
+    assert!(hit.panel.contains_rect(hit.empty), "空按钮应在段落内");
+    // 窗口窄高只有 800：英文错误长句折行后按钮仍点得到（动作竖排时自然往下推，滚动区里可见）
+    h.click_at(rename.center());
+    h.settle(4);
+    assert!(dir.join("notes-2.md").exists(), "180pt 里点「Restore as new」应恢复成功：{:?} {:?}", h.app.last_error, h.app.trash_error);
+    assert_eq!(std::fs::read_to_string(dir.join("notes.md")).unwrap(), "new notes\n");
+    assert!(TrashStore::new(&dir).list().unwrap().is_empty());
+    rm(&dir);
+
+    // 英文 · 400（最宽）：空间够时恢复全称，不牺牲文案完整性。
+    let (dir, project) = fixture_ascii("wide-en");
+    let mut h = H::new(1280.0, 800.0);
+    h.app.lang = Lang::En;
+    with_project(&mut h, project);
+    h.app.sidebar_w = 400.0;
+    assert!(actions::delete_row(&mut h.app, "notes.md", 1.0));
+    let id = only_entry(&dir).id;
+    std::fs::write(dir.join("notes.md"), "new notes\n").unwrap();
+    h.app.open_trash();
+    h.settle(4);
+    h.app.trash_restore_entry(&id, false);
+    let out = h.settle(3);
+    let hit = h.app.trash_hits.clone();
+    let pts = panel_text(&h, &out);
+    assert!(pts.contains("Restore with a new name") && pts.contains("Delete permanently"), "400pt 宽栏应显示全称动作：\n{pts}");
+    assert!(!hit.rename_of(&id).unwrap().intersects(hit.purge_of(&id).unwrap()));
+    assert!(h.app.sidebar.panel_rect.contains_rect(hit.panel));
+    assert!((h.app.sidebar.panel_rect.width() - 400.0).abs() < 0.6);
+    rm(&dir);
+}
+
+#[test]
+fn unreadable_trash_shows_error_and_retry_recovers_in_place() {
+    let (dir, project) = fixture("readfail");
+    let mut h = H::new(1280.0, 800.0);
+    with_project(&mut h, project);
+    assert!(actions::delete_row(&mut h.app, "第一卷/第一章.md", 1.0));
+    let e = only_entry(&dir);
+    // 注：TrashStore::list 对「目录不存在/不是目录」走容错空列表；真正的 read_dir 失败（权限/IO）
+    // 在无头里难稳定制造，这里直接注入 trash_reload 失败时写下的同一组状态（entries=None + trash_error），
+    // 验证节点就地显示错误+重试；点重试会真的走 trash_reload 读盘恢复。
+    h.app.open_trash();
+    h.settle(4);
+    let msg = "没有读出回收站：模拟目录无法读取".to_string();
+    h.app.trash_entries = None;
+    h.app.trash_error = Some(msg.clone());
+    h.app.last_error = Some(msg);
+    let out = h.settle(3);
+    let hit = h.app.trash_hits.clone();
+    let pt = panel_text(&h, &out);
+    assert!(pt.contains("没有读出回收站"), "读盘失败应在左栏就地说明：\n{pt}");
+    assert!(!pt.contains("回收站是空的"), "读失败不能伪装成空状态：\n{pt}");
+    assert!(h.app.trash_error.is_some() && h.app.trash_entries.is_none());
+    assert!(hit.restore.is_empty() && hit.purge.is_empty() && hit.empty == Rect::NOTHING, "读失败时不该有正常条目动作");
+    assert!(hit.retry != Rect::NOTHING && hit.panel.contains_rect(hit.retry), "读失败时应给「重试」按钮：{:?}", hit.retry);
+    assert!(pt.contains("重试"), "重试按钮文案缺失：\n{pt}");
+    assert!(h.app.trash_open && h.app.key_owner() == KeyOwner::Editor, "读失败也是 L1 家具，错误不抢键盘");
+    // 错误提示是 alert_wash + alert，不是裸红字
+    assert!(kit_trash_rects(&out).iter().any(|(r, c)| *c == theme::alert_wash() && hit.panel.contains_rect(*r) && r.height() > 20.0), "错误应是 alert_wash 提示块");
+
+    // 点「重试」：真的重新读盘，读回条目，错误消失，恢复/永久删除可用
+    let retry = hit.retry;
+    h.click_at(retry.center());
+    let out = h.settle(4);
+    assert!(h.app.trash_error.is_none(), "重试成功应清错误：{:?}", h.app.trash_error);
+    assert!(h.app.trash_entries.as_ref().map(|l| l.len()) == Some(1));
+    let pt = panel_text(&h, &out);
+    assert!(!pt.contains("没有读出回收站"), "重试成功后错误说明应消失：\n{pt}");
+    for want in ["第一章", "恢复", "永久删除"] {
+        assert!(pt.contains(want), "重试成功后应列出条目与动作「{want}」：\n{pt}");
+    }
+    assert!(h.app.trash_hits.restore_of(&e.id).is_some() && h.app.trash_hits.retry == Rect::NOTHING);
+    rm(&dir);
+}
+// ============================================================ P3b kit：左栏节点的真实绘制状态
+
+fn kit_trash_rects(out: &FullOutput) -> Vec<(Rect, egui::Color32)> {
+    fn walk(shape: &egui::Shape, acc: &mut Vec<(Rect, egui::Color32)>) {
+        match shape {
+            egui::Shape::Rect(r) => acc.push((r.rect, r.fill)),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    walk(s, acc);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut acc = Vec::new();
+    for cs in &out.shapes {
+        walk(&cs.shape, &mut acc);
+    }
+    acc
+}
+
+/// 回收站归位后的 kit 状态：
+/// - 文件夹节点打开时选中（accent_sel 槽 + accent 左条）；去掉选中后 hover 是 sidebar→ink 7%；
+/// - 「恢复」= kit Secondary：rest surface_2 → hover 7% → pressed 13%（不改变条目，没有漏触发）；
+/// - 「永久删除/清空」= danger 文字按钮：rest 无底 → hover/pressed 中性墨块 → armed alert_wash 常驻底；
+/// - 确认态「取消」= kit Ghost on sidebar：hover 7% → pressed 13%；Esc/取消后回到普通态、条目原封不动。
+#[test]
+fn kit_states_drive_trash_node_restore_and_danger_buttons() {
+    let (dir, project) = fixture("kitstates");
+    let mut h = H::new(1280.0, 800.0);
+    with_project(&mut h, project);
+    assert!(actions::delete_row(&mut h.app, "封面.md", 1.0));
+    let e = only_entry(&dir);
+    h.app.open_trash();
+    let out = h.settle(4);
+    let surface = theme::surface();
+    let s2 = theme::surface_2();
+    let ink = theme::ink();
+    let sidebar = theme::sidebar();
+    let hit = h.app.trash_hits.clone();
+    let restore = hit.restore_of(&e.id).expect("恢复按钮");
+    let purge = hit.purge_of(&e.id).expect("永久删除按钮");
+    let node_inner = hit.node.shrink2(Vec2::new(4.0, 1.0));
+    let has = |out: &FullOutput, rect: Rect, fill: egui::Color32| kit_trash_rects(out).iter().any(|(r, c)| *r == rect && *c == fill);
+    // 节点：open_trash 选中它 → accent_sel 槽 + accent 竖条；标题「回收站」真实画出
+    assert!(has(&out, node_inner, theme::accent_sel()), "打开的回收站节点应是 kit Selected accent_sel 槽");
+    assert!(kit_trash_rects(&out).iter().any(|(r, c)| *c == theme::accent() && r.width() <= 3.0 && node_inner.contains_rect(*r)), "选中节点应有 accent 左缘竖条（非颜色线索）");
+    assert!(panel_text(&h, &out).contains("回收站"));
+    // 恢复 Secondary：rest surface_2 → hover 向 ink 7% → pressed 13%（按住不松开会触发？不，松开前不动作）
+    assert!(has(&out, restore, s2), "恢复按钮静止 = kit Secondary surface_2");
+    let out_h = h.hover_at(restore.center());
+    assert!(has(&out_h, restore, theme::mix(s2, ink, 0.07)), "恢复 hover = mix(surface_2, ink, 7%)");
+    let _ = h.idle();
+    let down = Event::PointerButton { pos: restore.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    let out_p = h.frame(vec![down]);
+    assert!(has(&out_p, restore, theme::mix(s2, ink, 0.13)), "恢复 pressed = mix(surface_2, ink, 13%)");
+    // 松开前把指针移出按钮再 release：取消这次点击，不应恢复文件（保护后续 kit 断言夹具）
+    let _ = h.frame(vec![Event::PointerMoved(Pos2::new(restore.center().x + 260.0, restore.center().y))]);
+    let up = Event::PointerButton { pos: restore.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![up]);
+    let _ = h.settle(3);
+    assert!(TrashStore::new(&dir).list().unwrap().len() == 1, "按下后移出再松手不应恢复条目");
+    let _ = h.idle();
+    // 已画出的恢复按钮矩形不因状态而移动
+    let hit = h.app.trash_hits.clone();
+    let restore = hit.restore_of(&e.id).expect("恢复仍在");
+    assert_eq!(restore, h.app.trash_hits.restore_of(&e.id).unwrap());
+
+    // 永久删除（danger 文字按钮）：rest 无底；hover 中性 7%；pressed 13%；松开→进入两段确认（不删盘）
+    let out_rest = h.hover_at(Pos2::new(hit.node.center().x, hit.node.center().y));
+    assert!(!kit_trash_rects(&out_rest).iter().any(|(r, c)| *r == purge && (*c == theme::alert_wash() || *c == sidebar || *c == theme::mix(sidebar, ink, 0.07))), "普通态永久删除无底（不是按钮块）");
+    let _ = h.idle();
+    let out_h = h.hover_at(purge.center());
+    assert!(has(&out_h, purge, theme::mix(sidebar, ink, 0.07)), "永久删除 hover = mix(sidebar, ink, 7%)");
+    let _ = h.idle();
+    let down = Event::PointerButton { pos: purge.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    let out_p = h.frame(vec![down]);
+    assert!(has(&out_p, purge, theme::mix(sidebar, ink, 0.13)), "永久删除 pressed = mix(sidebar, ink, 13%)");
+    let up = Event::PointerButton { pos: purge.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![up]);
+    let out_armed = h.settle(3);
+    assert_eq!(h.app.trash_confirm, Some(TrashConfirm::Purge(e.id.clone())), "松开后只进入确认态");
+    assert_eq!(TrashStore::new(&dir).list().unwrap().len(), 1, "确认前条目原封不动");
+    let hit = h.app.trash_hits.clone();
+    let confirm_btn = hit.purge_of(&e.id).expect("armed 确认按钮");
+    let cancel_btn = hit.cancel_of(&e.id).expect("armed 取消按钮");
+    assert!(has(&out_armed, confirm_btn, theme::alert_wash()), "armed 确认按钮常驻 alert_wash 底");
+    assert!(has(&out_armed, cancel_btn, sidebar) || kit_trash_rects(&out_armed).iter().all(|(r, c)| !(*r == cancel_btn && *c == theme::hover())), "取消是幽灵/无声朱批，不套旧 theme::hover 实底");
+    // 取消：hover 7% → pressed 13% → 松开清确认
+    let _ = h.idle();
+    let out_ch = h.hover_at(cancel_btn.center());
+    assert!(has(&out_ch, cancel_btn, theme::mix(sidebar, ink, 0.07)), "取消 hover = mix(sidebar, ink, 7%)");
+    let _ = h.idle();
+    let down = Event::PointerButton { pos: cancel_btn.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    let out_cp = h.frame(vec![down]);
+    assert!(has(&out_cp, cancel_btn, theme::mix(sidebar, ink, 0.13)), "取消 pressed = mix(sidebar, ink, 13%)");
+    let up = Event::PointerButton { pos: cancel_btn.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![up]);
+    let _ = h.settle(3);
+    assert!(h.app.trash_confirm.is_none(), "取消后退出确认态");
+    assert_eq!(TrashStore::new(&dir).list().unwrap().len(), 1, "取消后条目仍在、未删盘");
+    // 去掉节点选中后 hover：中性墨 7%，不再是旧 theme::hover/row_active
+    h.app.sidebar.selected = None;
+    let _ = h.settle(1);
+    let out_n = h.hover_at(hit.node.center());
+    assert!(has(&out_n, node_inner, theme::mix(sidebar, ink, 0.07)), "未选中节点 hover = mix(sidebar, ink, 7%)");
+    assert!(!has(&out_n, node_inner, theme::hover()), "未选中节点不再是旧 theme::hover");
+    let _ = surface;
+    rm(&dir);
+}
+
+#[test]
+fn files_view_delete_confirm_says_trash_and_confirm_moves_it_there() {
+    let (dir, project) = fixture("confirmtrash");
+    let mut h = H::new(1280.0, 800.0);
+    h.app.project = Some(project);
+    h.app.sidebar.mode = Some(Mode::Files);
+    h.app.sidebar.browse = Some(dir.clone());
+    h.app.sidebar.selected = Some("封面.md".to_string());
+    h.app.sidebar.invalidate();
+    for _ in 0..120 {
+        h.idle();
+        if h.app.sidebar.footer_hits.get("delete").is_some() && h.app.sidebar.rows.iter().any(|r| r.key == "封面.md") {
+            break;
+        }
+    }
+    let del = h.app.sidebar.footer_hits.get("delete").expect("文件模式底栏要有删除按钮");
+    h.click_at(del.center());
+    let confirm = h.app.sidebar.confirm.clone().expect("删除要先弹确认卡片");
+    assert_eq!(confirm.kind, actions::ConfirmKind::DeleteRow("封面.md".to_string()));
+    assert!(confirm.title.contains("回收站"), "开着工程时确认卡片应说移到回收站：{:?}", confirm.title);
+    assert!(confirm.body.contains("回收站") && confirm.body.contains("恢复"), "确认卡片要说明去哪、能不能恢复：{:?}", confirm.body);
+    assert!(!confirm.body.contains("找不回来"), "进了回收站能恢复，不该再说「找不回来」：{:?}", confirm.body);
+    // 取消：文件和回收站都不动
+    let hits = h.app.sidebar.confirm_hits.expect("确认卡片没画出来");
+    h.click_at(hits.cancel.center());
+    h.idle();
+    assert!(dir.join("封面.md").exists(), "点了取消却动了文件");
+    assert!(h.app.sidebar.confirm.is_none());
+    assert!(TrashStore::new(&dir).list().unwrap().is_empty());
+    // 再来一次并确认：进回收站
+    h.click_at(del.center());
+    h.idle();
+    let hits = h.app.sidebar.confirm_hits.expect("确认卡片没画出来");
+    h.click_at(hits.ok.center());
+    h.settle(3);
+    assert!(!dir.join("封面.md").exists(), "确认后原位置不该还有它");
+    let list = TrashStore::new(&dir).list().unwrap();
+    assert_eq!(list.len(), 1, "确认后应进回收站");
+    assert_eq!(list[0].original_path, "封面.md");
+    assert!(sidebar_toast(&h).contains("回收站"), "成功提示应说移到回收站：{:?}", sidebar_toast(&h));
+    rm(&dir);
+}
+// ============================================================ 条目多的时候：面板限高、内部滚动
+
+// ============================================================ 纯函数：时间 / 大小 / 文案 / 状态（P2b 归位后原样保留）
 
 fn fake_entry(state: TrashState, problem: Option<&str>) -> TrashEntry {
     TrashEntry {
@@ -1467,304 +1912,53 @@ fn pure_formatters_and_copy() {
     assert!(!has_cjk(&note_en) && note_en.contains("missing"), "{note_en}");
 }
 
-// ============================================================ 无障碍：面板里的按钮 / 行都有可读的名字
+// ============================================================ P3b 键盘可达：焦点落到回收站控件时才暂收键盘，Enter 激活、Esc 先还焦点给编辑器
 
 #[test]
-fn trash_panel_controls_have_accessible_names() {
-    let (dir, project) = fixture("a11y");
-    let mut h = H::new(1280.0, 800.0);
-    with_project(&mut h, project);
-    assert!(actions::delete_row(&mut h.app, "封面.md", 1.0));
-    h.app.open_trash();
-    h.settle(4);
-    h.ctx.enable_accesskit();
-    h.idle();
-    let out = h.idle();
-    let upd = out.platform_output.accesskit_update.clone().expect("accesskit 没生成树");
-    let nodes: Vec<(String, String)> = upd
-        .nodes
-        .iter()
-        .map(|(_, n)| (format!("{:?}", n.role()), n.name().unwrap_or_default().to_string()))
-        .collect();
-    let has = |needle: &str| nodes.iter().any(|(_, n)| n.contains(needle));
-    for want in ["关闭回收站", "恢复：封面", "永久删除：封面", "清空回收站"] {
-        assert!(has(want), "a11y 树里找不到「{want}」：{nodes:?}");
-    }
-    assert!(nodes.iter().any(|(r, n)| r == "Dialog" && n == "回收站"), "面板应登记成有名字的 Dialog：{nodes:?}");
-    assert!(nodes.iter().any(|(r, n)| r == "ListItem" && n.contains("封面") && n.contains("封面.md")), "每条记录应是有名字的 ListItem（含标题、原路径、时间、大小）：{nodes:?}");
-    assert!(nodes.iter().any(|(r, n)| r == "Button" && n.starts_with("恢复")), "恢复应是 Button 角色：{nodes:?}");
-    assert!(nodes.iter().any(|(r, n)| r == "Button" && n.starts_with("永久删除")), "永久删除应是 Button 角色：{nodes:?}");
-
-    // 确认态：同一个位置的按钮，名字变成问句（读屏器也能听出「再点一次才删」）
-    let id = only_entry(&dir).id;
-    h.app.trash_confirm = Some(TrashConfirm::Purge(id));
-    let mut got = None;
-    for _ in 0..3 {
-        let out = h.idle();
-        if let Some(u) = out.platform_output.accesskit_update.clone() {
-            got = Some(u);
-        }
-    }
-    let upd = got.expect("确认态 accesskit 树");
-    let names: Vec<String> = upd.nodes.iter().filter_map(|(_, n)| n.name().map(|s| s.to_string())).collect();
-    assert!(names.iter().any(|n| n.contains("确认永久删除？")), "确认态的可访问名字应是问句：{names:?}");
-    assert!(names.iter().any(|n| n.starts_with("取消")), "确认态应有「取消」按钮：{names:?}");
-    assert!(!names.iter().any(|n| n.starts_with("恢复：")), "确认态不该还有「恢复」：{names:?}");
-    rm(&dir);
-}
-// ============================================================ 侧栏「文件」视图里的底栏删除：确认卡片也说移到回收站
-
-#[test]
-fn files_view_delete_confirm_says_trash_and_confirm_moves_it_there() {
-    let (dir, project) = fixture("confirmtrash");
-    let mut h = H::new(1280.0, 800.0);
-    h.app.project = Some(project);
-    h.app.sidebar.mode = Some(Mode::Files);
-    h.app.sidebar.browse = Some(dir.clone());
-    h.app.sidebar.selected = Some("封面.md".to_string());
-    h.app.sidebar.invalidate();
-    for _ in 0..120 {
-        h.idle();
-        if h.app.sidebar.footer_hits.get("delete").is_some() && h.app.sidebar.rows.iter().any(|r| r.key == "封面.md") {
-            break;
-        }
-    }
-    let del = h.app.sidebar.footer_hits.get("delete").expect("文件模式底栏要有删除按钮");
-    h.click_at(del.center());
-    let confirm = h.app.sidebar.confirm.clone().expect("删除要先弹确认卡片");
-    assert_eq!(confirm.kind, actions::ConfirmKind::DeleteRow("封面.md".to_string()));
-    assert!(confirm.title.contains("回收站"), "开着工程时确认卡片应说移到回收站：{:?}", confirm.title);
-    assert!(confirm.body.contains("回收站") && confirm.body.contains("恢复"), "确认卡片要说明去哪、能不能恢复：{:?}", confirm.body);
-    assert!(!confirm.body.contains("找不回来"), "进了回收站能恢复，不该再说「找不回来」：{:?}", confirm.body);
-    // 取消：文件和回收站都不动
-    let hits = h.app.sidebar.confirm_hits.expect("确认卡片没画出来");
-    h.click_at(hits.cancel.center());
-    h.idle();
-    assert!(dir.join("封面.md").exists(), "点了取消却动了文件");
-    assert!(h.app.sidebar.confirm.is_none());
-    assert!(TrashStore::new(&dir).list().unwrap().is_empty());
-    // 再来一次并确认：进回收站
-    h.click_at(del.center());
-    h.idle();
-    let hits = h.app.sidebar.confirm_hits.expect("确认卡片没画出来");
-    h.click_at(hits.ok.center());
-    h.settle(3);
-    assert!(!dir.join("封面.md").exists(), "确认后原位置不该还有它");
-    let list = TrashStore::new(&dir).list().unwrap();
-    assert_eq!(list.len(), 1, "确认后应进回收站");
-    assert_eq!(list[0].original_path, "封面.md");
-    assert!(sidebar_toast(&h).contains("回收站"), "成功提示应说移到回收站：{:?}", sidebar_toast(&h));
-    rm(&dir);
-}
-// ============================================================ 条目多的时候：面板限高、内部滚动
-
-#[test]
-fn panel_caps_its_height_and_scrolls_when_the_trash_is_full() {
-    let dir = tmpdir("many");
-    for i in 0..24 {
-        std::fs::write(dir.join(format!("稿{:02}.md", i + 1)), format!("# 稿{}\n\n正文\n", i + 1)).unwrap();
-    }
-    let mut project = Project::create(&dir, "F-24 many").unwrap();
-    project.rescan().unwrap();
-    project.save().unwrap();
-    let mut h = H::new(1280.0, 800.0);
-    with_project(&mut h, project);
-    for i in 0..24 {
-        let rel = format!("稿{:02}.md", i + 1);
-        assert!(actions::delete_row(&mut h.app, &rel, 1.0 + i as f64), "删除 {rel} 失败：{:?}", h.app.last_error);
-    }
-    let list = TrashStore::new(&dir).list().unwrap();
-    assert_eq!(list.len(), 24);
-    h.app.open_trash();
-    let out = h.settle(5);
-    let hit = h.app.trash_hits.clone();
-    let pt = panel_text(&h, &out);
-    assert!(pt.contains("共 24 条"), "副标题应显示 24 条：\n{pt}");
-    let area = h.ctx.memory(|m| m.area_rect(egui::Id::new("f24_trash_panel"))).expect("回收站 Area 没建出来");
-    assert!((area.width() - hit.panel.width()).abs() < 1.0);
-    // 顶部 = max(12, 800*0.08)=56，底下留 14：面板不许超过这个高度，也不能把底栏挤出窗口
-    assert!(area.height() <= 800.0 - 56.0 - 14.0 + 1.0, "条目多时面板应被限高并内部滚动，实际高度 {} > {}", area.height(), 800.0 - 56.0 - 14.0);
-    assert!(area.height() >= 300.0, "面板不该被压扁：{area:?}");
-    assert!(hit.empty != Rect::NOTHING && area.contains_rect(hit.empty), "底栏「清空回收站」应一直可见：{:?} vs {area:?}", hit.empty);
-    assert!(hit.close != Rect::NOTHING && area.contains_rect(hit.close), "关闭按钮应一直可见");
-    // 24 条不可能一屏放下：最下面那条一开始在可视区之外
-    let bottom0 = hit.purge.iter().map(|(_, r)| r.bottom()).fold(0.0_f32, f32::max);
-    assert!(bottom0 > area.bottom(), "夹具应多到需要滚动（最底按钮 {} 应在面板底 {} 之下）", bottom0, area.bottom());
-    let first_id = list[0].id.clone();
-    let top0 = hit.purge_of(&first_id).expect("最新一条的按钮").top();
-    assert!(area.contains_rect(hit.purge_of(&first_id).unwrap()), "最新一条应在一打开就看得见的位置");
-
-    // 在列表上滚轮往下：内容上移，能看到更下面的条目
-    let center = Pos2::new(area.center().x, area.top() + 220.0);
-    h.frame(vec![Event::PointerMoved(center)]);
-    let mut out = h.idle();
-    for _ in 0..12 {
-        out = h.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Line, delta: Vec2::new(0.0, -4.0), modifiers: Modifiers::NONE }]);
-    }
-    let hit2 = h.app.trash_hits.clone();
-    let top1 = hit2.purge_of(&first_id).expect("滚动后最新一条仍在列表里").top();
-    assert!(top1 < top0 - 20.0, "滚轮应让列表内容上移（top {top0} → {top1}）；输出里文字条数 {}", texts_in(&out, area).len());
-    let bottom1 = hit2.purge.iter().map(|(_, r)| r.bottom()).fold(0.0_f32, f32::max);
-    assert!(bottom1 < bottom0 - 20.0, "滚动后底部内容应整体上移：{bottom0} → {bottom1}");
-    // 滚到底之后，列表最后一条的按钮落在面板可视范围里（能点到）
-    for _ in 0..40 {
-        h.frame(vec![Event::MouseWheel { unit: MouseWheelUnit::Line, delta: Vec2::new(0.0, -8.0), modifiers: Modifiers::NONE }]);
-    }
-    let hit3 = h.app.trash_hits.clone();
-    let last_id = list.last().unwrap().id.clone();
-    let last_btn = hit3.purge_of(&last_id).expect("最后一条的按钮");
-    assert!(hit3.panel.contains_rect(last_btn), "滚到底后最后一条应可见、可点：{last_btn:?} vs {:?}", hit3.panel);
-    // 底栏始终固定（不随列表滚动）
-    assert_eq!(hit3.empty, hit.empty, "滚动列表时底栏不该跟着动");
-    rm(&dir);
-}
-// ============================================================ 小窗口（640×420）：面板完整落在窗口里，按钮不被挤出去
-
-#[test]
-fn panel_fits_a_small_window_including_a_wrapped_english_conflict() {
-    // 中文 · 640×420 · 普通条目
-    let (dir, project) = fixture("small");
-    let mut h = H::new(640.0, 420.0);
-    with_project(&mut h, project);
-    assert!(actions::delete_row(&mut h.app, "第一卷/第一章.md", 1.0));
-    let e = only_entry(&dir);
-    h.app.open_trash();
-    let out = h.settle(4);
-    let hit = h.app.trash_hits.clone();
-    let screen = Rect::from_min_size(Pos2::ZERO, h.size);
-    assert!(screen.contains_rect(hit.panel), "640×420 下面板跑出窗口：{:?}", hit.panel);
-    assert!(hit.panel.width() > 300.0 && hit.panel.height() > 80.0);
-    let pt = panel_text(&h, &out);
-    for want in ["回收站", "第一章", "恢复", "永久删除", "清空回收站"] {
-        assert!(pt.contains(want), "小窗口面板里缺「{want}」：\n{pt}");
-    }
-    for (name, r) in [("恢复", hit.restore_of(&e.id)), ("永久删除", hit.purge_of(&e.id)), ("清空回收站", Some(hit.empty))] {
-        let r = r.unwrap_or_else(|| panic!("小窗口里找不到「{name}」按钮"));
-        assert!(hit.panel.contains_rect(r), "小窗口里「{name}」被挤出了面板：{r:?} vs {:?}", hit.panel);
-        assert!(screen.contains_rect(r), "小窗口里「{name}」跑出窗口：{r:?}");
-    }
-    rm(&dir);
-
-    // 英文 · 640×420 · 撞名冲突（长句要折行）：面板仍不超出窗口，换名按钮可点
-    let (dir, project) = fixture_ascii("small-en");
-    let mut h = H::new(640.0, 420.0);
-    h.app.lang = Lang::En;
-    with_project(&mut h, project);
-    // 窄窗里侧栏会被面板盖住一部分：英文「不夹中文」只查面板这块 + ASCII 文档，先收起 chrome
-    h.app.sidebar_open = false;
-    h.app.toolbar_open = false;
-    assert!(actions::delete_row(&mut h.app, "notes.md", 1.0));
-    let id = only_entry(&dir).id;
-    std::fs::write(dir.join("notes.md"), "new notes\n").unwrap();
-    h.app.open_trash();
-    h.settle(4);
-    h.app.trash_restore_entry(&id, false);
-    h.settle(2);
-    let out = h.idle();
-    let hit = h.app.trash_hits.clone();
-    let screen = Rect::from_min_size(Pos2::ZERO, h.size);
-    assert!(screen.contains_rect(hit.panel), "640×420 英文冲突态面板跑出窗口：{:?}", hit.panel);
-    let pt = panel_text(&h, &out);
-    for want in ["Trash", "Restore with a new name", "Delete permanently", "Empty trash", "Nothing was overwritten"] {
-        assert!(pt.contains(want), "小窗口英文冲突面板缺「{want}」：\n{pt}");
-    }
-    let rename = hit.rename_of(&id).expect("应有「Restore with a new name」");
-    let purge = hit.purge_of(&id).expect("应有「Delete permanently」");
-    assert!(hit.panel.contains_rect(rename), "窄窗里换名按钮被挤出去了：{rename:?} vs {:?}", hit.panel);
-    assert!(hit.panel.contains_rect(purge), "窄窗里永久删除按钮被挤出去了：{purge:?} vs {:?}", hit.panel);
-    assert!(!rename.intersects(purge), "窄窗里两个按钮重叠了：{rename:?} {purge:?}");
-    assert!(!has_cjk(&pt), "英文冲突面板夹了中文：\n{pt}");
-    // 窗口只有 420 高：错误条折行后也要保证按钮仍然点得到
-    h.click_at(rename.center());
-    h.settle(4);
-    assert!(dir.join("notes-2.md").exists(), "窄窗里点「Restore with a new name」应恢复成功：{:?}", h.app.last_error);
-    assert_eq!(std::fs::read_to_string(dir.join("notes.md")).unwrap(), "new notes\n");
-    assert!(TrashStore::new(&dir).list().unwrap().is_empty());
-    rm(&dir);
-}
-// ============================================================ P2 墨色 kit：回收站旧浮层迁移验收（2026-12-15）
-
-fn kit_trash_rects(out: &FullOutput) -> Vec<(Rect, egui::Color32)> {
-    fn walk(shape: &egui::Shape, acc: &mut Vec<(Rect, egui::Color32)>) {
-        match shape {
-            egui::Shape::Rect(r) => acc.push((r.rect, r.fill)),
-            egui::Shape::Vec(v) => {
-                for s in v {
-                    walk(s, acc);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut acc = Vec::new();
-    for cs in &out.shapes {
-        walk(&cs.shape, &mut acc);
-    }
-    acc
-}
-
-/// 回收站：
-/// - × → kit 图标幽灵：hover 中性墨 7%（旧 theme::hover），尺寸仍 24×24；
-/// - 行内文字按钮（恢复/取消）→ kit Ghost 状态层：hover mix(surface,ink,7%)、pressed 13%；行本身的 theme::hover 高亮保留（旧断言不动）；
-/// - 「清空回收站」危险声部保持 alert 朱批；悬停/按下时按钮自身的 kit 中性底 + 行/页脚几何不变。
-#[test]
-fn kit_states_drive_trash_close_restore_and_footer_buttons() {
-    let (dir, project) = fixture("kitstates");
+fn keyboard_focus_on_trash_controls_activates_with_enter_and_escape_returns_to_editor() {
+    let (dir, project) = fixture("kbd");
     let mut h = H::new(1280.0, 800.0);
     with_project(&mut h, project);
     assert!(actions::delete_row(&mut h.app, "封面.md", 1.0));
     let e = only_entry(&dir);
     h.app.open_trash();
-    let out = h.settle(4);
-    let surface = theme::surface();
-    let ink = theme::ink();
-    let has = |out: &FullOutput, rect: Rect, fill: egui::Color32| kit_trash_rects(out).iter().any(|(r, c)| *r == rect && *c == fill);
-
-    let restore = h.app.trash_hits.restore_of(&e.id).expect("恢复按钮热区");
-    let purge = h.app.trash_hits.purge_of(&e.id).expect("永久删除按钮热区");
-    let empty = h.app.trash_hits.empty;
-    let close = h.app.trash_hits.close;
-    assert!(empty != Rect::NOTHING && close.width() >= 24.0, "底栏与关闭热区应已画出");
-    // 静止：恢复按钮无底（幽灵）
-    assert!(!kit_trash_rects(&out).iter().any(|(r, _)| *r == restore), "恢复按钮静止不画底（仍是行内文字动作）");
-
-    // × hover：所在 surface 中性墨 7%（不再是 theme::hover 的 paper→ink 10%）
-    let out_c = h.hover_at(close.center());
-    assert!(has(&out_c, close, theme::mix(surface, ink, 0.07)), "× hover = mix(surface, ink, 7%)");
-    assert_eq!(h.app.trash_hits.close, close, "× hover 不改热区 rect");
-
-    // 悬停「恢复」：按钮自身出现 kit 中性底 7%；整行仍有 theme::hover 高亮（旧验收点保持）
-    let out_r = h.hover_at(restore.center());
-    assert!(has(&out_r, restore, theme::mix(surface, ink, 0.07)), "恢复 hover = mix(surface, ink, 7%)");
-    assert!(!kit_trash_rects(&out_r).iter().any(|(r, c)| *r == restore && *c == theme::hover()), "按钮自身不再是旧 theme::hover");
-    assert!(rects_filled_with(&out_r, h.app.trash_hits.panel, theme::hover()) > 0, "整行仍应按旧行为亮起 theme::hover");
-    assert_eq!(h.app.trash_hits.restore_of(&e.id), Some(restore), "hover 不改恢复热区");
-    assert_eq!(h.app.trash_hits.purge_of(&e.id), Some(purge), "hover 不改相邻按钮几何");
-
-    // 危险动作「清空回收站」：悬停仍以 alert 朱批加下划线（不靠底色）；按下时按钮自身是 kit 中性 pressed 13%，抬起后两段式进入确认。
-    let _ = h.hover_at(empty.center());
-    let down = Event::PointerButton { pos: empty.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
-    let out_p = h.frame(vec![down]);
-    assert!(has(&out_p, empty, theme::mix(surface, ink, 0.13)), "危险文字按钮按下时应有 kit pressed 中性底 13%");
-    let up = Event::PointerButton { pos: empty.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
-    let _ = h.frame(vec![up]);
+    let _ = h.settle(4);
+    // 正常展开不抢键盘：key_owner 仍是 Editor（即使节点被选中高亮）
+    assert_eq!(h.app.key_owner(), KeyOwner::Editor);
+    // 让键盘焦点真正落到文件节点上（Tab 导航最终会聚焦这个 Button）：下一帧起才由 Trash 层暂收
+    let node_id = egui::Id::new("f43_trash_node");
+    h.ctx.memory_mut(|m| m.request_focus(node_id));
+    let _ = h.idle();
+    let _ = h.idle();
+    assert_eq!(h.app.key_owner(), KeyOwner::Layer(ModalLayer::Trash), "焦点在节点上时由 Trash 层暂管 Enter/Space");
+    h.tap(Key::Enter);
     let _ = h.settle(3);
-    let cancel = h.app.trash_hits.empty_cancel;
-    let confirm = h.app.trash_hits.empty_confirm;
-    assert!(cancel != Rect::NOTHING && confirm != Rect::NOTHING, "确认态应有取消与确认清空按钮：{cancel:?} {confirm:?}");
-    assert_eq!(h.app.trash_hits.close, close, "进入确认态后 × 热区不变");
-    // 取消是普通语气：hover 中性 7%，pressed 13%，抬起后回到非确认态
-    let out_ch = h.hover_at(cancel.center());
-    assert!(has(&out_ch, cancel, theme::mix(surface, ink, 0.07)), "确认态取消 hover = mix(surface, ink, 7%)");
-    let down = Event::PointerButton { pos: cancel.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
-    let out_cp = h.frame(vec![down]);
-    assert!(has(&out_cp, cancel, theme::mix(surface, ink, 0.13)), "取消 pressed = mix(surface, ink, 13%)");
-    let up = Event::PointerButton { pos: cancel.center(), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
-    let _ = h.frame(vec![up]);
-    let _ = h.settle(3);
-    assert!(h.app.trash_hits.empty_confirm == Rect::NOTHING && h.app.trash_hits.empty != Rect::NOTHING, "取消后应回到普通态");
-    // 确认按钮是危险强调声部：armed 时以 alert 文字 + 更粗的 alert 下划线示意（不是新的彩色实心块）。
-    assert!(confirm.width() > 0.0, "确认按钮热区存在");
-    assert_eq!(h.app.trash_hits.restore_of(&e.id), Some(restore), "整段交互后条目按钮几何不变");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!h.app.trash_open, "键盘 Enter 应激活节点：收起");
+    assert_eq!(h.app.key_owner(), KeyOwner::Editor, "激活收起后键盘归还编辑器");
+
+    // 重新展开，把焦点落到「恢复」按钮：Esc 先退控件焦点（不恢复、不收起），Enter 才真的恢复
+    h.app.open_trash();
+    let _ = h.settle(4);
+    let rid = egui::Id::new(("f43_trash_restore", e.id.as_str()));
+    h.ctx.memory_mut(|m| m.request_focus(rid));
+    let _ = h.idle();
+    let _ = h.idle();
+    assert_eq!(h.app.key_owner(), KeyOwner::Layer(ModalLayer::Trash), "焦点在恢复按钮上时暂由 Trash 层持有键盘");
+    h.tap(Key::Escape);
+    let _ = h.settle(2);
+    assert_eq!(h.app.key_owner(), KeyOwner::Editor, "Esc 先退掉回收站控件的键盘焦点");
+    assert!(h.app.trash_open, "Esc 退焦点不收起节点");
+    assert!(dir.join("封面.md").exists() == false && TrashStore::new(&dir).list().unwrap().len() == 1, "Esc 不应触发恢复");
+    // 再次聚焦并按 Enter：按钮真的被键盘激活 → 恢复成功、回执/Toast 同词
+    h.ctx.memory_mut(|m| m.request_focus(rid));
+    let _ = h.idle();
+    let _ = h.idle();
+    h.tap(Key::Enter);
+    let _ = h.settle(4);
+    assert!(dir.join("封面.md").exists(), "键盘 Enter 应激活「恢复」按钮把文件放回原处：{:?} {:?}", h.app.last_error, h.app.trash_error);
+    assert!(TrashStore::new(&dir).list().unwrap().is_empty());
+    assert!(h.app.trash_notice.as_deref().unwrap_or("").contains("已恢复到"), "键盘恢复也应有回执：{:?}", h.app.trash_notice);
+    assert_eq!(h.app.key_owner(), KeyOwner::Editor, "动作完成后键盘回编辑器（节点仍展开）");
+    assert!(h.app.trash_open);
+    rm(&dir);
 }
