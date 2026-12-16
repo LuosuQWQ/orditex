@@ -99,3 +99,22 @@ fn fit_window_never_exceeds_the_screen_nor_the_minimum() {
     let (sw, sh) = orditex_gui::win::screen_points();
     assert!(sw > 100.0 && sh > 100.0, "screen_points 应给出合理值：{sw}x{sh}");
 }
+
+#[test]
+fn default_window_layout_is_portrait_for_file_mode_and_welcome_but_wide_for_projects() {
+    use orditex_gui::app::{startup_window_layout_of, PORTRAIT_LAYOUT, PROJECT_LAYOUT};
+    use orditex_gui::config::StartupMode;
+    let bare_args = s(&[]);
+    // 默认欢迎页与默认文件模式：纵向一页，而不是横向便签。
+    assert_eq!(startup_window_layout_of(&bare_args, StartupMode::Welcome), PORTRAIT_LAYOUT);
+    assert_eq!(startup_window_layout_of(&bare_args, StartupMode::File), PORTRAIT_LAYOUT);
+    assert!(PORTRAIT_LAYOUT.want.1 > PORTRAIT_LAYOUT.want.0, "默认高必须大于宽");
+    assert_eq!(PORTRAIT_LAYOUT.want, (720.0, 900.0));
+    // 配置为默认工程模式：横向大窗。
+    assert_eq!(startup_window_layout_of(&bare_args, StartupMode::Project), PROJECT_LAYOUT);
+    // 单独打开一个 md/txt：纵向；工程内文件/其它格式/--project：横向。
+    assert_eq!(startup_window_layout_of(&s(&[&bare("随笔.md")]), StartupMode::Welcome), PORTRAIT_LAYOUT);
+    assert_eq!(startup_window_layout_of(&s(&[&bare("note.txt")]), StartupMode::Welcome), PORTRAIT_LAYOUT);
+    assert_eq!(startup_window_layout_of(&s(&["C:\\tmp\\book\\a.docx"]), StartupMode::Welcome), PROJECT_LAYOUT);
+    assert_eq!(startup_window_layout_of(&s(&["--project=C:\\tmp\\p"]), StartupMode::Project), PROJECT_LAYOUT);
+}

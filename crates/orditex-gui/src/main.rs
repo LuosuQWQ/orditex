@@ -29,10 +29,9 @@ fn main() -> eframe::Result<()> {
     // 窗口尺寸分两档（用户 2026-12-13）：单开一个 md/txt → 小窗；工程 / docx / epub → 大窗。
     // 两档都要**夹进屏幕**：宽度是按"点"给的，150% 缩放下 1280 点 = 1920 物理像素，
     // 在 1280×800 的屏幕上开着，右半边和下半截整个在屏幕外（真机截图确认过）。
-    let (want, min) = match orditex_gui::app::startup_shell() {
-        orditex_gui::app::Shell::Compact => ((820.0, 520.0), (400.0, 260.0)),
-        orditex_gui::app::Shell::Full => ((1280.0, 800.0), (720.0, 480.0)),
-    };
+    // 文件模式 / 欢迎页默认纵向 720×900（像一页竖放的手稿）；工程模式仍横向大窗。
+    let layout = orditex_gui::app::startup_window_layout();
+    let (want, min) = (layout.want, layout.min);
     let (w, h) = orditex_gui::win::fit_window(want, min);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

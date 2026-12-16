@@ -2097,6 +2097,42 @@ pub fn inside_project(path: &std::path::Path) -> bool {
     false
 }
 
+/// 窗口的默认尺寸（逻辑点）：want = 首次打开大小，min = 允许缩到的最小值。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowLayout {
+    pub want: (f32, f32),
+    pub min: (f32, f32),
+}
+
+/// 文件模式 / 欢迎页的纵向版式：宽 720、高 900，像一页竖放的手稿而不是横向便签。
+pub const PORTRAIT_LAYOUT: WindowLayout = WindowLayout { want: (720.0, 900.0), min: (420.0, 520.0) };
+/// 工程模式的大窗：Binder + 正文 + 统计需要横向空间。
+pub const PROJECT_LAYOUT: WindowLayout = WindowLayout { want: (1280.0, 800.0), min: (720.0, 480.0) };
+
+/// 首次打开的窗口尺寸（纯函数，便于无头验证）：
+/// - 欢迎页 / 默认文件模式（无参数）：纵向；
+/// - 明确的独立 md/txt 文件：纵向 Compact；
+/// - 工程（含配置为启动打开工程、--project、工程内文件）、docx/epub 等：横向大窗。
+pub fn startup_window_layout_of(args: &[String], startup: crate::config::StartupMode) -> WindowLayout {
+    if args.is_empty() {
+        return match startup {
+            crate::config::StartupMode::Project => PROJECT_LAYOUT,
+            _ => PORTRAIT_LAYOUT,
+        };
+    }
+    match startup_shell_of(args) {
+        Shell::Compact => PORTRAIT_LAYOUT,
+        Shell::Full => PROJECT_LAYOUT,
+    }
+}
+
+/// 当前进程（main 首次建窗用）。
+pub fn startup_window_layout() -> WindowLayout {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let startup = if args.is_empty() { crate::config::Config::load().startup() } else { crate::config::StartupMode::Welcome };
+    startup_window_layout_of(&args, startup)
+}
+
 /// 当前进程的启动形态
 pub fn startup_shell() -> Shell {
     let args: Vec<String> = std::env::args().skip(1).collect();
