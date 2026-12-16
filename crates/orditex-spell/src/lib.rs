@@ -95,6 +95,20 @@ impl SpellChecker {
     pub fn empty() -> Self {
         Self::default()
     }
+    /// 编入二进制的内置常用英文词表（`dict/en_common.dic`，约 25KB）；发布只有 orditex.exe 也能拼写检查。
+    pub fn from_embedded() -> Self {
+        const EMBEDDED_EN_COMMON: &str = include_str!("../dict/en_common.dic");
+        Self::from_dic_text(EMBEDDED_EN_COMMON)
+    }
+    fn from_dic_text(text: &str) -> Self {
+        let mut sc = Self::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') { continue; }
+            sc.insert_word(line);
+        }
+        sc
+    }
 
     /// 往词表里加一个词（大小写不敏感，内部存小写）。运行时"忽略此词"就靠它。
     pub fn add_word(&mut self, w: &str) {

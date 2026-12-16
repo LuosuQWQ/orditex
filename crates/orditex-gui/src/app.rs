@@ -1212,11 +1212,13 @@ pub enum ModalLayer {
     ReplaceAllConfirm,
     /// 关闭未保存三选一（保存 / 不保存）：Esc = 取消关闭，不动文档
     CloseConfirm,
+    /// 生产危险确认：清空用户数据并退出；Esc/取消/× 零删除
+    ClearData,
 }
 
 impl ModalLayer {
     /// 从低到高的全部层（与声明顺序一致；诊断与回归用）。
-    pub const ORDER: [ModalLayer; 21] = [
+    pub const ORDER: [ModalLayer; 22] = [
         ModalLayer::About,
         ModalLayer::SidebarRename,
         ModalLayer::Findbar,
@@ -1238,6 +1240,7 @@ impl ModalLayer {
         ModalLayer::ConflictConfirm,
         ModalLayer::ReplaceAllConfirm,
         ModalLayer::CloseConfirm,
+        ModalLayer::ClearData,
     ];
 
     /// 这一层是否让编辑器失去键盘（当前所有层都如此；独立成方法便于以后放非模态家具）。
@@ -1542,6 +1545,15 @@ pub struct OrditexApp {
     pub spell_stamp: (usize, u64),
     /// 会话恢复开关（hot exit，由 config 派生）
     pub hot_exit: bool,
+    /// 清空用户数据危险确认是否打开（只清运行时标记；确认前绝不删除）。
+    pub clear_confirm_open: bool,
+    pub clear_error: Option<String>,
+    pub clear_failed: Vec<std::path::PathBuf>,
+    pub clear_partial: bool,
+    pub clear_done_quit: bool,
+    pub exit_on_clear: bool,
+    pub clear_writes_disabled: bool,
+    pub clear_exe_dir_override: Option<std::path::PathBuf>,
     /// 上次写会话的时刻（节流用，Zed 是 100ms，我们 2s 足够）
     pub session_saved_at: f64,
     /// 待弹出的原生对话框（`run_command` 里拿不到 ctx，先记下来，`ui()` 统一弹）
@@ -1976,10 +1988,13 @@ fn load_spell_checker() -> orditex_spell::SpellChecker {
     );
     for dir in candidates {
         if dir.join("en_common.dic").exists() {
-            return orditex_spell::SpellChecker::load(&dir);
+            let sc = orditex_spell::SpellChecker::load(&dir);
+            // 外部/自定义词表优先；读不出来或空文件则回退内置，不让拼写功能变空。
+            if sc.word_count() > 0 { return sc; }
         }
     }
-    orditex_spell::SpellChecker::empty()
+    // 发布物只有 exe，无外置 dict：永远回退内嵌 en_common.dic。
+    orditex_spell::SpellChecker::from_embedded()
 }
 
 /// 报告窗口里显示的文件名
@@ -2419,6 +2434,14 @@ impl OrditexApp {
             ime_allowed_sent: false,
             ime_report_frames: 0,
             hot_exit: std::env::var("ORDITEX_NO_HOT_EXIT").is_err(),
+            clear_confirm_open: false,
+            clear_error: None,
+            clear_failed: Vec::new(),
+            clear_partial: false,
+            clear_done_quit: false,
+            exit_on_clear: true,
+            clear_writes_disabled: false,
+            clear_exe_dir_override: None,
             session_saved_at: 0.0,
             pending_dialog: None,
             new_project_dlg: crate::ui::new_project::NewProjectState::default(),
@@ -2881,6 +2904,14 @@ impl OrditexApp {
             ime_allowed_sent: false,
             ime_report_frames: 0,
             hot_exit: false,
+            clear_confirm_open: false,
+            clear_error: None,
+            clear_failed: Vec::new(),
+            clear_partial: false,
+            clear_done_quit: false,
+            exit_on_clear: false,
+            clear_writes_disabled: false,
+            clear_exe_dir_override: None,
             session_saved_at: 0.0,
             pending_dialog: None,
             new_project_dlg: crate::ui::new_project::NewProjectState::default(),
@@ -4141,6 +4172,7 @@ pub fn default_save_name(doc: &Document) -> String {
 
     /// 把当前状态写成会话文件
     pub fn save_session(&mut self) {
+        if self.clear_writes_disabled { return; }
         if !self.hot_exit {
             return;
         }
@@ -4590,6 +4622,7 @@ pub fn default_save_name(doc: &Document) -> String {
     ///
     /// 节流 1 秒 + 内容没变不写：既让外部拿到的信息够新，又不至于每秒磨盘。
     pub fn write_gui_status(&mut self, now: f64) {
+        if self.clear_writes_disabled { return; }
         if std::env::var("ORDITEX_IPC_LOG").is_ok() && now - self.status_saved_at >= 1.0 {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("orditex-ipc.log") {
@@ -4638,7 +4671,7 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 用户以为改动生效了，下次启动主题/字号/字体/自动保存全部静默回默认（ST-11）。
     pub fn persist_config(&mut self) -> bool {
         // 测试/截图会把配置来回改：别因此改写用户真实的 config.json（原有约定）
-        if std::env::var("ORDITEX_NO_CONFIG_WRITE").is_ok() || !self.persist_to_disk {
+        if self.clear_writes_disabled || std::env::var("ORDITEX_NO_CONFIG_WRITE").is_ok() || !self.persist_to_disk {
             return true;
         }
         match self.config.save() {
@@ -6410,6 +6443,7 @@ pub fn default_save_name(doc: &Document) -> String {
             self.close_confirm.is_some() && self.pending_intent.is_none(),
             ModalLayer::CloseConfirm,
         );
+        add(self.clear_confirm_open, ModalLayer::ClearData);
         v.sort();
         v
     }
@@ -7020,6 +7054,7 @@ impl eframe::App for OrditexApp {
         self.ui(ctx);
         // 拆出去的窗口：同一进程、同一个 GL 上下文，只是多一个原生窗口
         self.draw_detached_windows(ctx);
+        if self.clear_done_quit && self.exit_on_clear { std::process::exit(0); }
     }
 }
 
@@ -7434,6 +7469,7 @@ impl OrditexApp {
 impl OrditexApp {
     /// 真正的每帧逻辑。抽出来是为了能在测试里用合成输入直接跑，不需要真的开窗口。
     pub fn ui(&mut self, ctx: &egui::Context) {
+        if self.clear_done_quit { ctx.request_repaint(); return; }
         self.ui_now = ctx.input(|i| i.time);
         // 动效策略：生产读配置+Windows 显示动画；无头测试/new_for_test 默认 Off 直接终态，显式 override 才播。
         if let Some(p) = self.motion_override {
@@ -7862,6 +7898,7 @@ impl OrditexApp {
         }
         self.process_save_queue(ctx);
         self.draw_close_confirm(ctx);
+        crate::ui::clear_data::draw(ctx, self);
         // 确认窗收掉之后，「刚从拆窗收回来」的标记就过期了（UI-42）：不清的话，
         // 下次关窗会把早就变成普通标签的文档也标成「（拆出窗口）」。
         if self.close_confirm.is_none() {

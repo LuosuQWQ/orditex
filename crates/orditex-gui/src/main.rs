@@ -21,6 +21,9 @@ fn install_panic_logger() {
 }
 
 fn main() -> eframe::Result<()> {
+    // 批D自包含：--install/--register、--uninstall/--unregister 在 eframe/单实例前直接走原生注册表，不启动窗口。
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = orditex_gui::associate::dispatch_args(&args) { std::process::exit(code); }
     install_panic_logger();
     // G5 单实例：第二次启动在这里就把老窗口提到前台并 exit(0)，不再开新窗口。
     // 返回值必须绑到变量上——Guard 一 drop 就等于把名额交出去了。

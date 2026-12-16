@@ -6,6 +6,7 @@
 //! 有 UI 依赖的部分（app / editor）也在库里，只是测试不碰它们。
 
 pub mod app;
+pub mod associate;
 pub mod cjkfmt;
 pub mod config;
 pub mod dialog;

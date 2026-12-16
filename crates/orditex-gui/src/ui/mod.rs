@@ -1,4 +1,5 @@
 pub mod a11y;
+pub mod clear_data;
 pub mod appearance;
 pub mod about;
 pub mod collection;

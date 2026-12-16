@@ -361,6 +361,7 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
             (t("快捷键一览…", "Keyboard shortcuts…"), "", None, MenuAction::Shortcuts),
             (t("首选项…", "Preferences…"), crate::shortcuts::hint("view.prefs"), None, MenuAction::ShowPrefs),
             (t("崩溃日志…", "Crash log…"), "", None, MenuAction::ShowCrashLog),
+            (t("清空用户数据…", "Clear user data…"), "", None, MenuAction::ClearUserData),
             (t("退出", "Quit"), "", None, MenuAction::Quit),
         ],
         // 1 = 文件（完全通用：新建/打开/保存/导出/导入/关闭标签）
@@ -508,6 +509,8 @@ pub enum MenuAction {
     ToggleLineNumbers,
     Quit,
     About,
+    /// 生产危险确认：清空全部已知用户数据（应用数据/已知 .orditex/诊断日志），确认后退出。
+    ClearUserData,
 }
 
 /// 下拉菜单：用 Area 承载，保证置顶且可点
@@ -655,6 +658,7 @@ fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp, which: usize, at: egui::
                 app.palette_focus_pending = true;
             }
             MenuAction::ToggleLang => app.lang = app.lang.toggled(),
+            MenuAction::ClearUserData => app.open_clear_data_dialog(),
             MenuAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             MenuAction::About => app.about_open = true,
         }

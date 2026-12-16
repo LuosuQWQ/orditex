@@ -1,4 +1,4 @@
-# 打包：便携版（zip）+ 文件关联注册脚本。
+﻿# 打包：纯绿色双 exe（orditex.exe + orditex-cli.exe）；安装/卸载关联用 exe --install/--uninstall。
 #   .\scripts\package.ps1            # 打当前版本
 #   .\scripts\package.ps1 -SkipBuild # 复用已有 exe
 param([switch]$SkipBuild)
@@ -31,20 +31,15 @@ try {
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-    Copy-Item "target\release\orditex.exe" (Join-Path $stage "orditex.exe")
-    if (Test-Path "target\release\orditex-cli.exe") { Copy-Item "target\release\orditex-cli.exe" (Join-Path $stage "orditex-cli.exe") }
-    if (Test-Path "assets\orditex.ico") { Copy-Item "assets\orditex.ico" (Join-Path $stage "orditex.ico") }
-    # 拼写词表：运行时从 exe 旁边的 dict/ 找
-    $dict = Join-Path $stage "dict"
-    New-Item -ItemType Directory -Force -Path $dict | Out-Null
-    Copy-Item "crates\orditex-spell\dict\*.dic" $dict -ErrorAction SilentlyContinue
-
-    $readmePath = Join-Path $root "work\pkg-readme.md"
-    $installPath = Join-Path $root "work\pkg-install.ps1"
-    $uninstallPath = Join-Path $root "work\pkg-uninstall.ps1"
-    (Get-Content -Raw -Encoding UTF8 $readmePath).Replace("{VER}", $ver) | Set-Content -Encoding UTF8 -NoNewline (Join-Path $stage "README.md")
-    Copy-Item $installPath (Join-Path $stage "install.ps1")
-    Copy-Item $uninstallPath (Join-Path $stage "uninstall.ps1")
+    # 最终发布只含两个自包含 exe：拼写词表内嵌、图标已嵌入资源、文件关联内建 --install/--uninstall。
+    # 不再携带 dict/ico/README/ps1 等外部资源或脚本。
+    foreach ($name in @("orditex.exe", "orditex-cli.exe")) {
+        $src = Join-Path "target\release" $name
+        if (-not (Test-Path $src)) { throw "缺少发布二进制: $src" }
+        Copy-Item $src (Join-Path $stage $name)
+    }
+    $staged = @(Get-ChildItem -LiteralPath $stage -Force)
+    if ($staged.Count -ne 2 -or ($staged | Where-Object { $_.Extension -ne ".exe" })) { throw "发布目录必须只包含两个 exe" }
 
     $zip = Join-Path $root "out\orditex-$ver-win64.zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }
