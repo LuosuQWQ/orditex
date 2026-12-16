@@ -2199,17 +2199,19 @@ fn pf05_ten_thousand_files_do_not_freeze_the_first_frame() {
         "1 万文件的侧栏首帧花了 {first:?}（应当丢到后台建树，本帧最多等 20ms）"
     );
 
-    // 后台线程建完：再过几帧就该补齐（最多等 10 秒）
+    // 新规格（文件模式只展示当前浏览根一层、不内联树）：后台线程建完只应补齐根层 10 个目录，
+    // 即使测试把旧 expanded 集合填满也不会把 10000 个嵌套文件塞进行表；后台异步扫描本身仍正常完成。
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::time::Instant::now() < deadline && h.app.sidebar.rows.len() < 10_010 {
+    while std::time::Instant::now() < deadline && h.app.sidebar.rows.len() < 10 {
         std::thread::sleep(std::time::Duration::from_millis(20));
         h.frame(Vec::new());
     }
     assert_eq!(
         h.app.sidebar.rows.len(),
-        10_010,
-        "后台建完要补齐所有行（10 个目录 + 10000 个文件）"
+        10,
+        "后台建完只补齐当前根一层（10 个目录）；嵌套 10000 个文件不内联展开"
     );
+    assert!(h.app.sidebar.rows.iter().all(|r| r.kind == lumen_gui::sidebar::RowKind::Folder && !r.has_children && !r.expanded), "文件模式文件夹行不再声明可展开 chevron");
     let _ = std::fs::remove_dir_all(&root);
 }
 

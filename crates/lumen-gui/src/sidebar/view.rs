@@ -261,7 +261,12 @@ pub fn header(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         for (i, m) in available.iter().enumerate() {
             let on = *m == app.sidebar.mode();
             let cx = rect.left() + cell_w * (i as f32 + 0.5);
-            let hit = Rect::from_min_size(egui::pos2(cx - cell_w * 0.5, rect.top()), Vec2::new(cell_w, h));
+            let mut hit = Rect::from_min_size(egui::pos2(cx - cell_w * 0.5, rect.top()), Vec2::new(cell_w, h));
+            // 文件模式的左右返回箭头与模式页签共用顶栏两端：页签命中区给箭头让出两端 24px，否则 ‹/› 点了会误切模式。
+            if app.sidebar.mode() == Mode::Files {
+                hit.min.x += 24.0;
+                hit.max.x -= 24.0;
+            }
             // 模式页签（文件 / 目录 / 工程）：Tab + 名字 + 选中态
             let resp = a11y::interact_with(
                 ui,
@@ -454,6 +459,10 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     let mut tail_clicked: Option<String> = None;
     let mut right_clicked: Option<(Row, egui::Pos2)> = None;
     let mut stitch_clicked: Option<Row> = None;
+    // A：文件模式文件夹「单击只选中、双击才进入目录」。工程 Binder 不设置这两个变量，仍按原逻辑展开/双击重命名。
+    let mut file_select_only: Option<String> = None;
+    let mut enter_file_dir: Option<Row> = None;
+    let file_browser = app.sidebar.mode() == Mode::Files;
 
     for i in first..last {
         let row = app.sidebar.rows[i].clone();
@@ -521,7 +530,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
 
         // 展开箭头
         let mut chevron_hit = false;
-        if row.has_children {
+        if row.has_children && !file_browser {
             let chev = Rect::from_center_size(egui::pos2(x0 - 2.0, row_rect.center().y), Vec2::new(14.0, 14.0));
             // 展开三角：名字带文件名（一排三角分不清展的是哪一行），展开态也交给树
             let ch = a11y::interact_with(
@@ -880,15 +889,26 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 app.sidebar.last_click_at = now;
             }
         }
+        // A：文件浏览器里文件夹的双击优先解释为「进入目录」，绝不能进重命名；单击只选中高亮。
+        if is_double && file_browser && row.kind == RowKind::Folder {
+            app.sidebar.last_click_key.clear();
+            enter_file_dir = Some(row.clone());
+            continue;
+        }
         if is_double && matches!(row.kind, RowKind::Doc | RowKind::Folder) {
-            // 只进入重命名，不顺手把文档也打开（e2e-new 观察到的 tabs=2）
+            // 工程 Binder 的文件夹/文档（以及文件模式的文档）双击：沿用原重命名行为，不顺手打开文档。
             let name = row.title.clone();
             app.sidebar.renaming = Some((row.key.clone(), name));
             app.sidebar.rename_blurred = false;
             app.sidebar.rename_focused = false;
             continue;
         } else if resp.clicked() && !chevron_hit {
-            clicked = Some(row.key.clone());
+            if file_browser && row.kind == RowKind::Folder {
+                // 文件模式单击文件夹：仅 selected，不 open_row/toggle/改名/进入。
+                file_select_only = Some(row.key.clone());
+            } else {
+                clicked = Some(row.key.clone());
+            }
         }
         // 右键这一行：菜单内容由 `actions::menu_for` 决定（纯函数）
         if resp.secondary_clicked() {
@@ -896,25 +916,50 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
                 right_clicked = Some((row.clone(), p));
             }
         }
+        // 可拖：普通未锁文档/外部文件（原有）；R3 归档里的普通文档也可拖出还原（归档无锁定概念）。
+        let drag_archived_doc = row.kind == RowKind::Doc && row.archived;
         if resp.drag_started()
-            && matches!(row.kind, RowKind::Doc | RowKind::External)
-            && !row.archived
-            && !row.locked
             && row.kind != RowKind::Archive
             && row.key != crate::ui::trash::TRASH_KEY
+            && (drag_archived_doc || (matches!(row.kind, RowKind::Doc | RowKind::External) && !row.archived && !row.locked))
         {
-            // 只拖普通未锁文档；文件夹/普通文档可作落点，归档/锁定/回收站特殊节点不可拖不可落。
             drag_started = Some((row.key.clone(), row_rect.center()));
         }
         // 落点判定（拖动中）
         if let Some(drag) = &app.sidebar.drag {
             if drag.active && resp.hovered() {
-                // 空文件夹也可以作落点；归档/锁定/回收站不作落点。
-                let into = row.kind == RowKind::Folder && !row.archived && row.key != crate::ui::trash::TRASH_KEY;
+                // 拖拽源分类：普通可归档文档 / 归档里待还原文档。
+                let (src_archived_doc, src_normal, src_can_archive) = app
+                    .sidebar
+                    .rows
+                    .iter()
+                    .find(|r| r.key == drag.key)
+                    .map(|r| {
+                        (
+                            r.kind == RowKind::Doc && r.archived,
+                            matches!(r.kind, RowKind::Doc | RowKind::External) && !r.archived && !r.locked,
+                            r.kind == RowKind::Doc && !r.archived && !r.locked,
+                        )
+                    })
+                    .unwrap_or((false, false, false));
+                // 普通非归档文件夹可作落点（空文件夹也可以）；回收站不作落点。
+                let target_plain_folder = row.kind == RowKind::Folder && !row.archived && row.key != crate::ui::trash::TRASH_KEY;
+                let target_archive = row.kind == RowKind::Archive && row.key == lumen_store::Project::archive_root();
                 // 文件模式没有清单排序：只允许把文件拖进文件夹（或空白根区移回根）；工程 Binder 仍可插到文档前排序。
                 let plain_files = app.project.is_none() && app.sidebar.mode() == Mode::Files;
-                let valid_drop = (row.kind == RowKind::Folder && !row.archived && row.key != crate::ui::trash::TRASH_KEY)
-                    || (!plain_files && matches!(row.kind, RowKind::Doc | RowKind::External) && !row.archived && !row.locked);
+                let target_orderable = !plain_files && matches!(row.kind, RowKind::Doc | RowKind::External) && !row.archived && !row.locked;
+                // R3：普通文档可拖入归档箱；归档文档只能拖到普通文件夹（还原），拖到根区另由 ROOT_DROP 处理。
+                let valid_drop = if plain_files {
+                    target_plain_folder
+                } else if src_archived_doc {
+                    target_plain_folder
+                } else {
+                    (target_plain_folder && src_normal)
+                        || (target_archive && src_can_archive)
+                        || (target_orderable && src_normal)
+                };
+                // 进文件夹/归档箱都是「放入」描边；文档前排序才画插入线。归档内部其它节点不接受还原，不给提示。
+                let into = target_plain_folder || (target_archive && src_can_archive);
                 if valid_drop { drop_into = Some((row.key.clone(), into)); }
                 // 落点提示线
                 // 落点反馈可用 motion 短过渡：墨色线/框在 90ms 内加深到位；Off 立即满浓度。
@@ -999,6 +1044,12 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
     }
     if let Some(row) = stitch_clicked {
         app.stitch_ctrl_click_row(&row);
+    }
+    if let Some(k) = file_select_only {
+        app.sidebar.selected = Some(k);
+    }
+    if let Some(row) = enter_file_dir {
+        enter_file_directory(app, &row);
     }
     if let Some(k) = toggled {
         // 折叠/展开视为离开预览上下文：脏则先问；取消时保持原展开态与预览。
@@ -1135,6 +1186,10 @@ fn row_tail_width(row: &Row, binder_mode: bool, hovered: bool) -> f32 {
 pub fn tail_icon_for(row: &Row, project_mode: bool, hovered: bool) -> Option<super::actions::TailIcon> {
     // 最新方向：工程模式普通文档悬停显示归档图标；锁定一直显示锁且不可点；文件模式不画尾标（右键删除即可）。
     if !project_mode {
+        return None;
+    }
+    // 归档没有锁定概念：归档箱/归档内任何行（即使旧 Row 快照带 locked=true）不画锁/解锁尾标。
+    if row.archived || row.kind == RowKind::Archive {
         return None;
     }
     if row.locked && matches!(row.kind, RowKind::Doc | RowKind::Missing | RowKind::External) {
@@ -1311,6 +1366,41 @@ pub(crate) fn chevron(p: &egui::Painter, c: egui::Pos2, open: bool, color: egui:
     };
     p.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
 }
+/// A：文件模式双击文件夹 → 进入它为新的浏览根。旧根压进 `forward`（右侧 › 可返回），
+/// 清选中/新根展开态并强制重扫；只换文件浏览器根，不关闭任何已打开标签、不改工程 manifest。
+pub fn enter_file_directory(app: &mut LumenApp, row: &Row) {
+    if row.kind != RowKind::Folder || app.sidebar.mode() != Mode::Files {
+        return;
+    }
+    let dest = row
+        .path
+        .clone()
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            let old = app.sidebar.browse.clone().or_else(|| app.sidebar_root()).unwrap_or_default();
+            old.join(&row.key)
+        });
+    if !dest.is_dir() {
+        app.last_error = Some(format!("文件夹不在了：{}", dest.display()));
+        return;
+    }
+    let old_root = app.sidebar.browse.clone().or_else(|| app.sidebar_root());
+    if let Some(old) = old_root {
+        if old != dest {
+            app.sidebar.forward.push(old);
+        }
+    }
+    app.sidebar.browse = Some(dest);
+    app.sidebar.selected = None;
+    app.sidebar.expanded.clear();
+    app.sidebar.renaming = None;
+    app.sidebar.last_click_at = -10.0;
+    app.sidebar.last_click_key.clear();
+    app.sidebar.pending_rows = None;
+    app.sidebar.scroll = 0.0;
+    app.sidebar.invalidate();
+}
+
 /// 打开一行：文档进标签，文件夹就展开
 pub fn open_row(app: &mut LumenApp, key: &str) {
     let row = app.sidebar.rows.iter().find(|r| r.key == key).cloned();
@@ -1405,11 +1495,50 @@ pub fn apply_drop(app: &mut LumenApp, src: &str, target: &str, into: bool) {
         apply_drop_files(app, src, target, now);
         return;
     }
-    if lumen_store::project::is_archived_path(src) || lumen_store::project::is_archived_path(target) || src == crate::ui::trash::TRASH_KEY || target == crate::ui::trash::TRASH_KEY {
+    if src == crate::ui::trash::TRASH_KEY || target == crate::ui::trash::TRASH_KEY {
         app.sidebar.toast("归档/回收站特殊节点不能拖拽", now);
         return;
     }
     let Some(src_row) = app.sidebar.rows.iter().find(|r| r.key == src).cloned() else { app.sidebar.toast("找不到要移动的文档", now); return; };
+    // R3 归档拖入/拖出：先于普通移动的归档拒绝分流。
+    if src_row.archived {
+        // 只有归档里的普通文档可以拖出；目标是根区或普通非归档文件夹才处理，其它目的（普通文档/归档自身或内部）拒绝且零改动。
+        if src_row.kind != RowKind::Doc {
+            app.sidebar.toast("只有归档里的文档可以还原", now);
+            return;
+        }
+        if target == ROOT_DROP {
+            super::actions::restore_archived_to_drop(app, src, None, now);
+            return;
+        }
+        let Some(trow) = app.sidebar.rows.iter().find(|r| r.key == target).cloned() else { app.sidebar.toast("找不到落点", now); return; };
+        if trow.kind == RowKind::Folder && !trow.archived && !lumen_store::project::is_archived_path(target) {
+            super::actions::restore_archived_to_drop(app, src, Some(target), now);
+            return;
+        }
+        // 归档文档拖到归档自身/内部节点/普通文档/锁定节点：不是合法还原目的，明确拒绝（不弹落点，不改任何东西）。
+        app.sidebar.toast("归档文档只能拖到普通文件夹或空白根区还原", now);
+        return;
+    }
+    if lumen_store::project::is_archived_path(src) {
+        app.sidebar.toast("归档/回收站特殊节点不能拖拽", now);
+        return;
+    }
+    if target != ROOT_DROP {
+        let Some(trow) = app.sidebar.rows.iter().find(|r| r.key == target).cloned() else { app.sidebar.toast("找不到落点", now); return; };
+        if trow.kind == RowKind::Archive && trow.key == lumen_store::Project::archive_root() {
+            // 普通未锁文档拖入归档箱 → 复用真实归档动作（移入 .lumen/archive、manifest archived/origins、rescan、标签跟随）。
+            if src_row.kind == RowKind::Doc && !src_row.locked && !src_row.archived {
+                super::actions::archive_row(app, src, now);
+            }
+            return;
+        }
+        if trow.locked || trow.archived || lumen_store::project::is_archived_path(target) {
+            // 拖普通文档到归档内部普通文件/目录不归档，也不当作普通移动。
+            app.sidebar.toast("不能移入锁定/归档的节点", now);
+            return;
+        }
+    }
     if src_row.locked || src_row.archived || !matches!(src_row.kind, RowKind::Doc | RowKind::External) {
         app.sidebar.toast("这份文档不能拖动（锁定/归档/文件夹）", now);
         return;
@@ -1418,10 +1547,6 @@ pub fn apply_drop(app: &mut LumenApp, src: &str, target: &str, into: bool) {
     let mut target_is_folder = false;
     if !is_root {
         let Some(trow) = app.sidebar.rows.iter().find(|r| r.key == target).cloned() else { app.sidebar.toast("找不到落点", now); return; };
-        if trow.locked || trow.archived {
-            app.sidebar.toast("不能移入锁定/归档的节点", now);
-            return;
-        }
         target_is_folder = trow.kind == RowKind::Folder;
     }
     let old_abs = app.project.as_ref().map(|p| p.root().join(src.replace('/', std::path::MAIN_SEPARATOR_STR)));
@@ -1515,7 +1640,9 @@ fn apply_drop_files(app: &mut LumenApp, src: &str, target: &str, now: f64) {
     // 浏览根在拖拽途中被换掉/指向别处时宁可不移动，避免把文件搬出当前可视目录树。
     let old_key = src_path.strip_prefix(&root).ok().map(|p| p.to_string_lossy().replace('\\', "/"));
     let dest_dir = if target == ROOT_DROP {
-        root.clone()
+        // 文件模式空白根区：回到进入子目录前的顶层浏览根（forward 里最早记录），没有历史时就是当前根。
+        // 这样新扁平浏览模式下「双击进目录 → 把文件拖到空白处」仍能移回原来的顶层根，而不是原地 no-op。
+        app.sidebar.forward.first().cloned().filter(|p| p.is_dir()).unwrap_or_else(|| root.clone())
     } else {
         let Some(trow) = app.sidebar.rows.iter().find(|r| r.key == target).cloned() else {
             app.sidebar.toast(if zh { "找不到目标文件夹" } else { "Destination folder was not found" }, now);

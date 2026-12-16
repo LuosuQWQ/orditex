@@ -79,16 +79,24 @@ fn file_mode_drag_moves_into_folder_and_back_to_root_without_losing_open_tab() {
     assert!(!dir.join(".lumen").join("project.json").exists(), "不创建工程 manifest");
 
     h.settle(8);
+    // 新规格：文件模式只显示当前浏览根一层、不内联展开；移入「卷」后原根只应还有文件夹行，旧位置文件消失。
     let keys: Vec<String> = h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect();
-    assert_eq!(keys, vec!["卷".to_string(), "卷/note.md".to_string()], "重扫后文件显示在新文件夹下，旧位置消失");
+    assert_eq!(keys, vec!["卷".to_string()], "当前根只显示一层，移入卷的 note.md 不再内联在根行里");
     assert!(!keys.iter().any(|k| k == "note.md"));
-
-    // 拖到列表空白根区 → 移回浏览根。
-    apply_drop(&mut h.app, "卷/note.md", ROOT_DROP, false);
+    // 进入卷（新规格靠双击切换浏览根）后能看到移入的文件；再从文件浏览根拖到空白根区。
+    h.app.sidebar.browse = Some(folder.clone());
+    h.app.sidebar.forward.push(dir.clone()); // 模拟双击进入时压入旧顶层根
+    h.app.sidebar.invalidate();
+    h.settle(8);
+    let keys_in: Vec<String> = h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect();
+    assert!(keys_in.contains(&"note.md".to_string()), "进入卷后显示其直接内容：{keys_in:?}");
+    apply_drop(&mut h.app, "note.md", ROOT_DROP, false);
     assert_eq!(std::fs::read_to_string(&old).unwrap(), "hello 文件模式");
     assert!(!new.exists());
     assert_eq!(h.app.doc().path.as_deref(), Some(old.as_path()));
     assert_eq!(h.app.recent_files[0].path, old.to_string_lossy());
+    h.app.sidebar.browse = Some(dir.clone());
+    h.app.sidebar.invalidate();
     h.settle(8);
     let keys: Vec<String> = h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect();
     assert!(keys.contains(&"note.md".to_string()), "移回根后应重新可见");

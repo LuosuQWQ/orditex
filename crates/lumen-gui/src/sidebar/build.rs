@@ -136,8 +136,8 @@ fn walk_manifest(
             favorite: n.meta.favorite,
             path: Some(PathBuf::from(&n.path)),
             prev_sibling: prev_key.clone(),
-            archived: n.meta.archived,
-            locked: n.meta.locked,
+            archived: n.meta.archived || is_archive,
+            locked: n.meta.locked && !n.meta.archived && !lumen_store::project::is_archived_path(&n.path),
         });
         let _ = missing;
         if has_children && is_open {
@@ -179,7 +179,7 @@ fn status_filtered_rows(root: &Path, nodes: &[lumen_core::layout::ManifestNode],
             path: Some(PathBuf::from(&n.path)),
             prev_sibling: None,
             archived: n.meta.archived,
-            locked: n.meta.locked,
+            locked: n.meta.locked && !n.meta.archived && !lumen_store::project::is_archived_path(&n.path),
         });
     }
 }
@@ -277,7 +277,13 @@ fn file_rows_async(app: &mut LumenApp) -> Option<Vec<Row>> {
     std::thread::spawn(move || {
         let mut out = Vec::new();
         let mut seen = 0usize;
-        walk_dir(&root2, &root2, 0, &exp2, &mut out, &mut seen);
+        // 文件浏览器只展示当前浏览根一层；不再内联展开子树（进入目录靠双击切换 browse 根）。
+        let _ = &exp2;
+        let no_expand = std::collections::HashSet::new();
+        walk_dir(&root2, &root2, 0, &no_expand, &mut out, &mut seen);
+        for r in out.iter_mut() {
+            if r.kind == RowKind::Folder { r.has_children = false; r.expanded = false; }
+        }
         let _ = tx.send(out);
     });
     // 再等 20ms：小目录（测试夹具、普通工程）这一帧就能拿到
@@ -306,10 +312,15 @@ fn file_rows(app: &mut LumenApp) -> Vec<Row> {
             r
         }
     };
-    let expanded = app.sidebar.expanded.clone();
+    let _expanded = app.sidebar.expanded.clone();
     let mut out = Vec::new();
     let mut seen = 0usize;
-    walk_dir(&root, &root, 0, &expanded, &mut out, &mut seen);
+    // 文件浏览器只展示当前浏览根一层；文件夹行不画/不响应展开 chevron。
+    let no_expand = std::collections::HashSet::new();
+    walk_dir(&root, &root, 0, &no_expand, &mut out, &mut seen);
+    for r in out.iter_mut() {
+        if r.kind == RowKind::Folder { r.has_children = false; r.expanded = false; }
+    }
     out
 }
 
@@ -477,6 +488,7 @@ fn toc_rows(app: &mut LumenApp) -> Vec<Row> {
 /// 打开工程：目录里有 project.json 才算工程，否则只当普通目录
 pub fn open_project(root: &Path) -> Option<Project> {
     if lumen_store::project::manifest_path(root).exists() {
+        // Project::open 内部规范化归档锁定；若旧 manifest 残留归档 locked=true 会只针对该自愈结果落盘，干净工程不重写。
         Project::open(root).ok()
     } else {
         None

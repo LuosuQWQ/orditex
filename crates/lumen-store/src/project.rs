@@ -323,6 +323,8 @@ impl Project {
                 .unwrap_or_else(|| "未命名工程".to_string());
             ProjectManifest::new(title, clock::rfc3339(clock::now()))
         };
+        // 旧 manifest 可能残留归档节点的 locked=true：记下是否需要自愈落盘（只有这种情况 open 才写盘，干净工程保持字节不变）。
+        let legacy_archive_lock = manifest_has_archived_lock(&manifest.roots);
         let mut project = Self {
             root,
             manifest,
@@ -331,6 +333,9 @@ impl Project {
             synced: false,
         };
         project.rescan()?;
+        if legacy_archive_lock && project.dirty {
+            let _ = project.save_if_dirty();
+        }
         Ok(project)
     }
 
@@ -398,8 +403,13 @@ impl Project {
     }
 
     /// 节点存在且被用户锁了（docs/32 §四）。
+    /// R3 归档新规：归档区/归档文档没有锁定概念——即使旧 manifest 残留 locked=true 也视为未锁。
     pub fn is_locked(&self, rel: &str) -> bool {
-        self.node(rel).map(|n| n.meta.locked).unwrap_or(false)
+        let rel = normalize_rel(rel);
+        if is_archived_path(&rel) {
+            return false;
+        }
+        self.node(&rel).map(|n| n.meta.locked && !n.meta.archived).unwrap_or(false)
     }
 
     /// 归档区里的文档（`/` 分隔的相对路径，升序）。
@@ -517,6 +527,8 @@ impl Project {
             .ok_or_else(|| LumenError::general(format!("manifest 里没有这一项: {rel}")))?;
         moved.path = dest_rel.clone();
         moved.meta.archived = true;
+        // 归档没有锁定概念：归档动作明确清掉 locked，绝不让归档稿带着锁进归档区。
+        moved.meta.locked = false;
         self.ensure_archive_node();
         if let Some(root) = self.manifest.roots.iter_mut().find(|r| is_archive_path(&r.path)) {
             root.children.push(moved);
@@ -547,8 +559,15 @@ impl Project {
     /// 锁 / 解锁一份文档（写进 manifest，重开工程仍然有效）。
     pub fn set_locked(&mut self, rel: &str, locked: bool) -> Result<()> {
         let rel = normalize_rel(rel);
+        // 归档根、归档内部任何节点（文档/目录）都禁止锁定/解锁写入；不改 manifest、不置 dirty。
+        if is_archived_path(&rel) {
+            return Err(LumenError::general(format!("归档没有锁定状态，不能锁定或解锁：{rel}")));
+        }
         let node = find_node_mut(&mut self.manifest.roots, &rel)
             .ok_or_else(|| LumenError::not_found(format!("manifest 里没有这一项: {rel}")))?;
+        if node.meta.archived {
+            return Err(LumenError::general(format!("归档没有锁定状态，不能锁定或解锁：{rel}")));
+        }
         if node.meta.locked == locked {
             return Ok(());
         }
@@ -626,6 +645,123 @@ impl Project {
         derived_archive_original(&rel)
     }
 
+    /// 归档文档拖出还原到**指定目录**（`None` 或 `Some("")` = 工程根；其它为工程内普通目录相对路径）。
+    ///
+    /// 与右键「还原到原位置」分开：保留归档区里的实际文件名，移动到目标文件夹并追加到 manifest 对应父节点末尾；
+    /// `archived=false / locked=false`，清掉 origins 里这条记录并收掉归档里的空目录。目标已存在同名（磁盘或 manifest）
+    /// 时返回 Conflict，磁盘、归档、origins、manifest 全部保持原样。成功后 `self.dirty = true`，调用方保存。
+    pub fn restore_archived_to(&mut self, archived_rel: &str, dest_dir_rel: Option<&str>) -> Result<ArchiveRestore> {
+        let rel = normalize_rel(archived_rel);
+        if is_archive_path(&rel) {
+            return Err(LumenError::general("归档区本身不是文档，不能还原"));
+        }
+        if !is_archived_path(&rel) {
+            return Err(LumenError::general(format!(
+                "这份文档不在归档区里：{rel}（归档文档的路径形如 {ARCHIVE_DIR}/...）"
+            )));
+        }
+        let node = self
+            .node(&rel)
+            .cloned()
+            .ok_or_else(|| LumenError::not_found(format!("manifest 里没有这一项: {rel}")))?;
+        if node.kind != NodeKind::Doc {
+            return Err(LumenError::general(format!("只有文档能还原：{rel}")));
+        }
+        let dest_dir: Option<String> = match dest_dir_rel {
+            None => None,
+            Some(d) => {
+                let d = normalize_rel(d);
+                if d.is_empty() {
+                    None
+                } else {
+                    if is_archived_path(&d) {
+                        return Err(LumenError::general(format!("不能把归档文档还原进归档区：{d}")));
+                    }
+                    let tn = self.node(&d).ok_or_else(|| LumenError::not_found(format!("目标文件夹不在工程清单里：{d}")))?;
+                    if tn.kind != NodeKind::Folder || tn.meta.archived {
+                        return Err(LumenError::general(format!("还原目标不是普通文件夹：{d}")));
+                    }
+                    Some(d)
+                }
+            }
+        };
+        let fname = rel.rsplit('/').next().unwrap_or(rel.as_str()).to_string();
+        if fname.is_empty() {
+            return Err(LumenError::general(format!("无法确定归档文件名：{rel}")));
+        }
+        let new_rel = match &dest_dir {
+            Some(d) => format!("{d}/{fname}"),
+            None => fname,
+        };
+        let src = self.doc_path(&rel)?;
+        let dest = self.doc_path(&new_rel)?;
+        if dest.exists() {
+            return Err(LumenError::conflict(format!(
+                "目标位置已有同名文件：{new_rel}，拒绝覆盖（归档里的 {rel} 未动）"
+            )));
+        }
+        if self.node(&new_rel).is_some() {
+            return Err(LumenError::conflict(format!("目标位置清单里已有同名节点：{new_rel}，未做任何改动")));
+        }
+        if !src.exists() {
+            return Err(LumenError::not_found(format!("归档文件不在了：{}", src.display())));
+        }
+        let backup = self.clone();
+        let created_parent = match dest.parent() {
+            Some(parent) if !parent.exists() => {
+                ensure_dir(parent)?;
+                true
+            }
+            _ => false,
+        };
+        if let Err(e) = move_file(&src, &dest) {
+            if created_parent {
+                if let Some(parent) = dest.parent() { let _ = std::fs::remove_dir(parent); }
+            }
+            return Err(e);
+        }
+        let Some(mut moved) = take_node(&mut self.manifest.roots, &rel) else {
+            let _ = move_file(&dest, &src);
+            return Err(LumenError::general(format!("manifest 里没有这一项: {rel}")));
+        };
+        moved.path = new_rel.clone();
+        moved.meta.archived = false;
+        moved.meta.locked = false;
+        if moved.title.is_empty() {
+            moved.title = Path::new(&new_rel).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| new_rel.clone());
+        }
+        let title = moved.title.clone();
+        let placed = match &dest_dir {
+            Some(d) => {
+                if let Some(list) = children_list_mut(&mut self.manifest.roots, d) {
+                    list.push(moved);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                self.manifest.roots.push(moved);
+                true
+            }
+        };
+        if !placed {
+            *self = backup;
+            let _ = move_file(&dest, &src);
+            return Err(LumenError::general("还原目标父节点无效，已回滚"));
+        }
+        let mut rest = load_origins(&self.root);
+        if rest.entries.remove(&rel).is_some() {
+            if let Err(e) = save_origins(&self.root, &rest) {
+                *self = backup;
+                let _ = move_file(&dest, &src);
+                return Err(e);
+            }
+        }
+        self.dirty = true;
+        prune_empty_dirs(&self.archive_dir());
+        Ok(ArchiveRestore { from: rel, path: new_rel, title })
+    }
     /// 归档还原（F-24）：把归档区里的文档移回原相对路径，并清掉 manifest 里的 `archived` 标记。
     ///
     /// `archived_rel` 是 manifest 里的归档路径（形如 `.lumen/archive/第一卷/第一章.md`）。
@@ -694,6 +830,7 @@ impl Project {
         let title = moved.title.clone();
         moved.path = original.clone();
         moved.meta.archived = false;
+        moved.meta.locked = false;
         self.reinstate_node(moved, recorded.as_ref().and_then(|o| o.order));
         if recorded.is_some() {
             let mut rest = load_origins(&self.root);
@@ -1349,6 +1486,13 @@ fn take_node(nodes: &mut Vec<ManifestNode>, rel: &str) -> Option<ManifestNode> {
     None
 }
 
+/// 旧 manifest 是否在归档区/归档文档上残留 locked=true（用于 open 时只针对这类自愈落盘）。
+fn manifest_has_archived_lock(nodes: &[ManifestNode]) -> bool {
+    nodes.iter().any(|n| {
+        ((is_archived_path(&n.path) || n.meta.archived) && n.meta.locked) || manifest_has_archived_lock(&n.children)
+    })
+}
+
 /// 把 `archived` 标记按路径重算（归归档区的置真，其余置假）。
 fn normalize_archive_flags(nodes: &mut [ManifestNode]) -> bool {
     let mut changed = false;
@@ -1356,6 +1500,11 @@ fn normalize_archive_flags(nodes: &mut [ManifestNode]) -> bool {
         let want = is_archived_path(&n.path);
         if n.meta.archived != want {
             n.meta.archived = want;
+            changed = true;
+        }
+        // 归档没有锁定概念：旧 manifest 里残留的 locked=true 在加载/规范化时清为 false（置 dirty 待保存）。
+        if want && n.meta.locked {
+            n.meta.locked = false;
             changed = true;
         }
         changed |= normalize_archive_flags(&mut n.children);

@@ -698,7 +698,8 @@ fn archive_folder_context_menu_has_clear_and_delete_with_confirm() {
     assert!(dir.join(".lumen/archive").is_dir(), "「清空归档」不该把文件夹也删了");
     // 清空之后底栏/侧栏仍然能用（没有 panic、没有半截状态）
     h.idle();
-    assert_eq!(h.app.sidebar.footer_hits.ids(), vec!["new_file", "new_dir", "archive", "lock"]);
+    // R3 归档无锁定：归档箱/清空归档后选中归档根，底栏只有三按钮，不再出现 lock/unlock。
+    assert_eq!(h.app.sidebar.footer_hits.ids(), vec!["new_file", "new_dir", "archive"]);
     rm(&dir);
 }
 
@@ -731,15 +732,15 @@ fn archive_folder_gui_has_no_delete_entry_and_dispatching_it_is_noop() {
     rm(&dir);
 }
 
-/// 归档件不参与拖拽排序（拖进拖出只改 manifest 不改文件 → 下次 rescan 就散架）。
+/// R3：归档件可拖出还原到普通文件夹；普通文档可拖入归档箱（都真实搬文件 + 更新 manifest）。
 #[test]
-fn archived_rows_do_not_take_part_in_drag_and_drop() {
+fn archived_rows_take_part_in_new_archive_drag_and_drop() {
     let (dir, mut project) = fixture("drag");
     project.archive("第一卷/第一章.md").unwrap();
     project.save().unwrap();
     let mut h = H::new(1280.0, 800.0);
     with_project(&mut h, project);
-    let before: Vec<String> = h.app.project.as_ref().unwrap().archived_docs();
+    // 归档文档拖到普通文件夹「第一卷」→ 真正移到该目录，归档清单空、磁盘文件归位。
     lumen_gui::sidebar::view::apply_drop(
         &mut h.app,
         ".lumen/archive/第一卷/第一章.md",
@@ -747,22 +748,16 @@ fn archived_rows_do_not_take_part_in_drag_and_drop() {
         true,
     );
     h.idle();
-    assert_eq!(
-        h.app.project.as_ref().unwrap().archived_docs(),
-        before,
-        "归档件被拖动了"
-    );
-    assert!(
-        dir.join(".lumen/archive/第一卷/第一章.md").exists(),
-        "归档件在磁盘上被搬走了"
-    );
-    // 拖进归档区同样不行（会把普通文档的节点塞进归档区、文件却留在原地）
+    assert!(h.app.project.as_ref().unwrap().archived_docs().is_empty(), "归档文档应已从归档拖出");
+    assert!(dir.join("第一卷/第一章.md").exists(), "拖出后文件真实落到普通文件夹");
+    assert!(!dir.join(".lumen/archive/第一卷/第一章.md").exists(), "归档区旧文件移走");
+    // 普通文档拖进归档箱 → 走 archive_row 真归档。
     lumen_gui::sidebar::view::apply_drop(&mut h.app, "第一卷/第二章.md", ".lumen/archive", true);
     h.idle();
-    assert!(
-        dir.join("第一卷/第二章.md").exists(),
-        "普通文档被拖进归档区了（文件没搬，manifest 却改了）"
-    );
+    assert!(!dir.join("第一卷/第二章.md").exists(), "普通文档应真实移入归档区");
+    let moved = dir.join(".lumen/archive/第一卷/第二章.md");
+    assert!(moved.exists(), "归档后文件在 .lumen/archive 下");
+    assert!(h.app.project.as_ref().unwrap().node(".lumen/archive/第一卷/第二章.md").is_some());
     rm(&dir);
 }
 

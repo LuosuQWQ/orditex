@@ -208,9 +208,9 @@ fn cross_parent_drag_into_folder_out_to_root_reorders_and_syncs_tabs() {
     let _ = h.settle(2);
     assert!(dir.join("卷/丁.md").is_file() && !dir.join("丁.md").exists(), "锁定文档不能拖出");
     assert!(h.app.sidebar.toast.as_ref().map(|(m, _)| m.contains("不能拖动")).unwrap_or(false), "拒绝应可见：{:?}", h.app.sidebar.toast);
-    // 归档/特殊节点不可拖不可落。
+    // R3 新规：真实归档节点可拖出到根区还原（由 product_archive_drag 专项覆盖）；不存在的幽灵归档路径仍必须被拒绝且可见提示。
     apply_drop(&mut h.app, ".lumen/archive/x.md", ROOT_DROP, false);
-    assert!(h.app.sidebar.toast.as_ref().map(|(m, _)| m.contains("不能拖拽")).unwrap_or(false));
+    assert!(h.app.sidebar.toast.as_ref().map(|(m, _)| m.contains("找不到") || m.contains("不能") || m.contains("无法")).unwrap_or(false), "{:?}", h.app.sidebar.toast);
     assert!(!dir.join("x.md").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

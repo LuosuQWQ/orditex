@@ -239,7 +239,7 @@ fn existing_default_directory_or_regular_file_autosuggests_number_and_enter_crea
     let mut e = H::new(); e.app.lang = lumen_gui::i18n::Lang::En; e.app.config.last_new_project_parent = Some(p4.to_string_lossy().into_owned());
     e.app.new_project(&e.ctx); let out_en = e.settle(4);
     assert_eq!(e.app.new_project_dlg.name, "Untitled project (1).lumen");
-    let notice_en = e.app.new_project_dlg.notice.clone().unwrap_or_default(); assert!(notice_en.contains("already exists") && notice_en.contains("new name has been suggested") && notice_en.contains("(1)"), "{notice_en}");
+    let notice_en = e.app.new_project_dlg.notice.clone().unwrap_or_default(); assert!(notice_en.contains("name is taken") && notice_en.contains("a new name is filled in") && notice_en.contains("(1)"), "{notice_en}");
     assert!(e.app.new_project_dlg.can_submit);
     let etxt = painted(&out_en); for bad in ["未命名工程", "已有同名工程", "（"] { assert!(!etxt.contains(bad), "英文对话框泄漏中文/全角 {bad}"); }
     e.tap(Key::Enter); let _ = e.settle(5);

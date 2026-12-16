@@ -65,15 +65,22 @@ impl FooterBtn {
 /// - 工程模式：新建文件 / 新建文件夹 / **归档** / **锁定**（#4 底栏不设删除；#8 底栏有锁定）
 /// - 目录模式（epub 章节）：一个都不给——这里没有可建可删的东西
 pub fn footer_buttons(mode: Mode, locked_selected: bool) -> Vec<FooterBtn> {
+    footer_buttons_for(mode, locked_selected, false)
+}
+
+/// 带归档态过滤的底栏按钮表：归档根或归档文档被选中时 `hide_lock=true`，
+/// 工程模式只保留 新建文件/新建目录/归档，**不出现 Lock/Unlock**；普通文档/普通文件夹仍走原四按钮。
+pub fn footer_buttons_for(mode: Mode, locked_selected: bool, hide_lock: bool) -> Vec<FooterBtn> {
     match mode {
         Mode::Files => vec![FooterBtn::NewFile, FooterBtn::NewDir, FooterBtn::Delete],
         // 最新方向：工程模式恢复归档——底栏提供归档按钮（文件模式只有新建/删除）。
-        Mode::Binder => vec![
-            FooterBtn::NewFile,
-            FooterBtn::NewDir,
-            FooterBtn::Archive,
-            if locked_selected { FooterBtn::Unlock } else { FooterBtn::Lock },
-        ],
+        Mode::Binder => {
+            let mut v = vec![FooterBtn::NewFile, FooterBtn::NewDir, FooterBtn::Archive];
+            if !hide_lock {
+                v.push(if locked_selected { FooterBtn::Unlock } else { FooterBtn::Lock });
+            }
+            v
+        }
         Mode::Toc => Vec::new(),
     }
 }
@@ -292,13 +299,24 @@ pub fn footer(ui: &mut egui::Ui, rect: Rect, h: f32, app: &mut LumenApp) {
 
     let zh = app.lang == crate::i18n::Lang::Zh;
     // 选中的那一行锁没锁：决定第 4 个按钮是「锁定」还是「解锁」
-    let locked_selected = app
+    // 归档没有锁定概念：选中归档根或归档里的文档时，底栏不出现 Lock/Unlock（普通节点仍按原锁定态切换）。
+    let archive_selected = app
         .sidebar
         .selected
         .as_ref()
-        .and_then(|k| app.project.as_ref().map(|p| p.is_locked(k)))
+        .map(|k| {
+            app.sidebar.rows.iter().find(|r| &r.key == k).map(|r| r.archived || r.kind == RowKind::Archive).unwrap_or(false)
+                || lumen_store::project::is_archived_path(k)
+        })
         .unwrap_or(false);
-    let buttons = footer_buttons(app.sidebar.mode(), locked_selected);
+    let locked_selected = !archive_selected
+        && app
+            .sidebar
+            .selected
+            .as_ref()
+            .and_then(|k| app.project.as_ref().map(|p| p.is_locked(k)))
+            .unwrap_or(false);
+    let buttons = footer_buttons_for(app.sidebar.mode(), locked_selected, archive_selected);
     let mut hits = FooterHits { bar, ..Default::default() };
     if buttons.is_empty() {
         app.sidebar.footer_hits = hits;
@@ -478,6 +496,10 @@ pub fn archive_row(app: &mut LumenApp, key: &str, now: f64) -> bool {
         app.last_error = Some(if zh { "先打开一个工程".into() } else { "No project open".to_string() });
         return false;
     }
+    if lumen_store::project::is_archived_path(key) {
+        app.last_error = Some(if zh { "这份文档已经在归档里".into() } else { "This document is already archived".to_string() });
+        return false;
+    }
     // 先在 manifest 里确认这一行是能归档的文档
     let (ok, why) = {
         let p = app.project.as_ref().expect("project");
@@ -531,11 +553,69 @@ pub fn archive_row(app: &mut LumenApp, key: &str, now: f64) -> bool {
     }
 }
 
+/// 把归档文档拖出还原到指定普通目录（`None` = 工程根）。成功：文件真实移位、manifest 脱离归档并追加到目标父节点末尾、
+/// origins 清理、旧空目录收掉、已开标签 retarget、rescan/保存、目标文件夹展开、选中新位置。
+/// 失败（尤其目标同名冲突）：底层零改动，这里只给可见错误/提示，不覆盖任何已有文件。
+pub fn restore_archived_to_drop(app: &mut LumenApp, key: &str, dest_dir: Option<&str>, now: f64) -> bool {
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    let Some(root) = app.project.as_ref().map(|p| p.root().to_path_buf()) else {
+        app.last_error = Some(if zh { "先打开一个工程".into() } else { "No project open".to_string() });
+        return false;
+    };
+    let old_abs = root.join(key.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let res = app.project.as_mut().expect("project").restore_archived_to(key, dest_dir);
+    match res {
+        Ok(rest) => {
+            let new_abs = root.join(rest.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if old_abs != new_abs {
+                retarget_open_docs(app, &old_abs, &new_abs);
+            }
+            app.last_error = None;
+            rescan_project(app);
+            if let Some(dir) = dest_dir {
+                if !dir.is_empty() {
+                    app.sidebar.expanded.insert(dir.to_string());
+                }
+            }
+            app.sidebar.selected = Some(rest.path.clone());
+            app.sidebar.invalidate();
+            toast(
+                app,
+                if zh { format!("已从归档还原到 {}", rest.path) } else { format!("Restored from Archive to {}", rest.path) },
+                now,
+            );
+            true
+        }
+        Err(e) => {
+            let msg = if zh { format!("无法从归档还原：{e}") } else { format!("Could not restore from Archive: {e}") };
+            app.last_error = Some(msg.clone());
+            toast(app, msg, now);
+            false
+        }
+    }
+}
+
 /// 锁 / 解锁一份文档（用户 #8）。锁上之后：不能编辑、不能归档。
 pub fn set_locked(app: &mut LumenApp, key: &str, locked: bool, now: f64) -> bool {
     let zh = app.lang == crate::i18n::Lang::Zh;
     if app.project.is_none() {
         app.last_error = Some(if zh { "先打开一个工程".into() } else { "No project open".to_string() });
+        return false;
+    }
+    let archive_target = {
+        let p = app.project.as_ref().expect("project");
+        lumen_store::project::is_archived_path(key)
+            || p.node(key).map(|n| n.meta.archived).unwrap_or(false)
+            || app.sidebar.rows.iter().find(|r| r.key == key).map(|r| r.archived || r.kind == RowKind::Archive).unwrap_or(false)
+    };
+    if archive_target {
+        let msg = if zh {
+            "归档中的内容没有锁定状态，不能锁定或解锁".to_string()
+        } else {
+            "Archived items have no lock state and cannot be locked or unlocked".to_string()
+        };
+        app.last_error = Some(msg.clone());
+        toast(app, msg, now);
         return false;
     }
     let Some(project) = app.project.as_mut() else { return false };
