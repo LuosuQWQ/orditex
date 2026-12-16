@@ -1,4 +1,4 @@
-﻿# 打包：便携版（zip）+ 文件关联注册脚本。
+# 打包：便携版（zip）+ 文件关联注册脚本。
 #   .\scripts\package.ps1            # 打当前版本
 #   .\scripts\package.ps1 -SkipBuild # 复用已有 exe
 param([switch]$SkipBuild)
@@ -42,7 +42,7 @@ try {
     $readmePath = Join-Path $root "work\pkg-readme.md"
     $installPath = Join-Path $root "work\pkg-install.ps1"
     $uninstallPath = Join-Path $root "work\pkg-uninstall.ps1"
-    Copy-Item $readmePath (Join-Path $stage "README.md")
+    (Get-Content -Raw -Encoding UTF8 $readmePath).Replace("{VER}", $ver) | Set-Content -Encoding UTF8 -NoNewline (Join-Path $stage "README.md")
     Copy-Item $installPath (Join-Path $stage "install.ps1")
     Copy-Item $uninstallPath (Join-Path $stage "uninstall.ps1")
 
