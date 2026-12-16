@@ -111,8 +111,12 @@ fn walk_manifest(
         let is_open = expanded.contains(&n.path);
         // 归档区（`.orditex/archive`）是**特殊目录**，不是普通目录（docs/32 §二）
         let is_archive = orditex_store::project::is_archive_path(&n.path);
-        // 磁盘上找不到（manifest 有、文件没了）→ 标出来，不隐藏
-        let missing = !root.join(&n.path).exists() && n.kind != orditex_core::layout::NodeKind::Folder;
+        let exists_on_disk = root.join(&n.path).exists();
+        // An externally deleted folder is hidden together with its subtree. Keep its manifest entry (and
+        // metadata/order) so a temporarily unavailable drive/folder can return; an explicit F5 refresh
+        // forgets it instead. Missing individual documents stay visible as a red warning.
+        if !exists_on_disk && n.kind == orditex_core::layout::NodeKind::Folder && !is_archive { continue; }
+        let missing = !exists_on_disk;
         out.push(Row {
             key: n.path.clone(),
             title: if n.title.is_empty() { n.path.clone() } else { n.title.clone() },

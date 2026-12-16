@@ -7147,6 +7147,10 @@ pub fn default_save_name(doc: &Document) -> String {
                 self.page_step(1);
             }
         }
+        // F5 刷新侧栏：重新读取磁盘，外部删除的文件/文件夹从 Binder 消失（含未保存稿的路径保留）。
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
+            crate::sidebar::actions::refresh_sidebar_from_disk(self);
+        }
         // F11 全屏（对齐视图菜单里的那一项）
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
             self.toggle_fullscreen(ctx);

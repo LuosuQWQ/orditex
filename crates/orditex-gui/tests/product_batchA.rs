@@ -253,7 +253,7 @@ fn sidebar_blank_right_click_creates_at_project_root_and_file_browse_root() {
     let m = h.app.sidebar.menu.clone().expect("空白处右键应弹根菜单");
     assert_eq!(m.key, ROOT_MENU_KEY);
     assert!(h.app.sidebar.row_hits.iter().all(|(_, r)| !r.contains(blank)));
-    assert_eq!(m.items.iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::NewFile, MenuAction::NewFolder]);
+    assert_eq!(m.items.iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::NewFile, MenuAction::NewFolder, MenuAction::Sort]);
     assert_eq!(MenuAction::NewFile.label(true), "新建文件");
     assert_eq!(MenuAction::NewFolder.label(false), "New folder");
     let mr = h.app.sidebar.menu_hits.expect("根菜单矩形");

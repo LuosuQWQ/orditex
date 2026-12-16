@@ -1654,6 +1654,32 @@ pub fn apply_drop(app: &mut OrditexApp, src: &str, target: &str, into: bool) {
     let Some(project) = app.project.as_mut() else { app.sidebar.toast("只有工程模式支持拖拽移动", now); return; };
     let root = project.root().to_path_buf();
     let fname = file_name(src);
+    // 同一父目录内拖到兄弟文档上 = 纯顺序调整：不改磁盘路径，只把 manifest 节点插到目标之前并落盘。
+    // 以前这里因 new_rel == src 直接 return，导致同目录拖拽排序完全无效。
+    if !is_root && !target_is_folder {
+        let src_parent = src.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let target_parent = target.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        if src_parent == target_parent {
+            let backup = project.clone();
+            let Some(node) = remove_node(&mut project.manifest_mut().roots, src) else { app.sidebar.toast("排序失败：清单里找不到源文档", now); return; };
+            if !insert_near(&mut project.manifest_mut().roots, target, false, node) {
+                *project = backup;
+                app.sidebar.toast("排序失败：目标不在同一文件夹", now);
+                return;
+            }
+            project.note_manifest_changed();
+            if let Err(e) = project.save_if_dirty() {
+                *project = backup;
+                app.sidebar.toast(format!("排序没写进磁盘（{e}），已还原"), now);
+                return;
+            }
+            app.last_error = None;
+            app.sidebar.selected = Some(src.to_string());
+            app.sidebar.invalidate();
+            app.sidebar.toast("已调整顺序", now);
+            return;
+        }
+    }
     let new_rel = if is_root {
         fname.clone()
     } else if target_is_folder {

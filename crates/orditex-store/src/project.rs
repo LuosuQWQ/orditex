@@ -987,6 +987,30 @@ impl Project {
         Ok(())
     }
 
+    /// Explicit sidebar refresh: forget missing disk paths reported by the latest rescan. Missing paths that
+    /// contain (or equal) a protected path — e.g. an open dirty document — are retained so unsaved work never
+    /// loses its manifest identity. Archive/excluded nodes never appear in `report.missing`.
+    pub fn forget_missing_except(&mut self, protected: &[String]) -> usize {
+        fn protected_hit(missing: &str, protected: &[String]) -> bool {
+            let prefix = format!("{missing}/");
+            protected.iter().any(|p| p == missing || p.starts_with(&prefix))
+        }
+        let targets: Vec<String> = self.report.missing.iter().filter(|m| !protected_hit(m, protected)).cloned().collect();
+        if targets.is_empty() { return 0; }
+        fn count(n: &ManifestNode) -> usize { 1 + n.children.iter().map(count).sum::<usize>() }
+        fn prune(nodes: &mut Vec<ManifestNode>, targets: &[String], removed: &mut usize) {
+            nodes.retain(|n| {
+                if targets.iter().any(|t| t == &n.path) { *removed += count(n); false } else { true }
+            });
+            for n in nodes.iter_mut() { prune(&mut n.children, targets, removed); }
+        }
+        let mut removed = 0;
+        prune(&mut self.manifest.roots, &targets, &mut removed);
+        self.report.missing.retain(|m| !targets.iter().any(|t| t == m));
+        if removed > 0 { self.dirty = true; }
+        removed
+    }
+
     /// 原子写 `project.json`（tmp → fsync → rename）。只读时返回 `PermissionDenied(5)`。
     pub fn save(&mut self) -> Result<()> {
         let path = manifest_path(&self.root);
@@ -1001,6 +1025,9 @@ impl Project {
         self.dirty = false;
         Ok(())
     }
+
+    /// Mark manifest as needing persistence after callers reorder nodes through `manifest_mut`.
+    pub fn note_manifest_changed(&mut self) { self.dirty = true; }
 
     pub fn save_if_dirty(&mut self) -> Result<bool> {
         if self.dirty {

@@ -475,3 +475,57 @@ fn project_workspace_roundtrip_restores_tabs_active_cursor_and_sidebar_expansion
     assert!(h3.ctx.read_response(egui::Id::new("tab_new")).is_some());
     rm(&dir);
 }
+#[test]
+fn external_folder_deletion_hides_immediately_and_refresh_forgets_manifest_nodes() {
+    let dir = nav_tmp("external-delete-refresh");
+    let gone = "恢复的文件 (10-23-2024, 5-14 PM)";
+    std::fs::create_dir_all(dir.join(gone).join("子资料")).unwrap();
+    std::fs::write(dir.join(gone).join("备忘.md"), "# 备忘\n\n外部删掉了这个文件夹").unwrap();
+    std::fs::write(dir.join(gone).join("子资料/资料.md"), "# 资料\n").unwrap();
+    std::fs::create_dir_all(dir.join("正文")).unwrap();
+    std::fs::write(dir.join("正文/保留.md"), "# 保留\n").unwrap();
+    let _p = orditex_store::Project::create(&dir, "刷新测试").unwrap();
+    let mut h = H::base(); assert!(h.app.open_existing_project_at(&dir)); h.settle(8);
+    assert!(keys(&h).iter().any(|k| k == gone), "folder initially visible: {:?}", keys(&h));
+    std::fs::remove_dir_all(dir.join(gone)).unwrap();
+    // Simulates a rescan on restart without explicit F5: missing folders are hidden, individual docs stay flagged.
+    h.app.project.as_mut().unwrap().rescan().unwrap(); h.app.sidebar.invalidate(); h.settle(4);
+    assert!(!keys(&h).iter().any(|k| k == gone || k.contains("备忘.md") || k.contains("资料.md")), "deleted folder subtree must not remain in sidebar: {:?}", keys(&h));
+    // Explicit refresh (F5) also forgets missing manifest nodes and writes the cleaned manifest.
+    orditex_gui::sidebar::actions::refresh_sidebar_from_disk(&mut h.app); h.settle(4);
+    let manifest = std::fs::read_to_string(dir.join(".orditex/project.json")).unwrap();
+    assert!(!manifest.contains("恢复的文件") && !manifest.contains("备忘.md"), "manifest no longer keeps externally deleted subtree");
+    assert!(keys(&h).iter().any(|k| k.replace('\\', "/") == "正文"), "untouched folders remain: {:?}", keys(&h));
+    assert!(dir.join("正文/保留.md").is_file());
+    rm(&dir);
+}
+
+#[test]
+fn binder_folder_and_root_menus_offer_persistent_sort_modes_and_same_folder_drag_reorders() {
+    use orditex_gui::sidebar::actions::{root_menu_for, sort_project_children, MenuAction, SortMode};
+    assert_eq!(root_menu_for(true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::NewFile, MenuAction::NewFolder, MenuAction::Sort]);
+    assert_eq!(root_menu_for(false).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::NewFile, MenuAction::NewFolder]);
+    let dir = nav_tmp("sort-binder");
+    std::fs::write(dir.join("b.md"), "# B\n\n一二三").unwrap();
+    std::fs::write(dir.join("a.md"), "# A\n\n一二三四五六").unwrap();
+    std::fs::write(dir.join("c.md"), "# C\n\n一").unwrap();
+    let _p = orditex_store::Project::create(&dir, "排序测试").unwrap();
+    let mut h = H::base(); assert!(h.app.open_existing_project_at(&dir)); h.settle(8);
+    let docs = |h: &H| h.app.sidebar.rows.iter().filter(|r| matches!(r.kind, RowKind::Doc)).map(|r| r.title.clone()).collect::<Vec<_>>();
+    assert!(sort_project_children(&mut h.app, orditex_gui::sidebar::actions::ROOT_MENU_KEY, SortMode::NameAsc)); h.settle(3);
+    assert_eq!(docs(&h), vec!["a", "b", "c"], "名称升序按 manifest 持久顺序显示");
+    assert!(sort_project_children(&mut h.app, orditex_gui::sidebar::actions::ROOT_MENU_KEY, SortMode::NameDesc)); h.settle(3);
+    assert_eq!(docs(&h), vec!["c", "b", "a"]);
+    // 同一父目录内把 a 拖到 c 前面：路径不变，仅 manifest 调序并落盘。
+    let before: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    orditex_gui::sidebar::view::apply_drop(&mut h.app, "a.md", "c.md", false); h.settle(4);
+    assert_eq!(docs(&h), vec!["a", "c", "b"], "同目录拖动立即重排，不再因路径相同直接 return");
+    let saved = orditex_store::Project::open(&dir).unwrap();
+    let saved_docs: Vec<String> = saved.manifest().roots.iter().map(|n| n.path.clone()).filter(|p| p.ends_with(".md")).collect();
+    assert_eq!(saved_docs, vec!["a.md", "c.md", "b.md"], "新顺序写进 project.json，重启保持");
+    let after: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(before.len(), after.len(), "调序不移动/不复制磁盘文件");
+    assert!(dir.join("a.md").is_file() && dir.join("b.md").is_file() && dir.join("c.md").is_file());
+    assert!(SortMode::ALL.iter().all(|m| !m.label(true).is_empty() && !m.label(false).is_empty()));
+    rm(&dir);
+}
