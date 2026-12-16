@@ -421,8 +421,13 @@ pub fn draw_close_confirm(ctx: &egui::Context, app: &mut OrditexApp) {
             }
             app.active = app.active.min(app.docs.len().saturating_sub(1));
             if app.docs.is_empty() {
-                app.docs.push(Document::untitled(app.lang));
-                app.active = 0;
+                if app.project.is_some() {
+                    app.reset_project_empty();
+                    if app.hot_exit { app.save_session(); }
+                } else {
+                    app.docs.push(Document::untitled(app.lang));
+                    app.active = 0;
+                }
             }
             if intent == CloseIntent::Quit {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);

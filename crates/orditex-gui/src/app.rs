@@ -3145,37 +3145,46 @@ pub fn default_save_name(doc: &Document) -> String {
         }
     }
 
-    pub fn new_doc(&mut self) {
-        // 工程模式：未命名稿直接落工程根目录（空文件、唯一文件名、绝不覆盖），再作为普通标签打开。
-        if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
-            self.clear_ime();
-            let path = Self::unique_untitled_path(&root, "未命名");
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(f) => {
-                    drop(f);
-                    self.purge_empty_untitled_placeholders();
-                    crate::sidebar::actions::rescan_project(self);
-                    self.open_file_tab_raw(path);
-                    self.sidebar_nav_swap = None;
-                }
-                Err(e) => {
-                    if self.docs.is_empty() { self.reset_project_empty(); }
-                    self.last_error = Some(format!("新建文件失败（{}）：{e}", path.display()));
-                }
+    /// Eagerly create a real root-level `未命名.md` and open it. Used only for first-entry/new-project bootstrap
+    /// and explicit sidebar "new file" style paths. User-facing new-tab actions use the temp-document flow below.
+    fn create_project_untitled_eager(&mut self) {
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else { return; };
+        self.clear_ime();
+        let path = Self::unique_untitled_path(&root, "未命名");
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => {
+                drop(f);
+                self.purge_empty_untitled_placeholders();
+                crate::sidebar::actions::rescan_project(self);
+                self.open_file_tab_raw(path);
+                self.sidebar_nav_swap = None;
             }
-            return;
+            Err(e) => {
+                if self.docs.is_empty() { self.reset_project_empty(); }
+                self.last_error = Some(format!("新建文件失败（{}）：{e}", path.display()));
+            }
         }
-        let n = self.docs.iter().filter(|d| d.path.is_none()).count();
+    }
+
+    /// 新标签统一入口：和文件模式一致，先在内存里创建临时稿（path=None），不立刻写盘。
+    /// 工程模式下首次保存（Ctrl+S / 关闭确认选保存）会直接落盘到工程根的唯一 `未命名*.md`，不必再选位置。
+    pub fn new_doc(&mut self) {
+        if self.project.is_some() {
+            // Drop only old virtual placeholders (welcome ghost / empty-project sentinel); keep other real or temp tabs.
+            let keep = self.docs.get(self.active).map(|d| d.serial);
+            self.docs.retain(|d| !(d.path.is_none() && (d.show_welcome || d.project_empty)));
+            self.active = keep.and_then(|s| self.docs.iter().position(|d| d.serial == s)).unwrap_or_else(|| self.active.min(self.docs.len().saturating_sub(1)));
+        }
+        let n = self.docs.iter().filter(|d| d.path.is_none() && !d.project_empty).count();
         let mut doc = Document::untitled(self.lang);
         doc.show_welcome = false;
         if n > 0 {
             doc.title = format!("{} {}.md", i18n::t(self.lang, Key::Untitled), n);
         }
-        // 之前这里只造了 Document 却**没 push 进 docs**，active 指到最后一个旧文档，
-        // 表现就是"点新建没反应"（用户验收报的 G-10 / H-20）。
         self.clear_ime();
         self.docs.push(doc);
         self.active = self.docs.len() - 1;
+        self.sidebar_nav_swap = None;
     }
 
     /// 编辑菜单 / Ctrl+Z 共用：有文件删除撤销缓冲时先撤销删除，否则撤销当前文稿编辑。
@@ -3231,7 +3240,7 @@ pub fn default_save_name(doc: &Document) -> String {
         self.project.is_some() && self.docs.len() == 1 && self.docs[0].project_empty
     }
 
-    fn reset_project_empty(&mut self) {
+    pub(crate) fn reset_project_empty(&mut self) {
         self.clear_ime();
         self.purge_empty_untitled_placeholders();
         if self.docs.is_empty() {
@@ -3250,7 +3259,7 @@ pub fn default_save_name(doc: &Document) -> String {
         if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
             self.purge_empty_untitled_placeholders();
             let active_in_project = !self.docs.is_empty() && self.doc().path.as_ref().map(|p| p.starts_with(&root)).unwrap_or(false);
-            if !active_in_project { self.new_doc(); }
+            if !active_in_project { self.create_project_untitled_eager(); }
             self.welcome = crate::ui::welcome::WelcomeState::default();
             return;
         }
@@ -3585,11 +3594,16 @@ pub fn default_save_name(doc: &Document) -> String {
                 });
             }
         } else {
-            // 没路径：切到它，让「另存为」把内容写到用户选的位置
+            // 临时稿：工程模式直接落盘到工程根的唯一未命名.md（不弹另存为）；文件模式仍让用户选保存位置。
             self.active = i;
             self.awaiting_save = Some(i);
-            let name = Self::default_save_name(&self.docs[i]);
-            crate::dialog::spawn_save_as(ctx.clone(), Some(name));
+            if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
+                let path = self.untitled_project_path(&root);
+                self.save_as_to(path);
+            } else {
+                let name = Self::default_save_name(&self.docs[i]);
+                crate::dialog::spawn_save_as(ctx.clone(), Some(name));
+            }
         }
     }
 
@@ -5570,6 +5584,26 @@ pub fn default_save_name(doc: &Document) -> String {
             }
         }
         if saved_ok && self.project.is_none() { self.touch_recent_file(&path); }
+        if saved_ok {
+            if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
+                // Newly materialised project document: register it in the sidebar and bind its project lock/WAL.
+                crate::sidebar::actions::rescan_project(self);
+                let idx = self.active;
+                let text_hash = {
+                    use orditex_core::TextBuffer;
+                    let d = &self.docs[idx];
+                    orditex_store::fnv1a64(d.buffer.slice(0..d.buffer.len_bytes()).as_bytes())
+                };
+                if let Some(d) = self.docs.get_mut(idx) {
+                    if d.path.as_deref() == Some(path.as_path()) {
+                        let io = crate::io::DocIo::open_at(&path, Some(&root));
+                        d.io = io;
+                        d.disk_text_hash = Some(text_hash);
+                        d.show_welcome = false;
+                    }
+                }
+            }
+        }
         // 这是「关闭确认」里排队的保存：成功了就把队列推进一格，
         // 关标签/关窗口的动作在队列空了以后由 `process_save_queue` 执行。
         if let Some(i) = was_awaiting {
@@ -7235,7 +7269,7 @@ impl OrditexApp {
                 let tabs_h = if main && !welcome && !card_mode { theme::TAB_BAR_H } else { 0.0 };
                 let tabs_rect = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), tabs_h));
                 // P3c：卡片/大纲占中栏时，格式工具栏（B/I/S…）对隐藏的正文没有意义，让出高度；视图切换在顶栏常显。
-                let tb_h = if self.toolbar_open && !welcome && !card_mode { theme::TOOLBAR_H } else { 0.0 };
+                let tb_h = if self.toolbar_open && !welcome && !card_mode && !self.is_project_empty() { theme::TOOLBAR_H } else { 0.0 };
                 let toolbar_rect = egui::Rect::from_min_size(
                     egui::pos2(full.left(), tabs_rect.bottom()),
                     egui::vec2(full.width(), tb_h),
@@ -7249,6 +7283,10 @@ impl OrditexApp {
                 }
                 if tb_h > 0.0 {
                     crate::ui::toolbar::draw_in(ui, toolbar_rect, self);
+                } else {
+                    // Hidden toolbar (welcome, cards, empty project lobby): do not leave stale controls in the probe.
+                    self.toolbar_shown.clear();
+                    self.toolbar_overflow.clear();
                 }
                 // F-31：空白欢迎页画稿纸样张（ui/welcome.rs）；其余一律 editor。
                 // welcome::draw 返回 false = 刚敲了字，本帧立刻接着画编辑区，输入不丢。

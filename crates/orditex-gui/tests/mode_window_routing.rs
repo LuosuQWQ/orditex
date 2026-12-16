@@ -29,41 +29,47 @@ fn project(base: &Path, name: &str, file: &str) -> PathBuf {
 fn canonical(p: &Path) -> PathBuf { std::fs::canonicalize(p).unwrap() }
 
 #[test]
-fn project_mode_new_document_is_created_in_project_root_and_saved_there() {
+fn project_mode_new_document_is_temporary_until_saved_into_project_root() {
     let b = base("new-doc");
     let root = project(&b, "Book", "existing.md");
     let mut app = OrditexApp::new_for_test();
     app.project = Some(Project::open(&root).unwrap());
     assert!(app.doc().show_welcome);
-    // 实机截图：工程建好后有两个同名「未命名」标签，点旧的会回到欢迎页。
-    // 复现为两个空白内存占位稿（其中一个仍是欢迎页），新的工程内新建必须把它们全部清掉。
+    // Start from two stale welcome placeholders; creating a temp new doc must remove those ghosts.
     app.docs.push(Document::untitled(Lang::Zh));
     app.active = app.docs.len() - 1;
     assert_eq!(app.docs.len(), 2);
     app.new_doc();
-    assert!(app.docs.iter().all(|d| !d.show_welcome && d.path.is_some()), "欢迎占位稿不能残留");
-    {
-        let d = app.doc();
-        let p = d.path.as_ref().expect("工程模式未命名文件应直接有真实路径");
-        assert_eq!(p, &root.join("未命名.md"));
-        assert!(p.is_file(), "空文件应已落盘");
-        assert_eq!(std::fs::read_to_string(p).unwrap(), "");
-        assert!(!d.dirty && !d.show_welcome);
-    }
-    assert_eq!(app.docs.len(), 1, "欢迎占位空稿应被真实文件取代，而不是留下重复空标签");
-    let reopened = Project::open(&root).unwrap();
-    assert!(reopened.root().join("未命名.md").is_file());
-
+    assert_eq!(app.docs.len(), 1, "welcome ghosts removed, new temp tab added");
+    assert!(app.docs.iter().all(|d| !d.show_welcome), "welcome placeholder must not remain");
+    let d = app.doc();
+    assert_eq!(d.path, None, "+ / new_doc in project mode creates an in-memory temp doc first");
+    assert!(!d.dirty && !d.show_welcome && d.title == "未命名.md");
+    assert!(!root.join("未命名.md").exists(), "creating the tab must not eagerly create a disk file");
+    // First save directly materialises into the project root, no save-as dialog / location picker.
     app.doc_mut().buffer = DocBuffer::from_text("第一章".into());
     app.doc_mut().dirty = true;
+    app.pending_dialog = None;
     app.run_command(CommandId::DocSave);
+    assert_eq!(app.pending_dialog, None, "project temp save never asks for a location");
+    assert_eq!(app.doc().path.as_deref(), Some(root.join("未命名.md").as_path()));
+    assert!(root.join("未命名.md").is_file());
     assert_eq!(std::fs::read_to_string(root.join("未命名.md")).unwrap(), "第一章");
+    assert!(!app.doc().dirty);
+    assert!(Project::open(&root).unwrap().docs().iter().any(|r| r.replace('\\', "/") == "未命名.md"), "saved file is registered in project manifest/Binder");
+    // Another + creates another temp; saving directly picks a unique project-root name without overwriting.
     app.new_doc();
-    let p2 = app.doc().path.clone().expect("第二个未命名稿也应在工程根");
-    assert_eq!(p2, root.join("未命名 2.md"));
-    assert!(p2.is_file());
     assert_eq!(app.docs.len(), 2);
-    assert_eq!(std::fs::read_to_string(root.join("未命名.md")).unwrap(), "第一章", "已有稿不被覆盖");
+    assert_eq!(app.doc().path, None, "second temp also starts pathless");
+    app.doc_mut().buffer = DocBuffer::from_text("第二章".into());
+    app.doc_mut().dirty = true;
+    app.run_command(CommandId::DocSave);
+    let second = app.doc().path.clone().expect("second temp saved into project root");
+    assert_eq!(second, root.join("未命名-2.md"));
+    assert!(second.is_file());
+    assert_eq!(std::fs::read_to_string(root.join("未命名.md")).unwrap(), "第一章", "existing manuscript untouched");
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "第二章");
+    assert_eq!(app.docs.len(), 2, "saving keeps both tabs");
     let _ = std::fs::remove_dir_all(&b);
 }
 

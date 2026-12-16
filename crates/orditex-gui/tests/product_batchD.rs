@@ -463,6 +463,7 @@ fn font_dropdown_gentle_fades_and_settles_then_off_is_immediate() {
 // ============================================================ D6b. 新建文件/增加标签/新侧栏行：模型即时+命中即时；Gentle 新纸片中间帧→终态；Off 首帧终态；动画中输入不延迟
 #[test]
 fn new_file_tab_and_sidebar_row_animate_without_delaying_model_hits_or_typing() {
+    use orditex_core::CommandId;
     use orditex_gui::ui::motion::{enter, Policy, BASE};
     let make = |tag: &str, gentle: bool| {
         let dir = root(tag); let _ = Project::create(&dir, "动效工程").unwrap();
@@ -473,25 +474,36 @@ fn new_file_tab_and_sidebar_row_animate_without_delaying_model_hits_or_typing() 
         let _ = h.settle(if gentle { 36 } else { 4 });
         h
     };
-    // Gentle：先看过中间帧，再到 1；新 tab/新 sidebar row 立刻在模型和命中树里，键盘输入零等待。
+    // Gentle: + creates a pathless in-memory temp tab immediately; first save materialises it into the project root
+    // and registers the Binder row. Both animations must not delay model hits or typing.
     let mut g = make("batchD-anim-gentle", true); let root_g = g.app.project.as_ref().unwrap().root().to_path_buf();
     let docs_before = g.app.docs.len(); let rows_before = g.app.sidebar.rows.len();
     g.app.new_doc();
-    assert_eq!(g.app.docs.len(), docs_before + 1, "new_doc 返回即新增标签（不等动画）");
-    let serial = g.app.doc().serial; let active = g.app.active; let new_path = g.app.doc().path.clone().expect("真实新文件"); let rel = new_path.strip_prefix(&root_g).unwrap().to_string_lossy().replace('\\', "/");
-    assert!(new_path.is_file() && g.app.sidebar.rows.len() >= 1, "新文件在磁盘立即创建；侧栏模型在下一帧渲染前同步（before={rows_before}）");
-    let tab_id = egui::Id::new(("tab_enter", serial)); let row_id = egui::Id::new(("sb_row_enter", rel.as_str()));
-    // 首帧（alpha=0 起步）：命中矩形已经存在且是最终位置。
-    let _out0 = g.idle();
-    let hit0 = g.ctx.read_response(egui::Id::new(("tab", active))).expect("新标签首帧已可命中").rect;
-    assert!(g.app.sidebar.rows.iter().any(|r| r.key == rel) && g.app.sidebar.row_hits.iter().any(|(k, _)| k == &rel), "新侧栏行首帧已进模型并登记命中（不等动画结束）");
-    let p_tab0 = enter(&g.ctx, tab_id, true, BASE); let p_row0 = enter(&g.ctx, row_id, true, BASE);
-    let _tab_vals = vec![p_tab0]; let _row_vals = vec![p_row0];
+    assert_eq!(g.app.docs.len(), docs_before + 1, "new_doc 返回即新增临时标签（不等动画）");
+    let serial = g.app.doc().serial; let active = g.app.active;
+    assert!(g.app.doc().path.is_none(), "new tab is temporary until explicitly saved");
+    assert!(!root_g.join("未命名.md").exists(), "creating temp tab does not eagerly write");
+    let _ = g.idle();
+    let hit0 = g.ctx.read_response(egui::Id::new(("tab", active))).expect("新临时标签首帧已可命中").rect;
+    let tab_id = egui::Id::new(("tab_enter", serial));
+    let p_tab0 = enter(&g.ctx, tab_id, true, BASE);
     assert!(p_tab0 < 0.05, "首帧淡入从 0 起步：{p_tab0}");
-    // 动画进行中输入立即进新文档；期间再新建也不延迟/不丢。
+    // Typing works immediately during the tab enter animation and marks the temp dirty.
     g.type_text("即时输入");
     assert!(g.doc_text().contains("即时输入"), "新标签入场动画期间键入不应延迟或丢失");
+    assert!(g.app.doc().dirty);
+    // Ctrl+S directly materialises into project root; the Binder row joins the model synchronously.
+    g.chord(ctrl(), Key::S);
+    let new_path = g.app.doc().path.clone().expect("Ctrl+S 后落盘工程根"); let rel = new_path.strip_prefix(&root_g).unwrap().to_string_lossy().replace('\\', "/");
+    assert!(new_path.is_file() && g.app.sidebar.rows.len() >= rows_before + 1, "新文件在磁盘创建并同步进入侧栏模型");
+    let row_id = egui::Id::new(("sb_row_enter", rel.as_str()));
+    let _out_row = g.idle();
+    assert!(g.app.sidebar.rows.iter().any(|r| r.key == rel) && g.app.sidebar.row_hits.iter().any(|(k, _)| k == &rel), "新侧栏行进入模型并登记命中（不等动画结束）");
+    let p_row = enter(&g.ctx, row_id, true, BASE);
+    assert!((0.0..=1.0).contains(&p_row), "新行入场进度有效，不会卡住：{p_row}");
+    // Another + while animation runs adds a second temp immediately; first saved doc remains intact.
     g.app.new_doc(); assert_eq!(g.app.docs.len(), docs_before + 2, "动画期间再新建立即入模型");
+    assert!(g.app.doc().path.is_none(), "second + is another temp");
     let _ = g.settle(24);
     let hit_end = g.ctx.read_response(egui::Id::new(("tab", active))).expect("终态仍命中").rect;
     assert!((hit_end.min - hit0.min).length() < 0.01 && (hit_end.width() - hit0.width()).abs() < 0.01, "入场不动画宽/位，命中矩形首帧=终态：{hit0:?}→{hit_end:?}");
@@ -499,7 +511,11 @@ fn new_file_tab_and_sidebar_row_animate_without_delaying_model_hits_or_typing() 
     // Off：首帧就是终态1；新标签纸面文字立即输出、命中存在，键入不等待。
     let mut o = make("batchD-anim-off", false); let root_o = o.app.project.as_ref().unwrap().root().to_path_buf();
     let before_o = o.app.docs.len(); o.app.new_doc(); assert_eq!(o.app.docs.len(), before_o + 1);
-    let serial_o = o.app.doc().serial; let active_o = o.app.active; let path_o = o.app.doc().path.clone().unwrap(); let rel_o = path_o.strip_prefix(&root_o).unwrap().to_string_lossy().replace('\\', "/");
+    let serial_o = o.app.doc().serial; let active_o = o.app.active;
+    o.app.doc_mut().buffer = DocBuffer::from_text("Off 即时".into()); o.app.doc_mut().dirty = true;
+    o.app.run_command(CommandId::DocSave);
+    let path_o = o.app.doc().path.clone().expect("Off 保存后真实落盘"); let rel_o = path_o.strip_prefix(&root_o).unwrap().to_string_lossy().replace('\\', "/");
+    assert!(path_o.is_file());
     let out_o = o.idle();
     assert_eq!(enter(&o.ctx, egui::Id::new(("tab_enter", serial_o)), true, BASE), 1.0, "Off 新标签首帧终态");
     assert_eq!(enter(&o.ctx, egui::Id::new(("sb_row_enter", rel_o.as_str())), true, BASE), 1.0, "Off 新侧栏行首帧终态");
@@ -507,7 +523,7 @@ fn new_file_tab_and_sidebar_row_animate_without_delaying_model_hits_or_typing() 
     let title_o = o.app.doc().title.clone(); let txt_o = painted(&out_o);
     assert!(txt_o.contains(&title_o) && txt_o.contains("旧稿"), "Off 首帧应完整绘出新标签标题 {title_o} 与旧侧栏行：\n{txt_o}");
     assert!(o.app.sidebar.rows.iter().any(|r| r.key == rel_o), "Off 新行立即在侧栏");
-    o.type_text("Off 即时"); assert!(o.doc_text().contains("Off 即时"), "Off 输入立即生效");
+    o.type_text("继续输入"); assert!(o.doc_text().contains("继续输入"), "Off 输入立即生效");
 }
 
 // ============================================================ D6c. 侧栏文档拖动：ghost 90ms 渐入、源行同步渐淡、始终 1:1 跟手无回弹；松键清理

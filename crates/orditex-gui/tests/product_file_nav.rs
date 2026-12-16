@@ -70,6 +70,8 @@ fn row_center(h: &H, key: &str) -> Pos2 {
     h.app.sidebar.row_hits.iter().find(|(k, _)| k == key).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("row {key} not painted; have {:?}", h.app.sidebar.row_hits.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()))
 }
 fn keys(h: &H) -> Vec<String> { h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect() }
+fn type_text(h: &mut H, s: &str) { let _ = h.frame(vec![Event::Text(s.to_string())]); h.settle(2); }
+fn painted(out: &FullOutput) -> String { fn walk(sh: &egui::Shape, out: &mut Vec<String>) { match sh { egui::Shape::Text(t) => out.push(t.galley.text().to_string()), egui::Shape::Vec(v) => for x in v { walk(x, out); }, _ => {} } } let mut v=Vec::new(); for c in &out.shapes { walk(&c.shape,&mut v); } v.join("|") }
 
 #[test]
 fn files_single_click_selects_folder_double_click_enters_and_history_roundtrips() {
@@ -344,7 +346,7 @@ fn single_click_revisit_replaces_previous_document_without_self_lock_or_stale_lo
 }
 
 #[test]
-fn clearing_project_tabs_stays_in_project_empty_editor_plus_exist_and_double_click_creates_untitled() {
+fn clearing_project_tabs_shows_centered_hint_no_toolbar_and_new_tabs_are_temp_until_saved() {
     let dir = nav_tmp("empty-project");
     std::fs::write(dir.join("已有.md"), "# 已有\n\n正文\n").unwrap();
     let project = orditex_store::Project::create(&dir, "空工作区").unwrap();
@@ -356,31 +358,62 @@ fn clearing_project_tabs_stays_in_project_empty_editor_plus_exist_and_double_cli
     assert!(!h.app.is_project_empty());
     // Clear tabs through the same unified path used by the tab context menu.
     h.app.clear_tabs();
-    h.settle(6);
+    h.settle(4);
+    let empty_out = h.idle();
     assert!(h.app.project.is_some(), "project context survives clear tabs");
     assert!(h.app.is_project_empty(), "empty project must not degrade to welcome");
     assert!(h.app.docs.len() == 1 && h.app.doc().project_empty && !h.app.doc().show_welcome);
     assert!(h.ctx.read_response(egui::Id::new("tab_new")).is_some(), "tab bar plus must exist in empty project");
     assert!(h.ctx.read_response(egui::Id::new(("tab", 0))).is_none(), "virtual placeholder must not be painted as a tab");
-    let root_files: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    assert!(root_files == vec!["已有.md".to_string()] || (root_files.contains(&"已有.md".to_string()) && !root_files.iter().any(|n| n.starts_with("未命名"))), "clearing tabs must not create a file: {root_files:?}");
-    // Double-click blank editor creates a real root-level 未命名.md and opens it as a normal tab.
+    assert!(h.app.toolbar_shown.is_empty(), "formatting toolbar must be hidden in empty project editor: {:?}", h.app.toolbar_shown);
+    let txt = painted(&empty_out);
+    assert!(txt.contains("双击创建文字"), "empty editor shows centered double-click hint: {txt}");
+    let root_files = |dir: &Path| -> Vec<String> { let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_file() && !e.file_name().to_string_lossy().starts_with('.')).map(|e| e.file_name().to_string_lossy().into_owned()).collect(); v.sort(); v };
+    assert_eq!(root_files(&dir), vec!["已有.md".to_string()], "clearing tabs creates no file");
+    // Double-click blank editor now behaves like file-mode new doc: pathless in-memory temporary tab first.
     let center = h.app.last_editor_rect.center();
     let _ = h.click_at(center, 2);
     let _ = h.click_at(center, 8);
-    let created = dir.join("未命名.md");
-    assert!(!h.app.is_project_empty(), "double-click must leave empty state");
-    assert!(created.is_file(), "double-click created real project-root 未命名.md");
+    assert!(!h.app.is_project_empty(), "double-click must leave empty lobby");
     assert_eq!(h.app.docs.len(), 1);
-    assert_eq!(h.app.doc().path.as_deref(), Some(created.as_path()));
-    assert!(!h.app.doc().project_empty && !h.app.doc().show_welcome);
-    // Tab-bar plus is clickable in normal project mode and creates the next unique real file in its own tab.
+    assert_eq!(h.app.doc().path, None, "double-click creates a temp draft, not an eager file");
+    assert_eq!(h.app.doc().title, "未命名.md");
+    assert!(!h.app.doc().project_empty && !h.app.doc().show_welcome && !h.app.doc().dirty);
+    assert!(!dir.join("未命名.md").exists(), "no disk file exists before first save");
+    type_text(&mut h, "第一段正文");
+    assert!(h.app.doc().dirty && h.app.doc().path.is_none());
+    assert!(!dir.join("未命名.md").exists(), "typing alone still keeps the project temp in memory");
+    // Tab-bar + while another temp is active opens a second temp immediately; neither is written yet.
     let plus = h.ctx.read_response(egui::Id::new("tab_new")).expect("plus hit").rect.center();
     let _ = h.click_at(plus, 6);
     assert_eq!(h.app.docs.len(), 2);
-    let second = h.app.doc().path.clone().expect("second new doc path");
-    assert!(second.is_file() && second.starts_with(&dir));
-    assert_ne!(second, created);
+    assert_eq!(h.app.doc().path, None);
+    assert_eq!(h.app.doc().title, "未命名 1.md", "same auto numbering as file-mode second in-memory temp");
+    assert_eq!(root_files(&dir), vec!["已有.md".to_string()], "+ also creates only a temp tab, no eager disk file");
+    type_text(&mut h, "第二段正文");
+    assert!(h.app.doc().dirty);
+    // Close dirty temp -> normal save/discard confirmation. Choosing Save writes straight into this project, no location dialog.
+    h.app.close_active();
+    h.settle(2);
+    assert!(h.app.close_confirm.is_some(), "closing dirty temp asks save/discard");
+    let save_btn = h.ctx.read_response(egui::Id::new(("close_confirm_btn", 1))).expect("Save confirmation button").rect.center();
+    let _ = h.click_at(save_btn, 8);
+    assert!(h.app.pending_dialog.is_none() && h.app.awaiting_save.is_none(), "project temp save never opens a location picker or save-as dialog: dialog={:?} awaiting={:?}", h.app.pending_dialog, h.app.awaiting_save);
+    let saved = dir.join("未命名 1.md");
+    assert!(saved.is_file(), "save-on-close materialised directly in project root: {:?}", root_files(&dir));
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "第二段正文");
+    assert_eq!(h.app.docs.len(), 1, "saved tab closed, earlier temp draft still open");
+    assert_eq!(h.app.doc().title, "未命名.md");
+    assert!(h.app.doc().dirty && h.app.doc().path.is_none(), "first temp still unsaved in memory");
+    // Close first dirty temp -> choose Don't save. It is discarded without creating a file; project stays in empty-lobby mode.
+    h.app.close_active();
+    h.settle(2);
+    let discard_btn = h.ctx.read_response(egui::Id::new(("close_confirm_btn", 2))).expect("Don't save confirmation button").rect.center();
+    let _ = h.click_at(discard_btn, 6);
+    assert!(h.app.project.is_some() && h.app.is_project_empty(), "discarding last dirty temp keeps project empty lobby, never welcome");
+    assert_eq!(h.app.docs.len(), 1);
+    assert_eq!(root_files(&dir), vec!["已有.md".to_string(), "未命名 1.md".to_string()], "Don't save leaves no file for the discarded first temp");
+    assert!(h.ctx.read_response(egui::Id::new("tab_new")).is_some());
     rm(&dir);
 }
 

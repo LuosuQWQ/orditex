@@ -813,6 +813,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, Rounding::ZERO, theme::paper());
         let resp = ui.interact(rect, egui::Id::new("project_empty_editor"), Sense::click());
+        let hint = if app.lang == crate::i18n::Lang::Zh { "双击创建文字" } else { "Double-click to start writing" };
+        painter.text(rect.center(), Align2::CENTER_CENTER, hint, egui::FontId::new(13.0, egui::FontFamily::Proportional), theme::ink_faint());
         if resp.double_clicked() {
             // The placeholder is virtual; only this gesture (or the tab-bar +) creates a real 未命名.md in the project root.
             app.new_doc();
