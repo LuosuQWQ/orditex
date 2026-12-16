@@ -142,25 +142,17 @@ fn welcome_after_closing_last_project_tab_hides_view_switch_and_restores_drag_re
     let top_area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, theme::TITLE_BAR_H));
     let before = texts_in(&h.idle(), top_area).join("|");
     assert!(before.contains("正文") && before.contains("卡片"), "编辑态顶栏应有切换：{before}");
-    // 关闭最后一个（干净、已保存）标签 → 退回欢迎占位。
+    // 关闭最后一个（干净、已保存）标签：仍是工程模式，显示空工程工作区（不退回欢迎页，顶栏切换保留）。
     h.app.close_active();
     let out = h.settle(4);
     assert!(h.app.project.is_some(), "关闭标签不必丢工程上下文");
-    assert!(h.app.docs.len() == 1 && h.app.doc().show_welcome && h.app.doc().buffer.len_bytes() == 0 && h.app.doc().path.is_none(), "最后标签关闭后是空白欢迎起页");
+    assert!(h.app.is_project_empty(), "最后标签关闭后是工程空工作区哨兵，不是欢迎占位");
+    assert!(h.app.docs.len() == 1 && !h.app.doc().show_welcome && h.app.doc().buffer.len_bytes() == 0 && h.app.doc().path.is_none() && h.app.doc().project_empty);
     let sw = h.app.view_switch_hits.clone();
-    assert_eq!((sw.editor, sw.cards, sw.outline), (Rect::NOTHING, Rect::NOTHING, Rect::NOTHING), "欢迎态 app.view_switch_hits 必须清零不占位");
+    assert!(sw.editor.width() > 0.0 && sw.cards.width() > 0.0, "工程模式空工作区仍显示正文|卡片切换：{sw:?}");
     let top = texts_in(&out, top_area).join("|");
-    assert!(!top.contains("正文") && !top.contains("卡片") && !top.contains("Editor") && !top.contains("Corkboard"), "欢迎态顶栏实际输出不得含正文/卡片：{top}");
-    // 原切换托盘所在的中部整段恢复为标题栏拖动区：按下即触发一次 Windows 原生移动（不再发 StartDrag）。
-    let p = Pos2::new(640.0, 18.0);
-    let before_native = h.app.native_move_calls.len();
-    let _ = h.frame(vec![Event::PointerMoved(p)]);
-    let out_press = h.frame(vec![h.button(p, true)]);
-    let cmds: Vec<ViewportCommand> = out_press.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
-    assert_eq!(h.app.native_move_calls.len(), before_native + 1, "欢迎态标题栏中间整段应恢复可拖动：{:?}", h.app.native_move_calls);
-    assert!(!cmds.iter().any(|c| matches!(c, ViewportCommand::StartDrag)));
-    let _ = h.frame(vec![h.button(p, false)]);
-    let _ = h.settle(3);
+    assert!(top.contains("正文") && top.contains("卡片"), "工程空工作区顶栏应保留切换：{top}");
+    // No native drag assertion here: the project top-bar view switch stays interactive (same as editor mode).
     // 新建真实文本后恢复切换。
     h.app.new_doc_from_template(TemplateKind::Blank);
     let out2 = h.settle(4);
@@ -168,9 +160,9 @@ fn welcome_after_closing_last_project_tab_hides_view_switch_and_restores_drag_re
     assert!(h.app.view_switch_hits.editor.width() > 0.0 && h.app.view_switch_hits.cards.width() > 0.0, "新建文档后正文|卡片应恢复：show_welcome={} len={} project={} hits={:?} runtime={}", h.app.doc().show_welcome, h.app.doc().buffer.len_bytes(), h.app.project.is_some(), h.app.view_switch_hits, h.app.motion_runtime);
     let top2 = texts_in(&out2, top_area).join("|");
     assert!(top2.contains("正文") && top2.contains("卡片"), "恢复后顶栏实际输出：{top2}");
-    // 再次关掉真实文本回到欢迎，然后走真实文件打开路由 → 同样恢复。
+    // 再次关掉真实文本回到工程空工作区（不是欢迎页），然后走真实文件打开路由 → 恢复正文。
     h.app.close_active(); let _ = h.settle(4);
-    assert!(h.app.doc().show_welcome && h.app.view_switch_hits.editor == Rect::NOTHING);
+    assert!(h.app.is_project_empty() && h.app.view_switch_hits.editor.width() > 0.0);
     let outside = base.join("独立.md"); std::fs::write(&outside, "# 独立\n").unwrap();
     let _ = outside;
     h.app.open_file_at(dir.join("正文.md")); let out3 = h.settle(4);

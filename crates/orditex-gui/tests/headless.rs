@@ -1356,6 +1356,7 @@ fn session_draft_equal_to_disk_is_not_restored_as_dirty() {
         active: 0,
         detached_geom: None,
         version: 1,
+        ..Default::default()
     };
 
     // 1) 草稿 == 磁盘 → 不标 dirty
@@ -1607,6 +1608,7 @@ fn detached_window_geometry_is_remembered_across_sessions() {
         active: 0,
         detached_geom: Some([120.0, 80.0, 700.0, 500.0]),
         version: 1,
+        ..Default::default()
     };
     orditex_gui::session::save(&dir, std::process::id(), &sess, true).unwrap();
 

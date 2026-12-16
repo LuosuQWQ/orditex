@@ -1433,11 +1433,12 @@ pub fn enter_file_directory(app: &mut OrditexApp, row: &Row) {
     app.sidebar.invalidate();
 }
 
-/// Backup of the clean document displaced by a single-click navigation; restored if the second click makes a double-click.
+/// Path of the clean on-disk document displaced by a single-click navigation.
+/// No Document (and therefore no hidden edit lock) is retained: a second click that makes a
+/// double-click reloads this saved file once the target tab owns the only lock for its own file.
 pub struct SidebarNavSwap {
-    pub key: String,
+    pub slot: usize,
     pub path: std::path::PathBuf,
-    pub old: crate::app::Document,
 }
 
 /// 打开一行：文档进标签，文件夹就展开。
@@ -1501,33 +1502,40 @@ fn open_row_with_policy(app: &mut OrditexApp, key: &str, force_new_tab: bool) {
             };
             // 模式隔离：文件模式点了属于某工程的 md → 另起工程主窗口；工程模式点了别的工程/普通 md → 也另起对应主窗口。
             if app.open_in_routed_window(&abs) { return; }
+            // A single-click swap never keeps the displaced Document alive: only its on-disk path is remembered.
+            // Drop that hint before any open/lock attempt, so revisiting the previous document cannot self-lock.
+            let swap = app.sidebar_nav_swap.take();
+            if force_new_tab {
+                // Double-click: first click already replaced the clean previous tab with target. Restore previous
+                // file as a normal locked tab, and keep target in its own tab (move it, preserving its lock).
+                if let Some(b) = swap {
+                    if b.slot < app.docs.len() && app.docs[b.slot].path.as_deref() == Some(abs.as_path()) {
+                        let target_doc = app.docs.remove(b.slot);
+                        match crate::app::Document::from_path(b.path.clone()) {
+                            Some(restored) => {
+                                app.docs.insert(b.slot, restored);
+                                app.docs.push(target_doc);
+                                app.active = app.docs.len() - 1;
+                                app.sidebar.selected = Some(key.to_string());
+                                return;
+                            }
+                            None => app.docs.insert(b.slot, target_doc),
+                        }
+                    }
+                }
+            }
+            // 已经开着就切过去，别再压一个重复标签（e2e-b / hv2 都报过）。
+            // 注意必须在任何尝试拿锁之前判断：重复加载同一篇会与自己的锁冲突并弹只读警告。
+            if let Some(i) = app.docs.iter().position(|d| d.path.as_deref() == Some(abs.as_path())) {
+                app.active = i;
+                return;
+            }
             let loaded = crate::app::Document::from_path(abs.clone());
             if std::env::var("ORDITEX_SIDEBAR_LOG").is_ok() {
                 use std::io::Write;
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("orditex-sidebar.log") {
                     let _ = writeln!(f, "  abs={} exists={} loaded={}", abs.display(), abs.exists(), loaded.is_some());
                 }
-            }
-            // First click of a double-click already navigated by reusing the current tab.
-            // On the second click restore the displaced clean document, then open the target as a new tab.
-            if force_new_tab {
-                if let Some(b) = app.sidebar_nav_swap.take() {
-                    let same_target = b.key == key && b.path == abs;
-                    let target_slot = if same_target { app.docs.iter().position(|d| d.path.as_deref() == Some(abs.as_path())) } else { None };
-                    if let Some(i) = target_slot {
-                        if app.docs.get(i).map(|d| d.serial != b.old.serial).unwrap_or(false) {
-                            app.docs[i] = b.old;
-                        } else {
-                            app.sidebar_nav_swap = Some(b);
-                        }
-                    }
-                }
-            }
-            // 已经开着就切过去，别再压一个重复标签（e2e-b / hv2 都报过）
-            if let Some(i) = app.docs.iter().position(|d| d.path.as_deref() == Some(abs.as_path())) {
-                app.sidebar_nav_swap = None;
-                app.active = i;
-                return;
             }
             if let Some(mut doc) = loaded {
                 if let Some(msg) = doc.io.lock_err.clone() {
@@ -1548,9 +1556,12 @@ fn open_row_with_policy(app: &mut OrditexApp, key: &str, force_new_tab: bool) {
                 let can_reuse = !force_new_tab
                     && app.docs.get(active).map(|d| !d.dirty && d.stitch.is_none()).unwrap_or(false);
                 if can_reuse {
-                    // Reuse current slot without increasing tab count; keep old doc for possible second click.
+                    // Reuse current slot without increasing tab count. Drop the displaced clean Document now
+                    // (releasing its edit lock); only remember its path for the possible second click of a double-click.
                     let old = std::mem::replace(&mut app.docs[active], doc);
-                    app.sidebar_nav_swap = Some(SidebarNavSwap { key: key.to_string(), path: abs.clone(), old });
+                    let old_path = old.path.clone();
+                    drop(old);
+                    app.sidebar_nav_swap = old_path.map(|path| SidebarNavSwap { slot: active, path });
                     app.active = active;
                 } else {
                     // Dirty current document or forced new tab: never discard it; open another tab.

@@ -42,6 +42,9 @@ pub struct Document {
 /// 现在：只有"启动时那个初始空白文档"显示欢迎页，新建（Ctrl+N）直接给可编辑空页；
 /// 欢迎页上随便打一个字或点一下也会立刻切到编辑态。
 pub show_welcome: bool,
+/// Project mode with zero open tabs is represented internally by one hidden blank placeholder.
+/// It is never written to disk and is not drawn as a tab; the UI shows an empty project lobby instead.
+pub project_empty: bool,
 pub readonly: bool,
     /// 用户**主动**上的锁（docs/32 §四）。和 `readonly` 的分别：
     ///
@@ -157,6 +160,7 @@ impl Document {
             locked: false,
             recovered: false,
             show_welcome: true,
+            project_empty: false,
             disk_text_hash: None,
             browse: None,
             pages: Vec::new(),
@@ -210,6 +214,7 @@ impl Document {
                 io,
                 save_error: None,
                 show_welcome: false,
+            project_empty: false,
                 // 打开时算好（PF-03：别每 2 秒整篇重读）
                 disk_text_hash: Some(fnv1a64(&text_for_hash)),
                 browse: None,
@@ -252,6 +257,7 @@ impl Document {
             save_error: None,
             disk_text_hash: None,
             show_welcome: false,
+            project_empty: false,
             browse: None,
             pages: Vec::new(),
             page: 0,
@@ -2649,15 +2655,21 @@ impl OrditexApp {
                 // 启动时先开了显式文件/恢复会话，工程挂上后统一回填持久锁（PROJ-M02）。
                 app.refresh_project_lock_bindings();
                 app.sidebar.mode = Some(if app.project.is_some() { crate::sidebar::Mode::Binder } else { crate::sidebar::Mode::Files });
-                app.sidebar.expanded = Default::default();
+                let had_workspace = app.hot_exit && crate::session::load_workspace(&root).is_some();
+                if restored_from_session == 0 && !had_workspace { app.sidebar.expanded = Default::default(); }
                 app.sidebar.invalidate();
                 if app.project.is_some() {
-                    // CLI --project / 带工程内文件参数：先清掉启动占位幽灵标签，再有文档用文档；没有才打开已有首文档/给真实工程空白稿。
+                    // Restore project-owned tabs; if there are none, keep an empty workspace (no implicit file/first-doc auto-open).
                     app.purge_empty_untitled_placeholders();
                     if app.docs.is_empty() {
-                        let root_dir = app.project.as_ref().unwrap().root().to_path_buf();
-                        let first_doc = app.project.as_ref().unwrap().docs().into_iter().find(|rel| !orditex_store::project::is_archived_path(rel) && root_dir.join(rel).is_file());
-                        if let Some(rel) = first_doc { app.open_file_tab_raw(root_dir.join(rel)); } else { app.ensure_blank_editing_doc(); }
+                        if had_workspace {
+                            app.reset_project_empty();
+                        } else {
+                            app.sidebar_open = true; app.sidebar.expanded.clear(); app.sidebar.scroll = 0.0;
+                            let root_dir = app.project.as_ref().unwrap().root().to_path_buf();
+                            let first_doc = app.project.as_ref().unwrap().docs().into_iter().find(|rel| !orditex_store::project::is_archived_path(rel) && root_dir.join(rel).is_file());
+                            if let Some(rel) = first_doc { app.open_file_tab_raw(root_dir.join(rel)); } else { app.ensure_blank_editing_doc(); }
+                        }
                     }
                 }
             }
@@ -3137,15 +3149,19 @@ pub fn default_save_name(doc: &Document) -> String {
         // 工程模式：未命名稿直接落工程根目录（空文件、唯一文件名、绝不覆盖），再作为普通标签打开。
         if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
             self.clear_ime();
-            self.purge_empty_untitled_placeholders();
             let path = Self::unique_untitled_path(&root, "未命名");
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(f) => {
                     drop(f);
+                    self.purge_empty_untitled_placeholders();
                     crate::sidebar::actions::rescan_project(self);
                     self.open_file_tab_raw(path);
+                    self.sidebar_nav_swap = None;
                 }
-                Err(e) => { self.last_error = Some(format!("新建文件失败（{}）：{e}", path.display())); }
+                Err(e) => {
+                    if self.docs.is_empty() { self.reset_project_empty(); }
+                    self.last_error = Some(format!("新建文件失败（{}）：{e}", path.display()));
+                }
             }
             return;
         }
@@ -3209,13 +3225,31 @@ pub fn default_save_name(doc: &Document) -> String {
 
     /// 让当前活动文档成为可直接书写的空白未命名稿（清欢迎页）：新建工程成功 / 打开无文档工程后调用。
     /// 当前若就是空白未命名草稿（欢迎起页或文件模式空白页）就原地复用，不再多开标签；否则新开一个并切过去。
+    /// Project mode with no open tabs: one hidden in-memory placeholder keeps legacy `doc()` callers safe.
+    /// No file is created until the user clicks +, double-clicks the empty editor, or starts typing.
+    pub fn is_project_empty(&self) -> bool {
+        self.project.is_some() && self.docs.len() == 1 && self.docs[0].project_empty
+    }
+
+    fn reset_project_empty(&mut self) {
+        self.clear_ime();
+        self.purge_empty_untitled_placeholders();
+        if self.docs.is_empty() {
+            let mut d = Document::untitled(self.lang);
+            d.show_welcome = false;
+            d.project_empty = true;
+            self.docs.push(d);
+            self.active = 0;
+        }
+        self.welcome = crate::ui::welcome::WelcomeState::default();
+    }
+
     pub fn ensure_blank_editing_doc(&mut self) {
         use orditex_core::TextBuffer;
-        // 工程模式：不能留只在内存里的未命名标签——直接在工程根建真实的未命名.md 并打开。
+        // 工程模式：保持既有进入行为——直接在工程根创建真实未命名.md并打开（空工作区哨兵只用于用户清空标签后的状态）。
         if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
             self.purge_empty_untitled_placeholders();
-            let active_in_project = !self.docs.is_empty()
-                && self.doc().path.as_ref().map(|p| p.starts_with(&root)).unwrap_or(false);
+            let active_in_project = !self.docs.is_empty() && self.doc().path.as_ref().map(|p| p.starts_with(&root)).unwrap_or(false);
             if !active_in_project { self.new_doc(); }
             self.welcome = crate::ui::welcome::WelcomeState::default();
             return;
@@ -3375,6 +3409,14 @@ pub fn default_save_name(doc: &Document) -> String {
         self.close_tab_indices(&[self.active]);
     }
 
+    /// Clear every tab through the normal dirty-document confirmation/save path.
+    /// In project mode the final empty state stays on the project blank lobby (never falls back to Welcome).
+    pub fn clear_tabs(&mut self) {
+        if self.is_project_empty() || self.docs.is_empty() { return; }
+        let victims: Vec<usize> = (0..self.docs.len()).collect();
+        self.close_tab_indices(&victims);
+    }
+
     /// 标签右键菜单：除 `keep` 之外全关（脏文档先落盘，落不下就留着）。
     pub fn close_tabs_except(&mut self, keep: usize) {
         let n = self.docs.len();
@@ -3465,9 +3507,17 @@ pub fn default_save_name(doc: &Document) -> String {
             }
         }
         if self.docs.is_empty() {
-            self.docs.push(Document::untitled(self.lang));
-            self.active = 0;
+            if self.project.is_some() {
+                self.reset_project_empty();
+                self.save_session();
+            } else {
+                self.docs.push(Document::untitled(self.lang));
+                self.active = 0;
+            }
+        } else if self.project.is_some() {
+            self.save_session();
         }
+        self.sidebar_nav_swap = None;
     }
 
     /// 「要不要保存」的确认窗：保存 / 不保存（UI-28 删掉了「取消」）。
@@ -3781,24 +3831,33 @@ pub fn default_save_name(doc: &Document) -> String {
         });
         self.sidebar.expanded.clear();
         self.sidebar.invalidate();
-        // 根目录里第一个 md 直接打开
-        if let Ok(rd) = std::fs::read_dir(&dir) {
+        if self.project.is_some() {
+            // Restore this project's own last workspace (tabs/active position/sidebar expansion).
+            let had_workspace = self.hot_exit && crate::session::load_workspace(&dir).is_some();
+            let restored = if self.hot_exit { self.restore_session(&dir) } else { 0 };
+            if restored == 0 {
+                if had_workspace {
+                    self.reset_project_empty();
+                } else {
+                    self.sidebar_open = true;
+                    self.sidebar.expanded.clear();
+                    self.sidebar.scroll = 0.0;
+                    let first_doc = self.project.as_ref().and_then(|p| {
+                        let root_dir = p.root().to_path_buf();
+                        p.docs().into_iter().find(|rel| !orditex_store::project::is_archived_path(rel) && root_dir.join(rel).is_file()).map(|rel| (root_dir, rel))
+                    });
+                    if let Some((root_dir, rel)) = first_doc { self.open_file_tab_raw(root_dir.join(rel)); } else { self.ensure_blank_editing_doc(); }
+                }
+            }
+        } else if let Ok(rd) = std::fs::read_dir(&dir) {
+            // Folder failed to become a project: keep old plain-folder fallback of opening its first text file.
             let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
             files.sort();
-            if let Some(f) = files.into_iter().find(|p| {
-                matches!(p.extension().and_then(|e| e.to_str()), Some("md") | Some("markdown") | Some("txt"))
-            }) {
-                self.open_file_tab_raw(f);
-            }
-        }
-        if self.project.is_some() {
-            let has_project_doc = self.docs.iter().any(|d| d.path.as_ref().map(|p| p.starts_with(&dir)).unwrap_or(false));
-            if !has_project_doc {
-                self.ensure_blank_editing_doc();
-            }
+            if let Some(f) = files.into_iter().find(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("md") | Some("markdown") | Some("txt"))) { self.open_file_tab_raw(f); }
         }
         self.refresh_project_lock_bindings();
         self.touch_recent();
+        if self.project.is_some() && self.hot_exit { self.save_session(); }
     }
 
     /// 启动一个原生文件对话框（生产走后台 rfd 线程；无头可用 `native_dialog_test` 注入同路径结果）。
@@ -3917,18 +3976,29 @@ pub fn default_save_name(doc: &Document) -> String {
         self.sidebar.mode = Some(crate::sidebar::Mode::Binder);
         self.sidebar.expanded.clear();
         self.sidebar.invalidate();
-        self.sidebar_open = true; // 打开/新建工程默认展开 Binder
+        self.sidebar_open = true; // default for a project with no saved workspace yet
         self.board.was_open = false;
         self.sidebar.trash_reveal = false;
         self.trash_confirm = None;
-        // 打开已有工程：优先打开首个已有文档（不改写 manifest/不新增空稿）；没有可用文档才给工程内未命名稿。
-        if let Some(rel) = first_doc {
-            self.open_file_tab_raw(root_dir.join(rel));
-        } else {
-            self.ensure_blank_editing_doc();
+        // Entering/creating a project restores its last workspace if present; otherwise it starts as an
+        // empty workspace (tab bar with +, blank editor; double-click blank editor to create 未命名.md).
+        let had_workspace = self.hot_exit && crate::session::load_workspace(&root_dir).is_some();
+        let restored = if self.hot_exit { self.restore_session(&root_dir) } else { 0 };
+        if restored == 0 {
+            if had_workspace {
+                // The user's last saved project workspace was explicitly empty: stay in empty project lobby.
+                self.reset_project_empty();
+            } else {
+                // First open / legacy project: keep established first-doc or real untitled.md behavior.
+                self.sidebar_open = true;
+                self.sidebar.expanded.clear();
+                self.sidebar.scroll = 0.0;
+                if let Some(rel) = first_doc { self.open_file_tab_raw(root_dir.join(rel)); } else { self.ensure_blank_editing_doc(); }
+            }
         }
         self.refresh_project_lock_bindings();
         self.touch_recent();
+        if self.hot_exit { self.save_session(); }
         true
     }
 
@@ -4355,13 +4425,22 @@ pub fn default_save_name(doc: &Document) -> String {
         }
         // 拼接预览是临时标签、不进会话；活动下标折算成普通标签里的位置。
         let active_plain = self.docs.iter().take(self.active + 1).filter(|d| d.stitch.is_none()).count().saturating_sub(1).min(tabs.len().saturating_sub(1));
+        let mut sidebar_expanded: Vec<String> = self.sidebar.expanded.iter().cloned().collect();
+        sidebar_expanded.sort();
         let sess = crate::session::Session {
             tabs,
             active: active_plain,
             detached_geom: self.detached_geom,
             version: 1,
+            sidebar_expanded,
+            sidebar_open: Some(self.sidebar_open),
+            sidebar_width: Some(self.sidebar_w),
+            sidebar_scroll: Some(self.sidebar.scroll),
         };
         let _ = crate::session::save(&root, std::process::id(), &sess, self.hot_exit);
+        if self.project.is_some() {
+            let _ = crate::session::save_workspace(&root, &sess);
+        }
     }
 
     /// 启动时尝试恢复上次会话。返回恢复了几个标签。
@@ -4383,10 +4462,16 @@ pub fn default_save_name(doc: &Document) -> String {
     }
 
     pub fn restore_session(&mut self, root: &std::path::Path) -> usize {
-        let Some(sess) = crate::session::load(root, std::process::id()) else { return 0 };
+        // Prefer the canonical last workspace snapshot stored with this project; fall back to
+        // merging old per-pid crash-recovery sessions only when no canonical snapshot exists yet.
+        let Some(sess) = crate::session::load_workspace(root).or_else(|| crate::session::load(root, std::process::id())) else { return 0 };
         if let Some(g) = sess.detached_geom {
             self.detached_geom = Some(g);
         }
+        self.sidebar.expanded = sess.sidebar_expanded.iter().cloned().collect();
+        if let Some(open) = sess.sidebar_open { self.sidebar_open = open; }
+        if let Some(w) = sess.sidebar_width { self.sidebar_w = w.clamp(crate::sidebar::WIDTH_MIN, crate::sidebar::WIDTH_MAX); }
+        if let Some(y) = sess.sidebar_scroll { self.sidebar.scroll = y.max(0.0); }
         if sess.tabs.is_empty() {
             return 0;
         }
@@ -8268,6 +8353,7 @@ impl OrditexApp {
         // 只有显式一次批准令牌才放行；任何在途确认/保存/拆窗优先，重复请求一律 CancelClose 且不改已有确认。
         // 只有第一下未经批准的新退出请求才把拆窗收回主窗，之后才可统一询问脏稿。
         if ctx.input(|i| i.viewport().close_requested()) {
+            if self.project.is_some() && self.hot_exit && !self.clear_writes_disabled { self.save_session(); }
             if self.close_approved_for_quit {
                 self.close_approved_for_quit = false; // 一次性令牌交还 eframe 真正关闭；后续若仍存活必须重新获准
             } else if self.close_confirm.is_some() || self.pending_intent.is_some() || self.awaiting_save.is_some() {

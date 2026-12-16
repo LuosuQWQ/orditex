@@ -376,6 +376,7 @@ pub enum MenuCmd {
     Close,
     CloseOthers,
     CloseRight,
+    ClearTabs,
     CopyPath,
     Reveal,
     /// 拆到独立窗口（**同进程立即视口**，不新起进程）
@@ -383,10 +384,11 @@ pub enum MenuCmd {
 }
 
 /// 菜单项从前到后的顺序（改这里就改了整张菜单）
-const MENU_ORDER: [MenuCmd; 6] = [
+const MENU_ORDER: [MenuCmd; 7] = [
     MenuCmd::Close,
     MenuCmd::CloseOthers,
     MenuCmd::CloseRight,
+    MenuCmd::ClearTabs,
     MenuCmd::Detach,
     MenuCmd::CopyPath,
     MenuCmd::Reveal,
@@ -426,6 +428,7 @@ impl MenuCmd {
             MenuCmd::Close => if zh { "关闭" } else { "Close" },
             MenuCmd::CloseOthers => if zh { "关闭其他" } else { "Close others" },
             MenuCmd::CloseRight => if zh { "关闭右侧" } else { "Close to the right" },
+            MenuCmd::ClearTabs => if zh { "清空标签栏" } else { "Clear tabs" },
             MenuCmd::CopyPath => if zh { "复制路径" } else { "Copy path" },
             MenuCmd::Reveal => if zh { "在资源管理器中显示" } else { "Show in Explorer" },
             MenuCmd::Detach => if zh { "在新窗口打开" } else { "Open in new window" },
@@ -444,6 +447,7 @@ impl MenuCmd {
             MenuCmd::CloseOthers => len > 1,
             // 已经是最后一个，右边空着
             MenuCmd::CloseRight => i + 1 < len,
+            MenuCmd::ClearTabs => len > 0,
             // 未命名标签没有磁盘路径，复制/定位都无意义
             MenuCmd::CopyPath | MenuCmd::Reveal => named,
             // 只剩一个标签也能拆：拆完主窗口会补一个空白页
@@ -503,12 +507,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let font = egui::FontId::new(13.5, egui::FontFamily::Proportional);
     let tab_h = rect.height();
 
-    // 统一宽度：所有标签同宽（取最宽者），放不下时**均等缩短**
-    let texts: Vec<f32> = app
-        .docs
-        .iter()
-        .map(|d| painter.layout_no_wrap(d.title.clone(), font.clone(), theme::ink()).size().x)
-        .collect();
+    // An empty project is represented internally by one hidden sentinel Document; draw only the bar + plus.
+    // Empty project tabs are virtual and never painted/clickable.
+    let texts: Vec<f32> = if app.is_project_empty() { Vec::new() } else {
+        app.docs.iter().map(|d| painter.layout_no_wrap(d.title.clone(), font.clone(), theme::ink()).size().x).collect()
+    };
     let n = texts.len();
     let avail = rect.width() - 52.0; // 给 `+` 留位
     // 默认宽度与侧栏对齐（初始进去时标签宽度 = 侧栏宽度）
@@ -591,6 +594,19 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     // 拆两遍是为了"先知道这一帧的位次，再按位次画"：其余标签的挤让位置要是等画完
     // 才算出来，就只能慢一帧回落。`ui.interact` 同一个 id 一帧只该调一次，
     // 所以先把 Response 收进 Vec，第二遍只管画。
+    // Right-click on empty tab-bar space: offer Clear tabs when at least one real tab exists.
+    let mut bar_clear_tabs = false;
+    if n > 0 {
+        let bar_resp = ui.interact(rect, egui::Id::new("tab_bar_background_menu"), Sense::click());
+        bar_resp.context_menu(|ui| {
+            ui.set_min_width(168.0);
+            if ui.button(if app.lang == Lang::Zh { "清空标签栏" } else { "Clear tabs" }).clicked() {
+                bar_clear_tabs = true;
+                ui.close_menu();
+            }
+        });
+    }
+
     let mut resps: Vec<egui::Response> = Vec::with_capacity(vis);
     for (i, tab, _) in &geoms {
         // 标签：Tab + 文档标题当名字，选中态跟 app.active 走（读屏器靠它报"第几个标签"）
@@ -905,6 +921,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         app.new_doc();
     }
 
+    if bar_clear_tabs { app.clear_tabs(); }
+
     // 拖拽状态写回：拖完（或中途被抢走）就清掉，绝不遗留
     if drag.from.is_some() {
         ui.ctx().data_mut(|d| d.insert_temp(drag_id, drag));
@@ -951,6 +969,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             MenuCmd::CloseRight => {
                 app.close_tabs_right(i);
             }
+            MenuCmd::ClearTabs => app.clear_tabs(),
             MenuCmd::CopyPath => {
                 // 复制完整路径而不是文件名：粘到命令行/聊天框里都能直接用
                 if let Some(p) = app.tab_path_of(i) {

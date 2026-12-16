@@ -808,6 +808,17 @@ pub fn image_block_a11y_name(alt: &str, src: &str, ok: bool, zh: bool) -> String
 }
 
 pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
+    if app.is_project_empty() {
+        app.last_editor_rect = rect;
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, Rounding::ZERO, theme::paper());
+        let resp = ui.interact(rect, egui::Id::new("project_empty_editor"), Sense::click());
+        if resp.double_clicked() {
+            // The placeholder is virtual; only this gesture (or the tab-bar +) creates a real 未命名.md in the project root.
+            app.new_doc();
+        }
+        return;
+    }
     let _ = ui.interact(rect, egui::Id::new("editor_area"), Sense::click_and_drag());
     app.last_editor_rect = rect;
     // 鼠标停在正文上时给 I-beam（文本光标），而不是默认箭头。

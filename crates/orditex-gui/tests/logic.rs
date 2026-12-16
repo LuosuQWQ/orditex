@@ -378,6 +378,7 @@ fn session_roundtrip() {
         active: 0,
         version: 1,
             detached_geom: None,
+        ..Default::default()
     };
     session::save(&dir, 4242, &sess, true).unwrap();
     let back = session::load(&dir, 4242).expect("应能读回");

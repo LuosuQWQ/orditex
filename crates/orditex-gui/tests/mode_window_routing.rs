@@ -128,7 +128,7 @@ fn restoring_project_session_drops_old_welcome_placeholder_tab() {
     let snap = |p: &str, title: &str| TabSnapshot { path: p.into(), title: title.into(), cursor: 0, scroll: 0.0, dirty: false, draft: None, base_hash: None };
     let real1 = root.join("甲.md").to_string_lossy().into_owned();
     let real2 = root.join("乙.md").to_string_lossy().into_owned();
-    let sess = Session { tabs: vec![snap("", "未命名.md"), snap(&real1, "甲.md"), snap(&real2, "乙.md")], active: 1, detached_geom: None, version: 1 };
+    let sess = Session { tabs: vec![snap("", "未命名.md"), snap(&real1, "甲.md"), snap(&real2, "乙.md")], active: 1, detached_geom: None, version: 1, ..Default::default() };
     orditex_gui::session::save(&root, std::process::id(), &sess, true).unwrap();
     let mut app = OrditexApp::new_for_test();
     app.project = Some(Project::open(&root).unwrap());

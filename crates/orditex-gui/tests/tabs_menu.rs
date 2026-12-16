@@ -8,10 +8,11 @@ use orditex_gui::ui::tabs::{menu_entries, menu_items, MenuCmd};
 
 /// 菜单从头到尾应有的顺序（和 MENU_ORDER 是两处独立写法：故意不共用，
 /// 顺序被改错时测试才会红）
-const ORDER: [MenuCmd; 6] = [
+const ORDER: [MenuCmd; 7] = [
     MenuCmd::Close,
     MenuCmd::CloseOthers,
     MenuCmd::CloseRight,
+    MenuCmd::ClearTabs,
     MenuCmd::Detach,
     MenuCmd::CopyPath,
     MenuCmd::Reveal,
@@ -36,7 +37,7 @@ fn menu_items_has_six_in_expected_order() {
     }
     // 语言只影响文案，不影响有哪些项
     assert_eq!(menu_items(3, 1, false), ORDER.to_vec());
-    assert_eq!(menu_items(3, 1, true).len(), 6);
+    assert_eq!(menu_items(3, 1, true).len(), 7);
 }
 
 #[test]
@@ -81,13 +82,13 @@ fn labels_follow_lang() {
     let zh: Vec<&str> = menu_entries(2, 0, true, true).iter().map(|e| e.label).collect();
     assert_eq!(
         zh,
-        vec!["关闭", "关闭其他", "关闭右侧", "在新窗口打开", "复制路径", "在资源管理器中显示"]
+        vec!["关闭", "关闭其他", "关闭右侧", "清空标签栏", "在新窗口打开", "复制路径", "在资源管理器中显示"]
     );
 
     let en: Vec<&str> = menu_entries(2, 0, true, false).iter().map(|e| e.label).collect();
     assert_eq!(
         en,
-        vec!["Close", "Close others", "Close to the right", "Open in new window", "Copy path", "Show in Explorer"]
+        vec!["Close", "Close others", "Close to the right", "Clear tabs", "Open in new window", "Copy path", "Show in Explorer"]
     );
 }
 
@@ -95,14 +96,16 @@ fn labels_follow_lang() {
 fn menu_survives_stale_index() {
     // 菜单每帧重建，下标可能已经跟着拖拽/关闭失效：不许 panic，也不许说"能关"
     let items = menu_entries(0, 7, true, true);
-    assert_eq!(items.len(), 6);
+    assert_eq!(items.len(), 7);
     // 一个标签都没有的时候，任何"关"都无从谈起
     assert!(!items.iter().find(|e| e.cmd == MenuCmd::Close).unwrap().enabled);
     assert!(!items.iter().find(|e| e.cmd == MenuCmd::CloseRight).unwrap().enabled);
+    assert!(!items.iter().find(|e| e.cmd == MenuCmd::ClearTabs).unwrap().enabled);
+    assert!(MenuCmd::ClearTabs.enabled(1, 0, false));
 
     // i 越界时夹到最后一个：此时"关闭右侧"必然是灰的
     assert!(entry(2, 99, true, true, MenuCmd::Close));
     assert!(!entry(2, 99, true, true, MenuCmd::CloseRight));
     // menu_items 走同一条夹取路径，不会因为越界少给一项
-    assert_eq!(menu_items(2, 99, true).len(), 6);
+    assert_eq!(menu_items(2, 99, true).len(), 7);
 }

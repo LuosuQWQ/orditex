@@ -21,8 +21,8 @@ fn st14_two_windows_keep_their_own_drafts() {
     let _ = std::fs::remove_dir_all(&root);
 
     // 两个窗口各写一份（pid 不同）
-    let a = Session { tabs: vec![tab("a.md", "甲的草稿")], active: 0, detached_geom: None, version: 1 };
-    let b = Session { tabs: vec![tab("b.md", "乙的草稿")], active: 0, detached_geom: None, version: 1 };
+    let a = Session { tabs: vec![tab("a.md", "甲的草稿")], active: 0, detached_geom: None, version: 1, ..Default::default() };
+    let b = Session { tabs: vec![tab("b.md", "乙的草稿")], active: 0, detached_geom: None, version: 1, ..Default::default() };
     save(&root, 111, &a, true).unwrap();
     save(&root, 222, &b, true).unwrap();
 

@@ -51,6 +51,14 @@ pub struct Session {
     /// 写这份会话时的版本号，将来迁移用
     #[serde(default)]
     pub version: u32,
+    #[serde(default)]
+    pub sidebar_expanded: Vec<String>,
+    #[serde(default)]
+    pub sidebar_open: Option<bool>,
+    #[serde(default)]
+    pub sidebar_width: Option<f32>,
+    #[serde(default)]
+    pub sidebar_scroll: Option<f32>,
 }
 
 /// 会话文件目录：有工程就放工程里，没有就放文件旁边的 `.orditex/session`
@@ -114,6 +122,18 @@ pub fn save(root: &Path, pid: u32, session: &Session, enabled: bool) -> std::io:
 /// 读会话：把**所有窗口**的会话合并成一份（新文件优先，同一路径的标签只留一次）。
 ///
 /// 读不到 / 解析失败都返回 None（坏文件不能让启动崩掉）。
+// Canonical per-project workspace snapshot (separate from per-pid crash-recovery drafts).
+pub fn workspace_path(root: &Path) -> PathBuf { root.join(".orditex").join("workspace.json") }
+pub fn save_workspace(root: &Path, session: &Session) -> std::io::Result<()> {
+    let file = workspace_path(root);
+    if let Some(parent) = file.parent() { std::fs::create_dir_all(parent)?; }
+    let bytes = serde_json::to_vec_pretty(session).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    orditex_store::write_atomic(&file, &bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+}
+pub fn load_workspace(root: &Path) -> Option<Session> {
+    std::fs::read(workspace_path(root)).ok().and_then(|b| serde_json::from_slice::<Session>(&b).ok())
+}
+
 pub fn load(root: &Path, _pid: u32) -> Option<Session> {
     let files = session_files(root);
     if files.is_empty() {

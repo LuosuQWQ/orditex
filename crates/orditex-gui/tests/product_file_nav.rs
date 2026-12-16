@@ -305,3 +305,140 @@ fn files_mode_single_click_reuses_tab_and_double_click_adds_tab() {
     assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("丙.md").as_path()));
     rm(&dir);
 }
+
+#[test]
+fn single_click_revisit_replaces_previous_document_without_self_lock_or_stale_locks() {
+    let dir = nav_tmp("revisit-lock");
+    for (name, body) in [("甲.md", "# 甲\n\nAAAA\n"), ("乙.md", "# 乙\n\nBBBB\n"), ("丙.md", "# 丙\n\nCCCC\n")] { std::fs::write(dir.join(name), body).unwrap(); }
+    let project = orditex_store::Project::create(&dir, "锁往返").unwrap();
+    let proj_root = project.root().to_path_buf();
+    let mut h = H::new_binder(project);
+    orditex_gui::sidebar::view::open_row(&mut h.app, "甲.md");
+    orditex_gui::sidebar::view::open_row(&mut h.app, "乙.md"); h.settle(3);
+    let base = h.app.docs.len();
+    assert!(h.app.last_error.is_none(), "initial opens clean: {:?}", h.app.last_error);
+    // Active 乙 already open; single click 丙 swaps out active instead of opening a duplicate.
+    let _ = h.click_at(row_center(&h, "丙.md"), 8);
+    assert_eq!(h.app.docs.len(), base);
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("丙.md").as_path()));
+    assert!(h.app.last_error.is_none(), "first navigation must not warn: {:?}", h.app.last_error);
+    // Revisit 甲 (previous of 丙). The displaced clean doc must have released its lock already;
+    // no duplicate Document::from_path may try to acquire it again from the same process.
+    let _ = h.click_at(row_center(&h, "甲.md"), 8);
+    assert_eq!(h.app.docs.len(), base, "revisit reuses tab");
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("甲.md").as_path()));
+    assert!(h.app.last_error.is_none(), "revisiting previous document must not self-lock or toast: {:?}", h.app.last_error);
+    assert!(h.app.toasts.iter().all(|t| !t.text.contains("另一个") && !t.text.contains("只读")), "no lock/readonly toast: {:?}", h.app.toasts.iter().map(|t| &t.text).collect::<Vec<_>>());
+    let _ = h.click_at(row_center(&h, "乙.md"), 8);
+    assert!(h.app.last_error.is_none(), "switching to existing open tab no warning: {:?}", h.app.last_error);
+    let _ = h.click_at(row_center(&h, "丙.md"), 8);
+    let _ = h.click_at(row_center(&h, "乙.md"), 8);
+    assert!(h.app.last_error.is_none(), "ping-pong revisits never self-lock: {:?}", h.app.last_error);
+    // Only locks for live tabs may remain; hidden backup must not hold an extra lock.
+    let locks = proj_root.join(".orditex").join("locks");
+    let count = std::fs::read_dir(&locks).map(|rd| rd.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("lock")).count()).unwrap_or(0);
+    let expected = h.app.docs.iter().filter(|d| d.path.is_some()).count();
+    assert_eq!(count, expected, "exactly one live lock per saved open tab, none hidden in navigation backup");
+    drop(h.app.docs); // release process-local locks via Drop
+    rm(&dir);
+}
+
+#[test]
+fn clearing_project_tabs_stays_in_project_empty_editor_plus_exist_and_double_click_creates_untitled() {
+    let dir = nav_tmp("empty-project");
+    std::fs::write(dir.join("已有.md"), "# 已有\n\n正文\n").unwrap();
+    let project = orditex_store::Project::create(&dir, "空工作区").unwrap();
+    let mut h = H::base();
+    h.app.hot_exit = true;
+    drop(project);
+    assert!(h.app.open_existing_project_at(&dir));
+    h.settle(8);
+    assert!(!h.app.is_project_empty());
+    // Clear tabs through the same unified path used by the tab context menu.
+    h.app.clear_tabs();
+    h.settle(6);
+    assert!(h.app.project.is_some(), "project context survives clear tabs");
+    assert!(h.app.is_project_empty(), "empty project must not degrade to welcome");
+    assert!(h.app.docs.len() == 1 && h.app.doc().project_empty && !h.app.doc().show_welcome);
+    assert!(h.ctx.read_response(egui::Id::new("tab_new")).is_some(), "tab bar plus must exist in empty project");
+    assert!(h.ctx.read_response(egui::Id::new(("tab", 0))).is_none(), "virtual placeholder must not be painted as a tab");
+    let root_files: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(root_files == vec!["已有.md".to_string()] || (root_files.contains(&"已有.md".to_string()) && !root_files.iter().any(|n| n.starts_with("未命名"))), "clearing tabs must not create a file: {root_files:?}");
+    // Double-click blank editor creates a real root-level 未命名.md and opens it as a normal tab.
+    let center = h.app.last_editor_rect.center();
+    let _ = h.click_at(center, 2);
+    let _ = h.click_at(center, 8);
+    let created = dir.join("未命名.md");
+    assert!(!h.app.is_project_empty(), "double-click must leave empty state");
+    assert!(created.is_file(), "double-click created real project-root 未命名.md");
+    assert_eq!(h.app.docs.len(), 1);
+    assert_eq!(h.app.doc().path.as_deref(), Some(created.as_path()));
+    assert!(!h.app.doc().project_empty && !h.app.doc().show_welcome);
+    // Tab-bar plus is clickable in normal project mode and creates the next unique real file in its own tab.
+    let plus = h.ctx.read_response(egui::Id::new("tab_new")).expect("plus hit").rect.center();
+    let _ = h.click_at(plus, 6);
+    assert_eq!(h.app.docs.len(), 2);
+    let second = h.app.doc().path.clone().expect("second new doc path");
+    assert!(second.is_file() && second.starts_with(&dir));
+    assert_ne!(second, created);
+    rm(&dir);
+}
+
+#[test]
+fn project_workspace_roundtrip_restores_tabs_active_cursor_and_sidebar_expansion_then_empty_state() {
+    let dir = nav_tmp("workspace-roundtrip");
+    std::fs::create_dir_all(dir.join("卷")).unwrap();
+    std::fs::write(dir.join("甲.md"), "# 甲\n\n第一行\n保存位置测试\n").unwrap();
+    std::fs::write(dir.join("卷/乙.md"), "# 乙\n\n第二篇\n").unwrap();
+    let _project = orditex_store::Project::create(&dir, "工作现场").unwrap();
+    let mut h = H::base();
+    h.app.hot_exit = true;
+    assert!(h.app.open_existing_project_at(&dir));
+    h.settle(6);
+    orditex_gui::sidebar::view::open_row(&mut h.app, "卷/乙.md");
+    h.settle(3);
+    let yi = h.app.docs.iter().position(|d| d.path.as_deref() == Some(dir.join("卷/乙.md").as_path())).expect("乙 open");
+    h.app.active = yi;
+    let raw_cursor = h.app.doc().buffer.len_bytes().saturating_sub(2);
+    let valid_cursor = orditex_gui::app::Document::snap_byte(&h.app.doc().buffer, raw_cursor);
+    h.app.doc_mut().cursor = valid_cursor;
+    h.app.doc_mut().scroll = 37.5;
+    h.app.sidebar_open = true;
+    h.app.sidebar_w = 341.0;
+    h.app.sidebar.expanded.insert("卷".to_string());
+    h.app.sidebar.scroll = 23.0;
+    h.app.save_session();
+    let ws = dir.join(".orditex/workspace.json");
+    assert!(ws.is_file(), "workspace snapshot is stored inside the project's .orditex dir");
+    let raw = std::fs::read_to_string(&ws).unwrap();
+    assert!(raw.contains("sidebar_expanded") && raw.contains("卷") && raw.contains("卷/乙.md"));
+    let saved_cursor = h.app.doc().cursor;
+    let saved_tabs = h.app.docs.len();
+    drop(h);
+    // Reopen the same project in a fresh app: tabs, active doc/cursor/scroll + sidebar expansion/width/scroll restored.
+    let mut h2 = H::base();
+    h2.app.hot_exit = true;
+    assert!(h2.app.open_existing_project_at(&dir));
+    let restored_sidebar_scroll = h2.app.sidebar.scroll;
+    h2.settle(8);
+    assert_eq!(h2.app.docs.len(), saved_tabs, "restored same tabs");
+    assert_eq!(h2.app.doc().path.as_deref(), Some(dir.join("卷/乙.md").as_path()), "restored active tab");
+    assert_eq!(h2.app.doc().cursor, saved_cursor, "restored caret location");
+    assert!((h2.app.doc().scroll - 37.5).abs() < 0.01, "restored editor scroll position");
+    assert!(h2.app.sidebar_open);
+    assert!((h2.app.sidebar_w - 341.0).abs() < 0.01);
+    assert!(h2.app.sidebar.expanded.contains("卷"), "restored Binder expansion: {:?}", h2.app.sidebar.expanded);
+    assert!((restored_sidebar_scroll - 23.0).abs() < 0.01, "restored sidebar scroll before layout clamps to content: {restored_sidebar_scroll}");
+    // Clearing every tab writes an explicitly empty project workspace; next open stays in empty project mode, not first-doc/welcome.
+    h2.app.clear_tabs();
+    h2.settle(4);
+    assert!(h2.app.is_project_empty());
+    drop(h2);
+    let mut h3 = H::base();
+    h3.app.hot_exit = true;
+    assert!(h3.app.open_existing_project_at(&dir));
+    h3.settle(6);
+    assert!(h3.app.project.is_some() && h3.app.is_project_empty(), "cleared workspace reopens as empty project, not welcome/first doc");
+    assert!(h3.ctx.read_response(egui::Id::new("tab_new")).is_some());
+    rm(&dir);
+}
