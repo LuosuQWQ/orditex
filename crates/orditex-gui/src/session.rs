@@ -245,13 +245,20 @@ pub fn index_path() -> Option<PathBuf> {
 
 /// 路径的比较键。Windows 路径大小写不敏感、两种分隔符混用，
 /// 同一工程很容易以 `D:\Proj` 和 `d:/proj/` 两种样子进索引，所以比较前先归一。
-fn path_key(p: &str) -> String {
-    let mut s = p.replace('/', "\\").to_lowercase();
-    // 去掉结尾多余的分隔符（`d:\proj\` 与 `d:\proj` 同一个工程），
-    // 但不能把盘根 `c:\` 削成 `c:`——那样 `c:` 和 `c:\` 就分家了。
-    while s.len() > 3 && s.ends_with('\\') {
-        s.pop();
-    }
+/// Strip Win32 verbatim prefixes (`\\?\D:\...`, `\\?\UNC\server\share`, `\??\...`) for display and comparison.
+pub(crate) fn strip_verbatim(p: &str) -> String {
+    if p.starts_with(r"\\?\UNC\") || p.starts_with(r"\\?\unc\") { return format!(r"\\{}", &p[8..]); }
+    if p.starts_with(r"\\?\") || p.starts_with(r"\??\") { return p[4..].to_string(); }
+    p.to_string()
+}
+
+/// Canonical comparison key: canonicalize existing paths (resolves `\\?\`, junctions, aliases), strip verbatim prefix, lowercase, unify slashes and trim trailing slash.
+pub(crate) fn path_key(p: &str) -> String {
+    let lexical = strip_verbatim(p);
+    let canon = std::fs::canonicalize(Path::new(&lexical)).ok();
+    let raw = canon.map(|c| c.to_string_lossy().into_owned()).unwrap_or(lexical);
+    let mut s = strip_verbatim(&raw).replace('/', "\\").to_lowercase();
+    while s.len() > 3 && s.ends_with('\\') { s.pop(); }
     s
 }
 
@@ -268,6 +275,9 @@ fn dir_name(root: &Path) -> String {
 /// 写前调用是守不变量；读出来也调用一次，是为了兜住手改过的文件和老版本（没有上限、
 /// 也没去重）写出来的文件——在入口收敛一次，下游就不用到处防御。
 fn normalize(list: &mut Vec<RecentProject>) {
+    // Legacy indexes may contain the same project once as `D:\...` and once as `\\?\D:\...`.
+    // Strip verbatim prefixes before display/dedupe so both entries collapse to one clean path.
+    for r in list.iter_mut() { r.path = strip_verbatim(&r.path); }
     list.retain(|r| !r.path.trim().is_empty());
     // 稳定排序：时间戳相同的条目保持原有相对顺序，配合 record_at 的"插到最前"，
     // 同一秒打开的两个工程里刚打开的那个排前面。
@@ -318,7 +328,7 @@ pub fn record_at(
     list.insert(
         0,
         RecentProject {
-            path: root.to_string_lossy().into_owned(),
+            path: strip_verbatim(&root.to_string_lossy()),
             title: if title.trim().is_empty() { dir_name(root) } else { title.to_string() },
             opened_at: now,
             tabs,

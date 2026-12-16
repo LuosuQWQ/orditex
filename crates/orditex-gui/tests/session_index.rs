@@ -226,3 +226,24 @@ fn e2_api_signatures_match_contract() {
     let _: fn() -> usize = prune_missing;
     let _: fn(&RecentProject) -> String = recent_label;
 }
+#[test]
+fn verbatim_and_normal_paths_collapse_to_one_recent_project_and_legacy_duplicates_are_cleaned() {
+    let dir = wd("session-index-verbatim");
+    let f = dir.join("projects.json");
+    let normal = "D:\\Desktop\\长篇.orditex";
+    let verbatim = "\\\\?\\D:\\Desktop\\长篇.orditex";
+    // First recorded normally (older), then again through a canonicalized/verbatim path (newer).
+    record_at(&f, Path::new(normal), "旧", 1, 1_700_000_000).unwrap();
+    let list = record_at(&f, Path::new(verbatim), "新", 3, 1_700_000_500).unwrap();
+    assert_eq!(list.len(), 1, "verbatim path is the same project, not a second recent row: {list:?}");
+    assert_eq!(list[0].title, "新");
+    assert_eq!(list[0].path, normal, "stored/display path drops the \\\\?\\ prefix");
+    // Simulate an old on-disk index already containing both forms; loading prunes them immediately.
+    let legacy = format!("[{{\"path\":\"{}\",\"title\":\"旧\",\"opened_at\":1,\"tabs\":1}},{{\"path\":\"{}\",\"title\":\"新\",\"opened_at\":2,\"tabs\":2}}]", normal.replace('\\', "\\\\"), verbatim.replace('\\', "\\\\"));
+    std::fs::write(&f, legacy).unwrap();
+    let loaded = load_at(&f);
+    assert_eq!(loaded.len(), 1, "legacy duplicate rows must disappear on load: {loaded:?}");
+    assert_eq!(loaded[0].path, normal);
+    assert_eq!(loaded[0].title, "新");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -21,13 +21,10 @@ pub fn index_path() -> Option<PathBuf> {
     Some(cfg.parent()?.join(FILE_NAME))
 }
 
-fn key(p: &str) -> String {
-    let mut s = p.replace('/', "\\").to_lowercase();
-    while s.len() > 3 && s.ends_with('\\') { s.pop(); }
-    s
-}
+fn key(p: &str) -> String { crate::session::path_key(p) }
 
 fn normalize(list: &mut Vec<RecentFile>) {
+    for r in list.iter_mut() { r.path = crate::session::strip_verbatim(&r.path); r.dir = crate::session::strip_verbatim(&r.dir); }
     list.retain(|r| !r.path.trim().is_empty());
     list.sort_by(|a, b| b.opened_at.cmp(&a.opened_at));
     let mut seen = std::collections::HashSet::new();

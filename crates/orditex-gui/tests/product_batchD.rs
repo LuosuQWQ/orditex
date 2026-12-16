@@ -689,3 +689,22 @@ fn choosing_latin_font_actually_changes_rendered_body_latin_and_zoom_changes_gly
     let back = rendered_size(&out);
     assert!((back - small).abs() < 0.3, "A- restores glyph size: {small} -> {big} -> {back}");
 }
+
+#[test]
+fn first_tab_has_rounded_top_left_corner_after_sidebar_toggle_reserve() {
+    let mut h = H::new_editing();
+    let out = h.settle(4);
+    let tab = h.ctx.read_response(egui::Id::new(("tab", 0))).expect("first tab hit rect").rect;
+    fn walk(s: &egui::Shape, tab: Rect, found: &mut Option<egui::Rounding>) {
+        match s {
+            egui::Shape::Rect(r) if (r.rect.min - tab.min).length() < 0.6 && (r.rect.max - tab.max).length() < 0.6 => { *found = Some(r.rounding); }
+            egui::Shape::Vec(v) => for x in v { walk(x, tab, found); },
+            _ => {}
+        }
+    }
+    let mut rounding = None; for c in &out.shapes { walk(&c.shape, tab, &mut rounding); }
+    let r = rounding.expect("active first tab outer rect shape must be painted");
+    assert!(r.nw > 0.0, "first tab top-left corner must be rounded now that < button no longer touches it: {r:?}");
+    assert_eq!(r.nw, r.ne, "first tab left/right top radii match: {r:?}");
+    assert_eq!((r.sw, r.se), (0.0, 0.0), "tab stays open toward the page below: {r:?}");
+}

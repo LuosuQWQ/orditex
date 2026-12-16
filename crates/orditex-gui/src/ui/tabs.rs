@@ -580,11 +580,12 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         if x > rect.right() - PLUS_ROOM {
             break;
         }
-        let touches_left = i == 0;
+        // The sidebar toggle button (< or >) always occupies SIDEBAR_TOGGLE_ROOM before the first tab,
+        // so even the first tab is a free-standing pill-like sheet: round its top-left corner too.
         geoms.push((
             i,
             Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w, tab_h)),
-            !touches_left,
+            true,
         ));
         x += w + TAB_GAP;
     }
