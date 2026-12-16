@@ -14,8 +14,10 @@ eframe = "0.29"
 rfd = "0.14"
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = true
 
 
