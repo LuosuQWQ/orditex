@@ -471,6 +471,7 @@ fn toast(app: &mut OrditexApp, msg: impl Into<String>, now: f64) {
 
 /// 把打开着的文档从旧路径挪到新路径（归档会让文件搬家，标签页不能指向不存在的老路径）。
 pub(crate) fn retarget_open_docs(app: &mut OrditexApp, old: &std::path::Path, new: &std::path::Path) {
+    app.board_favorite_retarget(old, new);
     for d in app.docs.iter_mut() {
         if d.path.as_deref() == Some(old) {
             d.path = Some(new.to_path_buf());

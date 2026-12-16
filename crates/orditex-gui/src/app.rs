@@ -2683,6 +2683,9 @@ impl OrditexApp {
                 app.active = i;
             }
         }
+        // 按最终启动形态（--project/显式工程内文件/欢迎->工程/文件模式）套用对应组的视图偏好。
+        app.apply_view_prefs_for_current_mode();
+        if render_mode_arg_seen { app.render_mode = start_mode; } // 显式 --render 临时覆盖，不写回配置
         app
     }
 
@@ -3284,7 +3287,9 @@ pub fn default_save_name(doc: &Document) -> String {
             return;
         }
         self.stitch_reset_soft();
+        let leaving_project = self.project.is_some();
         self.project = None;
+        if leaving_project { self.apply_view_prefs_for_current_mode(); }
         // 文件模式默认收起侧栏（标签栏最左的 › 按钮、Ctrl+B 或菜单仍可展开）。
         self.sidebar_open = false;
         self.clear_ime();
@@ -3728,7 +3733,9 @@ pub fn default_save_name(doc: &Document) -> String {
                 Err(e) => self.last_error = Some(format!("建工程失败：{e}")),
             }
         }
+        let was_project = self.project.is_some();
         self.project = project;
+        if self.project.is_some() != was_project || self.project.is_some() { self.apply_view_prefs_for_current_mode(); }
         if self.project.is_some() {
             // 工程主页从最近工程启动时会先带着欢迎占位稿进来：打开真实工程文档前把内存占位稿清掉，
             // 否则会是「幽灵未命名.md + 真实文件」两个同名标签。
@@ -3835,7 +3842,9 @@ pub fn default_save_name(doc: &Document) -> String {
         self.stitch_reset_soft();
         let root_dir = p.root().to_path_buf();
         let first_doc = p.docs().into_iter().find(|rel| !orditex_store::project::is_archived_path(rel) && root_dir.join(rel).is_file());
+        let entering_project = self.project.is_none();
         self.project = Some(p);
+        if entering_project { self.apply_view_prefs_for_current_mode(); }
         // 从欢迎页/最近工程/原生打开进入工程时，先清掉内存里的空白欢迎占位稿；
         // 否则打开首个真实文档后会留下「幽灵未命名.md」在第一格（用户反馈复现）。
         self.purge_empty_untitled_placeholders();
@@ -4081,14 +4090,36 @@ pub fn default_save_name(doc: &Document) -> String {
     pub fn cycle_render_mode(&mut self) {
         self.record_scroll_anchor();
         self.render_mode = self.render_mode.next();
-        // 记住这一档：以前切了只活到本次运行，下次启动又回到默认（用户会以为开关坏了）
-        self.config.render_mode = match self.render_mode {
-            orditex_syntax::RenderMode::Hidden => "hidden",
-            orditex_syntax::RenderMode::All => "all",
-            orditex_syntax::RenderMode::CursorLine => "cursor",
-        }
-        .to_string();
+        // 按当前工作模式（工程/文件）记住这一档并持久化。
+        self.store_current_view_prefs();
+    }
+
+    /// 当前应使用哪一组视图偏好：有打开的工程 = 工程模式，其余（欢迎/文件/单开文档）= 文件模式。
+    pub fn view_mode_project(&self) -> bool { self.project.is_some() }
+    pub fn view_prefs_snapshot(&self) -> crate::config::ViewPrefs {
+        crate::config::ViewPrefs { toolbar_open: self.toolbar_open, line_numbers: self.line_numbers, render_mode: match self.render_mode { orditex_syntax::RenderMode::Hidden => "hidden", orditex_syntax::RenderMode::All => "all", orditex_syntax::RenderMode::CursorLine => "cursor" }.to_string(), typewriter: self.typewriter, spell_on: self.spell_on }
+    }
+    /// 按当前模式套用独立视图偏好（不写盘）；切入工程/回到文件时调用。
+    pub fn apply_view_prefs_for_current_mode(&mut self) {
+        let p = self.config.effective_view_prefs(self.view_mode_project());
+        self.toolbar_open = p.toolbar_open; self.line_numbers = p.line_numbers;
+        self.render_mode = match p.normalized_render() { "hidden" => orditex_syntax::RenderMode::Hidden, "all" => orditex_syntax::RenderMode::All, _ => orditex_syntax::RenderMode::CursorLine };
+        self.typewriter = p.typewriter; self.typewriter_seen = None;
+        self.spell_on = p.spell_on; self.spell_stamp = (usize::MAX, u64::MAX);
+        if !self.spell_on { self.doc_mut().spell_hits.clear(); }
+    }
+    /// 把当前运行时视图开关写回当前模式组并镜像旧字段；另一组不动。new_for_test persist_to_disk=false 仅改内存。
+    pub fn store_current_view_prefs(&mut self) {
+        let p = self.view_prefs_snapshot();
+        self.config.store_view_prefs(self.view_mode_project(), p);
         self.persist_config();
+    }
+    pub fn toggle_toolbar_view(&mut self) { self.toolbar_open = !self.toolbar_open; self.store_current_view_prefs(); }
+    pub fn toggle_line_number_view(&mut self) { self.line_numbers = !self.line_numbers; self.store_current_view_prefs(); }
+    pub fn toggle_spell_view(&mut self) {
+        self.spell_on = !self.spell_on;
+        if !self.spell_on { self.doc_mut().spell_hits.clear(); } else { self.spell_stamp = (usize::MAX, u64::MAX); }
+        self.store_current_view_prefs();
     }
 
     /// 选中文本。隐藏标记档位下只返回可见文字（设计清单 U12）'
@@ -4687,8 +4718,7 @@ pub fn default_save_name(doc: &Document) -> String {
     pub fn toggle_typewriter(&mut self) {
         self.typewriter = !self.typewriter;
         self.typewriter_seen = None;
-        self.config.typewriter = self.typewriter;
-        self.persist_config();
+        self.store_current_view_prefs();
     }
 
     /// F-02 专注模式已从产品撤除：底层 `focus_mode` 字段仅保留 serde 兼容，本方法不再启用任何效果。
@@ -6975,7 +7005,8 @@ impl OrditexApp {
                 // 欢迎页：标签栏/工具栏/状态栏都还没"存在"（纯文本编辑器起页）。
                 let welcome = welcome_now;
                 // 拆出去的窗口没有标签栏（它只显示一份文档）
-                let tabs_h = if main && !welcome { theme::TAB_BAR_H } else { 0.0 };
+                // 卡片是编辑器同级 L2 主视图：不画文档标签栏（含侧栏开合/+/指示点），中栏全高；正文/欢迎态照旧。
+                let tabs_h = if main && !welcome && !self.board_open { theme::TAB_BAR_H } else { 0.0 };
                 let tabs_rect = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), tabs_h));
                 // P3c：卡片/大纲占中栏时，格式工具栏（B/I/S…）对隐藏的正文没有意义，让出高度；视图切换在顶栏常显。
                 let tb_h = if self.toolbar_open && !welcome && !self.board_open { theme::TOOLBAR_H } else { 0.0 };
@@ -6987,7 +7018,7 @@ impl OrditexApp {
                     egui::pos2(full.left(), tabs_rect.bottom() + tb_h),
                     egui::pos2(full.right(), status_rect.top()),
                 );
-                if main && !welcome {
+                if main && !welcome && !self.board_open {
                     ui::tabs::draw(ui, tabs_rect, self);
                 }
                 if tb_h > 0.0 {

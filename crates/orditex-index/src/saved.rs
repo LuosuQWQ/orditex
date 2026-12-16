@@ -1770,6 +1770,23 @@ impl SavedStore {
         Ok(Some(removed))
     }
 
+    /// 文档在工程内移动/重命名后重映射收藏路径（保留原 id/别名/时间，不要求新路径此刻已落盘）。未收藏返回 Ok(false)。
+    pub fn remap_favorite_path(&mut self, old_rel: &str, new_rel: &str) -> Result<bool, SavedError> {
+        self.sync_favorites();
+        let old_norm = validate_favorite_path(old_rel)?;
+        let new_norm = validate_favorite_path(new_rel)?;
+        let Some(idx) = self.favorites.favorites.iter().position(|f| f.path == old_norm) else { return Ok(false); };
+        if old_norm == new_norm { return Ok(true); }
+        let previous = self.favorites.clone();
+        if self.favorites.favorites.iter().any(|f| f.path == new_norm) {
+            self.favorites.favorites.remove(idx);
+        } else {
+            self.favorites.favorites[idx].path = new_norm;
+        }
+        self.persist_favorites(previous)?;
+        Ok(true)
+    }
+
     /// 切换收藏状态：已收藏（含悬空收藏，按规范路径命中）→ 取消并返回 `favorited = false`；
     /// 未收藏 → 要求目标存在后添加并返回 `favorited = true`。别名只在新增时生效。
     pub fn toggle_favorite(&mut self, rel: &str, alias: Option<&str>) -> Result<ToggleOutcome, SavedError> {

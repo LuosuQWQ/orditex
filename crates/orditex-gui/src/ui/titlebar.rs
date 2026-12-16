@@ -392,7 +392,7 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
         ],
         // 3 = 视图（只留通用：显示档位/工具栏/行号/侧栏/命令面板/窗口与阅读模式/主题）
         3 => vec![
-            (t("显示档位：循环", "Cycle render mode"), crate::shortcuts::hint("view.render_mode"), None, MenuAction::CycleMode),
+            (t("切换显示档位", "Switch display mode"), crate::shortcuts::hint("view.render_mode"), None, MenuAction::CycleMode),
             (
                 if app.toolbar_open { t("隐藏工具栏", "Hide toolbar") } else { t("显示工具栏", "Show toolbar") },
                 "",
@@ -610,17 +610,10 @@ fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp, which: usize, at: egui::
             MenuAction::Undo => app.undo_last(),
             MenuAction::Redo => app.doc_mut().redo(),
             MenuAction::CycleMode => app.cycle_render_mode(),
-            MenuAction::ToggleToolbar => app.toolbar_open = !app.toolbar_open,
-            MenuAction::ToggleLineNumbers => app.line_numbers = !app.line_numbers,
+            MenuAction::ToggleToolbar => app.toggle_toolbar_view(),
+            MenuAction::ToggleLineNumbers => app.toggle_line_number_view(),
             MenuAction::ToggleSidebar => app.sidebar_open = !app.sidebar_open,
-            MenuAction::ToggleSpell => {
-                app.spell_on = !app.spell_on;
-                if !app.spell_on {
-                    app.doc_mut().spell_hits.clear();
-                } else {
-                    app.spell_stamp = (usize::MAX, u64::MAX); // 强制重算
-                }
-            }
+            MenuAction::ToggleSpell => app.toggle_spell_view(),
             MenuAction::Shortcuts => app.shortcuts_open = true,
             MenuAction::Find => { app.pending_find_mode = Some(false); }
             MenuAction::Replace => { app.pending_find_mode = Some(true); }

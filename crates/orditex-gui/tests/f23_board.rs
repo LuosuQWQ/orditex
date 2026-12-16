@@ -417,7 +417,7 @@ fn smoke_board_opens_and_paints_cards() {
     assert_eq!(hit.cards.len(), 5, "五篇稿子都应画出：{:?}", hit.cards.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>());
     let txt = panel_text(&h, &out);
     // 产品简化批三：标题只叫「卡片」，没有大纲子页签/状态装饰；卡片预览实际正文开头，不再显示 manifest 手写摘要。
-    for want in ["卡片", "第一章", "第二章", "第三章", "雨夜，海风很咸。她推开门。", "潮水退了，沙滩上留下贝壳。", "前移", "后移", "撤销", "打开文档"] {
+    for want in ["平铺", "文件夹", "全部", "仅收藏", "第一章", "第二章", "第三章", "雨夜，海风很咸。她推开门。", "潮水退了，沙滩上留下贝壳。", "前移", "后移", "撤销", "打开文档"] {
         assert!(txt.contains(want), "卡片墙缺「{want}」：\n{txt}");
     }
     for gone in ["卡片与大纲", "大纲", "状态", "草稿", "修订", "定稿", SYNOPSIS_1] {
@@ -550,7 +550,7 @@ fn board_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert!(!h.app.palette_open, "执行后命令面板应收起");
     let out = h.settle(4);
     let ptxt = panel_text(&h, &out);
-    assert!(ptxt.contains("卡片") && ptxt.contains("第一章"), "从命令面板打开后应画出卡片面板：{ptxt}");
+    assert!(ptxt.contains("第一章") && ptxt.contains("打开文档") && ptxt.contains("平铺"), "从命令面板打开后应画出卡片工作视图：{ptxt}");
     h.tap(Key::Escape);
     assert!(!h.app.board_open, "Esc 应回正文");
 
@@ -605,7 +605,7 @@ fn board_empty_states_speak_both_languages_and_give_next_steps() {
     h.app.board_open_panel();
     let out = h.settle(4);
     let txt = panel_text(&h, &out);
-    for want in ["卡片", "还没有文档", "Binder"] {
+    for want in ["还没有文档", "Binder"] {
         assert!(txt.contains(want), "中文空工程空态缺「{want}」：{txt}");
     }
     assert!(!txt.contains("打开文档"), "空工程不该出现主按钮：{txt}");
@@ -613,7 +613,7 @@ fn board_empty_states_speak_both_languages_and_give_next_steps() {
     h.app.lang = Lang::En;
     let out = h.settle(3);
     let txt = panel_text(&h, &out);
-    for want in ["Corkboard", "No documents yet", "Binder"] {
+    for want in ["No documents yet", "Binder"] {
         assert!(txt.contains(want), "英文空工程空态缺「{want}」：{txt}");
     }
     assert!(!has_cjk(&txt), "英文空工程空态夹了中文：{txt}");
@@ -633,14 +633,14 @@ fn board_empty_states_speak_both_languages_and_give_next_steps() {
     h.app.board_open_panel();
     let out = h.settle(4);
     let txt = panel_text(&h, &out);
-    for want in ["卡片", "稿子都已归档", "还原到原位置"] {
+    for want in ["稿子都已归档", "还原到原位置"] {
         assert!(txt.contains(want), "中文全归档空态缺「{want}」：{txt}");
     }
     assert!(h.app.board.docs.is_empty(), "归档稿不进卡片墙");
     h.app.lang = Lang::En;
     let out = h.settle(3);
     let txt = panel_text(&h, &out);
-    for want in ["Corkboard", "All documents are archived", "Restore a document"] {
+    for want in ["All documents are archived", "Restore a document"] {
         assert!(txt.contains(want), "英文全归档空态缺「{want}」：{txt}");
     }
     assert!(!has_cjk(&txt), "英文全归档空态夹了中文：{txt}");
@@ -661,7 +661,7 @@ fn board_empty_states_speak_both_languages_and_give_next_steps() {
     h.app.board_open_panel();
     let out = h.settle(4);
     let txt = panel_text(&h, &out);
-    for want in ["卡片", "Lost A", "Lost B", "缺失", "稿件不在磁盘上", "检查工程文件夹"] {
+    for want in ["Lost A", "Lost B", "缺失", "稿件不在磁盘上", "检查工程文件夹"] {
         assert!(txt.contains(want), "中文全缺失说明缺「{want}」：{txt}");
     }
     assert!(!txt.contains("大纲") && !txt.contains("Outliner"), "全缺失说明也不该再提大纲：{txt}");
@@ -727,20 +727,17 @@ fn board_returns_to_editor_on_x_and_esc_without_scrim_and_traps_typing() {
     assert_eq!(buf_after, buf_before, "面板开着时键入漏进了正文");
     assert!(!h.app.doc().dirty, "面板开着时正文不该被弄脏");
 
-    // × 关
-    let close_rect = h.app.board.hits.close;
-    assert!(panel.contains_rect(close_rect), "× 应在面板里：{close_rect:?} vs {panel:?}");
-    assert!(close_rect.width() >= 24.0 && close_rect.height() >= 24.0, "× 命中区太小：{close_rect:?}");
-    h.click_at(close_rect.center());
-    assert!(!h.app.board_open, "点 × 应关闭面板");
-    let out = h.settle(3);
-    assert!(!painted_text(&out).contains("卡片与大纲"), "关闭后不应再画面板：\n{}", painted_text(&out));
+    // 新规格：卡片是编辑器同级 L2 主视图，没有弹窗式关闭 ×，也不显示文档标签栏。
+    assert_eq!(h.app.board.hits.close, Rect::NOTHING, "卡片视图不再暴露右上角关闭按钮");
+    assert!(h.app.board.hits.tab_cards == Rect::NOTHING && h.app.board.hits.tab_outline == Rect::NOTHING);
+    assert!(h.app.board_open, "没有 × 点击区，卡片持续驻留中栏直到切回正文");
+    let nodes = collect_a11y(&mut h, 3); assert!(!nodes.iter().any(|n| n.role == "Button" && (n.name.contains("关闭卡片") || n.name.contains("Close corkboard") || n.name.contains("关闭卡片与大纲"))), "a11y 不应暴露已移除的关闭按钮：{nodes:?}");
 
     // L2 是停在工作视图里的镜片，不是带遮罩的模态：点树/顶栏其它地方不会把工作视图关掉。
     h.app.board_open_panel();
     h.settle(3);
     let panel = h.app.board.hits.panel;
-    assert!(panel.left() > 5.0 && panel.top() > 5.0, "中栏视图在标签栏下、侧栏右侧：{panel:?}");
+    assert!(panel.left() > 5.0 && panel.top() >= theme::TITLE_BAR_H - 0.6 && panel.top() < theme::TITLE_BAR_H + theme::TAB_BAR_H, "卡片视图自标题栏下直通状态栏上（无标签栏占位）：{panel:?}");
     assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f23_board_scrim"))).is_none());
     h.click_at(Pos2::new(6.0, 6.0));
     assert!(h.app.board_open, "L2 没有遮罩：点窗口角落不该关闭卡片/大纲，Esc 或可见视图按钮才切回正文");
@@ -751,8 +748,7 @@ fn board_returns_to_editor_on_x_and_esc_without_scrim_and_traps_typing() {
     h.tap(Key::Escape);
     assert!(!h.app.board_open, "Esc 应把中栏切回正文");
     let out = h.settle(3);
-    assert!(!painted_text(&out).contains("卡片与大纲"));
-    assert!(painted_text(&out).contains("Draft.md") || painted_text(&out).contains("第三章"), "Esc 后正文标签/编辑区应回来");
+    assert!(painted_text(&out).contains("Draft.md") || painted_text(&out).contains("第三章"), "Esc 后正文标签/编辑区应回来"); assert!(!painted_text(&out).contains("仅收藏"), "回正文后卡片控制消失");
     // 面板关掉之后，键入照常回到正文（开关没有把编辑器卡死）
     h.type_text("!");
     let buf_after = {
@@ -1451,7 +1447,7 @@ fn board_exposes_accessible_roles_names_and_english_panel_has_no_chinese() {
     let out = h.settle(4);
     let txt = panel_text(&h, &out);
     // 英文卡片墙：只叫 Corkboard；显示实际正文预览（Chapter One 有旧手写 synopsis 也不上屏）；无大纲/状态列。
-    for want in ["Corkboard", "Chapter One", "Chapter Two", "Rain on the window. She opens the door.", "The tide went out and left shells on the sand.", "Move up", "Move down", "Undo", "Open document"] {
+    for want in ["Flat", "Folders", "All", "Favorites", "Chapter One", "Chapter Two", "Rain on the window. She opens the door.", "The tide went out and left shells on the sand.", "Move up", "Move down", "Undo", "Open document"] {
         assert!(txt.contains(want), "英文卡片墙缺「{want}」：\n{txt}");
     }
     for gone in ["Corkboard & Outliner", "Outliner", "Outline", "Status", "Final", "Revising", "Draft", "A handwritten note about the visitor.", "Modified"] {
@@ -1473,7 +1469,7 @@ fn board_exposes_accessible_roles_names_and_english_panel_has_no_chinese() {
     // 板内不再有「View」TabList 与 Corkboard/Outliner 子页签。
     assert!(!nodes.iter().any(|n| n.role == "TabList" && n.name == "View"), "板内子页签 TabList 应已撤：{nodes:?}");
     assert!(!nodes.iter().any(|n| n.role == "Tab" && (n.name == "Corkboard" || n.name == "Outliner")), "不该再有板内子页签 Tab");
-    for name in ["Back to editor", "Open document", "Move up", "Move down", "Undo"] {
+    assert!(find_node(&nodes, "Button", "Back to editor").is_none(), "新卡片视图没有关闭/返回按钮"); for name in ["Open document", "Move up", "Move down", "Undo"] {
         assert!(find_node(&nodes, "Button", name).is_some(), "a11y 树里缺按钮「{name}」：{nodes:?}");
     }
     // 按钮状态：当前选中（活动文档）在 Part One 里是第一篇 → 前移禁用、后移可用、撤销禁用、打开可用
@@ -1547,7 +1543,8 @@ fn board_fits_small_window_in_corkboard_only_both_languages() {
     assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f23_board_panel"))).is_none() && h.ctx.memory(|m| m.area_rect(egui::Id::new("f23_board_scrim"))).is_none(), "应是嵌入中栏，不是 Area 浮层");
     // 子页签已撤：没有页签热区；其余按钮在小窗里都完整可点。
     assert!(hit.tab_cards == Rect::NOTHING && hit.tab_outline == Rect::NOTHING, "板内不应再画卡片/大纲子页签：{hit:?}");
-    for (name, r) in [("关闭", hit.close), ("前移", hit.move_up), ("后移", hit.move_down), ("撤销", hit.undo), ("打开文档", hit.open)] {
+    assert_eq!(hit.close, Rect::NOTHING, "新卡片视图无关闭 ×");
+    for (name, r) in [("平铺", hit.display_flat), ("文件夹", hit.display_folders), ("全部", hit.filter_all), ("仅收藏", hit.filter_favorites), ("前移", hit.move_up), ("后移", hit.move_down), ("撤销", hit.undo), ("打开文档", hit.open)] {
         assert!(hit.panel.contains_rect(r), "小窗里「{name}」跑出面板：{r:?} vs {:?}", hit.panel);
         assert!(r.width() >= 24.0 && r.height() >= 24.0, "小窗里「{name}」命中区太小：{r:?}");
     }
@@ -1555,7 +1552,7 @@ fn board_fits_small_window_in_corkboard_only_both_languages() {
     assert_eq!(h.app.board.grid_cols, 1, "640 宽且左栏展开时中栏内容约 408，只能排 1 列；不硬挤成两列溢出去");
     assert!(h.app.board.cards_painted >= 2 && h.app.board.cards_painted < 5, "一张卡片高 136，小视口只应画前几行（实际画 {} 张）", h.app.board.cards_painted);
     let txt = panel_text(&h, &out);
-    for want in ["卡片", "第一章", "雨夜，海风很咸。她推开门。", "前移", "后移", "撤销", "打开文档"] {
+    for want in ["平铺", "文件夹", "全部", "仅收藏", "第一章", "雨夜，海风很咸。她推开门。", "前移", "后移", "撤销", "打开文档"] {
         assert!(txt.contains(want), "小窗卡片墙缺「{want}」：\n{txt}");
     }
     for gone in ["卡片与大纲", "大纲", "状态", "定稿", "修订", "草稿", SYNOPSIS_1] {
@@ -1587,7 +1584,7 @@ fn board_fits_small_window_in_corkboard_only_both_languages() {
     for gone in ["标题", "字数", "状态", "修改时间", "大纲", "Outliner"] {
         assert!(!t2.contains(gone), "小窗不应再画大纲/状态「{gone}」：\n{t2}");
     }
-    assert!(hit2.panel.contains_rect(hit2.open) && hit2.panel.contains_rect(hit2.close));
+    assert!(hit2.panel.contains_rect(hit2.open) && hit2.close == Rect::NOTHING, "无关闭×；打开按钮仍在面板内");
 
     h.tap(Key::Escape);
     rm(&dir);
@@ -1604,7 +1601,7 @@ fn board_fits_small_window_in_corkboard_only_both_languages() {
     let screen2 = Rect::from_min_size(Pos2::ZERO, h2.size);
     assert!(screen2.contains_rect(hit3.panel), "英文小窗卡片墙面板跑出窗口：{:?}", hit3.panel);
     let txt = panel_text(&h2, &out);
-    for want in ["Corkboard", "Chapter One", "Rain on the window. She opens the door.", "Open document", "Move up", "Esc returns"] {
+    for want in ["Flat", "Folders", "All", "Favorites", "Chapter One", "Rain on the window. She opens the door.", "Open document", "Move up", "Esc returns"] {
         assert!(txt.contains(want), "英文小窗卡片墙缺「{want}」：\n{txt}");
     }
     for gone in ["Corkboard & Outliner", "Outliner", "Outline", "Status", "Draft", "Revising", "Final", "A handwritten note about the visitor."] {
@@ -1614,7 +1611,8 @@ fn board_fits_small_window_in_corkboard_only_both_languages() {
     assert!((1..=2).contains(&h2.app.board.grid_cols), "小窗英文卡片应自适应为 1–2 列：{}", h2.app.board.grid_cols);
     assert!(h2.app.board.cards_painted >= 1 && h2.app.board.cards_painted < 5, "小窗仍虚拟化只画可见几张：{}", h2.app.board.cards_painted);
     assert!(hit3.tab_cards == Rect::NOTHING && hit3.tab_outline == Rect::NOTHING);
-    for (name, r) in [("Close", hit3.close), ("Open document", hit3.open), ("Move up", hit3.move_up), ("Move down", hit3.move_down), ("Undo", hit3.undo)] {
+    assert_eq!(hit3.close, Rect::NOTHING, "英文小窗同样无关闭×");
+    for (name, r) in [("Flat", hit3.display_flat), ("Folders", hit3.display_folders), ("All", hit3.filter_all), ("Favorites", hit3.filter_favorites), ("Open document", hit3.open), ("Move up", hit3.move_up), ("Move down", hit3.move_down), ("Undo", hit3.undo)] {
         assert!(hit3.panel.contains_rect(r), "英文小窗里「{name}」跑出面板：{r:?} vs {:?}", hit3.panel);
         assert!(r.width() >= 24.0 && r.height() >= 24.0, "英文小窗里「{name}」命中区太小：{r:?}");
     }
@@ -1625,7 +1623,7 @@ fn board_fits_small_window_in_corkboard_only_both_languages() {
     let hit4 = h2.app.board.hits.clone();
     assert!(hit4.rows.is_empty() && screen2.contains_rect(hit4.panel), "英文小窗仍只是卡片墙且不出窗");
     let txt = panel_text(&h2, &out);
-    assert!(txt.contains("Corkboard") && txt.contains("Rain on the window."), "英文小窗应仍画卡片与正文预览：\n{txt}");
+    assert!(txt.contains("Flat") && txt.contains("Rain on the window."), "英文小窗应仍画卡片控件与正文预览：\n{txt}");
     for gone in ["Outliner", "Outline", "Title", "Status", "Modified", "Corkboard & Outliner"] {
         assert!(!txt.contains(gone), "英文小窗不应画大纲/状态「{gone}」：\n{txt}");
     }
@@ -1819,7 +1817,9 @@ fn visible_topbar_switch_walks_two_views_and_preserves_the_open_document() {
     assert!(!kit_board_rects(&out).iter().any(|(r, c)| *r == sw.editor && *c == theme::accent_sel()));
     let bh = h.app.board.hits.clone();
     let sidebar = h.app.sidebar.panel_rect;
-    assert!(bh.panel.left() >= sidebar.right() - 0.6 && bh.panel.top() >= theme::TITLE_BAR_H + theme::TAB_BAR_H - 0.6, "中栏视图应在侧栏右侧、标签栏下：panel={:?} sidebar={:?}", bh.panel, sidebar);
+    assert!(bh.panel.left() >= sidebar.right() - 0.6 && bh.panel.top() >= theme::TITLE_BAR_H - 0.6 && bh.panel.top() < theme::TITLE_BAR_H + theme::TAB_BAR_H, "中栏视图应在侧栏右侧、标题栏下直接开始（卡片不画标签栏）：panel={:?} sidebar={:?}", bh.panel, sidebar);
+    let top_txt = texts_in(&out, Rect::from_min_max(Pos2::new(bh.panel.left(), bh.panel.top()), Pos2::new(bh.panel.right(), bh.panel.top() + theme::TAB_BAR_H))).join("|");
+    assert!(!top_txt.contains("Draft.md") && !top_txt.contains("+"), "卡片状态不得显示文档标签栏/新标签+：{top_txt}"); let _ = &h;
     assert!(sw.tray.bottom() <= bh.panel.top() + 1.0, "顶栏控件在视图外上方，不压卡片");
     assert!(h.ctx.memory(|m| m.area_rect(egui::Id::new("f23_board_panel"))).is_none() && h.ctx.memory(|m| m.area_rect(egui::Id::new("f23_board_scrim"))).is_none(), "旧居中 Area/遮罩必须退役");
     assert_eq!(bh.cards.len(), 5, "卡片墙应画出全部五张卡：{:?}", bh.cards.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>());
@@ -1830,7 +1830,7 @@ fn visible_topbar_switch_walks_two_views_and_preserves_the_open_document() {
     assert_eq!(h.app.board.selected.as_deref(), Some("第一卷/第二章.md"), "进入卡片视图应预选当前活动文档（当前 rel 不变）");
     assert_untouched(&h, "切入卡片视图后");
     let txt = panel_text(&h, &out);
-    for want in ["卡片", "第二章", "潮水退了，沙滩上留下贝壳。", "打开文档", "前移"] {
+    for want in ["平铺", "文件夹", "全部", "仅收藏", "第二章", "潮水退了，沙滩上留下贝壳。", "打开文档", "前移"] {
         assert!(txt.contains(want), "应画出卡片墙内容「{want}」：\n{txt}");
     }
     for gone in ["卡片与大纲", "大纲", "状态", "定稿", "修订", "草稿", SYNOPSIS_1] {
@@ -1994,7 +1994,7 @@ fn topbar_views_work_from_empty_project_and_return_to_editor_without_writing() {
     let sw = h.app.view_switch_hits.clone();
     assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == sw.cards && *c == theme::accent_sel()));
     let txt = panel_text(&h, &out);
-    assert!(txt.contains("还没有文档") && txt.contains("卡片"), "空工程的卡片视图应有空态说明而不是弹窗：\n{txt}");
+    assert!(txt.contains("还没有文档"), "空工程的卡片视图应有空态说明而不是弹窗：\n{txt}");
     assert!(!txt.contains("大纲") && !txt.contains("Outliner") && !txt.contains("卡片与大纲"), "空态不应再提大纲：\n{txt}");
     assert!(h.app.board.hits.rows.is_empty() && h.app.board.hits.cards.is_empty());
     assert!(h.app.board.hits.tab_cards == Rect::NOTHING && h.app.board.hits.tab_outline == Rect::NOTHING);

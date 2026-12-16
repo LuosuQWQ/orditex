@@ -193,6 +193,23 @@ impl MainView {
     }
 }
 
+/// 卡片显示方式：平铺全部非归档文档 / 按文件夹下钻。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoardDisplay { #[default] Flat, Folders }
+impl BoardDisplay { pub fn label(self, zh: bool) -> &'static str { match (self, zh) { (Self::Flat, true) => "平铺", (Self::Flat, false) => "Flat", (Self::Folders, true) => "文件夹", (Self::Folders, false) => "Folders" } } }
+/// 卡片筛选：全部 / 仅收藏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoardFilter { #[default] All, Favorites }
+impl BoardFilter { pub fn label(self, zh: bool) -> &'static str { match (self, zh) { (Self::All, true) => "全部", (Self::All, false) => "All", (Self::Favorites, true) => "仅收藏", (Self::Favorites, false) => "Favorites" } } }
+/// 工程内普通文件夹（包含空文件夹；归档/.orditex/out 不入列表）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardFolder { pub rel: String, pub title: String, pub parent: String }
+/// 文档卡片右键菜单项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardMenuAction { Open, ToggleFavorite }
+#[derive(Debug, Clone)]
+pub struct BoardContextMenu { pub rel: String, pub pos: Pos2 }
+
 /// 顶栏「正文 | 卡片 | 大纲」可见分段控件的热区（用例 / 截图脚本按它点）。
 #[derive(Debug, Clone)]
 pub struct ViewSwitchHits {
@@ -327,6 +344,20 @@ pub struct BoardHits {
     pub move_up: Rect,
     pub move_down: Rect,
     pub undo: Rect,
+    /// 显示方式/筛选胶囊、文件夹返回上级、面包屑文本区域。
+    pub display_flat: Rect,
+    pub display_folders: Rect,
+    pub filter_all: Rect,
+    pub filter_favorites: Rect,
+    pub back: Rect,
+    pub breadcrumb: Rect,
+    /// 这一帧真正画出来的文件夹卡：(目录相对路径, 矩形)。
+    pub folders: Vec<(String, Rect)>,
+    /// 已收藏文档卡的星标区域：(rel, 星标包围盒)。
+    pub stars: Vec<(String, Rect)>,
+    /// 文档右键菜单面板与可点项。
+    pub menu: Rect,
+    pub menu_items: Vec<(BoardMenuAction, Rect)>,
     /// 这一帧真正画出来的卡片：(rel, 矩形)，只含可见的几行
     pub cards: Vec<(String, Rect)>,
     /// 这一帧真正画出来的大纲行：(rel, 矩形)，只含可见的几行
@@ -344,6 +375,8 @@ impl Default for BoardHits {
             move_up: Rect::NOTHING,
             move_down: Rect::NOTHING,
             undo: Rect::NOTHING,
+            display_flat: Rect::NOTHING, display_folders: Rect::NOTHING, filter_all: Rect::NOTHING, filter_favorites: Rect::NOTHING,
+            back: Rect::NOTHING, breadcrumb: Rect::NOTHING, folders: Vec::new(), stars: Vec::new(), menu: Rect::NOTHING, menu_items: Vec::new(),
             cards: Vec::new(),
             rows: Vec::new(),
         }
@@ -382,6 +415,15 @@ pub struct BoardState {
     pub undo_move: Option<BoardUndo>,
     /// 下一帧把选中项滚进视野（打开、切视图、方向键走到屏外时置真）
     pub reveal_selected: bool,
+    /// 文件夹卡缓存（包括空文件夹，manifest 顺序）。
+    pub folders: Vec<BoardFolder>,
+    /// 卡片显示方式（平铺/文件夹）与筛选（全部/仅收藏）；会话状态，工程切换重置。
+    pub display: BoardDisplay,
+    pub filter: BoardFilter,
+    /// 文件夹模式当前所在目录（工程相对路径；根=""）；重进卡片或切显示方式时复位根。
+    pub folder_path: String,
+    /// 文档卡右键菜单（纸墨 L3），None=关闭。
+    pub menu: Option<BoardContextMenu>,
     /// ---- 大纲虚拟化（每帧由 draw 写回；用例直接读）----
     /// 这一帧真正绘制的大纲行数
     pub outline_painted: usize,
@@ -1226,6 +1268,48 @@ pub fn collect_docs(project: &Project) -> Vec<BoardDoc> {
     out
 }
 
+/// 收集工程内普通文件夹（含空文件夹；跳过归档 / `.orditex` / `out`），manifest 先序。
+pub fn collect_folders(project: &Project) -> Vec<BoardFolder> {
+    fn walk(nodes: &[ManifestNode], parent: &str, out: &mut Vec<BoardFolder>) {
+        for n in nodes {
+            if n.meta.archived || is_skipped_dir(&n.path) { continue; }
+            if n.kind == NodeKind::Folder {
+                let title = if n.title.is_empty() { orditex_store::project::title_of(&n.path) } else { n.title.clone() };
+                out.push(BoardFolder { rel: n.path.clone(), title, parent: parent.to_string() });
+                walk(&n.children, &n.path, out);
+            }
+        }
+    }
+    let mut out = Vec::new(); walk(&project.manifest().roots, "", &mut out); out
+}
+/// 过滤后的显示文档（保持原 manifest 顺序）：仅收藏时只留收藏路径。
+pub fn displayed_doc_indices(docs: &[BoardDoc], display: BoardDisplay, folder: &str, filter: BoardFilter, favorites: &std::collections::HashSet<String>) -> Vec<usize> {
+    docs.iter().enumerate().filter(|(_, d)| {
+        if filter == BoardFilter::Favorites && !favorites.contains(&d.rel) { return false; }
+        if display == BoardDisplay::Folders { return d.parent == folder; }
+        true
+    }).map(|(i, _)| i).collect()
+}
+/// 某文件夹子树内可见文档数（含子文件夹；仅收藏时只数收藏）。
+pub fn folder_doc_count(folder: &str, docs: &[BoardDoc], filter: BoardFilter, favorites: &std::collections::HashSet<String>) -> usize {
+    docs.iter().filter(|d| (d.parent == folder || d.parent.starts_with(&format!("{folder}/"))) && (filter != BoardFilter::Favorites || favorites.contains(&d.rel))).count()
+}
+/// 文件夹卡列表：root/当前目录的直接子文件夹；仅收藏时只留有收藏文档的子树文件夹（空文件夹在仅收藏下隐藏）。
+pub fn displayed_folders(folders: &[BoardFolder], docs: &[BoardDoc], display: BoardDisplay, folder: &str, filter: BoardFilter, favorites: &std::collections::HashSet<String>) -> Vec<BoardFolder> {
+    if display != BoardDisplay::Folders { return Vec::new(); }
+    folders.iter().filter(|f| f.parent == folder && (filter != BoardFilter::Favorites || folder_doc_count(&f.rel, docs, filter, favorites) > 0)).cloned().collect()
+}
+/// 当前目录面包屑标题（根为 [全部]，逐级直属文件夹名）。
+pub fn folder_breadcrumb(folders: &[BoardFolder], folder: &str, zh: bool) -> Vec<String> {
+    let mut out = vec![if zh { "全部".to_string() } else { "All".to_string() }];
+    if folder.is_empty() { return out; }
+    let mut chain = Vec::new(); let mut cur = folder.to_string();
+    loop {
+        if let Some(f) = folders.iter().find(|f| f.rel == cur) { chain.push(f.title.clone()); if f.parent.is_empty() { break; } cur = f.parent.clone(); } else { break; }
+    }
+    chain.reverse(); out.extend(chain); out
+}
+
 /// manifest 里登记过的文档总数（含归档）——用来区分「空工程」与「稿子都归档了」。
 pub fn manifest_doc_count(project: &Project) -> usize {
     fn count(nodes: &[ManifestNode]) -> usize {
@@ -1344,6 +1428,10 @@ impl OrditexApp {
         self.board.notice = None;
         self.board.undo_move = None;
         self.board.reveal_selected = true;
+        // 重进卡片：显示方式/筛选/文件夹路径回到清晰的默认（平铺·全部·根）；收藏数据仍来自工程文件。
+        self.board.display = BoardDisplay::Flat; self.board.filter = BoardFilter::All;
+        self.board.folder_path.clear();
+        self.board.menu = None;
         self.board_sync(true);
         let active_rel = self.active_project_rel();
         let st = &mut self.board;
@@ -1373,6 +1461,8 @@ impl OrditexApp {
         self.board.drag = None;
         self.board.notice = None;
         self.board.undo_move = None;
+        self.board.menu = None;
+        self.board.folder_path.clear();
         self.board.hits = BoardHits::default();
     }
 
@@ -1424,7 +1514,8 @@ impl OrditexApp {
             if st.root.is_some() || st.sig.is_some() || !st.docs.is_empty() {
                 st.root = None;
                 st.sig = None;
-                st.docs.clear();
+                st.docs.clear(); st.folders.clear();
+                st.display = BoardDisplay::Flat; st.filter = BoardFilter::All; st.folder_path.clear(); st.menu = None;
                 st.selected = None;
                 st.drag = None;
                 st.undo_move = None;
@@ -1442,9 +1533,11 @@ impl OrditexApp {
             return;
         }
         let docs = collect_docs(project);
+        let folders = collect_folders(project);
         let root = project.root().to_path_buf();
         let st = &mut self.board;
         if !same_root {
+            st.display = BoardDisplay::Flat; st.filter = BoardFilter::All; st.folder_path.clear(); st.menu = None;
             st.selected = None;
             st.undo_move = None;
             st.notice = None;
@@ -1464,6 +1557,9 @@ impl OrditexApp {
         st.root = Some(root);
         st.sig = Some(sig);
         st.docs = docs;
+        st.folders = folders;
+        if !st.folder_path.is_empty() && !st.folders.iter().any(|f| f.rel == st.folder_path) { st.folder_path.clear(); st.notice = None; }
+        if let Some(m) = st.menu.as_ref() { if !st.docs.iter().any(|d| d.rel == m.rel) { st.menu = None; } }
         if let Some(sel) = prev_selected {
             if !st.docs.iter().any(|d| d.rel == sel) {
                 st.selected = None;
@@ -1473,6 +1569,72 @@ impl OrditexApp {
         }
         st.reveal_selected = true;
     }
+
+    /// 当前工程收藏路径集合（来自工程 .orditex/favorites.json 的 SavedStore；坏文件回退空并已有告警）。
+    pub fn board_favorite_set(&self) -> std::collections::HashSet<String> {
+        self.saved_rt.store.as_ref().map(|s| s.favorites().favorites.iter().map(|f| f.path.clone()).collect()).unwrap_or_default()
+    }
+    pub fn board_is_favorite(&self, rel: &str) -> bool { self.saved_rt.store.as_ref().and_then(|s| s.find_favorite_by_path(rel)).is_some() }
+    /// 切换收藏：写入/删除工程 .orditex/favorites.json（SavedStore 原子写、备份/警告语义沿用）；错误可见不崩。
+    pub fn board_toggle_favorite(&mut self, rel: &str) -> bool {
+        self.saved_ensure();
+        let zh = self.lang == Lang::Zh;
+        let res: Result<bool, String> = (|| {
+            let store = self.saved_rt.store.as_mut().ok_or_else(|| "no open project".to_string())?;
+            if let Some(existing) = store.find_favorite_by_path(rel) { let id = existing.id.clone(); return store.remove_favorite(&id).map(|_| false).map_err(|e| format!("{e:?}")); }
+            store.toggle_favorite(rel, None).map(|o| o.favorited).map_err(|e| match e { orditex_index::saved::SavedError::TargetMissing { .. } => if zh { "文档不在磁盘上，不能收藏。".to_string() } else { "The document is missing from disk and cannot be favorited.".into() }, other => format!("{other:?}") })
+        })();
+        match res {
+            Ok(fav) => {
+                if fav { self.board_toast_info(if zh { "已收藏" } else { "Added to favorites" }); } else { self.board_toast_info(if zh { "已取消收藏" } else { "Removed from favorites" }); }
+                self.saved_rt.error = None;
+                true
+            }
+            Err(e) => { let msg = if zh { format!("收藏没写进磁盘：{e}") } else { format!("Could not save favorite: {e}") }; self.board_note(msg.clone(), true); self.last_error = Some(msg); false }
+        }
+    }
+    /// 文件在工程内移动/重命名后重映射收藏相对路径（保留 id/别名）；失败仅告警。
+    pub fn board_favorite_retarget(&mut self, old_abs: &std::path::Path, new_abs: &std::path::Path) {
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else { return; };
+        let (Ok(o), Ok(n)) = (old_abs.strip_prefix(&root), new_abs.strip_prefix(&root)) else { return; };
+        let old_rel = o.to_string_lossy().replace('\\', "/"); let new_rel = n.to_string_lossy().replace('\\', "/");
+        self.saved_ensure();
+        let zh = self.lang == Lang::Zh;
+        if let Some(store) = self.saved_rt.store.as_mut() {
+            // 文件精确改名或文件夹改名：映射该路径本身及（若为文件夹）其下所有收藏后代路径。
+            let olds: Vec<(String, String)> = store.favorites().favorites.iter().filter_map(|f| { if f.path == old_rel { Some((f.id.clone(), f.path.clone())) } else { f.path.strip_prefix(&format!("{old_rel}/")).map(|rest| (f.id.clone(), format!("{old_rel}/{rest}"))) } }).collect();
+            for (fid, op) in olds {
+                if new_rel == ".orditex" || new_rel.starts_with(".orditex/") {
+                    // 归档/进入内部元数据：不再属于普通可见文档，移除对应收藏而不报无效路径。
+                    let _ = store.remove_favorite(&fid);
+                } else {
+                    let np = if op == old_rel { new_rel.clone() } else { format!("{new_rel}{}", &op[old_rel.len()..]) };
+                    if let Err(e) = store.remap_favorite_path(&op, &np) { let msg = if zh { format!("收藏路径没能跟随重命名：{e:?}") } else { format!("Could not remap favorite path: {e:?}") }; self.last_error = Some(msg); }
+                }
+            }
+        }
+        if self.board_open { self.board_sync(true); }
+    }
+    /// 文件夹模式进入某目录（必须是当前已知普通文件夹）。
+    pub fn board_enter_folder(&mut self, rel: &str) {
+        if self.board.display == BoardDisplay::Folders && self.board.folders.iter().any(|f| f.rel == rel) {
+            self.board.folder_path = rel.to_string(); self.board.menu = None; self.board.drag = None; self.board.undo_move = None; self.board.selected = None; self.board.cards_scroll_to = Some(0.0); self.board.notice = None;
+        }
+    }
+    /// 返回上级（已在根则无操作）。
+    pub fn board_folder_up(&mut self) {
+        if self.board.folder_path.is_empty() { return; }
+        let parent = self.board.folders.iter().find(|f| f.rel == self.board.folder_path).map(|f| f.parent.clone()).unwrap_or_default();
+        self.board.folder_path = parent; self.board.menu = None; self.board.drag = None; self.board.undo_move = None; self.board.selected = None; self.board.cards_scroll_to = Some(0.0); self.board.notice = None;
+    }
+    pub fn board_set_display(&mut self, display: BoardDisplay) {
+        if self.board.display != display { self.board.display = display; self.board.folder_path.clear(); self.board.selected = None; self.board.drag = None; self.board.undo_move = None; self.board.menu = None; self.board.cards_scroll_to = Some(0.0); self.board.notice = None; }
+    }
+    pub fn board_set_filter(&mut self, filter: BoardFilter) {
+        if self.board.filter != filter { self.board.filter = filter; self.board.selected = None; self.board.drag = None; self.board.undo_move = None; self.board.menu = None; self.board.cards_scroll_to = Some(0.0); self.board.notice = None; }
+    }
+    /// 当前展示的文档（考虑平铺/当前文件夹与仅收藏），按 manifest 顺序。
+    pub fn board_display_doc_indices(&self) -> Vec<usize> { displayed_doc_indices(&self.board.docs, self.board.display, &self.board.folder_path, self.board.filter, &self.board_favorite_set()) }
 
     pub fn board_selected_index(&self) -> Option<usize> {
         let sel = self.board.selected.as_deref()?;
@@ -1487,23 +1649,17 @@ impl OrditexApp {
         true
     }
 
-    /// 按清单顺序把选中项挪 `delta` 格（方向键；越界夹在首尾）。
+    /// 在当前展示顺序（平铺/文件夹、全部/仅收藏）里把选中项挪 `delta` 格（方向键；越界夹在首尾）。
     pub fn board_step_selection(&mut self, delta: i32) -> bool {
-        let n = self.board.docs.len();
-        if n == 0 {
-            return false;
-        }
-        let next = match self.board_selected_index() {
-            Some(cur) => (cur as i64 + delta as i64).clamp(0, n as i64 - 1) as usize,
-            None => {
-                if delta >= 0 {
-                    0
-                } else {
-                    n - 1
-                }
-            }
-        };
-        self.board_select_index(next)
+        let didx = self.board_display_doc_indices(); let n = didx.len(); if n == 0 { return false; }
+        let cur = self.board_selected_index().and_then(|ci| didx.iter().position(|x| *x == ci));
+        let next = match cur { Some(cur) => (cur as i64 + delta as i64).clamp(0, n as i64 - 1) as usize, None => if delta >= 0 { 0 } else { n - 1 } };
+        let rel = self.board.docs[didx[next]].rel.clone(); self.board.selected = Some(rel); self.board.reveal_selected = true; true
+    }
+    /// 方向键 Home/End：当前展示列表首/尾。
+    pub fn board_select_display_edge(&mut self, last: bool) -> bool {
+        let didx = self.board_display_doc_indices(); let Some(&ci) = didx.get(if last { didx.len().saturating_sub(1) } else { 0 }) else { return false; };
+        self.board.selected = Some(self.board.docs[ci].rel.clone()); self.board.reveal_selected = true; true
     }
 
     /// 切换卡片 / 大纲视图；迁移前把选中项滚进新视图的视野。
@@ -1532,8 +1688,14 @@ impl OrditexApp {
         self.board.reveal_selected = false;
     }
 
-    pub fn board_can_move_selected(&self, dir: i32) -> bool {
-        can_move(&self.board.docs, self.board.selected.as_deref(), dir)
+    pub fn board_can_move_selected(&self, dir: i32) -> bool { self.board_display_move_target(dir).is_some() }
+    /// 当前展示顺序下选中文档同父级的上一/下一个可移动邻居（不跨目录，不跳未显示的收藏过滤项）。
+    fn board_display_move_target(&self, dir: i32) -> Option<String> {
+        let sel = self.board.selected.as_ref()?; let didx = self.board_display_doc_indices();
+        let pos = didx.iter().position(|i| self.board.docs[*i].rel == *sel)?;
+        let parent = &self.board.docs[didx[pos]].parent;
+        if dir < 0 { didx[..pos].iter().rev().find(|i| &self.board.docs[**i].parent == parent).map(|i| self.board.docs[*i].rel.clone()) }
+        else { didx[pos + 1..].iter().find(|i| &self.board.docs[**i].parent == parent).map(|i| self.board.docs[*i].rel.clone()) }
     }
 
     fn board_note(&mut self, text: impl Into<String>, error: bool) {
@@ -1608,32 +1770,14 @@ impl OrditexApp {
         self.board_activate_rel(&rel)
     }
 
-    /// 把选中的文档在同级里挪一格（-1 前移 / +1 后移）。按钮与 Alt+↑/↓ 都走这里。
+    /// 把选中的文档在当前展示序列里与同父级相邻卡换位（-1 前移 / +1 后移）；不跨目录/不移出当前文件夹。
     pub fn board_move_selected(&mut self, dir: i32) -> bool {
         let Some(idx) = self.board_selected_index() else { return false };
-        let docs = &self.board.docs;
-        let d = &docs[idx];
-        if !d.exists {
-            let zh = self.lang == Lang::Zh;
-            self.board_note(missing_move_note(zh), true);
-            return false;
-        }
-        let rel = d.rel.clone();
-        let parent = d.parent.clone();
-        let sibs: Vec<String> = docs.iter().filter(|x| x.parent == parent).map(|x| x.rel.clone()).collect();
-        let Some(pos) = sibs.iter().position(|r| r == &rel) else { return false };
-        let gap = if dir < 0 {
-            if pos == 0 {
-                return false;
-            }
-            pos - 1
-        } else {
-            if pos + 1 >= sibs.len() {
-                return false;
-            }
-            pos + 2
-        };
-        self.board_move_doc(&rel, BoardTarget::Index(gap))
+        let rel = self.board.docs[idx].rel.clone();
+        if !self.board.docs[idx].exists { let zh = self.lang == Lang::Zh; self.board_note(missing_move_note(zh), true); return false; }
+        let Some(neighbor) = self.board_display_move_target(dir) else { return false };
+        let target = if dir < 0 { BoardTarget::Before(neighbor) } else { BoardTarget::After(neighbor) };
+        self.board_move_doc(&rel, target)
     }
 
     /// 把 `rel_from` 挪到目标位置：**只在同一父级文件夹内生效**，写回 manifest 并刷新侧栏。
@@ -1763,6 +1907,11 @@ impl OrditexApp {
         if !self.ime_preedit.is_empty() {
             return;
         }
+        // 右键菜单打开时独占本层键盘：Esc 只收菜单，其余键不穿透选择/打开。
+        if self.board.menu.is_some() {
+            if events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. })) { self.board.menu = None; }
+            return;
+        }
         for ev in events {
             let egui::Event::Key { key, pressed: true, modifiers, .. } = ev else { continue };
             let ctrl = modifiers.command || modifiers.ctrl;
@@ -1791,12 +1940,10 @@ impl OrditexApp {
                     self.board_step_selection(1);
                 }
                 egui::Key::Home if !ctrl && !alt => {
-                    self.board_select_index(0);
+                    self.board_select_display_edge(false);
                 }
                 egui::Key::End if !ctrl && !alt => {
-                    if let Some(last) = self.board.docs.len().checked_sub(1) {
-                        self.board_select_index(last);
-                    }
+                    self.board_select_display_edge(true);
                 }
                 egui::Key::Enter if !ctrl && !alt => {
                     self.board_activate_selected();
@@ -1911,6 +2058,18 @@ struct PaintCard {
     highlighted: bool,
     dragged: bool,
     insert: Option<DropSide>,
+    favorited: bool,
+}
+
+/// 矢量实心五角星（暖强调色 + 细边），不是字体 ★。以中心扇形三角填充 10 边星形轮廓，避免缺字。
+pub fn star_points(center: Pos2, r: f32) -> Vec<Pos2> {
+    let inner = r * 0.44;
+    (0..10).map(|i| { let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0; let rr = if i % 2 == 0 { r } else { inner }; Pos2::new(center.x + rr * a.cos(), center.y + rr * a.sin()) }) .collect()
+}
+fn paint_favorite_star(p: &egui::Painter, center: Pos2, r: f32) {
+    let pts = star_points(center, r); let fill = theme::accent(); let edge = theme::mix(fill, theme::ink(), 0.45);
+    for i in 0..pts.len() { let j = (i + 1) % pts.len(); p.add(egui::Shape::convex_polygon(vec![center, pts[i], pts[j]], fill, egui::Stroke::NONE)); }
+    p.add(egui::Shape::closed_line(pts, egui::Stroke::new(0.9_f32, edge)));
 }
 
 /// 画一张索引卡：surface 静纸底、RADIUS_CARD 圆角、无描边无阴影；悬停加深一档墨色，按下再深一档，
@@ -1959,7 +2118,8 @@ fn paint_card(p: &egui::Painter, ctx: &egui::Context, doc: &BoardDoc, rect: Rect
     let inner_w = (rect.width() - CARD_PAD_X * 2.0).max(20.0);
     // 产品简化批三：没有状态批校记号、没有状态页边槽，标题直接从卡片内边距起排。
     let title_x = x0;
-    let title_w = inner_w;
+    // 右上角星标只在已收藏时绘制；为它预留 20pt，标题/预览不越界不遮字。
+    let title_w = if st.favorited { (inner_w - 22.0).max(20.0) } else { inner_w };
     let title_color = if doc.exists { theme::ink() } else { theme::ink_faint() };
     if !doc.title.is_empty() {
         let mut job = LayoutJob::simple(doc.title.clone(), title_font, title_color, title_w);
@@ -1968,6 +2128,7 @@ fn paint_card(p: &egui::Painter, ctx: &egui::Context, doc: &BoardDoc, rect: Rect
         let g = p.layout_job(job);
         p.galley(Pos2::new(title_x, top), g, title_color);
     }
+    if st.favorited { paint_favorite_star(p, Pos2::new(rect.right() - CARD_PAD_X - 7.0, top + title_row_h * 0.5), 7.0); }
     // 正文预览：只用**实际文档正文**的多行开头摘录（doc.body_preview），不再显示 manifest synopsis / 状态 / 摘要优先装饰。
     // 空文档 / 太大未预览由 preview_placeholder 给出安静的占位字；缺失稿只留标题灰显与页脚「缺失」。
     let preview_font = FontId::new(CARD_SYN_PX, FontFamily::Proportional);
@@ -2103,7 +2264,15 @@ struct BoardActs {
     move_up: bool,
     move_down: bool,
     undo: bool,
-    /// 拖拽松手：(被拖的 rel, 目标)
+    /// Alt+左键 / 右键收藏切换目标。
+    favorite: Option<String>,
+    /// 右键菜单打开请求 (rel, 指针屏幕位置)。
+    context: Option<(String, Pos2)>,
+    /// 文件夹模式进入目录 / 返回上级 / 切显示或筛选。
+    enter_folder: Option<String>,
+    folder_up: bool,
+    set_display: Option<BoardDisplay>,
+    set_filter: Option<BoardFilter>,
     drop: Option<(String, BoardTarget)>,
 }
 
@@ -2139,40 +2308,37 @@ fn draw_cards(
     frame: &mut BoardFrame,
 ) {
     let docs = &app.board.docs;
-    let n = docs.len();
+    let favorites = app.board_favorite_set();
+    let show_folders = app.board.display == BoardDisplay::Folders;
+    let folder = app.board.folder_path.as_str();
+    let idxs = displayed_doc_indices(docs, app.board.display, folder, app.board.filter, &favorites);
+    let fcards = displayed_folders(&app.board.folders, docs, app.board.display, folder, app.board.filter, &favorites);
+    let n = idxs.len();
+    let fcount = fcards.len();
+    let total = n + fcount;
     let scroll_w = (inner_w - SCROLL_RESERVE).max(120.0);
     let cols = columns_for(scroll_w);
     let card_w = card_width(scroll_w, cols);
-    let rows = (n + cols - 1) / cols;
+    let rows = ((total + cols - 1) / cols).max(1);
     let grid_h = (rows as f32 * CARD_H + (rows as f32 - 1.0).max(0.0) * GRID_GAP).max(1.0);
     let max_scroll = (grid_h - content_h).max(0.0);
     frame.grid_cols = cols;
     frame.cards_view_h = content_h;
 
-    // 选中项在视野之外才动滚动；显式滚动优先
     let mut off = pending;
     if off.is_none() && app.board.reveal_selected {
-        if let Some(idx) = docs.iter().position(|d| Some(d.rel.as_str()) == app.board.selected.as_deref()) {
-            let row = (idx / cols) as f32;
+        if let Some(pos) = idxs.iter().position(|i| Some(docs[*i].rel.as_str()) == app.board.selected.as_deref()) {
+            let row = ((pos + fcount) / cols) as f32;
             let top = row * (CARD_H + GRID_GAP);
             off = reveal_offset(app.board.cards_offset, top, top + CARD_H, content_h, max_scroll);
         }
     }
-    if app.board.reveal_selected {
-        frame.clear_reveal = true;
-    }
-    let mut sa = egui::ScrollArea::vertical()
-        .id_salt(CARDS_ID)
-        .auto_shrink([false, false])
-        .max_height(content_h)
-        .min_scrolled_height(content_h);
-    if let Some(o) = off {
-        sa = sa.vertical_scroll_offset(o.max(0.0));
-    }
+    if app.board.reveal_selected { frame.clear_reveal = true; }
+    let mut sa = egui::ScrollArea::vertical().id_salt(CARDS_ID).auto_shrink([false, false]).max_height(content_h).min_scrolled_height(content_h);
+    if let Some(o) = off { sa = sa.vertical_scroll_offset(o.max(0.0)); }
     let dragging = app.board.drag.clone();
     let selected = app.board.selected.clone();
     let pitch = CARD_H + GRID_GAP;
-
     let out = kit::solid_scroll(ui, |ui| {
     sa.show_viewport(ui, |ui, viewport| {
         ui.set_width(scroll_w);
@@ -2181,107 +2347,95 @@ fn draw_cards(
         let first_row = ((viewport.min.y.max(0.0)) / pitch).floor() as usize;
         let last_row = (((viewport.max.y.max(0.0)) / pitch).ceil() as usize + 1).min(rows);
         let first_row = first_row.min(rows);
-        let lo = (first_row * cols).min(n);
-        let hi = (last_row * cols).min(n);
+        let lo = (first_row * cols).min(total);
+        let hi = (last_row * cols).min(total);
         frame.card_range = Some((lo, hi));
-
         let mut painted: Vec<(String, String, Rect, bool)> = Vec::with_capacity(hi.saturating_sub(lo));
         for i in lo..hi {
-            let r = i / cols;
-            let c = i % cols;
-            let pos = Pos2::new(
-                origin.x + c as f32 * (card_w + GRID_GAP),
-                origin.y + r as f32 * pitch,
-            );
-            let d = &docs[i];
+            let r = i / cols; let c = i % cols;
+            let pos = Pos2::new(origin.x + c as f32 * (card_w + GRID_GAP), origin.y + r as f32 * pitch);
+            if i < fcount { continue; }
+            let d = &docs[idxs[i - fcount]];
             painted.push((d.rel.clone(), d.parent.clone(), Rect::from_min_size(pos, Vec2::new(card_w, CARD_H)), d.exists));
         }
-        let card_list: Vec<(String, String, Rect)> =
-            painted.iter().map(|(r, p, rc, _)| (r.clone(), p.clone(), *rc)).collect();
-        // 上一帧记下的落点用来画这一帧的插入条（仅同父级时才存进 target）
+        let card_list: Vec<(String, String, Rect)> = painted.iter().map(|(r, p, rc, _)| (r.clone(), p.clone(), *rc)).collect();
         let indicator: Option<(String, DropSide)> = dragging.as_ref().and_then(|d| d.target.clone());
         let mut new_drag: Option<BoardDrag> = None;
-
-        for (i, (rel, parent, rect, exists)) in painted.iter().enumerate() {
-            let d = &docs[lo + i];
+        // 文件夹卡先画（与文档同网格/同卡尺寸）：单击进入，右键不弹文档菜单。
+        for vi in lo..hi {
+            if vi >= fcount { break; }
+            let r = vi / cols; let c = vi % cols;
+            let fc = &fcards[vi];
+            let rc = Rect::from_min_size(Pos2::new(origin.x + c as f32 * (card_w + GRID_GAP), origin.y + r as f32 * pitch), Vec2::new(card_w, CARD_H));
+            let count = folder_doc_count(&fc.rel, docs, app.board.filter, &favorites);
+            let name = if zh { format!("打开文件夹：{}", fc.title) } else { format!("Open folder: {}", fc.title) };
+            let resp = a11y::interact_with(ui, rc, egui::Id::new(("f23_board_folder", fc.rel.as_str())), Sense::click(), Role::Button, name.clone(), |b| {
+                b.set_description(if zh { format!("含子文件夹共 {count} 篇文档") } else { format!("{count} document(s) including subfolders") });
+            });
+            let hovered = resp.hovered(); let pressed = hovered && resp.is_pointer_button_down_on(); let focus = resp.has_focus();
+            paint_folder_card(ui.painter(), ctx, rc, &fc.title, count, zh, hovered, pressed, focus);
+            if hovered { ctx.set_cursor_icon(CursorIcon::PointingHand); }
+            if resp.clicked() || (focus && ctx.input(|i| i.key_pressed(egui::Key::Enter))) { acts.enter_folder = Some(fc.rel.clone()); }
+            hits.folders.push((fc.rel.clone(), rc));
+        }
+        let tf = FontId::new(CARD_TITLE_PX, FontFamily::Name("bold".into()));
+        let trh = ctx.fonts(|f| f.row_height(&tf));
+        for (_pi, (rel, parent, rect, exists)) in painted.iter().enumerate() {
+            let Some(doc_idx) = idxs.iter().copied().find(|j| docs[*j].rel == *rel) else { continue; };
+            let d = &docs[doc_idx];
             let is_sel = selected.as_deref() == Some(rel.as_str());
+            let is_fav = favorites.contains(rel);
             let is_dragged = dragging.as_ref().map(|x| x.rel == *rel).unwrap_or(false);
             let sense = if *exists { Sense::click_and_drag() } else { Sense::click() };
-            let name = card_a11y_name(d, zh);
-            let resp = a11y::interact_with(
-                ui,
-                *rect,
-                egui::Id::new(("f23_board_card", rel.as_str())),
-                sense,
-                Role::Button,
-                name,
-                |b| {
-                    if is_sel {
-                        b.set_selected(true);
-                    }
-                    let desc = if !d.body_preview.is_empty() {
-                        d.body_preview.clone()
-                    } else {
-                        preview_placeholder(d, zh).unwrap_or("").to_string()
-                    };
-                    if !desc.is_empty() {
-                        b.set_description(desc);
-                    }
-                },
-            );
+            let name = if is_fav { format!("{}{}", card_a11y_name(d, zh), if zh { "，已收藏" } else { ", Favorited" }) } else { card_a11y_name(d, zh) };
+            let desc = if !d.body_preview.is_empty() { d.body_preview.clone() } else { preview_placeholder(d, zh).unwrap_or("").to_string() };
+            let resp = a11y::interact_with(ui, *rect, egui::Id::new(("f23_board_card", rel.as_str())), sense, Role::Button, name, |b| {
+                if is_sel { b.set_selected(true); }
+                if !desc.is_empty() { b.set_description(desc); }
+            });
             let hovered = resp.hovered();
             let pressed = hovered && resp.is_pointer_button_down_on();
             let focused = resp.has_focus();
             let highlighted = is_sel || is_dragged || focused;
             let ins = indicator.as_ref().filter(|(r, _)| r == rel).map(|(_, s)| *s);
-            paint_card(
-                ui.painter(),
-                ctx,
-                d,
-                *rect,
-                zh,
-                PaintCard { hovered, pressed, highlighted, dragged: is_dragged, insert: ins },
-            );
+            paint_card(ui.painter(), ctx, d, *rect, zh, PaintCard { hovered, pressed, highlighted, dragged: is_dragged, insert: ins, favorited: is_fav });
+            if is_fav {
+                let center = Pos2::new(rect.right() - CARD_PAD_X - 7.0, rect.top() + CARD_PAD_TOP + trh * 0.5);
+                hits.stars.push((rel.clone(), Rect::from_center_size(center, Vec2::splat(16.0))));
+            }
             if *exists && (hovered || is_dragged || resp.dragged()) {
                 ctx.set_cursor_icon(if is_dragged || resp.dragged() { CursorIcon::Grabbing } else { CursorIcon::Grab });
             }
+            let alt = ctx.input(|i| i.modifiers.alt);
             if resp.clicked() {
-                acts.select = Some(rel.clone());
+                if alt { acts.favorite = Some(rel.clone()); } else { acts.select = Some(rel.clone()); }
             }
-            if resp.double_clicked() {
+            if resp.double_clicked() && !alt {
                 acts.select = Some(rel.clone());
                 acts.activate = Some(rel.clone());
             }
+            if resp.secondary_clicked() {
+                let pos = ctx.input(|i| i.pointer.interact_pos()).unwrap_or_else(|| rect.center());
+                acts.select = Some(rel.clone());
+                acts.context = Some((rel.clone(), pos));
+            }
             if *exists {
                 if resp.dragged() {
-                    let pointer = resp
-                        .interact_pointer_pos()
-                        .or_else(|| ctx.input(|inp| inp.pointer.interact_pos()));
+                    let pointer = resp.interact_pointer_pos().or_else(|| ctx.input(|inp| inp.pointer.interact_pos()));
                     let mut st = BoardDrag { rel: rel.clone(), target: None, cross_parent: false };
                     if let Some(pt) = pointer {
                         match resolve_drop(pt, rel, parent, &card_list) {
                             DropHit::None => {}
-                            DropHit::Card { rel: trel, side, same_parent } => {
-                                if same_parent {
-                                    st.target = Some((trel, side));
-                                } else {
-                                    st.cross_parent = true;
-                                }
-                            }
+                            DropHit::Card { rel: trel, side, same_parent } => { if same_parent { st.target = Some((trel, side)); } else { st.cross_parent = true; } }
                         }
                     }
                     new_drag = Some(st);
                     acts.select = Some(rel.clone());
                 } else if resp.drag_stopped() {
-                    let pointer = ctx
-                        .input(|inp| inp.pointer.interact_pos())
-                        .or_else(|| ctx.input(|inp| inp.pointer.latest_pos()));
+                    let pointer = ctx.input(|inp| inp.pointer.interact_pos()).or_else(|| ctx.input(|inp| inp.pointer.latest_pos()));
                     if let Some(pt) = pointer {
                         if let DropHit::Card { rel: trel, side, .. } = resolve_drop(pt, rel, parent, &card_list) {
-                            let target = match side {
-                                DropSide::Before => BoardTarget::Before(trel),
-                                DropSide::After => BoardTarget::After(trel),
-                            };
+                            let target = match side { DropSide::Before => BoardTarget::Before(trel), DropSide::After => BoardTarget::After(trel) };
                             acts.drop = Some((rel.clone(), target));
                         }
                     }
@@ -2297,6 +2451,26 @@ fn draw_cards(
     let _ = out.inner;
     frame.cards_offset = out.state.offset.y;
     frame.cards_view_h = out.inner_rect.height();
+}
+
+/// 文件夹卡：与文档卡同 surface 语言、同尺寸，左侧文件夹矢量图标 + 名称，左下含子文件夹的文档总数。
+fn paint_folder_card(p: &egui::Painter, ctx: &egui::Context, rect: Rect, title: &str, count: usize, zh: bool, hovered: bool, pressed: bool, focused: bool) {
+    let rounding = egui::Rounding::same(theme::RADIUS_CARD);
+    let fill = if focused { theme::accent_sel() } else if pressed { theme::mix(theme::surface(), theme::ink(), 0.13) } else if hovered { theme::mix(theme::surface(), theme::ink(), 0.07) } else { theme::surface() };
+    p.rect_filled(rect, rounding, fill);
+    if focused { let bar = Rect::from_min_max(Pos2::new(rect.left() + 1.0, rect.top() + SEL_BAR_INSET), Pos2::new(rect.left() + 1.0 + SEL_BAR_W, rect.bottom() - SEL_BAR_INSET)); p.rect_filled(bar, egui::Rounding::same(SEL_BAR_W * 0.5), theme::accent()); }
+    let icon = Rect::from_min_size(Pos2::new(rect.left() + CARD_PAD_X, rect.top() + CARD_PAD_TOP + 4.0), Vec2::new(24.0, 18.0));
+    p.rect_filled(icon, egui::Rounding::same(2.5), theme::accent_wash());
+    p.rect_stroke(icon, egui::Rounding::same(2.5), egui::Stroke::new(1.15_f32, theme::accent()));
+    p.line_segment([Pos2::new(icon.left() + 3.0, icon.top()), Pos2::new(icon.left() + 10.0, icon.top())], egui::Stroke::new(1.6_f32, theme::accent()));
+    let tf = FontId::new(CARD_TITLE_PX, FontFamily::Name("bold".into()));
+    let title_row_h = ctx.fonts(|f| f.row_height(&tf));
+    let tx = icon.right() + 10.0; let max_w = (rect.right() - CARD_PAD_X - tx).max(20.0);
+    let label = fit_ellipsis(p, title, &tf, max_w);
+    let g = p.layout_no_wrap(label, tf, theme::ink()); p.galley(Pos2::new(tx, rect.top() + CARD_PAD_TOP + (title_row_h - g.size().y) * 0.5), g, theme::ink());
+    let foot = if zh { format!("{count} 篇 · 含子文件夹") } else { format!("{count} docs · incl. subfolders") };
+    let fg = p.layout_no_wrap(fit_ellipsis(p, &foot, &FontId::new(CARD_FOOT_PX, FontFamily::Proportional), (rect.width() - CARD_PAD_X * 2.0).max(40.0)), FontId::new(CARD_FOOT_PX, FontFamily::Proportional), theme::ink_dim());
+    p.galley(Pos2::new(rect.left() + CARD_PAD_X, rect.bottom() - CARD_PAD_BOTTOM - fg.size().y), fg, theme::ink_dim());
 }
 
 // ============================================================ 绘制：大纲表（虚拟化：show_rows 只画可见行）
@@ -2454,18 +2628,10 @@ fn panel_ui(
     ui.set_max_height(inner_max_h);
     a11y::region(ui, ui.max_rect(), egui::Id::new("f23_board_region"), Role::Region, title_text(zh));
     let start_y = ui.cursor().top();
+    let p = ui.painter().clone();
 
-    // ---- 标题行：标题 + 右上角 × ----
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(title_text(zh)).size(TITLE_PX).color(theme::ink()));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (clicked, rect) = x_button(ui, close_a11y(zh));
-            hits.close = rect;
-            if clicked {
-                acts.close = true;
-            }
-        });
-    });
+    // 卡片是编辑器同级 L2 工作视图：不再有弹窗标题行/右上角 ×；BoardHits.close 保持 NOTHING。
+    hits.close = Rect::NOTHING;
 
     if app.project.is_none() {
         let (head, hint) = no_project_copy(zh);
@@ -2475,7 +2641,8 @@ fn panel_ui(
         ui.label(egui::RichText::new(hint).size(12.0).color(theme::ink_dim()));
         return;
     }
-    if app.board.docs.is_empty() {
+    let folders_explorable = app.board.display == BoardDisplay::Folders && !app.board.folders.is_empty();
+    if app.board.docs.is_empty() && !folders_explorable {
         let archived_only = app.project.as_ref().map(|p| manifest_doc_count(p) > 0).unwrap_or(false);
         let (head, hint) = if archived_only { all_archived_copy(zh) } else { empty_project_copy(zh) };
         ui.add_space(14.0);
@@ -2486,8 +2653,45 @@ fn panel_ui(
     }
     let docs = &app.board.docs;
 
-    // ---- 第二行：产品简化批三撤掉「卡片 | 大纲」子页签（大纲整体移除，只此一墙卡片；标题行已写「卡片」）。
-    // 左侧不再画任何页签/TabList，也不登记 tab_cards/tab_outline 热区（保持 NOTHING）；右侧仍是四个操作按钮。
+    // ---- 低调度量：显示方式「平铺 | 文件夹」+ 筛选「全部 | 仅收藏」，kit 胶囊分段，不挤占右侧动作按钮。
+    ui.add_space(2.0);
+    let (ctrl_row, _) = ui.allocate_exact_size(Vec2::new(inner_w, 28.0), Sense::hover());
+    let cap_font = FontId::new(12.5, FontFamily::Proportional);
+    let mut cx = ctrl_row.left();
+    let mut caps: Vec<(Rect, &'static str, &'static str, bool, bool)> = Vec::new();
+    for d in [BoardDisplay::Flat, BoardDisplay::Folders] { let l = d.label(zh); let w = (p.layout_no_wrap(l.to_string(), cap_font.clone(), theme::ink()).size().x + 26.0).max(58.0); caps.push((Rect::from_min_size(Pos2::new(cx, ctrl_row.top() + 2.0), Vec2::new(w, 24.0)), l, "display", app.board.display == d, d == BoardDisplay::Flat)); cx += w + 4.0; }
+    cx += 14.0;
+    for f in [BoardFilter::All, BoardFilter::Favorites] { let l = f.label(zh); let w = (p.layout_no_wrap(l.to_string(), cap_font.clone(), theme::ink()).size().x + 26.0).max(58.0); caps.push((Rect::from_min_size(Pos2::new(cx, ctrl_row.top() + 2.0), Vec2::new(w, 24.0)), l, "filter", app.board.filter == f, f == BoardFilter::All)); cx += w + 4.0; }
+    for (i, (rect, label, kind, selected, first)) in caps.into_iter().enumerate() {
+        let id = egui::Id::new(("f23_board_viewctrl", i));
+        let resp = kit::capsule_no_dot(ui, rect, id, label, selected, theme::paper(), true, Role::RadioButton, label);
+        if kind == "display" { if first { hits.display_flat = rect; } else { hits.display_folders = rect; } } else if first { hits.filter_all = rect; } else { hits.filter_favorites = rect; }
+        if kit::activated(ui, &resp) && !selected {
+            if kind == "display" { acts.set_display = Some(if first { BoardDisplay::Flat } else { BoardDisplay::Folders }); }
+            else { acts.set_filter = Some(if first { BoardFilter::All } else { BoardFilter::Favorites }); }
+        }
+    }
+    if app.board.display == BoardDisplay::Folders {
+        ui.add_space(2.0);
+        let (crumb_row, _) = ui.allocate_exact_size(Vec2::new(inner_w, 28.0), Sense::hover());
+        let mut bx = crumb_row.left();
+        if !app.board.folder_path.is_empty() {
+            let label = if zh { "返回上级" } else { "Up" };
+            let bw = button_width(ui, label, &cap_font, BTN_PAD_X, 72.0);
+            let br = Rect::from_min_size(Pos2::new(bx, crumb_row.top() + 1.0), Vec2::new(bw, 26.0));
+            hits.back = br;
+            if text_button(ui, br, egui::Id::new("f23_board_folder_up"), label, true) { acts.folder_up = true; }
+            bx += bw + 10.0;
+        }
+        let crumb = folder_breadcrumb(&app.board.folders, &app.board.folder_path, zh).join(" / ");
+        let avail = (crumb_row.right() - bx).max(20.0);
+        let shown = fit_ellipsis(&p, &crumb, &cap_font, avail);
+        let g = p.layout_no_wrap(shown, cap_font, theme::ink_dim());
+        let h = g.size().y; p.galley(Pos2::new(bx, crumb_row.center().y - h * 0.5), g, theme::ink_dim());
+        hits.breadcrumb = Rect::from_min_size(Pos2::new(bx, crumb_row.top()), Vec2::new(avail, 28.0));
+    }
+
+    // ---- 动作行：右对齐保留 打开文档 / 前移 / 后移 / 撤销；移动可用性基于当前展示序列的同父级邻居。
     ui.add_space(8.0);
     let btn_font = FontId::new(BTN_PX, FontFamily::Proportional);
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, TAB_H), Sense::hover());
@@ -2516,8 +2720,8 @@ fn panel_ui(
         .and_then(|rel| docs.iter().find(|d| d.rel == rel))
         .map(|d| d.exists)
         .unwrap_or(false);
-    let can_up = can_move(docs, app.board.selected.as_deref(), -1);
-    let can_down = can_move(docs, app.board.selected.as_deref(), 1);
+    let can_up = app.board_can_move_selected(-1);
+    let can_down = app.board_can_move_selected(1);
     let can_undo = app.board.undo_move.is_some();
     if primary_button(ui, open_rect, egui::Id::new("f23_board_open"), open_lbl, open_enabled) {
         acts.open_primary = true;
@@ -2549,7 +2753,18 @@ fn panel_ui(
     let used = (ui.cursor().top() - start_y).max(0.0);
     let content_h = (inner_max_h - used - 44.0).max(120.0);
     let _ = &_pending_outline;
-    draw_cards(ui, ctx, app, zh, inner_w, content_h, pending_cards, hits, acts, frame);
+    let favorites_set = app.board_favorite_set();
+    let has_docs = !displayed_doc_indices(docs, app.board.display, &app.board.folder_path, app.board.filter, &favorites_set).is_empty();
+    let has_folders = !displayed_folders(&app.board.folders, docs, app.board.display, &app.board.folder_path, app.board.filter, &favorites_set).is_empty();
+    if has_docs || has_folders {
+        draw_cards(ui, ctx, app, zh, inner_w, content_h, pending_cards, hits, acts, frame);
+    } else {
+        let msg = if app.board.filter == BoardFilter::Favorites { if zh { "还没有收藏的文档。" } else { "No favorite documents yet." } }
+            else if app.board.display == BoardDisplay::Folders { if zh { "这个文件夹是空的。" } else { "This folder is empty." } }
+            else if zh { "这里还没有文档。" } else { "No documents here yet." };
+        ui.add_space(22.0);
+        ui.label(egui::RichText::new(msg).size(13.0).color(theme::ink_dim()));
+    }
 
     // ---- 页脚：操作提示 / 拖拽提示（跨文件夹时变 alert 色并说清规则）----
     ui.add_space(6.0);
@@ -2563,6 +2778,44 @@ fn panel_ui(
         (hint_text(BoardView::Corkboard, zh), theme::ink_faint())
     };
     ui.label(egui::RichText::new(hint).size(HINT_PX).color(color));
+}
+
+/// 文档卡片右键菜单：纸墨 L3（QUICK 淡入，命中用最终矩形；Esc/点外关闭）。只列真实能力：打开、收藏/取消收藏。
+fn draw_board_menu(ctx: &egui::Context, app: &mut OrditexApp, zh: bool, hits: &mut BoardHits) -> Option<(BoardMenuAction, String)> {
+    let mid = egui::Id::new("f23_board_menu_enter");
+    let Some(menu) = app.board.menu.clone() else { crate::ui::motion::reset_enter(ctx, mid); return None; };
+    if !app.board.docs.iter().any(|d| d.rel == menu.rel) { app.board.menu = None; return None; }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { app.board.menu = None; return None; }
+    let fav = app.board_is_favorite(&menu.rel);
+    let items: [(BoardMenuAction, &str); 2] = [(BoardMenuAction::Open, open_label(zh)), (BoardMenuAction::ToggleFavorite, if fav { if zh { "取消收藏" } else { "Remove from favorites" } } else if zh { "收藏" } else { "Favorite" })];
+    let w = 196.0_f32; let row_h = 28.0_f32; let pad = 4.0_f32; let h = items.len() as f32 * row_h + pad * 2.0;
+    let screen = ctx.screen_rect();
+    let final_rect = Rect::from_min_size(Pos2::new(menu.pos.x.min(screen.right() - w - 8.0).max(screen.left() + 8.0), menu.pos.y.min(screen.bottom() - h - 8.0).max(screen.top() + 8.0)), Vec2::new(w, h));
+    let alpha = crate::ui::motion::enter(ctx, mid, true, crate::ui::motion::QUICK);
+    let mut picked: Option<BoardMenuAction> = None;
+    egui::Area::new(egui::Id::new("f23_board_context_menu")).order(egui::Order::Tooltip).fixed_pos(final_rect.min).show(ctx, |ui| {
+        ui.set_opacity(alpha); ui.set_min_size(final_rect.size()); let _ = ui.allocate_rect(final_rect, Sense::click());
+        let p = ui.painter().clone();
+        p.rect_filled(final_rect.translate(Vec2::new(0.0, 2.0)).expand(1.0), egui::Rounding::same(theme::RADIUS_CARD + 1.0), theme::shadow());
+        p.rect_filled(final_rect, egui::Rounding::same(theme::RADIUS_CARD), theme::surface());
+        p.rect_stroke(final_rect, egui::Rounding::same(theme::RADIUS_CARD), egui::Stroke::new(1.0_f32, theme::line()));
+        for (i, (act, label)) in items.iter().enumerate() {
+            let rr = Rect::from_min_size(Pos2::new(final_rect.left() + pad, final_rect.top() + pad + i as f32 * row_h), Vec2::new(w - pad * 2.0, row_h));
+            let resp = a11y::interact_with(ui, rr, egui::Id::new(("f23_board_menu_item", i)), Sense::click(), Role::MenuItem, *label, |_| {});
+            if resp.hovered() || resp.has_focus() { p.rect_filled(rr, egui::Rounding::same(theme::RADIUS_SMALL), theme::hover()); }
+            let fg = if resp.hovered() || resp.has_focus() { theme::ink() } else { theme::ink_dim() };
+            p.text(Pos2::new(rr.left() + 10.0, rr.center().y), Align2::LEFT_CENTER, *label, FontId::new(13.0, FontFamily::Proportional), fg);
+            if resp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
+            if kit::activated(ui, &resp) { picked = Some(*act); }
+            hits.menu_items.push((*act, rr));
+        }
+    });
+    hits.menu = final_rect;
+    if picked.is_none() {
+        let clicked = ctx.input(|i| i.pointer.any_click() && !i.key_pressed(egui::Key::Escape));
+        if clicked { let pos = ctx.input(|i| i.pointer.interact_pos()).unwrap_or(Pos2::new(-1.0e6, -1.0e6)); if !final_rect.contains(pos) { app.board.menu = None; } }
+    } else { app.board.menu = None; }
+    picked.map(|a| (a, menu.rel.clone()))
 }
 
 /// 在中栏嵌入绘制「卡片 / 大纲」工作视图（L2）：由 `OrditexApp::draw_window` 在正文区域调用。
@@ -2634,15 +2887,23 @@ pub fn draw_in(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             st.reveal_selected = false;
         }
     }
+    if let Some((rel, pos)) = acts.context.take() { app.board.menu = Some(BoardContextMenu { rel, pos }); }
+    let menu_pick = draw_board_menu(&ctx, app, zh, &mut hits);
     app.board.hits = hits;
 
-    // 结算动作（顺序：视图 → 选中 → 后台打开 → 调序 → 撤销 → 拖放 → 打开主按钮 / 双击 → 回正文）
+    // 结算动作（顺序：显示/筛选/文件夹 → 视图 → 选中 → 收藏 → 后台打开 → 调序 → 撤销 → 拖放 → 菜单/主按钮/双击）
+    if let Some(d) = acts.set_display.take() { app.board_set_display(d); }
+    if let Some(f) = acts.set_filter.take() { app.board_set_filter(f); }
+    if let Some(rel) = acts.enter_folder.take() { app.board_enter_folder(&rel); }
+    if acts.folder_up { app.board_folder_up(); }
     if let Some(view) = acts.view {
         app.board_set_view(view);
     }
     if let Some(rel) = acts.select.take() {
         app.board.selected = Some(rel);
     }
+    if let Some(rel) = acts.favorite.take() { let _ = app.board_toggle_favorite(&rel); }
+    if let Some((act, rel)) = menu_pick { match act { BoardMenuAction::ToggleFavorite => { let _ = app.board_toggle_favorite(&rel); }, BoardMenuAction::Open => { let _ = app.board_activate_rel(&rel); } } }
     if let Some(rel) = acts.background_open.take() {
         app.board.selected = Some(rel.clone());
         let _ = app.board_open_doc_background(&rel);

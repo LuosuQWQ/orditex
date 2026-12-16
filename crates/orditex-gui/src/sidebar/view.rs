@@ -1323,6 +1323,9 @@ pub(crate) fn commit_rename(app: &mut OrditexApp, key: &str, new_name: &str) {
                 }
                 false
             }
+            // 文件/文件夹改名后同步收藏相对路径（保留 id/别名），并更新已打开标签路径。
+            app.board_favorite_retarget(&src, &dst);
+            super::actions::retarget_open_docs(app, &src, &dst);
             let stem = new_name.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| new_name.to_string());
             // 有工程才更新 manifest；没有工程就只改磁盘文件名
             //

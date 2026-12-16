@@ -47,7 +47,7 @@ pub const ALL: &[Shortcut] = &[
     Shortcut { id: "view.sidebar", keys: "Ctrl+B", zh: "折叠/展开侧栏", en: "Toggle sidebar", group: Group::View },
     Shortcut { id: "view.palette", keys: "Ctrl+K", zh: "命令面板", en: "Command palette", group: Group::View },
     Shortcut { id: "view.prefs", keys: "Ctrl+,", zh: "首选项", en: "Preferences", group: Group::View },
-    Shortcut { id: "view.render_mode", keys: "Ctrl+M", zh: "切换显示档位", en: "Cycle render mode", group: Group::View },
+    Shortcut { id: "view.render_mode", keys: "Ctrl+M", zh: "切换显示档位", en: "Switch display mode", group: Group::View },
     Shortcut { id: "view.theme", keys: "Ctrl+Shift+D", zh: "切换深浅主题", en: "Toggle light/dark theme", group: Group::View },
     Shortcut { id: "view.lang", keys: "Ctrl+Shift+L", zh: "切换界面语言", en: "Toggle language", group: Group::View },
     Shortcut { id: "view.typewriter", keys: "Ctrl+Shift+T", zh: "打字机模式", en: "Typewriter mode", group: Group::View },

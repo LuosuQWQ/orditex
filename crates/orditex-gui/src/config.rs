@@ -146,6 +146,29 @@ pub enum StartupMode {
     Unknown,
 }
 
+/// 工作区呈现开关（按文件模式 / 工程模式各存一份）。全局外观（主题/语言/字号）不在其中。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewPrefs {
+    pub toolbar_open: bool,
+    pub line_numbers: bool,
+    /// "hidden" / "all" / "cursor"（空=默认仅当前行）。
+    pub render_mode: String,
+    pub typewriter: bool,
+    pub spell_on: bool,
+}
+impl Default for ViewPrefs {
+    fn default() -> Self { Self { toolbar_open: true, line_numbers: true, render_mode: String::new(), typewriter: false, spell_on: true } }
+}
+impl ViewPrefs {
+    pub fn normalized_render(&self) -> &'static str { match self.render_mode.as_str() { "hidden" => "hidden", "all" => "all", _ => "cursor" } }
+    pub fn normalized(mut self) -> Self { self.render_mode = self.normalized_render().to_string(); self }
+    pub fn from_legacy(c: &Config) -> Self {
+        let mut v = Self::default();
+        v.render_mode = c.render_mode.clone(); v.typewriter = c.typewriter; v.normalized()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -194,6 +217,12 @@ pub struct Config {
     ///
     /// 为什么要存：用户切到「隐藏标记」之后，下次启动又回到全显示，等于白切。
     pub render_mode: String,
+    /// 文件模式（欢迎/文件/单开文档）独立视图偏好；None=旧配置，用 render_mode/typewriter 旧值迁移。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_file: Option<ViewPrefs>,
+    /// 工程模式独立视图偏好；None=旧配置迁移；写回后以此为准，旧 render_mode/typewriter 仅镜像当前组。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_project: Option<ViewPrefs>,
     /// 动效偏好：`system`（默认，跟随 Windows 显示动画）/ `gentle`（始终轻柔）/ `off`（关闭即时）。旧配置缺省=跟随系统。
     pub motion: MotionPref,
     /// 欢迎页显示「最近工程」卡片（默认开；旧配置缺省开）。
@@ -226,6 +255,8 @@ impl Default for Config {
             typewriter: false,
             focus_mode: false,
             render_mode: String::new(),
+            view_file: None,
+            view_project: None,
             motion: MotionPref::System,
             show_recent_projects: true,
             show_recent_files: true,
@@ -302,7 +333,35 @@ impl Config {
     }
 
     /// 夹到合法范围（手改坏了文件也不至于把界面搞崩）
+    /// 当前模式取有效视图偏好：已有该组持久字段优先；旧配置缺失时用旧 render_mode/typewriter 作种子（两模式继承旧值）。
+    pub fn effective_view_prefs(&self, project_mode: bool) -> ViewPrefs {
+        let stored = if project_mode { self.view_project.as_ref() } else { self.view_file.as_ref() };
+        if let Some(v) = stored { return v.clone().normalized(); }
+        // 只有旧配置（两组都缺）才用旧 render_mode/typewriter 迁移；一组已存另一组缺失时用合理默认，绝不拿镜像串组。
+        if self.view_file.is_none() && self.view_project.is_none() { Self::from_legacy(self) } else { ViewPrefs::default() }
+    }
+    /// 写入当前组的视图偏好，并镜像旧字段供旧版本读取；另一组保持原样。
+    pub fn store_view_prefs(&mut self, project_mode: bool, mut prefs: ViewPrefs) {
+        prefs = prefs.normalized();
+        // 首次只写一组时，先把另一组从旧迁移种子固定下来，防旧镜像随后被当前组覆盖导致串值。
+        if self.view_file.is_none() && self.view_project.is_none() {
+            let seed = Self::from_legacy(self); self.view_file = Some(seed.clone()); self.view_project = Some(seed);
+        } else {
+            let seed = Self::from_legacy(self);
+            if self.view_file.is_none() { self.view_file = Some(seed.clone()); }
+            if self.view_project.is_none() { self.view_project = Some(seed); }
+        }
+        self.render_mode = prefs.render_mode.clone();
+        self.typewriter = prefs.typewriter;
+        if project_mode { self.view_project = Some(prefs); } else { self.view_file = Some(prefs); }
+    }
+    fn from_legacy(c: &Config) -> ViewPrefs {
+        let mut v = ViewPrefs::default(); v.render_mode = c.render_mode.clone(); v.typewriter = c.typewriter; v.normalized()
+    }
+
     pub fn sanitize(&mut self) {
+        if let Some(v) = self.view_file.take() { self.view_file = Some(v.normalized()); }
+        if let Some(v) = self.view_project.take() { self.view_project = Some(v.normalized()); }
         if !(-200..=200).contains(&self.ime_pad) {
             self.ime_pad = -999;
         }
