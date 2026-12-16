@@ -324,7 +324,7 @@ fn new_project_uses_self_drawn_dialog_and_never_calls_native_for_normal_path() {
     assert!(h.app.project.is_none(), "打开 L4 尚未创建任何工程");
     let txt = painted(&out);
     assert!(txt.contains("新建 Lumen 工程") && txt.contains("未命名工程") && txt.contains("取消"), "打开即显示自绘对话框：{txt}");
-    assert!(txt.contains("新建工程") || txt.contains("新建为（"), "主按钮正常为新建工程；已有合法同名工程时为新建为（n）：{txt}");
+    assert!(txt.contains("新建工程") || txt.contains("新建工程"), "主按钮正常为新建工程；已有合法同名工程时为新建工程n）：{txt}");
     h.app.new_project_dlg.location = base.to_string_lossy().into_owned();
     h.app.new_project_dlg.name = "未命名工程.lumen".into();
     h.app.new_project_dlg.auto_suggested = None; h.app.new_project_dlg.notice = None;

@@ -261,7 +261,7 @@ fn font_dropdown_is_kit_controlled_keyboard_scrollable_accessible_and_closes_cle
     assert!(has_node(&nodes, "ComboBox", "CJK font: Auto"), "English a11y ComboBox: {nodes:?}");
 }
 
-// ============================================================ D3. 新建工程冲突两选项：直接打开已有合法工程 / 主按钮新建为（1）
+// ============================================================ D3. 新建工程冲突两选项：直接打开已有合法工程 / 主按钮新建工程
 #[test]
 fn occupied_valid_project_offers_direct_open_or_create_numbered_without_touching_old() {
     use lumen_gui::ui::new_project::NewProjectState;
@@ -273,15 +273,15 @@ fn occupied_valid_project_offers_direct_open_or_create_numbered_without_touching
     let snap = |p: &Path| -> (Vec<u8>, std::time::SystemTime) { let m = std::fs::metadata(p).unwrap(); (std::fs::read(p).unwrap(), m.modified().unwrap()) };
     let root_dir_before = std::fs::metadata(&old).unwrap().modified().unwrap();
     let manifest_before = snap(&old.join(".lumen/project.json")); let doc_before = snap(&old_doc); let ignore_before = snap(&old.join(".gitignore"));
-    // A. 直接打开项目：真实点击自绘次按钮；对话框关、旧工程内容不变、绝不创建（1）。
+    // A. 打开已有工程：真实点击自绘次按钮；对话框关、旧工程内容不变、绝不创建（1）。
     let mut h = H::new(); h.app.config.last_new_project_parent = Some(parent.to_string_lossy().into_owned());
     h.app.new_project(&h.ctx); let out = h.settle(4);
     let st: NewProjectState = h.app.new_project_dlg.clone();
-    assert!(st.open && st.name == "未命名工程（1）.lumen" && st.notice.as_deref() == Some("已存在同名工程。"));
+    assert!(st.open && st.name == "未命名工程（1）.lumen" && st.notice.as_deref() == Some("已存在同名工程，已自动改用新名称。"));
     assert_eq!(st.existing_project.as_deref(), Some(old.as_path())); assert!(st.can_submit && st.auto_suggested.as_deref() == Some("未命名工程（1）.lumen"));
-    assert!(st.hits.open_existing.width() >= 100.0 && st.hits.open_existing.height() >= 26.0, "直接打开项目按钮命中：{:?}", st.hits.open_existing);
+    assert!(st.hits.open_existing.width() >= 100.0 && st.hits.open_existing.height() >= 26.0, "打开已有工程按钮命中：{:?}", st.hits.open_existing);
     let txt = painted(&out);
-    assert!(txt.contains("直接打开项目") && txt.contains("新建为（1）"), "两选项文案应明确：\n{txt}");
+    assert!(txt.contains("打开已有工程") && txt.contains("新建工程"), "两选项文案应明确：\n{txt}");
     assert!(!txt.contains("建议新名称") && !txt.contains("已建议改用") && !txt.contains("使用建议名"), "合法同名工程默认只给两简选项，不堆冗长建议提示：\n{txt}");
     let candidate = parent.join("未命名工程（1）.lumen"); assert!(!candidate.exists());
     let _ = h.click_at(st.hits.open_existing.center()); let _ = h.settle(4);
@@ -292,10 +292,10 @@ fn occupied_valid_project_offers_direct_open_or_create_numbered_without_touching
     assert_eq!(snap(&old.join(".lumen/project.json")), manifest_before, "旧 manifest 字节/mtime 不变");
     assert_eq!(snap(&old_doc), doc_before, "旧稿字节/mtime 不变"); assert_eq!(snap(&old.join(".gitignore")), ignore_before);
     assert!(h.app.docs.iter().any(|d| d.path.as_deref() == Some(old_doc.as_path())), "旧稿应在标签里可见");
-    // B. 主按钮默认即「新建为（1）」：一次点击/Enter直接创建唯一编号工程；旧目录/旧稿仍原样；新工程仅一个真实空白稿。
+    // B. 主按钮默认即「新建工程」：一次点击/Enter直接创建唯一编号工程；旧目录/旧稿仍原样；新工程仅一个真实空白稿。
     let mut n = H::new(); n.app.config.last_new_project_parent = Some(parent.to_string_lossy().into_owned());
     n.app.new_project(&n.ctx); let _ = n.settle(4); let st2 = n.app.new_project_dlg.clone();
-    assert!(st2.open && st2.can_submit); assert_eq!(st2.notice.as_deref(), Some("已存在同名工程。"));
+    assert!(st2.open && st2.can_submit); assert_eq!(st2.notice.as_deref(), Some("已存在同名工程，已自动改用新名称。"));
     let _ = n.click_at(st2.hits.create.center()); let _ = n.settle(6);
     assert!(!n.app.new_project_dlg.open, "主按钮新建成功关闭对话框");
     assert!(candidate.is_dir() && lumen_store::project::manifest_path(&candidate).is_file(), "应创建编号（1）的真实工程");
@@ -307,7 +307,7 @@ fn occupied_valid_project_offers_direct_open_or_create_numbered_without_touching
     let np = nd.path.clone().expect("新空白稿路径"); assert!(np.starts_with(&candidate) && np != old_doc, "空白稿位于新工程：{np:?}");
     // C. Enter 同样直接新建编号（普通文件同名场景已有 r2 覆盖；这里验证合法工程冲突）。
     let mut k = H::new(); k.app.config.last_new_project_parent = Some(parent.to_string_lossy().into_owned()); k.app.new_project(&k.ctx); let _ = k.settle(4);
-    let st3 = k.app.new_project_dlg.clone(); assert_eq!(st3.name, "未命名工程（2）.lumen"); let txt = painted(&k.idle()); assert!(txt.contains("直接打开项目") && txt.contains("新建为（2）"));
+    let st3 = k.app.new_project_dlg.clone(); assert_eq!(st3.name, "未命名工程（2）.lumen"); let txt = painted(&k.idle()); assert!(txt.contains("打开已有工程") && txt.contains("新建工程"));
     let _ = k.frame(vec![k.key_ev(Key::Enter, true, Modifiers::NONE)]); let _ = k.frame(vec![k.key_ev(Key::Enter, false, Modifiers::NONE)]); let _ = k.settle(6);
     assert!(!k.app.new_project_dlg.open && parent.join("未命名工程（2）.lumen").join(".lumen/project.json").is_file(), "Enter 直接创建下一个编号");
     assert_eq!(k.app.project.as_ref().map(|p| p.root().to_path_buf()), Some(parent.join("未命名工程（2）.lumen")));
@@ -317,14 +317,14 @@ fn occupied_valid_project_offers_direct_open_or_create_numbered_without_touching
     let mut m = H::new(); m.app.config.last_new_project_parent = Some(parent.to_string_lossy().into_owned()); m.app.new_project(&m.ctx); let _ = m.settle(4);
     m.app.new_project_dlg.name = "手动已有.lumen".into(); m.app.new_project_dlg.auto_suggested = None; m.app.new_project_dlg.notice = None; let out = m.settle(3);
     let stm = m.app.new_project_dlg.clone(); assert!(stm.error.is_some() && !stm.can_submit && stm.suggestion.is_some()); assert_eq!(stm.existing_project.as_deref(), Some(manual.as_path()));
-    let txt = painted(&out); assert!(txt.contains("直接打开项目") && txt.contains("使用建议名") && txt.contains("新建工程"), "手动冲突保留原错误/建议流程与直接打开：\n{txt}");
+    let txt = painted(&out); assert!(txt.contains("打开已有工程") && txt.contains("使用建议名") && txt.contains("新建工程"), "手动冲突保留原错误/建议流程与直接打开：\n{txt}");
     let _ = m.click_at(stm.hits.open_existing.center()); let _ = m.settle(4);
     assert!(!m.app.new_project_dlg.open && m.app.project.as_ref().map(|p| p.root().to_path_buf()) == Some(manual), "手动冲突也可直接打开该项目");
-    // E. 英文冲突：极简说明 + Open project/Create as (1)，不夹中文。
+    // E. 英文冲突：极简说明 + Open existing project/New project，不夹中文。
     let _en_old = Project::create(&parent.join("Untitled project.lumen"), "Old project").unwrap();
     let mut en = H::new(); en.app.lang = lumen_gui::i18n::Lang::En; en.app.config.last_new_project_parent = Some(parent.to_string_lossy().into_owned()); en.app.new_project(&en.ctx); let out = en.settle(4);
-    assert_eq!(en.app.new_project_dlg.notice.as_deref(), Some("A project with that name already exists.")); assert_eq!(en.app.new_project_dlg.name, "Untitled project (1).lumen");
-    let txt = painted(&out); assert!(txt.contains("Open project") && txt.contains("Create as (1)") && !cjk(&txt), "英文两选项且不夹中文：\n{txt}");
+    assert_eq!(en.app.new_project_dlg.notice.as_deref(), Some("That project name is taken; a new name is filled in.")); assert_eq!(en.app.new_project_dlg.name, "Untitled project (1).lumen");
+    let txt = painted(&out); assert!(txt.contains("Open existing project") && txt.contains("New project") && !cjk(&txt), "英文两选项且不夹中文：\n{txt}");
 }
 
 // ============================================================ D4. 菜单精简 / 黑点移除 / 命中不偏 / Ctrl+W 与标签 × 仍可用

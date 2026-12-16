@@ -136,7 +136,7 @@ pub struct NewProjectState {
     /// 无头测试注入：Some(None)=模拟取消选父目录；Some(Some(dir))=模拟选中该目录；None=真实 rfd pick_folder。
     pub pick_folder_override: Option<Option<PathBuf>>,
     pub focus_pending: bool,
-    /// 打开时因默认名占用而预填的可用编号名；只要输入仍是它，就显示轻说明「已有同名工程，已建议新名称」。
+    /// 打开时因默认名占用而预填的可用编号名；只要输入仍是它，就显示轻说明「已有同名工程，已自动改用新名称」。
     pub auto_suggested: Option<String>,
     pub notice: Option<String>,
     pub error: Option<String>,
@@ -240,25 +240,13 @@ fn prefill_for_parent(parent: &Path, zh: bool) -> (String, Option<String>, Optio
     match first_available_project_name(parent, zh) {
         Some(name) if name != default => {
             let notice = if existing_project.is_some() {
-                if zh { "已存在同名工程。".to_string() } else { "A project with that name already exists.".to_string() }
-            } else if zh { format!("已有同名工程或文件，已建议新名称：{name}") } else { format!("A project or file with that name already exists; a new name has been suggested: {name}") };
+                if zh { "已存在同名工程，已自动改用新名称。".to_string() } else { "That project name is taken; a new name is filled in.".to_string() }
+            } else if zh { format!("已有同名工程或文件，已自动改用新名称：{name}") } else { format!("That project or file name is taken; a new name is filled in: {name}") };
             (name.clone(), Some(name), Some(notice), existing_project)
         }
         Some(name) => (name, None, None, None),
         None => (default.to_string(), None, None, None),
     }
-}
-
-/// 预填建议编号的活动主按钮短文：新建为（1）/ Create as (1)。只识别纯数字编号，其它情况保持「新建工程」。
-fn suggested_action_label(candidate: &str, zh: bool) -> Option<String> {
-    let (open, close) = if zh { ('（', '）') } else { ('(', ')') };
-    let start = candidate.find(open)?;
-    let rest = &candidate[start + open.len_utf8()..];
-    let end = rest.find(close)?;
-    let num = &rest[..end];
-    if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
-        Some(if zh { format!("新建为（{num}）") } else { format!("Create as ({num})") })
-    } else { None }
 }
 
 impl LumenApp {
@@ -432,8 +420,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
             st.notice = if auto_active {
                 let c = cand_folder.unwrap_or("");
                 Some(if st.existing_project.is_some() {
-                    if zh { "已存在同名工程。".to_string() } else { "A project with that name already exists.".to_string() }
-                } else if zh { format!("已有同名工程或文件，已建议新名称：{c}") } else { format!("A project or file with that name already exists; a new name has been suggested: {c}") })
+                    if zh { "已存在同名工程，已自动改用新名称。".to_string() } else { "That project name is taken; a new name is filled in.".to_string() }
+                } else if zh { format!("已有同名工程或文件，已自动改用新名称：{c}") } else { format!("That project or file name is taken; a new name is filled in: {c}") })
             } else { None };
 
             ui.add_space(10.0);
@@ -452,7 +440,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
             }
             if st.existing_project.is_some() {
                 ui.add_space(6.0);
-                let open_label = if zh { "直接打开项目" } else { "Open project" };
+                let open_label = if zh { "打开已有工程" } else { "Open existing project" };
                 let ofont = FontId::new(12.5, FontFamily::Proportional);
                 let ow = (ui.painter().layout_no_wrap(open_label.to_string(), ofont.clone(), theme::ink()).size().x + 30.0).max(108.0);
                 let (orr, _) = ui.allocate_exact_size(Vec2::new(ow, 28.0), Sense::hover());
@@ -479,7 +467,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
             let (row, _) = ui.allocate_exact_size(Vec2::new(inner_w, 32.0), Sense::hover());
             let font = FontId::new(13.0, FontFamily::Proportional);
             let measure = |label: &str| -> f32 { (ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::ink()).size().x + 34.0).max(92.0) };
-            let create_label = if auto_active { suggested_action_label(cand_folder.unwrap_or(""), zh).unwrap_or_else(|| if zh { "新建工程".to_string() } else { "New project".to_string() }) } else { if zh { "新建工程".to_string() } else { "New project".to_string() } };
+            let create_label = if zh { "新建工程".to_string() } else { "New project".to_string() };
             let cancel_label = if zh { "取消" } else { "Cancel" };
             let cw = measure(&create_label); let kw = measure(cancel_label);
             let create_rect = Rect::from_min_size(egui::pos2(row.right() - cw, row.top()), Vec2::new(cw, 32.0));
@@ -609,13 +597,13 @@ pub fn draw_parent_confirm(ctx: &egui::Context, app: &mut LumenApp) {
                     ui.add_space(10.0);
                     ui.label(RichText::new(if zh { format!("已存在同名工程或文件夹：{blocked}") } else { format!("A project or folder with that name already exists: {blocked}") }).size(13.0).color(theme::ink_dim()));
                     ui.add_space(6.0);
-                    ui.label(RichText::new(if zh { format!("是否新建为 {candidate}？") } else { format!("Create the new project as {candidate}?") }).size(13.5).strong().color(theme::ink()));
+                    ui.label(RichText::new(if zh { format!("是否新建 {candidate}？") } else { format!("Create {candidate} instead?") }).size(13.5).strong().color(theme::ink()));
                     if let Some(n) = notice.as_deref() {
                         ui.add_space(8.0);
                         ui.label(RichText::new(n).size(12.0).color(theme::alert()));
                     }
                     ui.add_space(18.0);
-                    let ok_label = if zh { format!("新建为 {candidate}") } else { format!("Create as {candidate}") };
+                    let ok_label = if zh { "新建工程".to_string() } else { "New project".to_string() };
                     let cancel_label = if zh { "取消" } else { "Cancel" };
                     let font = FontId::new(13.0, FontFamily::Proportional);
                     let ok_w = (ui.painter().layout_no_wrap(ok_label.clone(), font.clone(), theme::paper()).size().x + 34.0).max(128.0);
