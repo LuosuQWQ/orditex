@@ -1751,8 +1751,18 @@ impl OrditexApp {
                 }
                 // PROJ-M02：卡片后台打开工程稿同样按持久 manifest 回填锁定态。
                 let _ = self.bind_persisted_lock_to_doc(&mut d);
-                self.docs.push(d);
-                self.active = self.docs.len() - 1;
+                // Starting Orditex with a clean welcome/untitled placeholder: opening the first project card
+                // reuses that slot instead of leaving an orphan "未命名.md" tab beside the real document.
+                let active = self.active.min(self.docs.len().saturating_sub(1));
+                let placeholder = self.docs.get(active).map(|old| old.path.is_none() && !old.dirty && old.stitch.is_none() && (old.show_welcome || orditex_core::TextBuffer::len_bytes(&old.buffer) == 0)).unwrap_or(false);
+                if placeholder {
+                    let old = std::mem::replace(&mut self.docs[active], d);
+                    drop(old);
+                    self.active = active;
+                } else {
+                    self.docs.push(d);
+                    self.active = self.docs.len() - 1;
+                }
                 self.board.notice = None;
                 true
             }

@@ -2031,3 +2031,31 @@ fn topbar_views_work_from_empty_project_and_return_to_editor_without_writing() {
     assert_eq!(hw.app.doc().buffer.len_bytes(), 0, "切视图不该往空稿写东西");
     rm(&wdir);
 }
+
+
+#[test]
+fn single_click_card_reuses_pristine_untitled_welcome_draft_without_orphan_tab() {
+    let (dir, project) = fixture("card-click-pristine");
+    let mut h = H::new(1280.0, 800.0);
+    // Reproduce a fresh startup: one clean, empty, pathless welcome/untitled tab.
+    {
+        let d = h.app.doc_mut();
+        d.show_welcome = true;
+        d.title = "未命名.md".into();
+        d.path = None;
+        d.buffer = orditex_core::buffer_auto::DocBuffer::from_text(String::new());
+        d.dirty = false;
+    }
+    assert_eq!(h.app.docs.len(), 1);
+    with_project(&mut h, project);
+    h.app.board_open_panel();
+    let _ = h.settle(4);
+    let card = card_rect(&h, "第一卷/第一章.md");
+    let _ = h.click_at(card.center());
+    let _ = h.settle(5);
+    assert!(!h.app.board_open, "single click opens the document back in the editor");
+    assert_eq!(active_file(&h).as_deref(), Some("第一章.md"));
+    assert_eq!(h.app.docs.len(), 1, "pristine untitled placeholder is replaced, not left as an extra tab: {:?}", h.app.docs.iter().map(|d| (&d.title, d.path.clone())).collect::<Vec<_>>());
+    assert!(h.app.docs.iter().all(|d| d.path.is_some() && !d.title.contains("未命名") && !d.show_welcome), "no orphan 未命名.md tab remains");
+    let _ = std::fs::remove_dir_all(&dir);
+}
