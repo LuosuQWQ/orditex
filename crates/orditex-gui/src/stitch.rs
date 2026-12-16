@@ -263,7 +263,7 @@ pub fn paint_editor_dividers(painter: &egui::Painter, dividers: &[StitchDividerP
     for d in dividers {
         painter.line_segment(
             [egui::pos2(d.line_x0, d.line_y), egui::pos2(d.line_x1, d.line_y)],
-            egui::Stroke::new(1.0, hair),
+            egui::Stroke::new(1.0_f32, hair),
         );
         painter.text(d.upper_anchor, egui::Align2::RIGHT_CENTER, &d.upper_label, font.clone(), label_col);
         painter.text(d.lower_anchor, egui::Align2::LEFT_CENTER, &d.lower_label, font.clone(), label_col);

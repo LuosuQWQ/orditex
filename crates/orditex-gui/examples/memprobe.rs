@@ -130,7 +130,7 @@ fn main() {
             ctx.run(r, |c| app.ui(c));
         }
         step("[5] 打开文档 + 8 帧", Some(base));
-        let base = mem();
+        let _base = mem();
     }
 
     // 6) 切一次深色主题（新颜色 = 新缓存条目 + 新纹理）

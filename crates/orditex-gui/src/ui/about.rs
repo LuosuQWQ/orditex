@@ -116,7 +116,7 @@ fn pill_button(ui: &mut egui::Ui, label: &str, w: f32) -> bool {
     let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
     if resp.hovered() {
         ui.painter().rect_filled(rect, rounding, theme::surface());
-        ui.painter().rect_stroke(rect, rounding, egui::Stroke::new(1.0, theme::line_soft()));
+        ui.painter().rect_stroke(rect, rounding, egui::Stroke::new(1.0_f32, theme::line_soft()));
     } else {
         ui.painter().rect_filled(rect, rounding, theme::surface_2());
     }

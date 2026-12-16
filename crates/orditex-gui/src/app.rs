@@ -449,7 +449,7 @@ impl Document {
     /// 不夹的话 `replace` 会失败、输入被静默吞掉（"打字没反应"，ST-05）。
     pub fn snap_byte(buf: &orditex_core::DocBuffer, at: usize) -> usize {
         let len = buf.len_bytes();
-        let mut at = at.min(len);
+        let at = at.min(len);
         let Some((line, _)) = buf.byte_to_line_col(at) else {
             return at;
         };
@@ -6002,7 +6002,7 @@ pub fn default_save_name(doc: &Document) -> String {
         };
         // 光标落在被切掉的左标记之后 → 跟着左移；右标记在光标之后，不影响
         let new_cursor = self.doc().cursor.saturating_sub(l1 - l0);
-        let mut doc = self.doc_mut();
+        let doc = self.doc_mut();
         if doc.buffer.replace(l0..r1, &middle).is_err() {
             return false;
         }

@@ -17,7 +17,7 @@ use orditex_gui::shortcuts;
 use orditex_gui::sidebar::view::{row_doc_status, MARK_R};
 use orditex_gui::sidebar::{MetaFilter, Mode, Row};
 use orditex_gui::theme;
-use orditex_gui::ui::inspector::{self, status_color, status_tip, InspectorState};
+use orditex_gui::ui::inspector::{self, InspectorState};
 use orditex_gui::ui::palette;
 use orditex_gui::ui::titlebar::{menu_items, MenuAction};
 use orditex_store::{MetaPatch, Project};
@@ -1058,7 +1058,7 @@ fn kit_states_drive_inspector_pools_and_save_button_without_status_options() {
     let _ = h.settle(4);
     let hits = h.app.inspector.hits.clone();
     assert!(hits.status_opts.is_empty(), "状态三选一 UI 已撤（本用例只保留墨池与保存按钮的 kit 验收）");
-    let surface = theme::surface();
+    let _surface = theme::surface();
     let s2 = theme::surface_2();
     let ink = theme::ink();
     let paper = theme::paper();

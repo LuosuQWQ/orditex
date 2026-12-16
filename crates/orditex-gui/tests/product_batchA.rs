@@ -1,8 +1,6 @@
 //! 产品批 A 无头验收：原生新建/打开工程、侧栏空白根菜单、归档置底、双模式侧栏折叠、标签指示间距、拖拽 ghost、全屏恢复计划。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::path::PathBuf;
 
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
 use orditex_core::{DocBuffer, TextBuffer};

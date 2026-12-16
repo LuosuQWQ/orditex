@@ -1,14 +1,11 @@
 //! 外观预设库：用户命名保存 + 内置可隐藏/恢复 + 持久化/重启/删除 fallback/a11y/键盘。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::path::PathBuf;
 
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
 use orditex_core::{DocBuffer, TextBuffer};
 use orditex_gui::app::OrditexApp;
 use orditex_gui::theme;
-use orditex_store::Project;
 use orditex_gui::config::{Config, ThemeCustom};
 
 const DT: f64 = 1.0 / 60.0;

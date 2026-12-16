@@ -214,7 +214,7 @@ fn preview_is_real_editable_tab_and_ctrl_s_writes_only_changed_sources_preservin
     let _ = ctrl_click_row(&mut h, "b.md");
     assert_eq!(selected(&h), vec!["b.md".to_string()], "只有显式追加的 b 显示/记入多选，a 是隐式基础");
     assert_eq!(effective(&h), vec!["a.md".to_string(), "b.md".to_string()], "有效选择按 Binder 顺序含 a+b");
-    let pi = preview_idx(&h).expect("预览应创建");
+    let _pi = preview_idx(&h).expect("预览应创建");
     let orig_a = active_text(&h)[..A_TEXT.len()].to_string();
     let expected = format!("{A_TEXT}{STITCH_SEP}{B_TEXT}");
     assert_eq!(active_text(&h), expected, "a + 合成换行 + b（b 保留原 CRLF 文本）");
@@ -231,7 +231,7 @@ fn preview_is_real_editable_tab_and_ctrl_s_writes_only_changed_sources_preservin
     h.app.doc_mut().anchor = None;
     let _ = h.idle();
     h.type_text("乙改");
-    let edited = active_text(&h);
+    let _edited = active_text(&h);
 
     // 保存前：所有来源文件磁盘字节未动，普通 a 标签也未被弄脏。
     assert_eq!(read_bytes(&dir, "a.md"), a_before);
@@ -1201,7 +1201,7 @@ fn r3_sidebar_order_badges_visible_only_when_engaged_geometry_style_a11y_and_cle
     attach(&mut h, p);
     h.app.open_file_at(dir.join("a.md"));
     h.settle(5);
-    let f0 = point_away_from_sidebar(&mut h);
+    let _f0 = point_away_from_sidebar(&mut h);
     // 未 Ctrl 触发：a 只是普通 active 隐式候选，不显示任何数字尾标/探针/读屏顺序。
     assert!(h.app.sidebar.stitch_badges.is_empty(), "只有普通 active 当前稿、尚未进入拼接时不画数字尾标");
     assert_eq!(h.app.stitch_badge_for("a.md"), None);

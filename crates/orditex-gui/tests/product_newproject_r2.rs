@@ -1,8 +1,6 @@
 //! 新建工程自绘回归 r2：单层 L4、Documents/上次父目录、自动编号建议、实时内联验证、主按钮唯一路径、取消零副作用、Enter/Esc/X/a11y。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::path::PathBuf;
 
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
 use orditex_core::{DocBuffer, TextBuffer};

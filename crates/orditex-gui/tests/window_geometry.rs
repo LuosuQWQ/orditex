@@ -117,7 +117,7 @@ fn ix06_dragged_out_window_lands_at_the_drop_point() {
     std::fs::write(&a, "# A\n\n甲\n").unwrap();
     let child = Command::new(BIN).arg(&a).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let (hwnd, _) = wait_main(child.id());
-    let (l, t, r, _b) = orditex_gui::win::window_rect(hwnd).expect("拿不到窗口矩形");
+    let (l, t, _r, _b) = orditex_gui::win::window_rect(hwnd).expect("拿不到窗口矩形");
     // 标签：标题栏 36 + 标签栏 34 → 垂直中点约 +53；水平取窗口左边 +30
     let tx = l + 30;
     let ty = t + 53;

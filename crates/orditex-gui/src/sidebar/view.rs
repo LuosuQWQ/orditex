@@ -666,7 +666,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             let border = egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 165);
             let text_color = theme::accent();
             painter.rect_filled(rect, round, fill);
-            painter.rect_stroke(rect, round, egui::Stroke::new(1.0, border));
+            painter.rect_stroke(rect, round, egui::Stroke::new(1.0_f32, border));
             let gs = galley.size();
             let text_rect = Rect::from_min_size(egui::pos2(rect.center().x - gs.x * 0.5, rect.center().y - gs.y * 0.5), gs);
             painter.galley(text_rect.min, galley, text_color);
@@ -971,10 +971,10 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 if !into {
                     fp.line_segment(
                         [egui::pos2(row_rect.left() + 8.0, row_rect.top()), egui::pos2(row_rect.right() - 8.0, row_rect.top())],
-                        egui::Stroke::new(2.0, theme::morandi(0)),
+                        egui::Stroke::new(2.0_f32, theme::morandi(0)),
                     );
                 } else {
-                    fp.rect_stroke(row_rect.shrink2(Vec2::new(6.0, 1.0)), egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.5, theme::morandi(0)));
+                    fp.rect_stroke(row_rect.shrink2(Vec2::new(6.0, 1.0)), egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.5_f32, theme::morandi(0)));
                 }
             }
         }
@@ -1008,7 +1008,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 gp.rect_filled(gr.translate(Vec2::new(0.0, 2.0)).expand(1.0), egui::Rounding::same(theme::RADIUS_CARD), theme::scrim());
                 gp.rect_filled(gr, egui::Rounding::same(theme::RADIUS_SMALL), theme::paper());
                 gp.circle_filled(egui::pos2(gr.left() + 14.0, gr.center().y), 3.0, theme::morandi(0));
-                let mut tp = gp.with_clip_rect(Rect::from_min_max(egui::pos2(gr.left() + 24.0, gr.top()), egui::pos2(gr.right() - 6.0, gr.bottom())));
+                let tp = gp.with_clip_rect(Rect::from_min_max(egui::pos2(gr.left() + 24.0, gr.top()), egui::pos2(gr.right() - 6.0, gr.bottom())));
                 tp.galley(egui::pos2(gr.left() + 24.0, gr.center().y - galley.size().y * 0.5), galley, theme::ink());
             }
         }
@@ -1026,7 +1026,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     }
     if matches!(&drop_into, Some((t, _)) if t == super::view::ROOT_DROP) {
         let ly = (area.top() + app.sidebar.rows.len() as f32 * ROW_H - scroll).clamp(area.top() + 2.0, area.bottom() - 2.0);
-        painter.line_segment([egui::pos2(area.left() + 12.0, ly), egui::pos2(area.right() - 12.0, ly)], egui::Stroke::new(2.0, theme::morandi(0)));
+        painter.line_segment([egui::pos2(area.left() + 12.0, ly), egui::pos2(area.right() - 12.0, ly)], egui::Stroke::new(2.0_f32, theme::morandi(0)));
     }
 
     // P3b：回收站段接在所有 manifest 行之后（同一视口、同一滚动偏移；不是浮层）。

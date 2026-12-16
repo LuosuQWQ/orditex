@@ -533,7 +533,7 @@ fn f11b_watch_coalesces_one_save_into_one_event() {
     let f = dir.join("a.md");
     std::fs::write(&f, "one\n").unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_orditex-cli"))
+    let child = Command::new(env!("CARGO_BIN_EXE_orditex-cli"))
         .args(["watch", dir.to_str().unwrap(), "--interval-ms", "60", "--settle-ms", "120", "--limit", "1", "--json"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

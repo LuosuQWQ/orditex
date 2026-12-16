@@ -4,7 +4,7 @@
 //! 而且原来那条"出现但空白""点别处/再按 Ctrl+F 退不出去，导致打不了字"。
 //! 所以改成和命令面板同一套：居中浮层 + Frame + Esc/点外面关闭 + 再按快捷键收起。
 
-use eframe::egui::{self, Align2, Rect, Sense, Vec2};
+use eframe::egui::{self, Align2, Sense};
 
 use crate::app::OrditexApp;
 use crate::theme;

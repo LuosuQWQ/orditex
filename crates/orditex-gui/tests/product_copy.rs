@@ -1,14 +1,11 @@
 //! 全界面文案减脂/术语规范化验收：设置外观/语言启动等表面无已撤废话、短标签与错误仍可见、a11y 保留、状态栏 hover 简短无括注、中英无泄漏。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::path::PathBuf;
 
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
 use orditex_core::{DocBuffer, TextBuffer};
 use orditex_gui::app::OrditexApp;
 use orditex_gui::theme;
-use orditex_store::Project;
 
 const DT: f64 = 1.0 / 60.0;
 const DOC: &str = "# Draft\n\nbody\n";

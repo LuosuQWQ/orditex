@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use orditex_core::TextBuffer;
 use orditex_store::Project;
 
-use super::{MetaFilter, Mode, Row, RowKind};
+use super::{Mode, Row, RowKind};
 use crate::app::OrditexApp;
 
 /// 目录树忽略规则

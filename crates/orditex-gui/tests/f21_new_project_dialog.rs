@@ -1,14 +1,11 @@
 //! 产品批 C 无头验收：原生选父目录+应用自动命名/同名确认、欢迎态隐藏视图切换、SnapDrag状态机、纸墨toast、矢量关闭×。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::path::PathBuf;
 
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
 use orditex_core::{DocBuffer, TextBuffer};
 use orditex_gui::app::OrditexApp;
 use orditex_gui::theme;
-use orditex_store::Project;
 
 const DT: f64 = 1.0 / 60.0;
 const DOC: &str = "# Draft\n\nbody\n";

@@ -41,7 +41,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp, detached: bool) {
             let zh = app.lang == crate::i18n::Lang::Zh;
             let label_font = egui::FontId::new(14.5, egui::FontFamily::Proportional);
             // 三个窗口键只有图标、没有文字：名字得自己给，否则读屏器只能念"按钮"
-            let mut draw_btn = |rect: Rect, glyph: &str, name: &str, danger: bool| -> bool {
+            let draw_btn = |rect: Rect, glyph: &str, name: &str, danger: bool| -> bool {
                 let resp = a11y::interact(
                     ui,
                     rect,

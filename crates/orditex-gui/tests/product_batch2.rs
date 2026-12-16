@@ -1,8 +1,6 @@
 //! 产品批二无头验收：回收站取代归档（工程尾标/底栏/右键 + 文件模式系统回收站注入与失败回滚）、侧栏按钮入口。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::path::PathBuf;
 
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
 use orditex_core::{DocBuffer, TextBuffer};

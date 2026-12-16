@@ -136,7 +136,7 @@ pub fn draw(ui: &mut egui::Ui, app: &mut OrditexApp) {
 ///
 /// 触发区比把手本身宽 8px（贴边容易触发），把手只在触发区内绘制。
 pub fn draw_handle(ctx: &egui::Context, app: &mut OrditexApp) {
-    use egui::{Align2, Id, Order, Rect, Sense, Vec2};
+    use egui::{Align2, Id, Order, Rect, Sense};
     // 下拉菜单开着的时候别画：把手在 Tooltip 层（最高），会盖住菜单右半边
     // （用户反馈："文件菜单的弹窗会被侧边栏的 < 悬停覆盖"）。
     // 侧栏自己的右键菜单 / 二次确认卡片开着时同样不画：把手在 Tooltip 层（比 Foreground 还高），
@@ -152,7 +152,7 @@ pub fn draw_handle(ctx: &egui::Context, app: &mut OrditexApp) {
     if bottom <= top {
         return;
     }
-    let w = theme::SIDEBAR_HANDLE_W;
+    let _w = theme::SIDEBAR_HANDLE_W;
     let open = app.sidebar_open;
     // 展开时贴在侧栏右边缘**内侧**，但要把最右 6px 让给"拖动改宽度"那条窄条
     // （两者重叠时把手在更高的层上，会把 drag 的 hover 全吃掉 →

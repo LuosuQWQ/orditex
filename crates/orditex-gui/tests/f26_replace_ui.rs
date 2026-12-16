@@ -642,7 +642,7 @@ fn close_by_x_and_scrim_and_esc() {
     let _ = txt;
     // 点遮罩（面板外）
     h.app.replace_open_panel();
-    let out = h.settle(3);
+    let _out = h.settle(3);
     let panel = h.app.replace_ui.hits.panel;
     assert!(panel.width() > 0.0, "面板应已画出");
     let outside = Pos2::new((panel.left() - 12.0).max(2.0), (panel.top() + 40.0).min(780.0));

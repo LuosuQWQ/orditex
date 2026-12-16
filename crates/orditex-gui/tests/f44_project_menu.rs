@@ -630,7 +630,7 @@ fn closing_or_switching_project_hides_then_restores_project_only_entries() {
 
 #[test]
 fn new_project_entry_sits_atop_file_menu_and_creates_a_binder_project_from_file_mode() {
-    use orditex_gui::dialog::Kind;
+    
     let base = root("new-via-menu");
     let loc = base.join("documents-like");
     std::fs::create_dir_all(&loc).unwrap();

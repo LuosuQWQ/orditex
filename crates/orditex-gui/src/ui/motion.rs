@@ -3,7 +3,7 @@
 //! 只动绘制层：颜色、透明度、≤6pt 的浮层落位；正文/行高/列宽/光标/选区永不经过这里。
 //! 策略存 egui ctx 临时数据：生产入口 `refresh` 读配置 + Windows 系统开关；无头测试/截图默认 Off 直接终态。
 
-use eframe::egui::{self, Color32, Context, Id};
+use eframe::egui::{Color32, Context, Id};
 
 /// 时长 tokens（秒）。
 pub const INSTANT: f32 = 0.0;
@@ -46,12 +46,12 @@ pub fn resolve(pref: crate::config::MotionPref, no_anim_env: bool, screenshot_en
 fn system_animations_enabled() -> bool {
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn SystemParametersInfoW(ui_action: u32, ui_param: u32, pv_param: *mut i32, win_ini: u32) -> i32;
+        fn SystemParametersInfoW(ui_action: u32, ui_param: u32, pv_param: *mut core::ffi::c_void, win_ini: u32) -> i32;
     }
     const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
     let mut enabled: i32 = 1;
     // 失败保守按开（true），不因为查询失败就悄悄关掉用户期待的轻柔动效。
-    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut enabled as *mut i32, 0) };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut enabled as *mut i32 as *mut core::ffi::c_void, 0) };
     ok == 0 || enabled != 0
 }
 

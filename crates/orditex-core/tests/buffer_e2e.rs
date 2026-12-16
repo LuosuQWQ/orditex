@@ -125,7 +125,7 @@ fn byte_offsets_in_the_middle_of_a_char_do_not_panic() {
 /// `--at byte:1` 这种"切在第一个汉字中间"的锚点必须**报错**，而不是让后面 replace 崩掉。
 #[test]
 fn anchor_byte_inside_a_char_is_rejected() {
-    use orditex_core::{TextBuffer, DocBuffer};
+    use orditex_core::DocBuffer;
     let buf = DocBuffer::from_text("中文".to_string());
     let inside = orditex_core::Anchor::parse("byte:1").expect("能解析");
     let err = inside.resolve(&buf);

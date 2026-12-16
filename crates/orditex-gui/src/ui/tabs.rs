@@ -786,8 +786,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         let dot_c = Pos2::new(draw_rect.left() + TAB_DOT_INSET, rect.center().y);
         if app.docs[i].stitch.is_some() {
             let col = theme::morandi(i);
-            painter.circle_stroke(dot_c, TAB_DOT_RADIUS + 0.6, egui::Stroke::new(1.2, col));
-            painter.line_segment([Pos2::new(dot_c.x - 1.6, dot_c.y), Pos2::new(dot_c.x + 1.6, dot_c.y)], egui::Stroke::new(1.2, col));
+            painter.circle_stroke(dot_c, TAB_DOT_RADIUS + 0.6, egui::Stroke::new(1.2_f32, col));
+            painter.line_segment([Pos2::new(dot_c.x - 1.6, dot_c.y), Pos2::new(dot_c.x + 1.6, dot_c.y)], egui::Stroke::new(1.2_f32, col));
         } else {
             painter.circle_filled(dot_c, TAB_DOT_RADIUS, theme::morandi(i));
         }

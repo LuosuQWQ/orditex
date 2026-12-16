@@ -350,7 +350,7 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
                 let clip = pp.with_clip_rect(content);
                 let first = (st.scroll / FONT_ROW_H).floor().max(0.0) as usize;
                 let last = ((st.scroll + view_h) / FONT_ROW_H).ceil() as usize + 1;
-                let pointer = ctx.input(|i| i.pointer.hover_pos());
+                let _pointer = ctx.input(|i| i.pointer.hover_pos());
                 let mut hovered_idx: Option<usize> = None;
                 for idx in first..last.min(rows) {
                     let row_y = content.top() - st.scroll + idx as f32 * FONT_ROW_H;

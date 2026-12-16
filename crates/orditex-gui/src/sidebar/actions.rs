@@ -142,7 +142,7 @@ impl FooterHits {
 /// 底栏图标：全部**矢量自绘**（docs 4.5 条：中文字体常缺 🗑/🔒 这类字形，
 /// 真机上直接是方框；`sidebar/view.rs` 的 `ICON_*` 和工具栏的矢量分支都是这个路子）。
 pub fn paint_footer_icon(p: &egui::Painter, cell: Rect, btn: FooterBtn, color: Color32) {
-    let s = egui::Stroke::new(1.3, color);
+    let s = egui::Stroke::new(1.3_f32, color);
     let c = cell.center();
     // 统一画在 16×16 的方框里：视觉重量一致，按行高 26 也放得下
     let r = Rect::from_center_size(c, Vec2::new(15.0, 15.0));
@@ -160,7 +160,7 @@ pub fn paint_footer_icon(p: &egui::Painter, cell: Rect, btn: FooterBtn, color: C
                         egui::pos2(page.left() + 2.0, page.center().y + dy),
                         egui::pos2(page.right() - 2.0, page.center().y + dy),
                     ],
-                    egui::Stroke::new(1.0, color),
+                    egui::Stroke::new(1.0_f32, color),
                 );
             }
             let plus = egui::pos2(r.right() - 3.0, r.bottom() - 3.0);
@@ -209,7 +209,7 @@ pub fn paint_footer_icon(p: &egui::Painter, cell: Rect, btn: FooterBtn, color: C
                         egui::pos2(c.x + dx, lid_y + 3.2),
                         egui::pos2(c.x + dx, r.bottom() - 1.6),
                     ],
-                    egui::Stroke::new(1.0, color),
+                    egui::Stroke::new(1.0_f32, color),
                 );
             }
         }
@@ -226,26 +226,26 @@ pub fn paint_footer_icon(p: &egui::Painter, cell: Rect, btn: FooterBtn, color: C
                     egui::pos2(body.left() - 0.8, body.top()),
                     egui::pos2(body.right() + 0.8, body.top()),
                 ],
-                egui::Stroke::new(1.6, color),
+                egui::Stroke::new(1.6_f32, color),
             );
             // 箭头（收进箱子）
             p.line_segment(
                 [egui::pos2(c.x, body.top() + 2.6), egui::pos2(c.x, body.bottom() - 3.6)],
-                egui::Stroke::new(1.0, color),
+                egui::Stroke::new(1.0_f32, color),
             );
             p.line_segment(
                 [
                     egui::pos2(c.x - 2.4, body.bottom() - 5.6),
                     egui::pos2(c.x, body.bottom() - 3.2),
                 ],
-                egui::Stroke::new(1.0, color),
+                egui::Stroke::new(1.0_f32, color),
             );
             p.line_segment(
                 [
                     egui::pos2(c.x + 2.4, body.bottom() - 5.6),
                     egui::pos2(c.x, body.bottom() - 3.2),
                 ],
-                egui::Stroke::new(1.0, color),
+                egui::Stroke::new(1.0_f32, color),
             );
         }
         FooterBtn::Lock | FooterBtn::Unlock => {

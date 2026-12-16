@@ -113,7 +113,7 @@ pub fn draw_in(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             // 底部分隔线（比标题栏那条弱一点）
             p.line_segment(
                 [egui::pos2(rect.left(), rect.bottom() - 0.5), egui::pos2(rect.right(), rect.bottom() - 0.5)],
-                egui::Stroke::new(1.0, theme::line_soft()),
+                egui::Stroke::new(1.0_f32, theme::line_soft()),
             );
 
             let mut x = rect.left() + 10.0;
@@ -248,29 +248,29 @@ pub fn draw_in(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                         "link" => {
                             let c = br.center();
                             let r = 4.0;
-                            p.circle_stroke(egui::pos2(c.x - 4.0, c.y), r, egui::Stroke::new(1.3, col));
-                            p.circle_stroke(egui::pos2(c.x + 4.0, c.y), r, egui::Stroke::new(1.3, col));
+                            p.circle_stroke(egui::pos2(c.x - 4.0, c.y), r, egui::Stroke::new(1.3_f32, col));
+                            p.circle_stroke(egui::pos2(c.x + 4.0, c.y), r, egui::Stroke::new(1.3_f32, col));
                             p.line_segment(
                                 [egui::pos2(c.x - 1.0, c.y), egui::pos2(c.x + 1.0, c.y)],
-                                egui::Stroke::new(1.3, col),
+                                egui::Stroke::new(1.3_f32, col),
                             );
                         }
                         "table" => {
                             let r = br.shrink2(Vec2::new(8.0, 6.0));
-                            p.rect_stroke(r, egui::Rounding::same(1.5), egui::Stroke::new(1.3, col));
+                            p.rect_stroke(r, egui::Rounding::same(1.5), egui::Stroke::new(1.3_f32, col));
                             p.line_segment(
                                 [egui::pos2(r.left(), r.center().y), egui::pos2(r.right(), r.center().y)],
-                                egui::Stroke::new(1.1, col),
+                                egui::Stroke::new(1.1_f32, col),
                             );
                             p.line_segment(
                                 [egui::pos2(r.center().x, r.top()), egui::pos2(r.center().x, r.bottom())],
-                                egui::Stroke::new(1.1, col),
+                                egui::Stroke::new(1.1_f32, col),
                             );
                         }
                         "hr" => {
                             p.line_segment(
                                 [egui::pos2(br.left() + 6.0, br.center().y), egui::pos2(br.right() - 6.0, br.center().y)],
-                                egui::Stroke::new(1.6, col),
+                                egui::Stroke::new(1.6_f32, col),
                             );
                         }
                         // 上标/下标：画一个 x 加一个缩小抬/降的 2（字体里没有 ²/₂ 字形，
@@ -300,7 +300,7 @@ pub fn draw_in(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                                         egui::pos2(br.center().x + dx, br.center().y - 6.0),
                                         egui::pos2(br.center().x + dx, br.center().y + 6.0),
                                     ],
-                                    egui::Stroke::new(1.8, col),
+                                    egui::Stroke::new(1.8_f32, col),
                                 );
                             }
                         }
@@ -338,7 +338,7 @@ pub fn draw_in(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                     x += 6.0;
                     p.line_segment(
                         [egui::pos2(x, cy - 9.0), egui::pos2(x, cy + 9.0)],
-                        egui::Stroke::new(1.0, theme::line_soft()),
+                        egui::Stroke::new(1.0_f32, theme::line_soft()),
                     );
                     x += 8.0;
                 }

@@ -427,7 +427,7 @@ fn stdout_is_plain_when_not_json() {
 #[test]
 fn watch_sees_external_change() {
     let (dir, _) = project("watch", "初版\n");
-    let mut child = Command::new(BIN)
+    let child = Command::new(BIN)
         .args(["watch", ".", "--limit", "1", "--interval-ms", "60"])
         .current_dir(&dir)
         .stdout(Stdio::piped())

@@ -1,5 +1,5 @@
 //! 自绘编辑区（Stage 1）：行号槽 / 当前行 / md 标记淡化 / 光标 / 选区 / 输入
-use eframe::egui::{self, Align2, Color32, FontId, Rect, Rounding, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align2, FontId, Rect, Rounding, Sense, Stroke, Vec2};
 use orditex_syntax::colmap::char_width;
 use orditex_syntax::highlight::{Lang, State};
 use orditex_syntax::emph::EmphChain;
@@ -161,7 +161,7 @@ fn apply_role_style(job: &mut egui::text::LayoutJob, role: Role, color: egui::Co
         font_id,
         color,
         italics,
-        strikethrough: if strike { egui::Stroke::new(1.2, color) } else { egui::Stroke::NONE },
+        strikethrough: if strike { egui::Stroke::new(1.2_f32, color) } else { egui::Stroke::NONE },
         ..Default::default()
     };
     job.sections.push(egui::text::LayoutSection {
@@ -659,7 +659,7 @@ fn paint_find_hits(
                 if cur { theme::find_current() } else { theme::find_wash() },
             );
             if cur {
-                painter.rect_stroke(rect, Rounding::same(2.0), Stroke::new(1.0, theme::find_edge()));
+                painter.rect_stroke(rect, Rounding::same(2.0), Stroke::new(1.0_f32, theme::find_edge()));
             }
             i += 1;
         }
@@ -892,7 +892,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     // 行表里的跨行强调链：本帧渲染与换行都用它（`cache` 下面会被换行缓存遮蔽）
     let emph_chain = cache.emph.clone();
     let fences = &cache.fences;
-    let code_span = &cache.code_span;
+    let _code_span = &cache.code_span;
     let fence_start_of = &cache.fence_start_of;
     let starts = &cache.starts;
     // 围栏内一律按纯文本画（不再按语言着色）
@@ -1157,7 +1157,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 let zh = app.lang == crate::i18n::Lang::Zh;
                 if !drawn {
                     painter.rect_filled(rect, Rounding::same(6.0), theme::surface());
-                    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0, theme::line_soft()));
+                    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, theme::line_soft()));
                     // F-15 第二半：缺图占位分两行——第一行说哪张图没了（原文案「图片无法显示：{src}」保留），
                     // 第二行告诉用户可以点它重选。两行都在占位框里居中，小字号、次要墨色。
                     let msg = format!("图片无法显示：{}", m.parsed.src);
@@ -1375,7 +1375,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                     fmt.italics = true;
                 }
                 if strike {
-                    fmt.strikethrough = egui::Stroke::new(1.2, color);
+                    fmt.strikethrough = egui::Stroke::new(1.2_f32, color);
                 }
                 if strong && !has_bold_font {
                     fmt.extra_letter_spacing = 0.35;
@@ -1464,14 +1464,14 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             let c = egui::pos2(r.right() - 2.0, r.bottom() - 2.0);
             let hr = Rect::from_center_size(c, Vec2::splat(20.0));
             painter.circle_filled(c, 9.0, theme::surface_2());
-            painter.circle_stroke(c, 9.0, Stroke::new(1.0, theme::line_soft()));
+            painter.circle_stroke(c, 9.0, Stroke::new(1.0_f32, theme::line_soft()));
             painter.line_segment(
                 [egui::pos2(c.x - 3.0, c.y + 3.0), egui::pos2(c.x + 3.0, c.y - 3.0)],
-                Stroke::new(1.4, theme::ink_dim()),
+                Stroke::new(1.4_f32, theme::ink_dim()),
             );
             painter.line_segment(
                 [egui::pos2(c.x + 0.5, c.y + 3.0), egui::pos2(c.x + 3.0, c.y + 0.5)],
-                Stroke::new(1.4, theme::ink_dim()),
+                Stroke::new(1.4_f32, theme::ink_dim()),
             );
             if let Some(p) = ptr {
                 if hr.contains(p) {
@@ -1630,7 +1630,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                             let nx = (px + 3.0).min(x + gw);
                             painter.line_segment(
                                 [egui::pos2(px, uy), egui::pos2(nx, uy)],
-                                Stroke::new(1.2, theme::ink_dim()),
+                                Stroke::new(1.2_f32, theme::ink_dim()),
                             );
                             px = nx + 3.0;
                         }
@@ -1644,7 +1644,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                         let caret_h = rp.galley.size().y.max(8.0);
                         painter.line_segment(
                             [egui::pos2(caret_x, caret_top), egui::pos2(caret_x, caret_top + caret_h)],
-                            Stroke::new(1.5, theme::caret()),
+                            Stroke::new(1.5_f32, theme::caret()),
                         );
                     }
 
@@ -1706,7 +1706,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                                 egui::pos2(px, if up { yb } else { yb + 1.6 }),
                                 egui::pos2(nx, if up { yb + 1.6 } else { yb }),
                             ],
-                            Stroke::new(1.0, color),
+                            Stroke::new(1.0_f32, color),
                         );
                         px = nx;
                         up = !up;
@@ -2303,7 +2303,7 @@ fn draw_recent(ui: &mut egui::Ui, painter: &egui::Painter, inner: Rect, top: f32
 /// 线性图标：0=加号 1=文档 2=搜索（用莫兰迪色，小而克制）
 fn draw_card_icon(p: &egui::Painter, card: Rect, kind: usize, color: egui::Color32) {
     let c = egui::pos2(card.left() + 22.0, card.top() + 24.0);
-    let s = Stroke::new(1.6, color);
+    let s = Stroke::new(1.6_f32, color);
     match kind {
         0 => {
             p.line_segment([egui::pos2(c.x - 7.0, c.y), egui::pos2(c.x + 7.0, c.y)], s);
@@ -2312,8 +2312,8 @@ fn draw_card_icon(p: &egui::Painter, card: Rect, kind: usize, color: egui::Color
         1 => {
             let r = Rect::from_center_size(c, Vec2::new(14.0, 17.0));
             p.rect_stroke(r, Rounding::same(2.0), s);
-            p.line_segment([egui::pos2(r.left() + 3.5, r.top() + 6.0), egui::pos2(r.right() - 3.5, r.top() + 6.0)], Stroke::new(1.2, color));
-            p.line_segment([egui::pos2(r.left() + 3.5, r.top() + 10.5), egui::pos2(r.right() - 6.0, r.top() + 10.5)], Stroke::new(1.2, color));
+            p.line_segment([egui::pos2(r.left() + 3.5, r.top() + 6.0), egui::pos2(r.right() - 3.5, r.top() + 6.0)], Stroke::new(1.2_f32, color));
+            p.line_segment([egui::pos2(r.left() + 3.5, r.top() + 10.5), egui::pos2(r.right() - 6.0, r.top() + 10.5)], Stroke::new(1.2_f32, color));
         }
         _ => {
             p.circle_stroke(egui::pos2(c.x - 1.5, c.y - 1.5), 6.0, s);
@@ -2502,7 +2502,7 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             if let Some((x, y)) = caret_at {
                 painter.line_segment(
                     [egui::pos2(x, y - 2.0), egui::pos2(x, y + line_h - 2.0)],
-                    Stroke::new(1.6, theme::ink()),
+                    Stroke::new(1.6_f32, theme::ink()),
                 );
             }
         }
@@ -2639,7 +2639,7 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
 ///
 /// 之前只有快捷键和菜单栏，用户"手边点不到"（D1），档①的"连标记复制"也无处可选（B13a）。
 fn draw_editor_menu(ctx: &egui::Context, app: &mut OrditexApp) {
-    use egui::{Align2, Id, Order, Rect, Sense, Vec2};
+    use egui::{Align2, Id, Order, Sense, Vec2};
     let Some(pos) = app.editor_menu else { return };
     let zh = app.lang == crate::i18n::Lang::Zh;
     // 剪切/粘贴必须在这里有入口：自绘编辑器没有系统右键菜单，

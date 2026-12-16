@@ -188,7 +188,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) -> bool {
     let mut clicked_card: Option<(bool, String)> = None;
     let mut cursor_y = row_top + total_btns_h + 28.0;
     let area_left = rect.center().x - max_area_w * 0.5;
-    let mut draw_section = |heading: &str, is_project: bool, items: &[(String, String, String)], cursor_y: &mut f32, state: &mut WelcomeState, clicked_card: &mut Option<(bool, String)>| {
+    let draw_section = |heading: &str, is_project: bool, items: &[(String, String, String)], cursor_y: &mut f32, state: &mut WelcomeState, clicked_card: &mut Option<(bool, String)>| {
         if items.is_empty() { return; }
         p.text(Pos2::new(area_left + 2.0, *cursor_y + sec_head_h * 0.5), Align2::LEFT_CENTER, heading, FontId::new(12.0, FontFamily::Proportional), theme::ink_dim());
         *cursor_y += sec_head_h;

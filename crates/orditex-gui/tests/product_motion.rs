@@ -1,8 +1,6 @@
 //! 动效落地无头验收：kit 色过渡、L3 菜单落位/命中、L4 新建工程淡入、L5 toast 入场、策略与配置。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::path::PathBuf;
 
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
 use orditex_core::{DocBuffer, TextBuffer};
@@ -334,7 +332,7 @@ fn config_motion_pref_serde_compat_and_default_policy_and_override() {
     let _ = h.idle();
     assert_eq!(motion::policy(&h.ctx), Policy::Gentle, "测试显式开轻柔");
     h.app.toasts.push(orditex_gui::ui::toast::Toast::info("回执B", h.t));
-    let o = h.idle();
+    let _o = h.idle();
     assert_eq!(h.app.toasts.len(), 1, "回执模型首帧即存在");
     let _ = h.idle();
     let mut shown = false;
@@ -369,7 +367,7 @@ fn prefs_exposes_three_motion_modes_in_both_languages_and_runtime_refreshes_imme
     motion::refresh(&h.ctx, MotionPref::Gentle);
     assert_eq!(motion::policy(&h.ctx), Policy::Gentle);
     h.app.config.motion = MotionPref::Gentle; // 对应设置页点击后写入 app.config 并 refresh：下一帧 runtime 仍 Gentle（不依赖本机系统开关）
-    let out = h.idle();
+    let _out = h.idle();
     assert_eq!(motion::policy(&h.ctx), Policy::Gentle, "runtime 下持续保持 Gentle");
     h.app.config.motion = MotionPref::Off;
     motion::refresh(&h.ctx, MotionPref::Off);

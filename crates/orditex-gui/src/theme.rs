@@ -1012,7 +1012,7 @@ pub fn visuals() -> egui::Visuals {
     v.faint_bg_color = p.surface;
     // 代码底色（egui 自己的 monospace 标签底）：令牌 `surface_2`，比卡片深一档
     v.code_bg_color = p.surface_2;
-    v.window_stroke = Stroke::new(1.0, p.surface_2);
+    v.window_stroke = Stroke::new(1.0_f32, p.surface_2);
     v.window_rounding = Rounding::same(RADIUS_PANEL);
     // 浮层阴影：颜色**由 `ink` 推**（18% 透明），不新起一个色值——换主题时阴影跟着走
     v.window_shadow = egui::epaint::Shadow {
@@ -1031,7 +1031,7 @@ pub fn visuals() -> egui::Visuals {
     v.slider_trailing_fill = true;
     // 选中态（选区 / selectable_label / radio / 复选框选中）= `accent_sel`
     v.selection.bg_fill = p.accent_sel;
-    v.selection.stroke = Stroke::new(1.0, p.ink);
+    v.selection.stroke = Stroke::new(1.0_f32, p.ink);
     v.hyperlink_color = p.ink;
 
     // ---- 五个控件槽位：全部取 8 令牌，一个默认灰/蓝都不许漏 ----
@@ -1041,25 +1041,25 @@ pub fn visuals() -> egui::Visuals {
     v.widgets.noninteractive.weak_bg_fill = p.surface;
     // 分隔线 / 窗口外框：用 `hover`（比卡片深一档的暖色）而不是 `ink_faint`——
     // 后者画 `ui.separator()` 是一条近乎黑的硬线，和"内部零分割线"的观感打架
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.hover);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.ink_dim);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.hover);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.ink_dim);
     v.widgets.inactive.bg_fill = p.surface_2;
     v.widgets.inactive.weak_bg_fill = p.surface_2;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.surface_2);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.ink);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.surface_2);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.ink);
     v.widgets.hovered.bg_fill = p.hover;
     v.widgets.hovered.weak_bg_fill = p.hover;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.ink_faint);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.ink);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.ink_faint);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.ink);
     v.widgets.active.bg_fill = p.accent_sel;
     v.widgets.active.weak_bg_fill = p.accent_sel;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent_sel);
-    v.widgets.active.fg_stroke = Stroke::new(1.0, p.ink);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent_sel);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.ink);
     // 展开中的按钮（ComboBox 下拉打开时）用卡片色，和弹出的窗口同一层
     v.widgets.open.bg_fill = p.surface;
     v.widgets.open.weak_bg_fill = p.surface;
-    v.widgets.open.bg_stroke = Stroke::new(1.0, p.ink_faint);
-    v.widgets.open.fg_stroke = Stroke::new(1.0, p.ink);
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.ink_faint);
+    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.ink);
     v
 }
 

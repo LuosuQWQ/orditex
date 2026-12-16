@@ -278,7 +278,7 @@ fn saved_search_roundtrip_validate_conflict_and_persist() {
     assert!(human.contains("区分大小写") && human.contains("全词") && human.contains("单篇：第一卷/第二章.md") && human.contains("上限=7"), "{human}");
 
     // 冲突：重名（trim + ASCII 大小写不敏感）→ 退出码 7；消息带已有 ID；不落盘
-    let before = fs::read(&file).unwrap();
+    let _before = fs::read(&file).unwrap();
     let out = run_in(&dir, &["saved.add", "  旧桥·伏笔 ", "别的查询", "--json"]);
     let env = fail_env(&out, 7);
     assert_eq!(env["slug"], "conflict");
@@ -295,7 +295,7 @@ fn saved_search_roundtrip_validate_conflict_and_persist() {
     // 条件任一字段不同 → 允许（case-sensitive 不同）
     let d = ok_data(&run_in(&dir, &["saved.add", "旧桥区分大小写", "旧桥", "--case-sensitive", "--json"]));
     assert_eq!(d["id"], "ss-0007");
-    let before = fs::read(&file).unwrap();
+    let _before = fs::read(&file).unwrap();
 
     let human_err = run_in(&dir, &["saved.add", "旧桥·伏笔", "还有一个"]);
     assert_eq!(code(&human_err), 7);

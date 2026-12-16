@@ -3,7 +3,7 @@
 //! 关键不变量：**分窗口扫出来的结果必须和"整份扫"完全一致**。
 //! 这条错了，用户看到的就是"翻到文档另一头搜不到"或者"命中年年多一个"。
 
-use orditex_core::{DocBuffer, TextBuffer};
+use orditex_core::DocBuffer;
 use orditex_gui::app::find_all;
 use orditex_gui::findscan::{find_windowed, scan_windows, windows};
 

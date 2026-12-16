@@ -1,8 +1,6 @@
 //! 批 C 仍保留的产品级验收：欢迎态隐藏视图切换、纸墨 toast 真实 galley 换行、矢量圆头关闭 ×（新建工程回归见 product_newproject_r2）。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::path::PathBuf;
 
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
 use orditex_core::{DocBuffer, TextBuffer};

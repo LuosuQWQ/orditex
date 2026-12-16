@@ -182,7 +182,7 @@ fn registry_font_entries() -> Vec<(String, PathBuf)> {
         fn RegEnumValueW(key: isize, index: u32, name: *mut u16, name_len: *mut u32, reserved: *mut u32, typ: *mut u32, data: *mut u8, data_len: *mut u32) -> i32;
         fn RegCloseKey(key: isize) -> i32;
     }
-    use std::os::windows::ffi::OsStringExt;
+    
     const HKLM: isize = 0x8000_0002_u32 as i32 as isize;
     const KEY_READ: u32 = 0x20019;
     const KEY_WOW64_64KEY: u32 = 0x0100;

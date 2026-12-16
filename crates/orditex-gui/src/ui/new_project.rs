@@ -452,7 +452,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                 ui.add_space(10.0);
                 let r = kit::notice(ui, inner_w, err, kit::Tone::Error);
                 st.hits.error = r.rect;
-                if let Some(sug) = st.suggestion.clone() {
+                if let Some(_sug) = st.suggestion.clone() {
                     ui.add_space(6.0);
                     let use_label = if zh { "使用建议名" } else { "Use suggested name" };
                     let ufont = FontId::new(12.5, FontFamily::Proportional);

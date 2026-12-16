@@ -125,7 +125,7 @@ pub fn install(hwnd: isize) {
     if hooked.iter().any(|(h, _)| *h == hwnd) {
         return;
     }
-    let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_ as usize as isize) };
+    let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_ as *const () as usize as isize) };
     if prev == 0 {
         log("install failed");
         return;

@@ -1,5 +1,5 @@
 //! 命令面板（Ctrl+K）：中英双语模糊匹配，从命令表生成
-use eframe::egui::{self, Align2, Key as EKey, Rect, Sense, Vec2};
+use eframe::egui::{self, Align2, Key as EKey, Sense, Vec2};
 use orditex_core::CommandId;
 
 use crate::app::OrditexApp;

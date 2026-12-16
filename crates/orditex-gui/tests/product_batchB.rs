@@ -1,8 +1,6 @@
 //! 产品批 B 无头验收：原生 Save 新建工程守卫、幽灵标签全入口、欢迎最近卡片与开关、侧栏条↔图标间距、全屏/最大化恢复。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::path::PathBuf;
 
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
 use orditex_core::{DocBuffer, TextBuffer};
@@ -500,7 +498,7 @@ fn welcome_placeholder_never_becomes_ghost_tab_for_new_open_recent_or_empty_proj
 
     // 安全：purge 只清空白干净无路径占位，不误删真正有内容的未保存草稿；已保存未命名稿(path Some)更不动。
     let keep_parent = base.join("keep-parent"); std::fs::create_dir_all(&keep_parent).unwrap();
-    let keep = keep_parent.join("未命名工程.orditex");
+    let _keep = keep_parent.join("未命名工程.orditex");
     let mut k = H::new();
     {
         let d = k.app.doc_mut(); d.show_welcome = false; d.dirty = true; d.buffer = DocBuffer::from_text("绝不能丢的正文".into());

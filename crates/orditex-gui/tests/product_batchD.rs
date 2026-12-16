@@ -1,8 +1,6 @@
 //! 批 D 验收：kit 字体下拉、新建工程冲突两选项、菜单精简、品牌去点、原生标题栏移动、动画补齐。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
 use orditex_core::{DocBuffer, TextBuffer};
@@ -425,7 +423,7 @@ fn font_dropdown_gentle_fades_and_settles_then_off_is_immediate() {
     let surface = theme::surface();
     let popup_rect = |out: &FullOutput| -> Option<(Rect, u8)> {
         // 纸面弹层：宽 340、高 218（7×30+上下各4）；同尺寸阴影较暗，取亮度/alpha 最高的纸面。
-        rect_fills(out).into_iter().filter(|(r, c)| (r.width() - 340.0).abs() < 1.5 && (r.height() - 218.0).abs() < 1.5).map(|(r, c)| (r, c)).max_by_key(|(_, c)| c.r() as u32 + c.g() as u32 + c.b() as u32).map(|(r, c)| (r, c.a()))
+        rect_fills(out).into_iter().filter(|(r, _c)| (r.width() - 340.0).abs() < 1.5 && (r.height() - 218.0).abs() < 1.5).map(|(r, c)| (r, c)).max_by_key(|(_, c)| c.r() as u32 + c.g() as u32 + c.b() as u32).map(|(r, c)| (r, c.a()))
     };
     // Gentle：实际帧输出 alpha 从低到 255、top 从 base+~4 收到 base；没有缩放文字，仅 opacity+translate。
     let mut h = H::new_editing(); h.app.motion_override = Some(Policy::Gentle);
@@ -484,11 +482,11 @@ fn new_file_tab_and_sidebar_row_animate_without_delaying_model_hits_or_typing() 
     assert!(new_path.is_file() && g.app.sidebar.rows.len() >= 1, "新文件在磁盘立即创建；侧栏模型在下一帧渲染前同步（before={rows_before}）");
     let tab_id = egui::Id::new(("tab_enter", serial)); let row_id = egui::Id::new(("sb_row_enter", rel.as_str()));
     // 首帧（alpha=0 起步）：命中矩形已经存在且是最终位置。
-    let out0 = g.idle();
+    let _out0 = g.idle();
     let hit0 = g.ctx.read_response(egui::Id::new(("tab", active))).expect("新标签首帧已可命中").rect;
     assert!(g.app.sidebar.rows.iter().any(|r| r.key == rel) && g.app.sidebar.row_hits.iter().any(|(k, _)| k == &rel), "新侧栏行首帧已进模型并登记命中（不等动画结束）");
     let p_tab0 = enter(&g.ctx, tab_id, true, BASE); let p_row0 = enter(&g.ctx, row_id, true, BASE);
-    let mut tab_vals = vec![p_tab0]; let mut row_vals = vec![p_row0];
+    let _tab_vals = vec![p_tab0]; let _row_vals = vec![p_row0];
     assert!(p_tab0 < 0.05, "首帧淡入从 0 起步：{p_tab0}");
     // 动画进行中输入立即进新文档；期间再新建也不延迟/不丢。
     g.type_text("即时输入");

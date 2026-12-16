@@ -3,7 +3,6 @@
 //! 单独一个测试二进制：要设 `ORDITEX_DETACH_PROCESS=1`（进程级环境变量）。
 #![cfg(windows)]
 
-use orditex_core::TextBuffer;
 use orditex_gui::app::OrditexApp;
 
 fn set_readonly(path: &std::path::Path, ro: bool) {

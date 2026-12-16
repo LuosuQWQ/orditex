@@ -1,8 +1,6 @@
 //! 产品批四无头验收：侧栏纵深缩进、跨目录拖拽移入移出/撤销一致性、右键菜单补齐。
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::path::PathBuf;
 
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
 use orditex_core::{DocBuffer, TextBuffer};
