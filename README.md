@@ -44,9 +44,12 @@ Binder、正文、原生标题栏与底栏统计在同一张纸上。行内标�
 
 > 截图来自实际运行的 Orditex，示例小说《山海邮局》为演示虚构内容。
 
+> [!CAUTION]
+> **审计整改中：当前 `v0.1.0` 构建仅作内部评估，请勿用于正式发布或不可替代的数据。** 独立审计发现了数据清空与恢复安全问题；修复、回归测试与重新签名构建完成前，下方下载不代表稳定版。详见 [审计发现](work/results/independent-audit-2026-12-16.md)。
+
 ## 下载
 
-**最新稳定版：[v0.1.0 · orditex-0.1.0-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.1.0/orditex-0.1.0-win64.zip)**（约 4.53 MB）
+**审计候选（请勿正式使用）：[v0.1.0 · orditex-0.1.0-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.1.0/orditex-0.1.0-win64.zip)**（约 4.53 MB）
 
 | 平台 | 运行要求 | 包内容 |
 |---|---|---|
