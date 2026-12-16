@@ -450,16 +450,32 @@ pub fn new_entry_at(app: &mut OrditexApp, is_dir: bool, base: Option<&std::path:
     }
 }
 
-/// F5 / explicit sidebar refresh: merge new files from disk and forget externally deleted nodes (except
-/// paths holding unsaved dirty tabs). Project manifest + sidebar rows update together; in Files mode just
-/// invalidate the listing so it re-reads the directory.
+/// F5 / explicit sidebar refresh: merge new files from disk and forget externally deleted folders (except
+/// paths holding unsaved dirty tabs). In Files mode just invalidate the listing.
 pub fn refresh_sidebar_from_disk(app: &mut OrditexApp) {
     let Some(project) = app.project.as_mut() else { app.sidebar.invalidate(); return; };
     if let Err(e) = project.rescan() { app.last_error = Some(format!("刷新失败：{e}")); return; }
     let protected: Vec<String> = app.docs.iter().filter(|d| d.dirty).filter_map(|d| d.path.as_ref().and_then(|p| OrditexApp::rel_in_project(project.root(), p))).collect();
-    let _removed = project.forget_missing_except(&protected);
-    if let Err(e) = project.save_if_dirty() { app.last_error = Some(format!("清单落盘失败：{e}")); }
+    let added = !project.report().added.is_empty();
+    let removed = project.forget_missing_folders_except(&protected);
+    if removed > 0 || added {
+        if let Err(e) = project.save_if_dirty() { app.last_error = Some(format!("清单落盘失败：{e}")); }
+    }
     app.sidebar.invalidate();
+    if app.board_open { app.board_sync(true); }
+}
+
+/// Lightweight event-based refresh for the Cards view: check manifest folders against disk and drop only
+/// disappeared directory subtrees. No full rescan/write when nothing changed (keeps missing-doc warnings).
+pub fn refresh_board_from_disk(app: &mut OrditexApp) {
+    let Some(project) = app.project.as_mut() else { return; };
+    let protected: Vec<String> = app.docs.iter().filter(|d| d.dirty).filter_map(|d| d.path.as_ref().and_then(|p| OrditexApp::rel_in_project(project.root(), p))).collect();
+    let removed = project.forget_missing_folders_except(&protected);
+    if removed > 0 {
+        if let Err(e) = project.save_if_dirty() { app.last_error = Some(format!("清单落盘失败：{e}")); }
+        app.sidebar.invalidate();
+        app.board_sync(true);
+    }
 }
 
 /// 重新与磁盘合并 + 落盘（归档/锁定/新建之后都要走这一下，manifest 才是真源）。
@@ -1124,8 +1140,8 @@ impl MenuAction {
             (MenuAction::RestoreArchive, false) => "Restore to original location",
             (MenuAction::OpenInspector, true) => "检查器…",
             (MenuAction::OpenInspector, false) => "Inspector…",
-            (MenuAction::Sort, true) => "排序 ▸",
-            (MenuAction::Sort, false) => "Sort ▸",
+            (MenuAction::Sort, true) => "排序",
+            (MenuAction::Sort, false) => "Sort",
         }
     }
     /// 会不会弹「确认 / 取消」卡片（删除类都要二次确认）。
@@ -1260,14 +1276,14 @@ pub fn sort_project_children(app: &mut OrditexApp, key: &str, mode: SortMode) ->
         let mtime = |n: &orditex_core::layout::ManifestNode| std::fs::metadata(root.join(&n.path)).ok().and_then(|m| m.modified().ok()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         let word = |n: &orditex_core::layout::ManifestNode| n.meta.words;
         let ord = match mode {
-            SortMode::NameAsc => name(a).cmp(&name(b)),
-            SortMode::NameDesc => name(b).cmp(&name(a)),
+            SortMode::NameAsc => super::natural_sort::natural_cmp(&name(a), &name(b)),
+            SortMode::NameDesc => super::natural_sort::natural_cmp(&name(b), &name(a)),
             SortMode::Newest => mtime(b).cmp(&mtime(a)),
             SortMode::Oldest => mtime(a).cmp(&mtime(b)),
             SortMode::WordsDesc => word(b).cmp(&word(a)),
             SortMode::WordsAsc => word(a).cmp(&word(b)),
         };
-        ord.then_with(|| name(a).cmp(&name(b))).then_with(|| a.path.cmp(&b.path))
+        ord.then_with(|| super::natural_sort::natural_cmp(&name(a), &name(b))).then_with(|| a.path.cmp(&b.path))
     });
     project.note_manifest_changed();
     if let Err(e) = project.save_if_dirty() {
@@ -1285,6 +1301,8 @@ pub struct MenuState {
     pub key: String,
     pub at: egui::Pos2,
     pub items: Vec<MenuItem>,
+    /// Secondary sort flyout stays open after clicking/hovering its parent row.
+    pub sort_open: bool,
 }
 
 /// 菜单尺寸（自绘，不用 egui 默认右键菜单：那套自带方框和灰底，和本体配色两个画风）
@@ -1316,13 +1334,14 @@ pub fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp) -> Option<(String, M
     let mut picked_sort: Option<SortMode> = None;
     let zh = app.lang == crate::i18n::Lang::Zh;
     let mut closed = false;
+    let mut sort_open = state.sort_open;
     // Second-level sort menu shown beside its parent row; flips to the left near the screen edge.
     let sort_idx = state.items.iter().position(|i| i.action == MenuAction::Sort && i.enabled);
     let sort_w = 188.0_f32;
     let sort_rect = sort_idx.map(|idx| {
         let h = SortMode::ALL.len() as f32 * MENU_ROW_H + 8.0;
-        let mut x = rect.right() + 2.0;
-        if x + sort_w > screen.right() { x = rect.left() - sort_w - 2.0; }
+        let mut x = rect.right();
+        if x + sort_w > screen.right() { x = rect.left() - sort_w; }
         Rect::from_min_size(egui::pos2(x.max(screen.left()), rect.top() + 4.0 + idx as f32 * MENU_ROW_H), Vec2::new(sort_w, h))
     });
     // L3 菜单：页面/命中始终用最终 rect；仅绘制层 opacity + ≤4pt 落位，120ms QUICK settle。
@@ -1345,10 +1364,12 @@ pub fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp) -> Option<(String, M
             // 用 widget 的 `clicked()` 会被下面那一行抢走（实测点不动）。
             let ptr = ui.ctx().input(|i| i.pointer.interact_pos());
             let released = ui.ctx().input(|i| i.pointer.any_released());
-            let show_sort = sort_rect.map(|sr| ptr.map(|q| {
+            let over_sort_zone = sort_rect.map(|sr| ptr.map(|q| {
                 let parent_row = Rect::from_min_size(egui::pos2(rect.left() + 4.0, sr.top() - 4.0), Vec2::new(rect.width() - 8.0, MENU_ROW_H));
                 parent_row.contains(q) || sr.contains(q)
             }).unwrap_or(false)).unwrap_or(false);
+            if over_sort_zone { sort_open = true; }
+            let show_sort = sort_rect.is_some() && (sort_open || over_sort_zone);
             let mut y = rect.top() + 4.0;
             for item in &state.items {
                 let row = Rect::from_min_size(
@@ -1369,6 +1390,13 @@ pub fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp) -> Option<(String, M
                     egui::FontId::new(12.5, egui::FontFamily::Proportional),
                     if row_active { theme::ink() } else { theme::ink_dim() },
                 );
+                if item.action == MenuAction::Sort {
+                    // Vector chevron instead of a Unicode glyph (▸ is missing from some UI fonts).
+                    let cx = vrow.right() - 13.0; let cy = vrow.center().y;
+                    let col = if row_active { theme::ink() } else { theme::ink_dim() };
+                    p.line_segment([egui::pos2(cx - 2.5, cy - 4.5), egui::pos2(cx + 2.5, cy)], egui::Stroke::new(1.35, col));
+                    p.line_segment([egui::pos2(cx + 2.5, cy), egui::pos2(cx - 2.5, cy + 4.5)], egui::Stroke::new(1.35, col));
+                }
                 if hovered && released && item.action != MenuAction::Sort {
                     picked = Some(item.action);
                 }
@@ -1399,7 +1427,7 @@ pub fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp) -> Option<(String, M
         i.pointer.any_pressed()
             && i.pointer
                 .interact_pos()
-                .map(|p| !rect.contains(p))
+                .map(|p| !rect.contains(p) && sort_rect.map(|sr| !sr.contains(p)).unwrap_or(true))
                 .unwrap_or(false)
     });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || outside_click {
@@ -1418,6 +1446,8 @@ pub fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp) -> Option<(String, M
     }
     if closed {
         app.sidebar.menu = None;
+    } else if let Some(m) = app.sidebar.menu.as_mut() {
+        m.sort_open = sort_open;
     }
     None
 }
@@ -1722,7 +1752,7 @@ pub fn open_root_menu(app: &mut OrditexApp, at: egui::Pos2) {
         return;
     }
     let items = root_menu_for(project_mode);
-    app.sidebar.menu = Some(MenuState { key: ROOT_MENU_KEY.to_string(), at, items });
+    app.sidebar.menu = Some(MenuState { key: ROOT_MENU_KEY.to_string(), at, items, sort_open: false });
 }
 
 pub fn open_menu(app: &mut OrditexApp, row: &Row, at: egui::Pos2) {
@@ -1732,5 +1762,5 @@ pub fn open_menu(app: &mut OrditexApp, row: &Row, at: egui::Pos2) {
         app.sidebar.menu = None;
         return;
     }
-    app.sidebar.menu = Some(MenuState { key: row.key.clone(), at, items });
+    app.sidebar.menu = Some(MenuState { key: row.key.clone(), at, items, sort_open: false });
 }

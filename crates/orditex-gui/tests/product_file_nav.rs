@@ -529,3 +529,64 @@ fn binder_folder_and_root_menus_offer_persistent_sort_modes_and_same_folder_drag
     assert!(SortMode::ALL.iter().all(|m| !m.label(true).is_empty() && !m.label(false).is_empty()));
     rm(&dir);
 }
+
+#[test]
+fn folder_context_sort_submenu_is_clickable_and_natural_orders_mixed_numeric_names() {
+    let dir = nav_tmp("natural-sort-ui");
+    let vol = dir.join("卷"); std::fs::create_dir_all(&vol).unwrap();
+    for name in ["clip10.md", "clip2.md", "第一章.md", "第1章.md", "chapter one.md", "chapter 2.md", "chapter 1.md"] { std::fs::write(vol.join(name), format!("# {name}\\n")).unwrap(); }
+    let _p = orditex_store::Project::create(&dir, "自然排序").unwrap();
+    let mut h = H::base(); assert!(h.app.open_existing_project_at(&dir)); h.settle(8);
+    let pos = row_center(&h, "卷");
+    let _ = h.frame(vec![Event::PointerMoved(pos)]);
+    let _ = h.frame(vec![Event::PointerButton { pos, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }]);
+    let _ = h.frame(vec![Event::PointerButton { pos, button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+    h.settle(2);
+    let menu = h.app.sidebar.menu.clone().expect("folder context menu open");
+    assert!(menu.items.iter().any(|i| i.action == orditex_gui::sidebar::actions::MenuAction::Sort));
+    assert_eq!(orditex_gui::sidebar::actions::MenuAction::Sort.label(true), "排序", "no missing Unicode triangle glyph");
+    let mr = h.app.sidebar.menu_hits.expect("menu painted");
+    let sort_idx = menu.items.iter().position(|i| i.action == orditex_gui::sidebar::actions::MenuAction::Sort).unwrap() as f32;
+    let parent = Pos2::new(mr.left() + 40.0, mr.top() + 4.0 + sort_idx * 28.0 + 14.0);
+    let _ = h.frame(vec![Event::PointerMoved(parent)]); h.settle(1);
+    assert!(h.app.sidebar.menu.as_ref().unwrap().sort_open, "hovering Sort opens persistent second-level menu");
+    // First secondary row = Name ascending. It is painted immediately to the right of the main menu.
+    let item = Pos2::new(mr.right() + 90.0, mr.top() + 4.0 + sort_idx * 28.0 + 4.0 + 14.0);
+    let _ = h.frame(vec![Event::PointerMoved(item)]);
+    let _ = h.frame(vec![Event::PointerButton { pos: item, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    let _ = h.frame(vec![Event::PointerButton { pos: item, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    h.settle(4);
+    assert!(h.app.sidebar.menu.is_none(), "choosing a secondary mode closes menu");
+    h.app.sidebar.expanded.insert("卷".into()); h.app.sidebar.invalidate(); h.settle(4);
+    let titles: Vec<String> = h.app.sidebar.rows.iter().filter(|r| r.kind == RowKind::Doc).map(|r| r.title.clone()).collect();
+    assert_eq!(titles, vec!["chapter 1", "chapter one", "chapter 2", "clip2", "clip10", "第1章", "第一章"], "natural numeric ordering across scripts");
+    rm(&dir);
+}
+#[test]
+fn cards_refresh_on_enter_and_action_removes_externally_deleted_folders() {
+    use orditex_gui::ui::corkboard::BoardDisplay;
+    let dir = nav_tmp("cards-external-refresh");
+    for (folder, file) in [("保留", "甲.md"), ("删掉", "乙.md"), ("进入时已删", "丙.md")] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap(); std::fs::write(dir.join(folder).join(file), format!("# {folder}\\n")).unwrap();
+    }
+    let _p = orditex_store::Project::create(&dir, "卡片刷新").unwrap();
+    let mut h = H::base(); assert!(h.app.open_existing_project_at(&dir)); h.settle(8);
+    // Click into cards: both folders present initially.
+    h.app.board_open_panel(); h.settle(5);
+    let has = |h: &H, rel: &str| h.app.board.folders.iter().any(|f| f.rel == rel);
+    assert!(has(&h, "保留") && has(&h, "删掉") && has(&h, "进入时已删"), "initial folders: {:?}", h.app.board.folders.iter().map(|f| &f.rel).collect::<Vec<_>>());
+    // Delete one while cards are open, then use a card-view action (switch layout). It refreshes immediately.
+    std::fs::remove_dir_all(dir.join("删掉")).unwrap();
+    h.app.board_set_display(BoardDisplay::Folders); h.settle(5);
+    assert!(!has(&h, "删掉"), "deleted folder must vanish after card-view action: {:?}", h.app.board.folders.iter().map(|f| &f.rel).collect::<Vec<_>>());
+    assert!(has(&h, "保留") && has(&h, "进入时已删"));
+    // Leave cards, delete another folder in Explorer, then click into cards again: entering is a refresh point.
+    h.app.board_close(); h.settle(2);
+    std::fs::remove_dir_all(dir.join("进入时已删")).unwrap();
+    h.app.board_open_panel(); h.settle(5);
+    assert!(!has(&h, "进入时已删") && has(&h, "保留"), "cards entry refresh: {:?}", h.app.board.folders.iter().map(|f| &f.rel).collect::<Vec<_>>());
+    let manifest = std::fs::read_to_string(dir.join(".orditex/project.json")).unwrap();
+    assert!(!manifest.contains("删掉") && !manifest.contains("进入时已删"), "refresh also cleans manifest nodes");
+    assert!(dir.join("保留/甲.md").is_file());
+    rm(&dir);
+}

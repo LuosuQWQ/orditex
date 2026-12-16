@@ -17,6 +17,7 @@ use crate::theme;
 
 pub mod actions;
 pub mod build;
+mod natural_sort;
 pub mod view;
 
 /// 侧栏当前看的是什么

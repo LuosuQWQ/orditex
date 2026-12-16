@@ -1420,6 +1420,11 @@ impl OrditexApp {
     /// 打开卡片与大纲面板（菜单 / 命令面板 / 快捷键 / 用例都走这里）。
     /// 重建缓存（只读一遍盘），并把选中项落在当前活动文档上（不在清单里就选第一篇）。
     pub fn board_open_panel(&mut self) {
+        // Entering the cards view is an explicit refresh point (no timer): reconcile external additions/deletions
+        // with the manifest first, so a folder deleted in Explorer cannot linger as a ghost card.
+        if self.project.is_some() && self.sidebar.mode() == crate::sidebar::Mode::Binder {
+            crate::sidebar::actions::refresh_board_from_disk(self);
+        }
         self.board_open = true;
         self.board.was_open = true;
         // 产品简化批三：只有卡片墙；旧的大纲枚举即使被外部写入也强制落回 Corkboard，绝不绘制大纲。
@@ -1617,20 +1622,25 @@ impl OrditexApp {
     }
     /// 文件夹模式进入某目录（必须是当前已知普通文件夹）。
     pub fn board_enter_folder(&mut self, rel: &str) {
+        // Navigation actions are refresh points: pick up Explorer-side deletions before resolving the target.
+        if self.project.is_some() && self.sidebar.mode() == crate::sidebar::Mode::Binder { crate::sidebar::actions::refresh_board_from_disk(self); }
         if self.board.display == BoardDisplay::Folders && self.board.folders.iter().any(|f| f.rel == rel) {
             self.board.folder_path = rel.to_string(); self.board.menu = None; self.board.drag = None; self.board.undo_move = None; self.board.selected = None; self.board.cards_scroll_to = Some(0.0); self.board.notice = None;
         }
     }
     /// 返回上级（已在根则无操作）。
     pub fn board_folder_up(&mut self) {
+        if self.project.is_some() && self.sidebar.mode() == crate::sidebar::Mode::Binder { crate::sidebar::actions::refresh_board_from_disk(self); }
         if self.board.folder_path.is_empty() { return; }
         let parent = self.board.folders.iter().find(|f| f.rel == self.board.folder_path).map(|f| f.parent.clone()).unwrap_or_default();
         self.board.folder_path = parent; self.board.menu = None; self.board.drag = None; self.board.undo_move = None; self.board.selected = None; self.board.cards_scroll_to = Some(0.0); self.board.notice = None;
     }
     pub fn board_set_display(&mut self, display: BoardDisplay) {
+        if self.project.is_some() && self.sidebar.mode() == crate::sidebar::Mode::Binder { crate::sidebar::actions::refresh_board_from_disk(self); }
         if self.board.display != display { self.board.display = display; self.board.folder_path.clear(); self.board.selected = None; self.board.drag = None; self.board.undo_move = None; self.board.menu = None; self.board.cards_scroll_to = Some(0.0); self.board.notice = None; }
     }
     pub fn board_set_filter(&mut self, filter: BoardFilter) {
+        if self.project.is_some() && self.sidebar.mode() == crate::sidebar::Mode::Binder { crate::sidebar::actions::refresh_board_from_disk(self); }
         if self.board.filter != filter { self.board.filter = filter; self.board.selected = None; self.board.drag = None; self.board.undo_move = None; self.board.menu = None; self.board.cards_scroll_to = Some(0.0); self.board.notice = None; }
     }
     /// 当前展示的文档（考虑平铺/当前文件夹与仅收藏），按 manifest 顺序。

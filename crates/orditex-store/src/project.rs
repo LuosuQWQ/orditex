@@ -987,26 +987,36 @@ impl Project {
         Ok(())
     }
 
-    /// Explicit sidebar refresh: forget missing disk paths reported by the latest rescan. Missing paths that
-    /// contain (or equal) a protected path — e.g. an open dirty document — are retained so unsaved work never
-    /// loses its manifest identity. Archive/excluded nodes never appear in `report.missing`.
-    pub fn forget_missing_except(&mut self, protected: &[String]) -> usize {
+    /// Explicit refresh: forget manifest Folder nodes whose directory has disappeared from disk (with their
+    /// subtree). Missing individual documents are deliberately retained as visible warnings. Paths containing a
+    /// protected open dirty document are kept. Returns number of manifest nodes removed.
+    pub fn forget_missing_folders_except(&mut self, protected: &[String]) -> usize {
         fn protected_hit(missing: &str, protected: &[String]) -> bool {
             let prefix = format!("{missing}/");
             protected.iter().any(|p| p == missing || p.starts_with(&prefix))
         }
-        let targets: Vec<String> = self.report.missing.iter().filter(|m| !protected_hit(m, protected)).cloned().collect();
-        if targets.is_empty() { return 0; }
         fn count(n: &ManifestNode) -> usize { 1 + n.children.iter().map(count).sum::<usize>() }
+        fn collect(nodes: &[ManifestNode], root: &std::path::Path, rules: &SkipRules, protected: &[String], out: &mut Vec<String>) {
+            for n in nodes {
+                if n.kind == NodeKind::Folder && !is_archive_path(&n.path) && !is_archived_path(&n.path) && !rules.is_excluded_node(&n.path)
+                    && !root.join(&n.path).is_dir() && !protected_hit(&n.path, protected) {
+                    out.push(n.path.clone());
+                    continue;
+                }
+                collect(&n.children, root, rules, protected, out);
+            }
+        }
+        let rules = SkipRules::load(&self.root);
+        let mut targets = Vec::new();
+        collect(&self.manifest.roots, &self.root, &rules, protected, &mut targets);
+        if targets.is_empty() { return 0; }
         fn prune(nodes: &mut Vec<ManifestNode>, targets: &[String], removed: &mut usize) {
-            nodes.retain(|n| {
-                if targets.iter().any(|t| t == &n.path) { *removed += count(n); false } else { true }
-            });
+            nodes.retain(|n| { if targets.iter().any(|t| t == &n.path) { *removed += count(n); false } else { true } });
             for n in nodes.iter_mut() { prune(&mut n.children, targets, removed); }
         }
         let mut removed = 0;
         prune(&mut self.manifest.roots, &targets, &mut removed);
-        self.report.missing.retain(|m| !targets.iter().any(|t| t == m));
+        self.report.missing.retain(|m| !targets.iter().any(|t| t == m || m.starts_with(&format!("{t}/"))));
         if removed > 0 { self.dirty = true; }
         removed
     }
