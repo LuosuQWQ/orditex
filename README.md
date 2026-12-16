@@ -1,58 +1,51 @@
 <div align="center">
-<img src="assets/orditex-icon-256.png" width="112" alt="Orditex 图标">
+<img src="assets/orditex-icon-256.png" width="108" alt="Orditex 图标">
+
 <h1>Orditex</h1>
-<p><strong>把灵感写成书，把书当成工程。</strong><br>
-面向中文长文与小说创作的本地优先写作工作台。Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
+
+<p><strong>把灵感写成书，把书当成工程。</strong></p>
+<p>面向中文长文与小说创作的本地优先写作工作台。<br>
+Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
+
 <p>
-<a href="#下载"><b>下载 v0.1.0</b></a> ·
-<a href="docs/USER_GUIDE.md">使用指南</a> ·
-<a href="docs/AGENT_GUIDE.md">Agent / CLI 文档</a> ·
-<a href="https://github.com/LuosuQWQ/orditex/releases">发布记录</a>
+<a href="https://github.com/LuosuQWQ/orditex/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/下载-v0.1.0-2b2a28?style=for-the-badge&logo=windows&logoColor=white" alt="下载 Orditex v0.1.0"></a>
+<a href="docs/SCREENSHOTS.md"><img src="https://img.shields.io/badge/界面画廊-实拍截图-cb815f?style=for-the-badge&logo=googlephotos&logoColor=white" alt="查看实际界面截图"></a>
+<a href="docs/USER_GUIDE.md"><img src="https://img.shields.io/badge/文档-使用指南-6f8f72?style=for-the-badge&logo=readthedocs&logoColor=white" alt="阅读使用指南"></a>
+<a href="docs/AGENT_GUIDE.md"><img src="https://img.shields.io/badge/CLI-Agent%20指南-b05a3c?style=for-the-badge&logo=gnometerminal&logoColor=white" alt="阅读 Agent 与 CLI 文档"></a>
+</p>
+
+<p>
+<img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows11&logoColor=white" alt="Windows 10 / 11 x64">
+<img src="https://img.shields.io/badge/Markdown-纯文本原稿-4d6b57?style=flat-square&logo=markdown&logoColor=white" alt="Markdown 纯文本原稿">
+<img src="https://img.shields.io/badge/本地优先-无需账户·无遥测-8d6e63?style=flat-square&logo=shieldcheck&logoColor=white" alt="本地优先，无需账户，无遥测">
 </p>
 </div>
 
+<a href="docs/SCREENSHOTS.md"><img src="docs/images/hero-banner.png" width="100%" alt="Orditex 界面主视觉：暖纸工程编辑器、墨色主题与卡片视图。点击查看完整实拍画廊"></a>
+
+<p align="center"><sub>☝️ 主视觉里的窗口都来自实际运行的 Orditex · <a href="docs/SCREENSHOTS.md">进入界面画廊看原始截图 →</a></sub></p>
+
+## ✨ 一眼看懂
+
+| 📝 写得舒服 | 📚 当成工程 | 🗂️ 组织长篇 |
+| --- | --- | --- |
+| 暖纸与墨色主题、中英字体细调。隐藏标记 / 当前行 / 全量三档切换，行内只呈现你需要的 Markdown 标记。 | Binder 管理卷、章、设定与资料；归档、版本历史、全库搜索与替换、工程体检、备份都在同一个工作台。 | 卡片是正文同级的视图：平铺或按文件夹钻取，收藏星标、拖拽调序；长篇结构一眼可见。 |
+| **纯文件模式**：打开 `.md` / `.txt` 就是一页安静的手稿，纵向小窗，零配置开写。 | **工程模式**：纯文本原稿留在原处，历史、归档、草稿放进工程自己的 `.orditex/`，不锁进专有数据库。 | **恢复现场**：标签、光标位置、Binder 展开与侧栏宽度随工程记忆，下次坐回原处。 |
+| **原生输入**：中文输入法组合、查找替换、命令面板、可配置快捷键与打字机模式。 | **多格式**：导入导出 Word / HTML / Markdown / 纯文本，支持成稿拼接预览与按来源写回。 | **Agent 友好**：`orditex-cli.exe` 提供 42 条分级命令与 JSON 输出，写操作带哈希校验与快照。 |
+
+> **文件模式是纸，工程模式是书桌。** 需要安静时就打开一张纸，需要经营三十万字时就把书当成工程来管理。
+
 ---
-
-## 为什么是 Orditex
-
-大多数笔记软件适合记下三行灵感，却不擅长陪着你把三十万字写完。Orditex 把两种工作状态分开，又让它们共享同一套干净的纯文本：
-
-- **文件模式**：打开一篇普通 `.md` / `.txt`，就是纸和笔。默认是一扇 `720 × 900` 的纵向窗口，像一页竖放的手稿，而不是一张横向便签。
-- **工程模式**：长篇创作需要书的结构。Binder 树管理卷、章、设定与资料，归档、版本快照、全库搜索、成稿编译和工程体检都在这里。
-
-你的原稿始终是可读的 Markdown 纯文本；工程能力放在工程自己的 `.orditex/` 元数据目录里，不锁进专有数据库。
-
-## 界面一览
-
-### 工程写作 · 暖纸主题
-
-Binder、正文、原生标题栏与底栏统计在同一张纸上。行内标记只在你需要时露出。
-
-![Orditex 工程模式暖纸编辑器：左侧 Binder、顶部正文与卡片切换、正文显示第一章标题和段落](docs/images/editor-light.png)
-
-### 卡片视图 · 平铺、收藏与星标
-
-卡片和正文编辑器同级：切到卡片后不再占据一层弹窗，没有多余的关闭 × 与标签栏。可以平铺全部文档，也可以按文件夹逐级进入；右键收藏或取消，`Alt + 左键` 一键切换，右上角星标标记收藏。
-
-![Orditex 卡片视图：顶部平铺与文件夹、全部与仅收藏胶囊，8张章节卡片；第一章与第五章右上角有星标](docs/images/cards-light.png)
-
-### 墨色主题
-
-想要夜里写稿，可以在暖纸与墨色之间切换，也可以保存自己的四色主题预设。
-
-![Orditex 深色墨色主题的工程编辑器，正文为第四章 纸飞机](docs/images/editor-dark.png)
-
-> 截图来自实际运行的 Orditex，示例小说《山海邮局》为演示虚构内容。
 
 ## 下载
 
-**最新正式版：[v0.1.0 · orditex-0.1.0-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.1.0/orditex-0.1.0-win64.zip)**（约 4.58 MB）
+**最新正式版：[v0.1.0 · orditex-0.1.0-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.1.0/orditex-0.1.0-win64.zip)**（约 5.62 MB）
 
 | 平台 | 运行要求 | 包内容 |
 |---|---|---|
-| Windows 10 / 11 x64 | 普通桌面会话；无需管理员权限 | `orditex.exe`、`orditex-cli.exe` |
+| Windows 10 / 11 x64 | 支持 DirectX 12 的显卡与驱动；无需管理员权限 | `orditex.exe`、`orditex-cli.exe` |
 
-压缩包就是程序全体：**没有安装器，没有外部词表、脚本或运行库要带**。
+压缩包只含两个 exe：**没有安装器，不携带外部词表、脚本或资源文件**。界面使用 DirectX 12（wgpu）渲染；系统需要已安装 Microsoft Visual C++ 2015–2022 x64 运行库（`VCRUNTIME140.dll`，多数电脑随其他软件已有）。
 
 1. 下载并解压到普通可写目录，例如 `D:\Apps\Orditex`。
 2. 双击 `orditex.exe`。
@@ -62,7 +55,7 @@ Binder、正文、原生标题栏与底栏统计在同一张纸上。行内标�
 
 - `orditex-0.1.0-win64.zip`：`7B02DB6909C346E958CDAEDF1D159E37760D990796CF97F27BB15879BB05ACCF`
 - `orditex.exe`: `BAE2E7243EE02981182D7B51075E656FBFBC7340E80BC422FFC88C40C8496069`
-- `orditex-cli.exe`: `5E47306848A584C2444401D1BEB34432EA111B535ABD24673424984294BA6779`
+- `orditex-cli.exe`: `A2A213C4C6FE9E9A99C47DE8EC325DA3CB8B57D09ACBF163263739C9A0535E55`
 
 当前构建**没有代码签名**。从网络下载后 Windows SmartScreen 可能提示未知发布者；确认来源与哈希后选择「更多信息 - 仍要运行」。仓库 Release 附件是官方来源。
 
@@ -151,7 +144,7 @@ cargo build --release -p orditex-gui -p orditex-cli
 .\scripts\package.ps1       # 生成 out\orditex-0.1.0-win64.zip（只含两个 exe）
 ```
 
-当前构建配置为 release 小体积优化：`opt-level = "z"`、fat LTO、单 codegen unit、`panic = "abort"`、strip symbols。主程序约 6.38 MiB，已内嵌词典。
+当前构建配置为 release 小体积优化：`opt-level = "z"`、fat LTO、单 codegen unit、`panic = "abort"`、strip symbols。主程序约 8.81 MiB（含 wgpu/DirectX 12 图形栈），已内嵌词典。
 
 ## 仓库结构
 
@@ -171,6 +164,7 @@ cargo build --release -p orditex-gui -p orditex-cli
 
 ## 文档
 
+- **[界面画廊](docs/SCREENSHOTS.md)** - 实际运行的暖纸编辑器、卡片工作流与墨色主题原始截图。
 - **[用户使用指南](docs/USER_GUIDE.md)** - 安装、两种模式、卡片、收藏、视图记忆、清空数据、常见问题。
 - **[Agent / CLI 文档](docs/AGENT_GUIDE.md)** - 给 AI Agent 和自动化脚本的命令、风险分级、JSON、校验、锁定、工作流程。
 - **[docs/README.md](docs/README.md)** - 文档地图与设计记录说明。
