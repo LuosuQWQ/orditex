@@ -3,7 +3,7 @@
 param(
   [string]$File = "",             # empty = start on the welcome page (no file opened)
   [Parameter(Mandatory=$true)][string]$Out,
-  [string]$Render = "hidden",     # hidden | line | all
+  [string]$Render = "",     # hidden | line | all
   [string]$Exe = "",
   [string]$Find = "",             # open find bar with this query (draws hit highlights)
   [switch]$FindRegex,
@@ -24,9 +24,10 @@ try {
   if ($ProjectSearch -ne "") { $extra += "--project-search=$ProjectSearch" }
   $cmdArgs = @()
   if ($File -ne "") { $cmdArgs += $File }
-  $cmdArgs += "--render=$Render"
+  if ($Render -ne "") { $cmdArgs += "--render=$Render" }
   $cmdArgs += $extra
-  $p = Start-Process -FilePath $Exe -ArgumentList $cmdArgs -PassThru -Wait -NoNewWindow
+  $quoted = @($cmdArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } })
+  $p = Start-Process -FilePath $Exe -ArgumentList $quoted -PassThru -Wait -NoNewWindow
 } finally {
   Remove-Item Env:\EFRAME_SCREENSHOT_TO -ErrorAction SilentlyContinue
 }
