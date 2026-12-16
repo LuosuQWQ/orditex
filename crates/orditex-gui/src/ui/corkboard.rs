@@ -1737,6 +1737,8 @@ impl OrditexApp {
                     d.readonly = true;
                     self.last_error = Some(msg);
                 }
+                // PROJ-M02：卡片后台打开工程稿同样按持久 manifest 回填锁定态。
+                let _ = self.bind_persisted_lock_to_doc(&mut d);
                 self.docs.push(d);
                 self.active = self.docs.len() - 1;
                 self.board.notice = None;

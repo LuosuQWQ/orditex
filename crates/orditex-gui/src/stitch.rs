@@ -257,8 +257,8 @@ pub fn stitch_editor_dividers(
 /// 把已算好的分界装饰画到编辑器 painter 上：1px 低对比 hairline + 极小低对比上下篇名。
 /// 只画形状和文字，不注册任何 Sense/命中区，因此点击、拖动选区、滚轮全部落到原编辑器路径。
 pub fn paint_editor_dividers(painter: &egui::Painter, dividers: &[StitchDividerPaint], zoom: f32) {
-    let hair = egui::Color32::from_rgba_unmultiplied(theme::ink_faint().r(), theme::ink_faint().g(), theme::ink_faint().b(), 118);
-    let label_col = egui::Color32::from_rgba_unmultiplied(theme::ink_faint().r(), theme::ink_faint().g(), theme::ink_faint().b(), 205);
+    let hair = theme::alpha(theme::ink_faint(), 118);
+    let label_col = theme::alpha(theme::ink_faint(), 205);
     let font = egui::FontId::new((11.0 * zoom).clamp(9.0, 16.0), egui::FontFamily::Proportional);
     for d in dividers {
         painter.line_segment(
@@ -288,7 +288,18 @@ enum Op {
     Ins,
 }
 
-/// 字符级最短编辑脚本（Myers O((N+M)D)）。返回按旧文本位置升序排列、互不重叠的替换区间。
+/// diff trace 的内存上限（字节）：Myers 每步保存一整行 `v`，老实现按 D 步无界克隆，
+/// N=10 万字符、未保存段 1000 字时可达数 GB（审计 STITCH-M05）。现在超过预算就停止细粒度
+/// Myers，保守退化为「把不同的中段整体当成一次替换」——结果仍精确等于 new，但只保证内容正确，
+/// 细粒度归属（多个相距很远的编辑各自落点）会合并到中段起点所在来源。
+const DIFF_TRACE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+/// 单次 Myers 最多走这么多编辑步（再大就时间也不划算；退化同上）。
+const DIFF_MAX_D: usize = 4096;
+
+/// 字符级最短编辑脚本（Myers O((N+M)D)），**有界内存/有界步数**：
+/// trace 总字节不超过 [`DIFF_TRACE_BUDGET_BYTES`]、D 不超过 [`DIFF_MAX_D`]；超限时返回整段替换
+/// `(0, n, new)`（不分配无界 trace）。小输入与旧实现逐步一致（同 tie-break）。
+/// 返回按旧文本位置升序排列、互不重叠的替换区间。
 fn diff_chars(old: &[char], new: &[char]) -> Vec<(usize, usize, String)> {
     let n = old.len();
     let m = new.len();
@@ -302,12 +313,24 @@ fn diff_chars(old: &[char], new: &[char]) -> Vec<(usize, usize, String)> {
         return vec![(0, n, String::new())];
     }
     let max = n + m;
+    let row_len = 2 * max + 1;
+    let row_bytes = row_len.saturating_mul(std::mem::size_of::<isize>());
+    // 连一行 v 都超过预算：直接保守退化，绝不先分配再失败。
+    if row_bytes > DIFF_TRACE_BUDGET_BYTES {
+        return vec![(0, n, new.iter().collect())];
+    }
     let offset = max as isize;
-    let mut v = vec![0isize; 2 * max + 1];
+    let mut v = vec![0isize; row_len];
     let mut trace: Vec<Vec<isize>> = Vec::new();
-    let mut final_d = max;
+    let mut trace_bytes: usize = 0;
+    let mut final_d: Option<usize> = None;
     'outer: for d in 0..=max {
+        if d > DIFF_MAX_D || trace_bytes.saturating_add(row_bytes) > DIFF_TRACE_BUDGET_BYTES {
+            // 限额取消：不记录更多 trace，退化为整段替换（仍能精确得到 new）。
+            return vec![(0, n, new.iter().collect())];
+        }
         trace.push(v.clone());
+        trace_bytes += row_bytes;
         let di = d as isize;
         let mut k = -di;
         while k <= di {
@@ -324,12 +347,15 @@ fn diff_chars(old: &[char], new: &[char]) -> Vec<(usize, usize, String)> {
             }
             v[ki] = x;
             if x >= n as isize && y >= m as isize {
-                final_d = d;
+                final_d = Some(d);
                 break 'outer;
             }
             k += 2;
         }
     }
+    let Some(final_d) = final_d else {
+        return vec![(0, n, new.iter().collect())];
+    };
     // 回溯出编辑序列（反向），只记 Equal/Del/Ins 的类型。
     let mut ops_rev: Vec<Op> = Vec::new();
     let mut x = n as isize;
@@ -397,66 +423,120 @@ fn diff_chars(old: &[char], new: &[char]) -> Vec<(usize, usize, String)> {
 }
 
 /// 旧/新拼接文本 → 带字节区间的编辑列表。
+///
+/// 先裁掉公共前缀/后缀（按字节比较，只保留字符边界），只对中间真正不同的片段做有界 Myers：
+/// - 在固定基线末尾/一处连续键入 k 个字：中段旧侧为空，O(k) 直接得到一条插入（不再 O(N·k)）；
+/// - 大段全选替换/相距很远的多次修改超过预算：退化为一整段替换，内存有界、时间有界；
+/// - 任意情况下编辑应用回 old 都精确等于 new（正确性不因限额而丢失）。
 pub fn diff_edits(old: &str, new: &str) -> Vec<Edit> {
-    let oc: Vec<char> = old.chars().collect();
-    let nc: Vec<char> = new.chars().collect();
-    let mut old_offsets: Vec<usize> = old.char_indices().map(|(i, _)| i).collect();
-    old_offsets.push(old.len());
+    if old == new {
+        return Vec::new();
+    }
+    // 字节级公共前缀（回退到 char 边界）
+    let ob = old.as_bytes();
+    let nb = new.as_bytes();
+    let mut pre = 0usize;
+    let lim = ob.len().min(nb.len());
+    while pre < lim && ob[pre] == nb[pre] {
+        pre += 1;
+    }
+    while pre > 0 && (!old.is_char_boundary(pre) || !new.is_char_boundary(pre)) {
+        pre -= 1;
+    }
+    // 字节级公共后缀（不与前缀重叠，回退到 char 边界）
+    let mut suf = 0usize;
+    let max_suf = (ob.len() - pre).min(nb.len() - pre);
+    while suf < max_suf && ob[ob.len() - 1 - suf] == nb[nb.len() - 1 - suf] {
+        suf += 1;
+    }
+    while suf > 0
+        && (!old.is_char_boundary(old.len() - suf) || !new.is_char_boundary(new.len() - suf))
+    {
+        suf -= 1;
+    }
+    let old_mid = &old[pre..old.len() - suf];
+    let new_mid = &new[pre..new.len() - suf];
+    if old_mid.is_empty() && new_mid.is_empty() {
+        return Vec::new();
+    }
+    let oc: Vec<char> = old_mid.chars().collect();
+    let nc: Vec<char> = new_mid.chars().collect();
+    let mut mid_offsets: Vec<usize> = old_mid.char_indices().map(|(i, _)| i).collect();
+    mid_offsets.push(old_mid.len());
     diff_chars(&oc, &nc)
         .into_iter()
-        .map(|(os, oe, insert)| Edit { start: old_offsets[os], end: old_offsets[oe], insert })
+        .map(|(os, oe, insert)| Edit {
+            start: pre + mid_offsets[os],
+            end: pre + mid_offsets[oe],
+            insert,
+        })
         .collect()
 }
 
 // ============================================================ 分摊：基线拼接 → 各来源新正文
 
-/// 纯插入位置归谁：优先前一来源末尾（`pos == source.end`），其次下一个来源起点（`pos == source.start`），
-/// 来源内部归该来源；落在合成分隔符上的插入归前一篇末尾（若没有前一篇则下一篇开头）。
-fn insert_owner(pos: usize, sources: &[StitchSource]) -> Option<usize> {
+/// 位置归哪个来源：只认落在真实来源区间 `[start, end]` 内的位置（含首尾边界——在来源开头/末尾
+/// 紧贴处插入仍归该来源，保持既有合同）。合成分隔符内部（`prev.end < pos < next.start`）不属于任何来源。
+fn source_owner(pos: usize, sources: &[StitchSource]) -> Option<usize> {
     for (i, s) in sources.iter().enumerate() {
-        if pos == s.start {
-            return Some(i);
-        }
-        if pos > s.start && pos < s.end {
-            return Some(i);
-        }
-        if pos == s.end {
+        if pos >= s.start && pos <= s.end {
             return Some(i);
         }
     }
-    // pos 在某个分隔符内部（当前固定 1 字节分隔，只会是边界；留作稳健兜底）→ 前一个已结束的来源。
-    let mut prev: Option<usize> = None;
-    for (i, s) in sources.iter().enumerate() {
-        if pos < s.start {
-            return Some(i);
-        }
-        if pos >= s.end {
-            prev = Some(i);
-        }
-    }
-    prev
+    None
 }
 
-/// 把 `current` 相对 `meta.baseline` 的改动分摊回各来源，返回与 `meta.sources` 同序的新正文。
-/// 未涉及改动的来源返回原快照（逐字节不变）。
-pub fn distribute_text(meta: &StitchMeta, current: &str) -> Vec<String> {
+/// 这条编辑是否只在动合成区（分隔符内部换行）而不属于任何来源：
+/// - 纯插入：起点不属于任何来源（分隔符内部/界外）→ 合成区；
+/// - 纯删除 / 替换：起点不在任何来源内 → 合成区；或者虽然起点恰在来源边界（如上一篇末尾、
+///   下一篇开头），但删除范围与所有来源区间都没有重叠（例如删掉紧贴上一篇末尾的那枚合成换行）→ 合成区。
+/// 合成区的修改不能映射到任意来源（审计 STITCH-M02：旧 fallback 会把插在分隔中间的字符归给后一篇末尾）。
+fn edit_is_separator_only(e: &Edit, sources: &[StitchSource]) -> bool {
+    if e.start == e.end {
+        return source_owner(e.start, sources).is_none();
+    }
+    if source_owner(e.start, sources).is_none() {
+        return true;
+    }
+    !sources.iter().any(|s| e.start < s.end && e.end > s.start)
+}
+
+/// 一次分摊的完整结果：各来源新正文 + 是否动了合成区区段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StitchDistribution {
+    /// 与 `meta.sources` 同序的新正文。
+    pub texts: Vec<String>,
+    /// 编辑里出现了只动合成分隔符的改动（插在分隔内部 / 改/删分隔换行等）。
+    /// 这些改动**不会**归给任何来源；保存入口据此拒绝整次保存并给出可见提示，保持来源与预览不变。
+    pub separator_touched: bool,
+}
+
+/// 同 [`distribute_text`]，但额外报告是否动了合成分隔符（保存入口用于拒绝静默挪字）。
+pub fn plan_distribution(meta: &StitchMeta, current: &str) -> StitchDistribution {
     let edits = diff_edits(&meta.baseline, current);
     let n = meta.sources.len();
     let mut ops: Vec<Vec<(usize, usize, String)>> = vec![Vec::new(); n];
+    let mut separator_touched = false;
     for e in &edits {
+        if edit_is_separator_only(e, &meta.sources) {
+            separator_touched = true;
+            // 合成区不属于任何来源：整条编辑忽略，两篇来源都不写。
+            continue;
+        }
         if e.start == e.end {
-            // 纯插入
+            // 纯插入：只落在真实来源区间内的起点才有主人；分隔符内部已在上面忽略。
             if e.insert.is_empty() {
                 continue;
             }
-            if let Some(i) = insert_owner(e.start, &meta.sources) {
+            if let Some(i) = source_owner(e.start, &meta.sources) {
                 let s = &meta.sources[i];
                 let rel = e.start.saturating_sub(s.start).min(s.original.len());
                 ops[i].push((rel, rel, e.insert.clone()));
             }
             continue;
         }
-        let owner = if e.insert.is_empty() { None } else { insert_owner(e.start, &meta.sources) };
+        // 删除 / 替换：起点必在某个真实来源内（否则 edit_is_separator_only 已拦）。
+        let owner = if e.insert.is_empty() { None } else { source_owner(e.start, &meta.sources) };
         let mut owner_placed = false;
         for (i, s) in meta.sources.iter().enumerate() {
             let a = e.start.max(s.start);
@@ -473,7 +553,7 @@ pub fn distribute_text(meta: &StitchMeta, current: &str) -> Vec<String> {
                 ops[i].push((at, del_to, ins));
             }
         }
-        // 替换起点在分隔符/前一篇末尾但删除范围只覆盖后面的来源：插入文字仍归起点所属来源（追加到它末尾）。
+        // 替换起点在来源末尾边界（如上一篇末尾）但删除范围只覆盖后面的来源/分隔：插入文字归起点所属来源末尾。
         if let Some(i) = owner {
             if !owner_placed && !e.insert.is_empty() {
                 let len = meta.sources[i].original.len();
@@ -506,7 +586,14 @@ pub fn distribute_text(meta: &StitchMeta, current: &str) -> Vec<String> {
         result.push_str(&orig[cursor..]);
         out.push(result);
     }
-    out
+    StitchDistribution { texts: out, separator_touched }
+}
+
+/// 把 `current` 相对 `meta.baseline` 的改动分摊回各来源，返回与 `meta.sources` 同序的新正文。
+/// 未涉及改动的来源返回原快照（逐字节不变）。只动合成分隔符的编辑不归任何来源（返回原文本）；
+/// 保存入口请用 [`plan_distribution`] 检查 `separator_touched` 并拒绝保存。
+pub fn distribute_text(meta: &StitchMeta, current: &str) -> Vec<String> {
+    plan_distribution(meta, current).texts
 }
 
 /// 保存成功后：在保持当前可见文本不变的前提下，重新定位各来源在其间的位置（合成分隔可能被用户改过）。
@@ -528,6 +615,26 @@ fn relocate_sources(current: &str, texts: &[String]) -> Option<Vec<(usize, usize
         pos = end;
     }
     Some(out)
+}
+
+/// 来源正文的换行策略：与 `Document::from_path` / `Document::save` 的 `detect_crlf` 完全同口径
+/// （CRLF 数量严格过半才算 CRLF；无换行按 LF——scratch/新稿在 Document::save 里也是 eol_crlf=false）。
+fn source_prefers_crlf(original: &str) -> bool {
+    let crlf = original.matches("\r\n").count();
+    let lf = original.matches('\n').count();
+    crlf * 2 > lf
+}
+
+/// 保存前按该来源的换行策略规范化新正文（STITCH-M01）：磁盘解码永远是统一风格（全 CRLF 或全 LF），
+/// 若 `original`/baseline 里存的是未规范化的混合文本（CRLF 来源里按 Enter 插入了裸 LF），
+/// 首次保存后第二次保存就会把「磁盘规范化了」误判成外部冲突。写回、内存基线、已打开标签统一用这一份。
+fn normalize_source_text(original: &str, text: &str) -> String {
+    let style = if source_prefers_crlf(original) {
+        orditex_store::NewlineStyle::Crlf
+    } else {
+        orditex_store::NewlineStyle::Lf
+    };
+    orditex_store::newline::apply_if_needed(text, style)
 }
 
 // ============================================================ OrditexApp：多选 / 刷新 / 离开提示 / 保存
@@ -849,8 +956,10 @@ impl OrditexApp {
             let d = &self.docs[idx];
             (d.stitch.clone().expect("stitch meta"), d.buffer.slice(0..d.buffer.len_bytes()).to_string())
         };
-        let new_texts = distribute_text(&meta, &current);
-        let located = relocate_sources(&current, &new_texts);
+        let plan = plan_distribution(&meta, &current);
+        // 只读装饰范围：按分摊后的来源正文在当前可见文本里定位；分隔符被删/改时对应区间自然收缩/跳过，
+        // 其余来源仍能定位（保存入口对 separator_touched 另行拒绝，绝不静默挪字）。
+        let located = relocate_sources(&current, &plan.texts);
         let d = &mut self.docs[idx];
         if let Some(m) = d.stitch.as_mut() {
             m.live_version = version;
@@ -1001,10 +1110,48 @@ impl OrditexApp {
 }
 
 impl OrditexApp {
+    /// 拼接预览的通用持久化闸门：所有「把当前 Document 写盘/另存/拆窗」的入口在动手前应先问它。
+    ///
+    /// 返回 `true` 表示当前文档是拼接预览、**绝不能走普通保存/另存/保存为项目/拆窗另存**：
+    /// 这里会给出可见提示且不写任何文件。调用方随后应 `return`。
+    /// 接线建议（app.rs 只读，本任务不碰）：`save_as` / `save_as_to` / `save_into_project` /
+    /// `detach_tab_ex` 入口第一行 `if self.stitch_refuse_foreign_save("另存为") { return ...; }`。
+    pub fn stitch_refuse_foreign_save(&mut self, what: &str) -> bool {
+        let Some(idx) = self.stitch_index() else { return false };
+        let _ = idx;
+        let zh = self.lang == crate::i18n::Lang::Zh;
+        let msg = if zh {
+            format!(
+                "「{what}」不能用于拼接预览：预览是多篇来源的合成缓冲，请用 Ctrl+S 写回各来源（或先关闭预览）。没有写入任何文件。"
+            )
+        } else {
+            format!(
+                "\"{what}\" is not available for a stitched preview: it is a composite of several sources. Use Ctrl+S to write back to the sources (or close the preview first). Nothing was written."
+            )
+        };
+        self.stitch_warn(msg);
+        // 额外清掉可能被普通入口设上的「看起来保存成功」痕迹：预览必须保持无路径、仍脏。
+        if let Some(d) = self.docs.get_mut(idx) {
+            if d.stitch.is_some() {
+                d.path = None;
+                d.save_error = None;
+            }
+        }
+        true
+    }
+
     /// Ctrl+S 在拼接预览上：把编辑分摊回来源文档并写盘。
-    /// - 只写有实际变化的来源；其它来源磁盘/内存/脏标志一概不动；
-    /// - 来源若还开在普通标签里：必须仍干净且内容等于快照，写盘成功后同步其缓冲并清脏；
-    /// - 任一来源失败：已写的按原始字节回滚，预览保持 dirty，返回 false 并留下可见错误。
+    ///
+    /// 顺序（STITCH-M01/M02/M04/M06）：
+    /// 1. 合成区分隔符被改动（`plan_distribution.separator_touched`）→ 拒绝整次保存、可见提示、预览仍脏；
+    /// 2. 按来源换行策略规范化**有改动**的新正文（未改来源保持原字节原封不动）；
+    /// 3. **全量预检**所有 changed 来源（无任何写入）：当前工程 manifest/侧栏锁定与归档、路径归属、
+    ///    打开标签的只读/锁/其它未保存修改/快照一致性、磁盘原始字节仍等于快照、编码可表示且非空保护；
+    /// 4. 逐个写盘（沿用 DocIo::save / Document::save：编码、BOM、WAL、原子替换）；任一失败逆序回滚已写来源，
+    ///    回滚失败不吞掉——明确列出未恢复文件，绝不再假称「已全部回滚」；
+    /// 5. 全部成功：同步仍打开的来源标签（用规范化后的同一份文本）、更新 `original`/baseline/ranges 并清脏。
+    ///
+    /// 只写有实际变化的来源；其它来源磁盘/内存/脏标志一概不动。
     pub fn stitch_save_to_sources(&mut self) -> bool {
         let Some(idx) = self.stitch_index() else { return false };
         let zh = self.lang == crate::i18n::Lang::Zh;
@@ -1015,18 +1162,90 @@ impl OrditexApp {
             let d = &self.docs[idx];
             (d.stitch.clone().expect("stitch meta"), d.buffer.slice(0..d.buffer.len_bytes()).to_string())
         };
-        let new_texts = distribute_text(&meta, &current);
-        let changed: Vec<usize> = (0..meta.sources.len()).filter(|&i| new_texts[i] != meta.sources[i].original).collect();
-        let mut written: Vec<(PathBuf, Vec<u8>, Option<usize>)> = Vec::new();
-        let mut open_updates: Vec<(usize, String)> = Vec::new();
-        let mut error: Option<String> = None;
+        let plan = plan_distribution(&meta, &current);
+        if plan.separator_touched {
+            // STITCH-M02：合成分隔符内部换行被改/删/插——不归任何来源；拒绝保存，保持合成与来源不变并明说。
+            self.stitch_warn(if zh {
+                "保存拼接预览失败：分界处的合成换行被改动了。分隔换行不属于任何来源，不能写回；没有写入任何来源，预览仍是未保存状态。请撤销对分隔符的修改（Ctrl+Z）后再保存，或选择「不保存」丢弃本次编辑。".into()
+            } else {
+                "Could not save stitched preview: the synthetic separator newlines were modified. They belong to no source and cannot be written back; nothing was written and the preview remains unsaved. Undo the separator change (Ctrl+Z) and save again, or discard this edit.".into()
+            });
+            return false;
+        }
+        let raw_texts = plan.texts;
+        let n = meta.sources.len();
+        // 只对真正改动的来源按换行策略规范化；未改来源保持原样（字节逐字节不动，M01）。
+        let mut new_texts = raw_texts.clone();
+        for i in 0..n {
+            if raw_texts[i] != meta.sources[i].original {
+                new_texts[i] = normalize_source_text(&meta.sources[i].original, &raw_texts[i]);
+            }
+        }
+        let changed: Vec<usize> = (0..n).filter(|&i| new_texts[i] != meta.sources[i].original).collect();
+
+        enum Target {
+            Open(usize),
+            Temp(Box<Document>),
+        }
+        struct Planned {
+            i: usize,
+            abs: PathBuf,
+            orig_bytes: Vec<u8>,
+            new_text: String,
+            #[allow(dead_code)]
+            new_bytes: Vec<u8>,
+            style: orditex_store::NewlineStyle,
+            target: Target,
+        }
+        let mut fail_preflight: Option<String> = None;
+        let mut plans: Vec<Planned> = Vec::new();
+        let root = self.project.as_ref().map(|p| p.root().to_path_buf());
         for &i in &changed {
             let src = &meta.sources[i];
             let new_text = &new_texts[i];
+            let fail = |msg: String| -> Option<String> { Some(msg) };
+            let mut problem: Option<String> = None;
+            // ---- 预检 A：当前工程 manifest / 侧栏（动态锁、归档、路径归属）----
+            let Some(root) = root.as_ref() else {
+                fail_preflight = Some(if zh { "保存拼接预览失败：工程已关闭；没有写入任何来源。".into() } else { "Could not save stitched preview: the project is closed; nothing was written.".into() });
+                break;
+            };
+            let expected_abs = src.rel.split('/').fold(root.clone(), |p, seg| p.join(seg));
+            if expected_abs != src.abs || !src.abs.starts_with(root) {
+                fail_preflight = Some(if zh {
+                    format!("保存拼接预览失败：来源「{}」的路径已不在当前工程根内；没有写入任何来源。", src.title)
+                } else {
+                    format!("Could not save stitched preview: {} is no longer under the current project root; nothing was written.", src.title)
+                });
+                break;
+            }
+            if let Some(project) = self.project.as_ref() {
+                let node_locked = project.is_locked(&src.rel)
+                    || project.node(&src.rel).map(|nd| nd.meta.locked || nd.meta.archived).unwrap_or(false);
+                if node_locked {
+                    fail_preflight = Some(if zh {
+                        format!("保存拼接预览失败：「{}」现在已锁定或已归档；没有写入任何来源。请先解锁/还原它，或撤销这次编辑。", src.title)
+                    } else {
+                        format!("Could not save stitched preview: {} is now locked or archived; nothing was written. Unlock/restore it first or discard this edit.", src.title)
+                    });
+                    break;
+                }
+            }
+            if let Some(row) = self.sidebar.rows.iter().find(|r| r.key == src.rel) {
+                if row.locked || row.archived || row.kind != RowKind::Doc {
+                    fail_preflight = Some(if zh {
+                        format!("保存拼接预览失败：「{}」现在已锁定、已归档或不再是普通文本稿；没有写入任何来源。", src.title)
+                    } else {
+                        format!("Could not save stitched preview: {} is now locked, archived, or not a plain document; nothing was written.", src.title)
+                    });
+                    break;
+                }
+            }
+            // ---- 预检 B：磁盘原始字节仍等于快照（外部改动在第一次写之前就发现）----
             let orig_bytes = match std::fs::read(&src.abs) {
                 Ok(b) => b,
                 Err(e) => {
-                    error = Some(if zh {
+                    fail_preflight = Some(if zh {
                         format!("保存拼接预览失败：读不到来源「{}」的原始文件（{e}）；没有写入任何来源。", src.title)
                     } else {
                         format!("Could not save stitched preview: cannot read the original of {} ({e}); nothing was written.", src.title)
@@ -1034,57 +1253,87 @@ impl OrditexApp {
                     break;
                 }
             };
+            let disk_text = orditex_store::encoding::decode(&orig_bytes).text;
+            if disk_text != src.original {
+                fail_preflight = Some(if zh {
+                    format!("保存拼接预览失败：「{}」在该预览打开后被改过，内容与快照不一致；没有写入任何来源。请先关闭预览再重新选择。", src.title)
+                } else {
+                    format!("Could not save stitched preview: {} changed after this preview was built; nothing was written. Close and rebuild the preview first.", src.title)
+                });
+                break;
+            }
+            let style = if source_prefers_crlf(&src.original) {
+                orditex_store::NewlineStyle::Crlf
+            } else {
+                orditex_store::NewlineStyle::Lf
+            };
+            // ---- 预检 C：打开标签 / 临时 Document 的只读、锁、脏、快照、编码 ---
             let open_idx = self.docs.iter().enumerate().position(|(j, d)| {
                 j != idx && d.stitch.is_none() && d.path.as_deref() == Some(src.abs.as_path())
             });
             if let Some(oi) = open_idx {
-                let cur = {
-                    let d = &self.docs[oi];
-                    if d.locked || d.readonly || d.io.lock_err.is_some() {
-                        error = Some(if zh {
-                            format!("保存拼接预览失败：「{}」现在是只读或已锁定；没有写入任何来源。", src.title)
-                        } else {
-                            format!("Could not save stitched preview: {} is read-only or locked; nothing was written.", src.title)
-                        });
-                        break;
-                    }
-                    if d.dirty {
-                        error = Some(if zh {
-                            format!("保存拼接预览失败：「{}」在标签里有其它未保存修改，请先保存或撤销它，再重试。没有写入任何来源。", src.title)
-                        } else {
-                            format!("Could not save stitched preview: {} has other unsaved changes in its tab. Save or undo them, then retry. Nothing was written.", src.title)
-                        });
-                        break;
-                    }
-                    d.buffer.slice(0..d.buffer.len_bytes()).to_string()
-                };
-                if cur != src.original {
-                    error = Some(if zh {
-                        format!("保存拼接预览失败：「{}」在该预览打开后被改过，内容与快照不一致；没有写入任何来源。请先关闭预览再重新选择。", src.title)
+                let d = &self.docs[oi];
+                if d.locked || d.readonly || d.io.lock_err.is_some() {
+                    problem = fail(if zh {
+                        format!("保存拼接预览失败：「{}」现在是只读或已锁定；没有写入任何来源。", src.title)
                     } else {
-                        format!("Could not save stitched preview: {} changed after this preview was built; nothing was written. Close and rebuild the preview first.", src.title)
+                        format!("Could not save stitched preview: {} is read-only or locked; nothing was written.", src.title)
+                    });
+                } else if d.dirty {
+                    problem = fail(if zh {
+                        format!("保存拼接预览失败：「{}」在标签里有其它未保存修改，请先保存或撤销它，再重试。没有写入任何来源。", src.title)
+                    } else {
+                        format!("Could not save stitched preview: {} has other unsaved changes in its tab. Save or undo them, then retry. Nothing was written.", src.title)
+                    });
+                } else {
+                    let cur = d.buffer.slice(0..d.buffer.len_bytes()).to_string();
+                    if cur != src.original {
+                        problem = fail(if zh {
+                            format!("保存拼接预览失败：「{}」在预览打开后被改过，内容与快照不一致；没有写入任何来源。请先关闭预览再重新选择。", src.title)
+                        } else {
+                            format!("Could not save stitched preview: {} changed after this preview was built; nothing was written. Close and rebuild the preview first.", src.title)
+                        });
+                    } else if d.io.encoding_err.is_some()
+                        || d.io.encoding == orditex_store::TextEncoding::Unknown
+                        || d.io.had_errors
+                    {
+                        problem = fail(if zh {
+                            format!("保存拼接预览失败：「{}」的原始编码未知或有损，不能安全写回；没有写入任何来源。", src.title)
+                        } else {
+                            format!("Could not save stitched preview: the original encoding of {} is unknown/lossy; nothing was written.", src.title)
+                        });
+                    }
+                }
+                if let Some(msg) = problem {
+                    fail_preflight = Some(msg);
+                    break;
+                }
+                // 编码预检：在第一次写盘前确认新正文可按原编码+BOM 表示（GBK 不可表示字符等）。
+                let encoded = match orditex_store::encoding::encode(new_text, d.io.encoding, d.io.had_bom) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        fail_preflight = Some(if zh {
+                            format!("保存拼接预览失败：「{}」的新内容无法用原编码写回（{e}）；没有写入任何来源。", src.title)
+                        } else {
+                            format!("Could not save stitched preview: the new content of {} cannot be encoded in its original encoding ({e}); nothing was written.", src.title)
+                        });
+                        break;
+                    }
+                };
+                if !orig_bytes.is_empty() && encoded.is_empty() {
+                    fail_preflight = Some(if zh {
+                        format!("保存拼接预览失败：「{}」写回结果为空，已阻止覆盖非空来源；没有写入任何来源。", src.title)
+                    } else {
+                        format!("Could not save stitched preview: writing {} would replace a non-empty file with empty content; nothing was written.", src.title)
                     });
                     break;
                 }
-                match self.docs[oi].io.save(&src.abs, new_text) {
-                    Ok(_) => {
-                        written.push((src.abs.clone(), orig_bytes, Some(oi)));
-                        open_updates.push((oi, new_text.clone()));
-                    }
-                    Err(e) => {
-                        error = Some(if zh {
-                            format!("保存拼接预览失败：「{}」写盘失败（{e}）；已回滚本次写入，预览仍是未保存状态。", src.title)
-                        } else {
-                            format!("Could not save stitched preview: writing {} failed ({e}); this save was rolled back and the preview remains unsaved.", src.title)
-                        });
-                        break;
-                    }
-                }
+                plans.push(Planned { i, abs: src.abs.clone(), orig_bytes, new_text: new_text.clone(), new_bytes: encoded, style, target: Target::Open(oi) });
             } else {
                 let mut tmp = match Document::from_path(src.abs.clone()) {
                     Some(d) => d,
                     None => {
-                        error = Some(if zh {
+                        fail_preflight = Some(if zh {
                             format!("保存拼接预览失败：无法打开来源「{}」写回；没有写入任何来源。", src.title)
                         } else {
                             format!("Could not save stitched preview: cannot reopen {} for writing; nothing was written.", src.title)
@@ -1093,43 +1342,136 @@ impl OrditexApp {
                     }
                 };
                 let cur = tmp.buffer.slice(0..tmp.buffer.len_bytes()).to_string();
-                if tmp.locked || tmp.readonly || tmp.io.lock_err.is_some() || cur != src.original {
-                    error = Some(if zh {
+                if tmp.locked || tmp.readonly || tmp.io.lock_err.is_some() || tmp.io.encoding_err.is_some() {
+                    fail_preflight = Some(if zh {
+                        format!("保存拼接预览失败：「{}」现在是只读、已锁定或被其它程序占用；没有写入任何来源。", src.title)
+                    } else {
+                        format!("Could not save stitched preview: {} is now read-only, locked, or in use; nothing was written.", src.title)
+                    });
+                    break;
+                }
+                if cur != src.original || tmp.buffer.is_chunked() {
+                    fail_preflight = Some(if zh {
                         format!("保存拼接预览失败：「{}」现在被占用、只读或内容已变化，与快照不一致；没有写入任何来源。", src.title)
                     } else {
                         format!("Could not save stitched preview: {} is now locked, read-only, or changed since the snapshot; nothing was written.", src.title)
                     });
                     break;
                 }
-                tmp.buffer = DocBuffer::from_text(new_text.clone());
-                tmp.cursor = tmp.cursor.min(tmp.buffer.len_bytes());
-                tmp.anchor = None;
-                tmp.dirty = true;
-                tmp.undo = UndoStack::default();
-                if tmp.save() {
-                    written.push((src.abs.clone(), orig_bytes, None));
-                } else {
-                    let why = tmp.save_error.clone().unwrap_or_else(|| "write failed".into());
-                    error = Some(if zh {
-                        format!("保存拼接预览失败：「{}」写盘失败（{why}）；已回滚本次写入，预览仍是未保存状态。", src.title)
+                if tmp.io.encoding == orditex_store::TextEncoding::Unknown || tmp.io.had_errors {
+                    fail_preflight = Some(if zh {
+                        format!("保存拼接预览失败：「{}」的原始编码未知或有损，不能安全写回；没有写入任何来源。", src.title)
                     } else {
-                        format!("Could not save stitched preview: writing {} failed ({why}); this save was rolled back and the preview remains unsaved.", src.title)
+                        format!("Could not save stitched preview: the original encoding of {} is unknown/lossy; nothing was written.", src.title)
                     });
                     break;
                 }
+                let encoded = match orditex_store::encoding::encode(new_text, tmp.io.encoding, tmp.io.had_bom) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        fail_preflight = Some(if zh {
+                            format!("保存拼接预览失败：「{}」的新内容无法用原编码写回（{e}）；没有写入任何来源。", src.title)
+                        } else {
+                            format!("Could not save stitched preview: the new content of {} cannot be encoded in its original encoding ({e}); nothing was written.", src.title)
+                        });
+                        break;
+                    }
+                };
+                if !orig_bytes.is_empty() && encoded.is_empty() {
+                    fail_preflight = Some(if zh {
+                        format!("保存拼接预览失败：「{}」写回结果为空，已阻止覆盖非空来源；没有写入任何来源。", src.title)
+                    } else {
+                        format!("Could not save stitched preview: writing {} would replace a non-empty file with empty content; nothing was written.", src.title)
+                    });
+                    break;
+                }
+                tmp.eol_crlf = style == orditex_store::NewlineStyle::Crlf;
+                plans.push(Planned { i, abs: src.abs.clone(), orig_bytes, new_text: new_text.clone(), new_bytes: encoded, style, target: Target::Temp(Box::new(tmp)) });
             }
         }
-        if let Some(msg) = error {
-            for (path, bytes, oi) in written.iter().rev() {
-                let _ = orditex_store::write_atomic(path, bytes);
-                if let Some(oi) = oi {
-                    self.docs[*oi].io.refresh_stamp(path);
-                }
-            }
+        if let Some(msg) = fail_preflight {
             self.stitch_warn(msg);
             return false;
         }
-        // 写盘全部成功：同步还开着的来源标签（它们此前确认是干净的）。
+
+        // ---- 写盘阶段：此刻全部 changed 来源已预检通过；任何一项写失败都逆序回滚已写项 ----
+        let mut written: Vec<(PathBuf, Vec<u8>, Option<usize>)> = Vec::new();
+        let mut open_updates: Vec<(usize, String)> = Vec::new();
+        let mut error: Option<String> = None;
+        let mut failed_title: Option<String> = None;
+        for p in plans {
+            let write_res: Result<(), String> = match p.target {
+                Target::Open(oi) => {
+                    self.docs[oi].io.newline = p.style;
+                    match self.docs[oi].io.save(&p.abs, &p.new_text) {
+                        Ok(_) => {
+                            written.push((p.abs.clone(), p.orig_bytes.clone(), Some(oi)));
+                            open_updates.push((oi, p.new_text.clone()));
+                            Ok(())
+                        }
+                        Err(e) => Err(format!("{e}")),
+                    }
+                }
+                Target::Temp(mut tmp) => {
+                    tmp.eol_crlf = p.style == orditex_store::NewlineStyle::Crlf;
+                    tmp.buffer = DocBuffer::from_text(p.new_text.clone());
+                    tmp.cursor = tmp.cursor.min(tmp.buffer.len_bytes());
+                    tmp.anchor = None;
+                    tmp.dirty = true;
+                    tmp.undo = UndoStack::default();
+                    if tmp.save() {
+                        written.push((p.abs.clone(), p.orig_bytes.clone(), None));
+                        Ok(())
+                    } else {
+                        Err(tmp.save_error.clone().unwrap_or_else(|| "write failed".into()))
+                    }
+                }
+            };
+            if let Err(why) = write_res {
+                failed_title = Some(meta.sources[p.i].title.clone());
+                error = Some(why);
+                break;
+            }
+        }
+        if let Some(why) = error {
+            // 逆序恢复已写来源的原始字节；逐项记录恢复结果，失败不再被吞掉（M06）。
+            let mut rollback_failed: Vec<String> = Vec::new();
+            for (path, bytes, oi) in written.iter().rev() {
+                match orditex_store::write_atomic(path, bytes) {
+                    Ok(_) => {
+                        if let Some(oi) = oi {
+                            self.docs[*oi].io.refresh_stamp(path);
+                        }
+                    }
+                    Err(e) => {
+                        let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string());
+                        rollback_failed.push(format!("{name}（{e}）"));
+                    }
+                }
+            }
+            let title = failed_title.unwrap_or_default();
+            let msg = if rollback_failed.is_empty() {
+                if zh {
+                    format!("保存拼接预览失败：「{title}」写盘失败（{why}）；已回滚本次写入，预览仍是未保存状态。")
+                } else {
+                    format!("Could not save stitched preview: writing {title} failed ({why}); this save was rolled back and the preview remains unsaved.")
+                }
+            } else if zh {
+                format!(
+                    "保存拼接预览失败：「{title}」写盘失败（{why}）；回滚未能恢复以下已写来源：{}。这些来源可能停留在新内容，请立即从备份恢复并检查；预览仍保留未保存状态。",
+                    rollback_failed.join("、")
+                )
+            } else {
+                format!(
+                    "Could not save stitched preview: writing {title} failed ({why}); rollback could NOT restore: {}. Those sources may contain the new content; restore them from backup and check. The preview remains unsaved.",
+                    rollback_failed.join(", ")
+                )
+            };
+            self.stitch_warn(msg);
+            return false;
+        }
+
+        // 写盘全部成功：同步还开着的来源标签（用规范化后的同一份文本，它们此前确认是干净的）。
         for (oi, text) in open_updates {
             let d = &mut self.docs[oi];
             d.buffer = DocBuffer::from_text(text.clone());
@@ -1142,7 +1484,7 @@ impl OrditexApp {
             d.save_error = None;
             d.conflict = false;
         }
-        // 更新预览基线：保持当前可见文本，重新定位各来源；定位不了才退回规范拼接。
+        // 更新预览基线：original / baseline / 已打开标签全部使用规范化文本（M01：第二次保存不再误报外部修改）。
         let d = &mut self.docs[idx];
         let mut meta = meta;
         for (i, s) in meta.sources.iter_mut().enumerate() {
@@ -1156,6 +1498,7 @@ impl OrditexApp {
             meta.live_ranges = ranges;
             current.clone()
         } else {
+            // 行尾规范化或规范化拼接让可见文本不再逐字可定位：用规范化后的规范拼接重建（并同步缓冲）。
             let canon = stitch_join(&new_texts);
             let mut mb = 0usize;
             let mut live = Vec::with_capacity(new_texts.len());

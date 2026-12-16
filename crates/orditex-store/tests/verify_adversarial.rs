@@ -50,8 +50,11 @@ fn wal_tolerates_torn_tail() {
     bytes.extend_from_slice(b"{\"start\":0,\"end\":0,\"te");
     fs::write(&path, &bytes).unwrap();
 
-    let r = wal.replay("b.md", "").unwrap_or_else(|e| panic!("半条记录不该让重放失败: {e}"));
-    assert!(r.text.contains("完整一条"), "完整记录仍应生效");
+    // WAL-M01 新契约：半条记录必须显式报损坏并保留原 WAL，停止不确定重放（不再静默忽略成功）。
+    let e = wal.replay("b.md", "").unwrap_err();
+    assert_eq!(e.code, orditex_core::ErrCode::HashMismatch, "{e}");
+    assert!(e.message.contains("corrupt") && e.message.contains("needs recovery"), "{e}");
+    assert_eq!(fs::read(&path).unwrap(), bytes, "原始 WAL（含好前缀+半条）完整保留");
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -214,7 +217,7 @@ fn stale_lock_from_dead_pid_can_be_stolen() {
     let mgr = locks::LockManager::new(&dir);
     fs::create_dir_all(mgr.dir()).unwrap();
     // 造一个不存在的 pid
-    let info = serde_json::json!({"doc":"a.md","pid":4294967290u32,"ts":0});
+    let info = locks::LockInfo::new("a.md", 4294967290u32, std::time::SystemTime::now());
     fs::write(mgr.path_for("a.md"), serde_json::to_vec(&info).unwrap()).unwrap();
     let got = mgr.steal_if_stale("a.md", Duration::from_secs(0));
     assert!(got.is_ok(), "死 pid 的锁应该能抢");

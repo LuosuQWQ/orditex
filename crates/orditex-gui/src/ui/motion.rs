@@ -206,10 +206,8 @@ fn eval_color(tw: &ColorTween, now: f64) -> Color32 {
 
 /// sRGB 各通道线性混合（含 alpha），纯函数。
 pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
-    // egui Color32 内部是预乘 alpha；按预乘通道插值再做普通预乘构造，不会二次乘 alpha。
-    Color32::from_rgba_premultiplied(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()), ch(a.a(), b.a()))
+    // Palette/color construction lives in theme.rs; keep this public helper for existing callers.
+    crate::theme::mix_color(a, b, t)
 }
 
 /// 把一个绘制颜色平滑过渡到 target（默认 tick 90ms），上下文缓存上一渲染颜色；Off 直接 target。
@@ -290,8 +288,8 @@ mod tests {
 
     #[test]
     fn color_math_endpoints_alpha_and_midpoint() {
-        let a = Color32::from_rgba_unmultiplied(0, 0, 0, 255);
-        let b = Color32::from_rgba_unmultiplied(255, 100, 50, 255);
+        let a = crate::theme::rgba(0, 0, 0, 255);
+        let b = crate::theme::rgba(255, 100, 50, 255);
         assert_eq!(mix_color(a, b, 0.0), a);
         assert_eq!(mix_color(a, b, 1.0), b);
         let m = mix_color(a, b, 0.5);
@@ -299,8 +297,8 @@ mod tests {
         assert_eq!(mix_color(a, b, -1.0), a);
         assert_eq!(mix_color(a, b, 2.0), b);
         // 淡入/淡出：同色从 alpha255→0，中点预乘通道约减半，alpha≈128；终点完全透明。
-        let solid = Color32::from_rgba_unmultiplied(200, 100, 50, 255);
-        let clear = Color32::from_rgba_unmultiplied(200, 100, 50, 0);
+        let solid = crate::theme::rgba(200, 100, 50, 255);
+        let clear = crate::theme::rgba(200, 100, 50, 0);
         let mid = mix_color(solid, clear, 0.5);
         assert!((mid.a() as i32 - 128).abs() <= 1 && (mid.r() as i32 - 100).abs() <= 1 && (mid.g() as i32 - 50).abs() <= 1);
         assert_eq!(mix_color(solid, clear, 1.0).a(), 0);

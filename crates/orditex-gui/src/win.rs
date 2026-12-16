@@ -22,6 +22,8 @@ unsafe extern "system" {
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn ReleaseCapture() -> i32;
     fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn IsWindow(hwnd: isize) -> i32;
     fn GetDoubleClickTime() -> u32;
     fn GetSystemMetrics(index: i32) -> i32;
 }
@@ -110,16 +112,37 @@ unsafe extern "system" fn suffix_cb(hwnd: isize, lparam: isize) -> i32 {
     1
 }
 
-/// 窗口的屏幕矩形 `(left, top, right, bottom)`，物理像素。真机验收用（IX-01 / IX-06）。
-/// 批 D：走 Windows 原生标题栏移动循环。
-/// `ReleaseCapture()` 释放鼠标捕获，再 `SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)`；
-/// DefWindowProc 在模态移动循环里用 OS 原生频率处理拖动、从最大化/Snap 还原小窗、再次吸附与松手。
-/// SendMessageW 会阻塞调用线程直到松开鼠标；返回后由调用方清状态。不再发 winit StartDrag。
+/// NAT-M03：原生移动启动前的纯门控（可无头单测）。只有窗口有效、物理左键确实按下、没有在途移动时才允许。
+pub fn native_move_gate(window_ok: bool, left_button_down: bool, in_flight: bool) -> bool { window_ok && left_button_down && !in_flight }
+static NATIVE_MOVE_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 批 D / NAT-M03：原生标题栏移动改为**帧外异步投递**。
+/// 旧实现从 egui UI 闭包深处同步 `SendMessageW(WM_NCLBUTTONDOWN)`；DefWindowProc 的模态移动循环会阻塞到松开左键，
+/// 期间重入 winit/WndProc observer 时外层仍持有 `&mut App`/`&mut Ui`，是真实重入与别名风险。
+/// 现在：先验 `IsWindow(hwnd)` 与 `GetAsyncKeyState(VK_LBUTTON)`，用原子 in-flight 防重复投递，`ReleaseCapture` 后
+/// `PostMessageW` 立即返回；目标窗口在自己的消息处理阶段进入原生移动循环，此时本帧 UI 已结束、不持任何借用。
+/// 后台轻量观察线程只等到左键松开即释放 in-flight 门（不接触任何 UI 状态）。返回 true 仅代表消息成功入队，不代表拖动已完成。
 pub fn begin_native_move(hwnd: isize) -> bool {
     if hwnd == 0 { return false; }
+    let window_ok = unsafe { IsWindow(hwnd) != 0 };
+    let left_down = (unsafe { GetAsyncKeyState(1) } as u16 & 0x8000) != 0;
+    let in_flight = NATIVE_MOVE_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst);
+    if !native_move_gate(window_ok, left_down, in_flight) { return false; }
+    if NATIVE_MOVE_IN_FLIGHT.compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_err() { return false; }
     const WM_NCLBUTTONDOWN: u32 = 0x00A1;
     const HTCAPTION: usize = 2;
-    unsafe { ReleaseCapture(); SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0); }
+    unsafe { ReleaseCapture(); }
+    let posted = unsafe { PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0) } != 0;
+    if !posted { NATIVE_MOVE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst); return false; }
+    // 松键（或远程桌面/输入法取消导致按键不再为下）后释放门；若系统未消费消息也不永久卡门。
+    let _ = std::thread::Builder::new().name("orditex-native-move-gate".into()).spawn(|| {
+        loop {
+            let down = (unsafe { GetAsyncKeyState(1) } as u16 & 0x8000) != 0;
+            if !down { break; }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        NATIVE_MOVE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
     true
 }
 /// 系统双击时间（毫秒）与距离阈值：自绘标题栏用来识别第二击，双击时不重复启动原生移动循环。

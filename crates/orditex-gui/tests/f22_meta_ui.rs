@@ -351,7 +351,8 @@ fn inspector_entry_moves_to_sidebar_document_menu_and_shortcut_remains_hidden_di
     }
     let pal = palette::all_items_for_test();
     assert!(!pal.iter().any(|(id, ..)| *id == "view.inspector"), "palette 通用检查器入口已撤：{:?}", pal.iter().map(|i| i.0).collect::<Vec<_>>());
-    assert!(pal.iter().any(|(id, ..)| *id == "view.history") && pal.iter().any(|(id, ..)| *id == "view.trash"), "其它条目不受影响");
+    assert!(pal.iter().any(|(id, ..)| *id == "view.history") && pal.iter().any(|(id, ..)| *id == "view.stats"), "其它条目不受影响");
+    assert!(!pal.iter().any(|(id, ..)| *id == "view.trash"), "UX-M03：已撤除的回收站不再出现在命令面板");
     assert_eq!(shortcuts::hint("view.inspector"), "Ctrl+Shift+I", "隐藏直达快捷键保留");
     let sc = shortcuts::ALL.iter().find(|s| s.id == "view.inspector").expect("shortcuts::ALL 保留 view.inspector");
     assert!(!has_cjk(sc.en));

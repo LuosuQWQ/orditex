@@ -113,6 +113,9 @@ pub struct DocIo {
     pub newline: NewlineStyle,
     /// 解码时有替换字符（原文件可能不是这个编码）
     pub had_errors: bool,
+    /// WAL-M03：原文件未知/有损解码，禁止按当前编码覆盖写回（只读保护 + 明确原因）。
+    /// 打开层同时把该原因并入 `lock_err`（现有 GUI 只读闸门），因此无需修改 app.rs 即不可编辑。
+    pub encoding_err: Option<String>,
     wal: Option<Wal>,
     /// 文档名（WAL 文件名）
     doc_key: String,
@@ -143,6 +146,7 @@ impl DocIo {
             had_bom: false,
             newline: newline::DEFAULT_NEWLINE,
             had_errors: false,
+            encoding_err: None,
             wal: None,
             doc_key: String::new(),
             lock: None,
@@ -165,6 +169,7 @@ impl DocIo {
             had_bom: false,
             newline: NewlineStyle::Lf,
             had_errors: false,
+            encoding_err: None,
             wal: None,
             doc_key: "test".into(),
             lock: None,
@@ -220,11 +225,29 @@ impl DocIo {
             Err(e) => (None, Some(format!("文件正被另一个 orditex 打开：{e}"))),
         };
 
+        // WAL-M03：未知编码或识别出的有损解码一律禁止可编辑保存（替换字符会固化覆盖原字节）。
+        let encoding_err = if probed_enc == TextEncoding::Unknown || probed_err {
+            Some(if probed_enc == TextEncoding::Unknown {
+                "原文件编码未知/无法识别，已按只读打开：禁止写回以免替换字符覆盖原始字节；请先备份原文件并显式转换编码".to_string()
+            } else {
+                format!("原文件按 {} 解码时有损（含替换字符），已按只读打开：禁止写回；请先备份原文件并显式转换编码", probed_enc.name())
+            })
+        } else {
+            None
+        };
+        // 现有打开层（两类入口）把非空 lock_err 统一降为 Document.readonly 并提示；这里将编码风险并入该只读原因。
+        let lock_err = match (lock_err, encoding_err.clone()) {
+            (Some(lock), Some(enc)) => Some(format!("{lock}；{enc}")),
+            (Some(lock), None) => Some(lock),
+            (None, Some(enc)) => Some(enc),
+            (None, None) => None,
+        };
         Self {
             encoding: probed_enc,
             had_bom: probed_bom,
             newline: probed_nl,
             had_errors: probed_err,
+            encoding_err,
             wal: Some(wal),
             doc_key,
             lock,
@@ -258,10 +281,10 @@ impl DocIo {
             // 用户以为好了、一保存 `save()` 又把 WAL 删干净 —— 崩溃前的编辑就此消失（ST-03）。
             match w.replay(&io.doc_key, &text) {
                 Ok(rep) => {
-                    if !rep.text.is_empty() {
-                        io.replayed = rep.applied;
-                        text = rep.text;
-                    }
+                    // WAL-M02：空文本是合法恢复结果（全选删除后崩溃），不能以 text.is_empty() 判未重放。
+                    // Ok(rep) 时一律采用重放后的正文（含空串）并记录 applied；NoRecords 时 rep.text==原 text、applied=0 语义不变。
+                    text = rep.text;
+                    io.replayed = rep.applied;
                     // 整份 WAL 都是「已经落盘、只是没删掉」的记录：直接收摊，别再留着（DS-02）
                     if rep.applied == 0 && rep.skipped.is_empty() && rep.already_applied > 0 {
                         let _ = w.cleanup(&io.doc_key);
@@ -298,7 +321,8 @@ impl DocIo {
             match locks::LockManager::new(root).try_lock(rel) {
                 Ok(l) => {
                     self.lock = Some(l);
-                    self.lock_err = None;
+                    // 换锚成功只清锁错误；WAL-M03 编码只读原因必须继续保留。
+                    self.lock_err = self.encoding_err.clone();
                 }
                 Err(e) => {
                     // 换锚失败就降只读，别装作没事（写下去会和 agent 打架）
@@ -359,6 +383,15 @@ impl DocIo {
 
     /// 保存：按原编码 + 原换行写回，原子替换，然后清 WAL
     pub fn save(&mut self, path: &Path, text: &str) -> orditex_core::Result<()> {
+        // WAL-M03：未知/有损编码在打开时已降只读；即使 force_save/直接调用也在这里硬拒绝，原字节不动。
+        if let Some(reason) = &self.encoding_err {
+            return Err(orditex_core::OrditexError::read_only(format!("拒绝保存：{reason}")));
+        }
+        if self.encoding == TextEncoding::Unknown || self.had_errors {
+            return Err(orditex_core::OrditexError::read_only(
+                "拒绝保存：原文件编码未知或有损，写回会以替换字符覆盖原始字节；请先备份并显式转换编码",
+            ));
+        }
         // 外部改过就不写：让用户决定（覆盖 / 另存为 / 放弃）。
         // 之前 GUI 完全没有这个概念，一保存就把别人的改动盖掉（e2e-c K-02/K-06）。
         if let Some(prev) = self.disk_stamp {
@@ -437,7 +470,14 @@ impl DocIo {
             return false;
         }
         if let Some(w) = &self.wal {
-            let _ = w.sync(&self.doc_key);
+            if let Err(e) = w.sync(&self.doc_key) {
+                // SAFE-m01：idle fsync 失败不能当已落盘——保留 dirty 时间戳供下次重试并记录可见 WAL 错。
+                let msg = format!("WAL 空闲 fsync 失败（{e}）；数据仍在系统缓存，稍后重试，保存前会强制同步");
+                if self.wal_err.as_deref() != Some(msg.as_str()) {
+                    self.wal_err = Some(msg);
+                }
+                return false;
+            }
         }
         self.wal_dirty_since = None;
         true

@@ -261,6 +261,12 @@ impl Document {
     }
 
     pub fn save(&mut self) -> bool {
+        // STITCH-M03 最终兜底：拼接预览没有自己的磁盘正文，普通 save 绝不能把它当合并稿写出或清脏。
+        // 唯一合法写回路径是 Ctrl+S → stitch_save_to_sources（分摊到来源并各自原子保存）。
+        if self.stitch.is_some() {
+            self.save_error = Some("拼接预览不能直接保存为普通文件：请用 Ctrl+S 写回各来源，或先关闭预览。/ A stitched preview cannot be saved directly: use Ctrl+S to write back to its sources.".into());
+            return false;
+        }
         // 锁定 = 连保存都不做（docs/32 §四）：既然一个字都改不了，落盘只会把
         // "用户以为改过了"的错觉写进磁盘。解锁后才能存。
         if self.locked {
@@ -1545,10 +1551,15 @@ pub struct OrditexApp {
     pub spell_stamp: (usize, u64),
     /// 会话恢复开关（hot exit，由 config 派生）
     pub hot_exit: bool,
+    /// GUI-M01：一次经用户明确批准的退出令牌。仅保存/不保存/保存队列完成等获准路径可置真；
+    /// 每个原生 close_requested 在仍有未保存稿且无令牌时都必须 CancelClose。
+    pub close_approved_for_quit: bool,
     /// 清空用户数据危险确认是否打开（只清运行时标记；确认前绝不删除）。
     pub clear_confirm_open: bool,
     pub clear_error: Option<String>,
     pub clear_failed: Vec<std::path::PathBuf>,
+    /// 清空用户数据的安全执行计划：首次确认冻结目标，失败后只重试 pending 原目标；成功/明确取消才释放。
+    pub clear_plan: Option<crate::ui::clear_data::ClearPlan>,
     pub clear_partial: bool,
     pub clear_done_quit: bool,
     pub exit_on_clear: bool,
@@ -2434,9 +2445,11 @@ impl OrditexApp {
             ime_allowed_sent: false,
             ime_report_frames: 0,
             hot_exit: std::env::var("ORDITEX_NO_HOT_EXIT").is_err(),
+            close_approved_for_quit: false,
             clear_confirm_open: false,
             clear_error: None,
             clear_failed: Vec::new(),
+            clear_plan: None,
             clear_partial: false,
             clear_done_quit: false,
             exit_on_clear: true,
@@ -2525,6 +2538,7 @@ impl OrditexApp {
         let mut opened = 0usize;
         let arg_files_first = arg_files.first().cloned();
         let arg_files_last = arg_files.last().cloned();
+        let arg_files_requested: Vec<std::path::PathBuf> = arg_files.clone();
         // 非文本格式（epub/mobi/docx）不在这里内联构造，交给 open_any 的专门路径
         let mut deferred: Vec<std::path::PathBuf> = Vec::new();
         for path in arg_files {
@@ -2604,14 +2618,17 @@ impl OrditexApp {
             }
         }
         // 有工程就尝试恢复上次会话（hot exit）
+        let mut restored_from_session = 0usize;
         if app.hot_exit {
             if let Some(root) = project_arg.as_ref() {
-                let n = app.restore_session(root);
+                let n = app.restore_startup_session_with_requests(root, &arg_files_requested);
+                restored_from_session = n;
                 if n > 0 {
                     app.last_error = Some(format!("恢复了上次的 {n} 个标签"));
                 }
             }
         }
+        let _ = restored_from_session;
 
         let explicit_start = project_arg.is_some() || opened > 0 || demo_arg.is_some();
         if let Some(root) = project_arg {
@@ -2627,6 +2644,8 @@ impl OrditexApp {
                     if orditex_store::Project::create(&root, &title).is_ok() { p = crate::sidebar::build::open_project(&root); }
                 }
                 app.project = p;
+                // 启动时先开了显式文件/恢复会话，工程挂上后统一回填持久锁（PROJ-M02）。
+                app.refresh_project_lock_bindings();
                 app.sidebar.mode = Some(if app.project.is_some() { crate::sidebar::Mode::Binder } else { crate::sidebar::Mode::Files });
                 app.sidebar.expanded = Default::default();
                 app.sidebar.invalidate();
@@ -2907,9 +2926,11 @@ impl OrditexApp {
             ime_allowed_sent: false,
             ime_report_frames: 0,
             hot_exit: false,
+            close_approved_for_quit: false,
             clear_confirm_open: false,
             clear_error: None,
             clear_failed: Vec::new(),
+            clear_plan: None,
             clear_partial: false,
             clear_done_quit: false,
             exit_on_clear: false,
@@ -3459,6 +3480,9 @@ pub fn default_save_name(doc: &Document) -> String {
         crate::dialog::draw_close_confirm(ctx, self);
     }
 
+    /// 获准真正关闭主窗（仅供确认框的「不保存」等明确批准路径使用；一次性令牌）。
+    pub fn approve_close_once(&mut self) { self.close_approved_for_quit = true; }
+
     /// 保存队列：有路径的直接存，没路径的切到它再弹「另存为」，队列空了才执行关闭动作。
     pub fn process_save_queue(&mut self, ctx: &egui::Context) {
         if self.close_confirm.is_some() || self.awaiting_save.is_some() {
@@ -3472,7 +3496,7 @@ pub fn default_save_name(doc: &Document) -> String {
             self.close_victims.clear();
             match intent {
                 CloseIntent::Tabs => self.remove_tabs(&victims),
-                CloseIntent::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                CloseIntent::Quit => { self.close_approved_for_quit = true; ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                 // 拆窗那条路不走保存队列（见 `save_then_close_detached`）
                 CloseIntent::Detached(vid) => self.close_detached_windows(ctx, &[vid]),
                 // 拼接预览有自己的保存写回流程（stitch_prompt_save/discard），不进通用保存队列。
@@ -3621,6 +3645,8 @@ pub fn default_save_name(doc: &Document) -> String {
     }
 
     pub fn save_into_project(&mut self, dir: &std::path::Path) {
+        // STITCH-M03：菜单/命令「保存为项目」对拼接预览必须在任何写盘/切页前拒绝，保持 dirty 与可见引导。
+        if self.stitch_refuse_foreign_save("保存为项目") { return; }
         let name = {
             let t = self.doc().title.trim().to_string();
             if t.contains('.') { t } else { format!("{t}.md") }
@@ -3720,7 +3746,6 @@ pub fn default_save_name(doc: &Document) -> String {
             });
             return;
         }
-        self.stitch_reset_soft();
         let dir = dir.to_path_buf();
         let mut project = crate::sidebar::build::open_project(&dir);
         if project.is_none() {
@@ -3733,6 +3758,11 @@ pub fn default_save_name(doc: &Document) -> String {
                 Err(e) => self.last_error = Some(format!("建工程失败：{e}")),
             }
         }
+        if let Some(p) = project.as_ref() {
+            let new_root = p.root().to_path_buf();
+            if !self.prepare_project_switch(&new_root) { return; }
+        }
+        self.stitch_reset_soft();
         let was_project = self.project.is_some();
         self.project = project;
         if self.project.is_some() != was_project || self.project.is_some() { self.apply_view_prefs_for_current_mode(); }
@@ -3764,6 +3794,7 @@ pub fn default_save_name(doc: &Document) -> String {
                 self.ensure_blank_editing_doc();
             }
         }
+        self.refresh_project_lock_bindings();
         self.touch_recent();
     }
 
@@ -3819,10 +3850,7 @@ pub fn default_save_name(doc: &Document) -> String {
             return false;
         }
         match orditex_store::Project::open(dir) {
-            Ok(p) => {
-                self.attach_opened_project(p);
-                true
-            }
+            Ok(p) => self.attach_opened_project(p),
             Err(e) => {
                 self.last_error = Some(if zh { format!("打开工程失败：{e}") } else { format!("Could not open project: {e}") });
                 false
@@ -3830,17 +3858,48 @@ pub fn default_save_name(doc: &Document) -> String {
         }
     }
 
-    fn attach_opened_project(&mut self, p: orditex_store::Project) {
+    /// PROJ-M05：切入另一个工程前的事务性准备。新工程根之外的干净旧标签关闭；有未保存修改的旧稿或拆窗则拒绝切换并保留原状。
+    /// 同工程重开不清理。返回 true 才允许替换 `self.project`。同时清空侧栏 Files 浏览/前进历史/菜单/重命名/拖拽/确认等跨工程投影状态。
+    fn prepare_project_switch(&mut self, new_root: &std::path::Path) -> bool {
+        let same = self.project.as_ref().map(|p| p.root() == new_root).unwrap_or(false);
+        if same { return true; }
+        let zh = self.lang == Lang::Zh;
+        if !self.detached.is_empty() {
+            self.last_error = Some(if zh { "还有拆出的独立窗口：请先保存并关闭它们，再切换工程。当前工程与标签保持不变。".to_string() } else { "There are detached windows. Save and close them before switching projects; nothing was changed.".to_string() });
+            return false;
+        }
+        let dirty_foreign: Vec<String> = self.docs.iter().filter(|d| d.dirty && d.path.as_deref().map(|p| Self::rel_in_project(new_root, p).is_none()).unwrap_or(true)).map(|d| if d.title.is_empty() { if zh { "未命名".into() } else { "Untitled".into() } } else { d.title.clone() }).collect();
+        if !dirty_foreign.is_empty() {
+            self.last_error = Some(if zh { format!("无法切换工程：还有未保存的旧稿/草稿（{}）。请先保存或关闭它们；当前工程、标签与磁盘均未改动。", dirty_foreign.join("、")) } else { format!("Cannot switch projects while these old drafts have unsaved changes: {}. Save or close them first; nothing was changed.", dirty_foreign.join(", ")) });
+            return false;
+        }
+        // 事务前置全部通过：关闭不属于新工程根的干净旧标签/预览；只保留新根内的有效已开本。
+        self.docs.retain(|d| d.stitch.is_none() && d.path.as_deref().map(|p| Self::rel_in_project(new_root, p).is_some()).unwrap_or(false));
+        // attach/视觉偏好应用期间必须始终有活动 Document；空工程随后由 ensure_blank_editing_doc 换成工程内真实空白稿。
+        if self.docs.is_empty() { self.docs.push(Document::untitled(self.lang)); self.active = 0; } else { self.active = self.active.min(self.docs.len() - 1); }
+        self.last_active = usize::MAX;
+        self.sidebar.selected = None; self.sidebar.renaming = None; self.sidebar.rename_blurred = false; self.sidebar.rename_focused = false;
+        self.sidebar.last_click_key.clear(); self.sidebar.last_click_at = -10.0; self.sidebar.drag = None; self.sidebar.drag_ghost_rect = None;
+        self.sidebar.row_bar_hit = None; self.sidebar.row_icon_hit = None; self.sidebar.tail_pressed = None; self.sidebar.toast = None;
+        self.sidebar.scroll = 0.0; self.sidebar.menu = None; self.sidebar.menu_hits = None; self.sidebar.confirm = None; self.sidebar.confirm_hits = None;
+        self.sidebar.stitch_selected.clear(); self.sidebar.stitch_base = None; self.sidebar.stitch_badges.clear(); self.sidebar.stitch_notice = None;
+        self.sidebar.pending_rows = None; self.sidebar.rows.clear(); self.sidebar.row_hits.clear(); self.sidebar.tail_hits.clear();
+        self.sidebar.browse = None; self.sidebar.forward.clear();
+        true
+    }
+
+    fn attach_opened_project(&mut self, p: orditex_store::Project) -> bool {
         if self.stitch_dirty() {
             self.last_error = Some(if self.lang == Lang::Zh {
                 "拼接预览有未保存修改：请先保存（Ctrl+S）或关闭预览，再切换工程。".into()
             } else {
                 "The stitched preview has unsaved changes. Save (Ctrl+S) or close it before switching projects.".to_string()
             });
-            return;
+            return false;
         }
-        self.stitch_reset_soft();
         let root_dir = p.root().to_path_buf();
+        if !self.prepare_project_switch(&root_dir) { return false; }
+        self.stitch_reset_soft();
         let first_doc = p.docs().into_iter().find(|rel| !orditex_store::project::is_archived_path(rel) && root_dir.join(rel).is_file());
         let entering_project = self.project.is_none();
         self.project = Some(p);
@@ -3851,6 +3910,7 @@ pub fn default_save_name(doc: &Document) -> String {
         self.last_error = None;
         self.sidebar.browse = None;
         self.sidebar.forward.clear();
+        self.sidebar.selected = None;
         self.sidebar.mode = Some(crate::sidebar::Mode::Binder);
         self.sidebar.expanded.clear();
         self.sidebar.invalidate();
@@ -3864,7 +3924,9 @@ pub fn default_save_name(doc: &Document) -> String {
         } else {
             self.ensure_blank_editing_doc();
         }
+        self.refresh_project_lock_bindings();
         self.touch_recent();
+        true
     }
 
     /// 批 C：原生 pick_folder 返回父目录 P 后的入口。只校验父目录，自动命名/冲突确认均由应用处理，零误入旧目录。
@@ -3928,7 +3990,7 @@ pub fn default_save_name(doc: &Document) -> String {
         let title = project_title_from_folder(&path);
         let title = if title.is_empty() { if zh { "未命名工程".into() } else { "Untitled project".into() } } else { title };
         match orditex_store::Project::create(&path, &title) {
-            Ok(p) => { self.attach_opened_project(p); Ok(true) }
+            Ok(p) => { if self.attach_opened_project(p) { Ok(true) } else { let _ = std::fs::remove_dir_all(&path); Ok(false) } }
             Err(e) => { let _ = std::fs::remove_dir(&path); Err(if zh { format!("新建工程失败：{e}") } else { format!("Could not create project: {e}") }) }
         }
     }
@@ -3992,7 +4054,7 @@ pub fn default_save_name(doc: &Document) -> String {
             return;
         }
         match orditex_store::Project::create(&dir, &title) {
-            Ok(p) => self.attach_opened_project(p),
+            Ok(p) => { if !self.attach_opened_project(p) { let _ = std::fs::remove_dir_all(&dir); } },
             Err(e) => {
                 // 目标目录是本次 create_dir 成功新建的，创建失败时连同可能的半截 .orditex 元数据一并回滚，绝不碰旧目录。
                 let _ = std::fs::remove_dir_all(&dir);
@@ -4066,6 +4128,45 @@ pub fn default_save_name(doc: &Document) -> String {
         if let Ok(rel) = path.strip_prefix(&root) {
             let rel = rel.to_string_lossy().replace('\\', "/");
             doc.io.anchor_to_project(&root, &rel);
+        }
+        // PROJ-M02：打开即按持久 manifest 回填锁定态（不依赖本次是否点过锁定）。
+        let _ = self.bind_persisted_lock_to_doc(doc);
+    }
+
+    /// 路径相对工程根（`/` 分隔）；直接前缀失败时对两侧 canonicalize 再试，处理大小写/短长路径。
+    pub(crate) fn rel_in_project(root: &std::path::Path, path: &std::path::Path) -> Option<String> {
+        if let Ok(rel) = path.strip_prefix(root) { return Some(rel.to_string_lossy().replace('\\', "/")); }
+        let cr = std::fs::canonicalize(root).ok()?; let cp = std::fs::canonicalize(path).ok()?;
+        cp.strip_prefix(&cr).ok().map(|r| r.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// PROJ-M02：给单个新打开/恢复的 Document 回填持久锁。工程已打开且路径在根内直接用内存 manifest；
+    /// 纯文件模式或拆出恢复没有 project 时，从该文件所属工程磁盘 manifest 读取（不创建工程）。
+    pub fn bind_persisted_lock_to_doc(&self, doc: &mut Document) -> bool {
+        let Some(path) = doc.path.clone() else { return false };
+        if let Some(p) = self.project.as_ref() {
+            if let Some(rel) = Self::rel_in_project(p.root(), &path) { doc.locked = p.is_locked(&rel); return true; }
+        }
+        if let Some(root) = find_project_root(&path) {
+            if let Some(rel) = Self::rel_in_project(&root, &path) {
+                if let Ok(p) = orditex_store::Project::open(&root) { doc.locked = p.is_locked(&rel); return true; }
+            }
+        }
+        false
+    }
+
+    /// 按当前工程 manifest 重新同步所有 doc/detached 的持久锁（会话恢复、工程切换后调用）。
+    pub fn refresh_project_lock_bindings(&mut self) {
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else { return };
+        for d in self.docs.iter_mut() {
+            if let Some(rel) = d.path.as_deref().and_then(|p| Self::rel_in_project(&root, p)) {
+                if let Some(p) = self.project.as_ref() { d.locked = p.is_locked(&rel); }
+            }
+        }
+        for w in self.detached.iter_mut() {
+            if let Some(rel) = w.doc.path.as_deref().and_then(|p| Self::rel_in_project(&root, p)) {
+                if let Some(p) = self.project.as_ref() { w.doc.locked = p.is_locked(&rel); }
+            }
         }
     }
 
@@ -4214,6 +4315,9 @@ pub fn default_save_name(doc: &Document) -> String {
             if d.stitch.is_some() {
                 continue;
             }
+            // PROJ-M05：会话只能记录属于当前工程根的有效本；旧工程/外部标签与无路径孤稿绝不写进新工程会话。
+            let Some(dpath) = d.path.as_ref() else { continue; };
+            if Self::rel_in_project(&root, dpath).is_none() { continue; }
             let len = d.buffer.len_bytes();
             let dirty = d.dirty;
             // 草稿只在 dirty 且不太大时存（会话文件不能爆）
@@ -4258,6 +4362,23 @@ pub fn default_save_name(doc: &Document) -> String {
     }
 
     /// 启动时尝试恢复上次会话。返回恢复了几个标签。
+    /// PROJ-M06：启动时先按旧会话恢复，再把显式请求的文件逐个补开（已在恢复集合里则复用），
+    /// 返回恢复的会话标签数。调用方之后仍以请求文件为最终焦点，旧会话不可能覆盖它。
+    pub fn restore_startup_session_with_requests(&mut self, root: &std::path::Path, requested: &[std::path::PathBuf]) -> usize {
+        let n = self.restore_session(root);
+        if n == 0 { return n; }
+        for p in requested {
+            let ext = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+            if matches!(ext.as_str(), "epub" | "mobi" | "docx") { continue; } // 非文本由启动后的 open_any 专路处理
+            let want = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            let already = self.docs.iter().position(|d| d.path.as_ref().map(|q| std::fs::canonicalize(q).map(|c| c == want).unwrap_or(*q == want)).unwrap_or(false));
+            if already.is_none() && p.is_file() { self.open_file_tab_raw(p.clone()); }
+            if let Some(i) = self.docs.iter().position(|d| d.path.as_ref().map(|q| std::fs::canonicalize(q).map(|c| c == want).unwrap_or(*q == want)).unwrap_or(false)) { self.active = i; }
+        }
+        self.refresh_project_lock_bindings();
+        n
+    }
+
     pub fn restore_session(&mut self, root: &std::path::Path) -> usize {
         let Some(sess) = crate::session::load(root, std::process::id()) else { return 0 };
         if let Some(g) = sess.detached_geom {
@@ -4274,6 +4395,8 @@ pub fn default_save_name(doc: &Document) -> String {
             let path = std::path::PathBuf::from(&t.path);
             // 旧会话可能保存了空的欢迎占位稿：工程恢复时跳过，避免同名幽灵标签回到欢迎页。
             if t.path.is_empty() { continue; }
+            // PROJ-M05：旧版本可能把别的工程/外部路径写进本工程会话；恢复时按当前根校验，不属于的有效本不注回。
+            if Self::rel_in_project(root, &path).is_none() { continue; }
             let mut doc = if false {
                 Document::untitled(self.lang)
             } else {
@@ -4348,6 +4471,7 @@ pub fn default_save_name(doc: &Document) -> String {
                 format!("Restored unsaved drafts for {restored_drafts} tab(s) (Ctrl+Z to undo, Ctrl+S to overwrite)")
             });
         }
+        self.refresh_project_lock_bindings();
         n
     }
 
@@ -5285,6 +5409,8 @@ pub fn default_save_name(doc: &Document) -> String {
     }
 
     fn save_as(&mut self, ctx: &egui::Context) {
+        // STITCH-M03：任何普通另存为入口都先拒绝拼接预览，不弹另存对话框、不改路径、不写文件、不清脏。
+        if self.stitch_refuse_foreign_save("另存为") { return; }
         let name = Self::default_save_name(self.doc());
         self.arm_save_as();
         crate::dialog::spawn_save_as(ctx.clone(), Some(name));
@@ -5639,6 +5765,11 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 同上，但把新窗口的视口 id 交回去（拖拽甩出要拿它让窗口跟着光标走）。
     pub fn detach_tab_ex(&mut self, i: usize) -> Option<egui::ViewportId> {
         if i >= self.docs.len() {
+            return None;
+        }
+        // CARD-M01：拼接预览是专用多来源+基线指纹+写回流程，不得放入通用拆窗生命周期（否则保存变普通另存为、丢弃/关闭语义丢失）。
+        if self.docs[i].stitch.is_some() {
+            self.last_error = Some(if self.lang == Lang::Zh { "拼接预览不能拆成独立窗口；请先保存到来源、结束预览后再拆出普通文档。".to_string() } else { "A stitched preview cannot be detached. Save it back to its sources or finish the preview first.".to_string() });
             return None;
         }
         if std::env::var("ORDITEX_DETACH_PROCESS").is_ok() {
@@ -6456,7 +6587,8 @@ pub fn default_save_name(doc: &Document) -> String {
         );
         add(self.inspector_open, ModalLayer::Inspector);
         // 旧只读合集连续预览入口已退役（换为侧栏 Ctrl+多选的可编辑拼接预览）；collection 字段/模块仅兼容保留，不再入栈。
-        add(self.board_open, ModalLayer::Corkboard);
+        // 卡片 L2 只属于主窗激活文档；拆出窗口始终是普通编辑器/专用拼接流，不抢键盘。
+        add(self.board_open && !self.in_child, ModalLayer::Corkboard);
         // 产品简化批三：人物与设定（提及表）UI 已撤，永不进入模态栈。
         add(self.replace_open, ModalLayer::Replace);
         add(self.stats_open, ModalLayer::Stats);
@@ -6673,7 +6805,7 @@ pub fn default_save_name(doc: &Document) -> String {
         // 真机验收补丁：轮询的是**全局**按键状态，必须确认 orditex 自己是前台窗口，
         // 否则用户在别的程序里 Ctrl+V 贴图也会被这里插进 orditex 当前文档。
         let orditex_focused = ctx.input(|i| i.focused);
-        if orditex_focused && !self.palette_open && !self.find_open && self.sidebar.renaming.is_none() && !self.board_open && self.doc().editable() {
+        if orditex_focused && !self.palette_open && !self.find_open && self.sidebar.renaming.is_none() && !(self.board_open && !self.in_child) && self.doc().editable() {
             let (v_down, ctrl_down) = crate::win::v_pressed_with_ctrl();
             if v_down && !self.clip_v_down && ctrl_down {
                 let _ = self.paste_clipboard_image();
@@ -6914,8 +7046,8 @@ pub fn default_save_name(doc: &Document) -> String {
             hit
         });
         if cycle_mode && !self.palette_open {
-            self.record_scroll_anchor();
-            self.render_mode = self.render_mode.next();
+            // UI-M02：Ctrl+M 与菜单/状态栏走同一个 cycle_render_mode（记录锚点、写当前模式组、持久化）。
+            self.cycle_render_mode();
         }
         if ctrl_lang {
             self.lang = self.lang.toggled();
@@ -6951,6 +7083,8 @@ impl OrditexApp {
     pub fn draw_window(&mut self, ctx: &egui::Context, mode: WinMode) {
         let main = mode == WinMode::Main;
         self.in_child = !main;
+        // CARD-M01：卡片工作视图只作用于主窗；拆出的立即视口即使主窗 board_open 仍画自己的编辑器。
+        let card_mode = self.board_open && main;
         // 浮层（查找/命令面板/首选项）**跟着焦点窗口走**：在子窗口里按 Ctrl+F，
         // 面板就该出现在子窗口里。没有窗口有焦点时（鼠标在别的程序上）主窗口兜底。
         let focused = ctx.input(|i| i.focused);
@@ -6958,6 +7092,10 @@ impl OrditexApp {
         // 子窗口也要吃快捷键：`handle_shortcuts` 用的是**这个视口**的输入队列，
         // 所以每个窗口各调一次不会互相抢（Ctrl+S 在哪个窗口按都在哪个窗口生效）。
         if !main {
+            // CARD-M01：拆出的立即视口有自己的输入队列与主人。不能沿用主窗本帧已结算的 last_key_owner
+            // （主窗卡片开着时那是 Corkboard，会把子窗文本/快捷键错误交给 board_handle_keys 吞掉）。
+            // in_child=true 下 modal_stack 不含主窗 Corkboard，重新结算后子窗始终由自己的编辑器/专用流处理。
+            self.key_frame_begin(ctx);
             self.handle_shortcuts(ctx);
         }
         ui::titlebar::draw(ctx, self, !main);
@@ -6965,7 +7103,7 @@ impl OrditexApp {
         // 极简欢迎页：起页像纯文本编辑器一样干净——不展开侧栏/把手、工具栏、标签栏、状态栏。
         let welcome_now = {
             use orditex_core::TextBuffer;
-            main && self.doc().show_welcome && self.doc().buffer.len_bytes() == 0 && !self.palette_open && !self.board_open
+            main && self.doc().show_welcome && self.doc().buffer.len_bytes() == 0 && !self.palette_open && !card_mode
         };
         if main && self.sidebar_open && !welcome_now {
             // 可拖拽改宽度：**不能**用 `exact_width`（它会覆盖拖拽结果），
@@ -7006,10 +7144,10 @@ impl OrditexApp {
                 let welcome = welcome_now;
                 // 拆出去的窗口没有标签栏（它只显示一份文档）
                 // 卡片是编辑器同级 L2 主视图：不画文档标签栏（含侧栏开合/+/指示点），中栏全高；正文/欢迎态照旧。
-                let tabs_h = if main && !welcome && !self.board_open { theme::TAB_BAR_H } else { 0.0 };
+                let tabs_h = if main && !welcome && !card_mode { theme::TAB_BAR_H } else { 0.0 };
                 let tabs_rect = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), tabs_h));
                 // P3c：卡片/大纲占中栏时，格式工具栏（B/I/S…）对隐藏的正文没有意义，让出高度；视图切换在顶栏常显。
-                let tb_h = if self.toolbar_open && !welcome && !self.board_open { theme::TOOLBAR_H } else { 0.0 };
+                let tb_h = if self.toolbar_open && !welcome && !card_mode { theme::TOOLBAR_H } else { 0.0 };
                 let toolbar_rect = egui::Rect::from_min_size(
                     egui::pos2(full.left(), tabs_rect.bottom()),
                     egui::vec2(full.width(), tb_h),
@@ -7018,7 +7156,7 @@ impl OrditexApp {
                     egui::pos2(full.left(), tabs_rect.bottom() + tb_h),
                     egui::pos2(full.right(), status_rect.top()),
                 );
-                if main && !welcome && !self.board_open {
+                if main && !welcome && !card_mode {
                     ui::tabs::draw(ui, tabs_rect, self);
                 }
                 if tb_h > 0.0 {
@@ -7028,7 +7166,7 @@ impl OrditexApp {
                 // welcome::draw 返回 false = 刚敲了字，本帧立刻接着画编辑区，输入不丢。
                 let stay_welcome = welcome && ui::welcome::draw(ui, editor_rect, self);
                 if !stay_welcome {
-                    if self.board_open {
+                    if card_mode {
                         // P3c：卡片墙 / 大纲表是中栏 L2 工作视图，占用正文编辑器自己的矩形（不是浮层）。
                         crate::ui::corkboard::draw_in(ui, editor_rect, self);
                     } else {
@@ -7082,7 +7220,12 @@ impl eframe::App for OrditexApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.ui(ctx);
+        // IME 是每窗口独立的：主窗 UI 期间显式绑定主窗 HWND；拆窗各自在绘制闭包内绑定。
+        let root_hwnd = self.main_hwnd_now();
+        {
+            let _ime_scope = crate::ime::enter_target(root_hwnd);
+            self.ui(ctx);
+        }
         // 拆出去的窗口：同一进程、同一个 GL 上下文，只是多一个原生窗口
         self.draw_detached_windows(ctx);
         if self.clear_done_quit && self.exit_on_clear { std::process::exit(0); }
@@ -7241,7 +7384,9 @@ impl OrditexApp {
                     }
                 }
             }
+            let detached_hwnd = self.child_hwnd.iter().find(|(v, _)| *v == vid).map(|(_, h)| *h).unwrap_or(0);
             ctx.show_viewport_immediate(vid, builder, |cctx, _class| {
+                let _ime_scope = crate::ime::enter_target(detached_hwnd);
                 if let Some(r) = cctx.input(|i| i.viewport().outer_rect) {
                     self.detached_geom = Some([r.min.x, r.min.y, r.width(), r.height()]);
                     self.child_rects.push((vid, r));
@@ -8116,32 +8261,27 @@ impl OrditexApp {
                 let _ = writeln!(f, "t={fps:.1} galleys={galleys}");
             }
         }
-        // 关窗口前先问（有没保存的修改时）。eframe 会真的关，所以要 CancelClose。
-        // 拆出去的文档也在这条路上：先收回来，脏文档才问得到、会话才存得下。
-        if ctx.input(|i| i.viewport().close_requested()) && !self.detached.is_empty() {
-            self.merge_detached_back();
-        }
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.close_confirm.is_none()
-            && self.pending_intent.is_none()
-        {
-            let dirty: Vec<usize> = self
-                .docs
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| d.dirty && !d.readonly)
-                .map(|(i, _)| i)
-                .collect();
-            if !dirty.is_empty() {
+        // GUI-M01 退出确认：原生 close_requested 可以反复到达（第二次点 X / 拆窗确认或另存为未决时再点）。
+        // 只有显式一次批准令牌才放行；任何在途确认/保存/拆窗优先，重复请求一律 CancelClose 且不改已有确认。
+        // 只有第一下未经批准的新退出请求才把拆窗收回主窗，之后才可统一询问脏稿。
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.close_approved_for_quit {
+                self.close_approved_for_quit = false; // 一次性令牌交还 eframe 真正关闭；后续若仍存活必须重新获准
+            } else if self.close_confirm.is_some() || self.pending_intent.is_some() || self.awaiting_save.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if dirty.iter().any(|&i| self.docs[i].stitch.is_some()) {
-                    // 关窗时若有脏的拼接预览：先走专用「写回来源 / 不保存 / 取消」三选一。
-                    self.stitch_pending = Some(crate::stitch::StitchPending::Quit);
-                    self.close_confirm = Some(CloseIntent::StitchLeave);
-                    self.stitch_confirm_hits = crate::stitch::StitchConfirmHits::default();
-                } else {
-                    self.close_victims = dirty;
-                    self.close_confirm = Some(CloseIntent::Quit);
+            } else {
+                if !self.detached.is_empty() { self.merge_detached_back(); }
+                let dirty: Vec<usize> = self.docs.iter().enumerate().filter(|(_, d)| d.dirty && !d.readonly).map(|(i, _)| i).collect();
+                if !dirty.is_empty() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    if dirty.iter().any(|&i| self.docs[i].stitch.is_some()) {
+                        self.stitch_pending = Some(crate::stitch::StitchPending::Quit);
+                        self.close_confirm = Some(CloseIntent::StitchLeave);
+                        self.stitch_confirm_hits = crate::stitch::StitchConfirmHits::default();
+                    } else {
+                        self.close_victims = dirty;
+                        self.close_confirm = Some(CloseIntent::Quit);
+                    }
                 }
             }
         }

@@ -322,8 +322,22 @@ fn decode_utf16(body: &[u8], le: bool) -> (String, bool) {
 
 /// 编码为字节（`include_bom` 只对 UTF-8/UTF-16 有意义）。
 pub fn encode(text: &str, encoding: TextEncoding, include_bom: bool) -> Result<Vec<u8>> {
+    // SAFE：未知编码绝不静默按 UTF-8 写回（那会把原字节里的非法序列永久替换成 U+FFFD）。
+    if encoding == TextEncoding::Unknown {
+        return Err(OrditexError::read_only(
+            "原文件编码未知/有损，拒绝编码写回以免替换字符覆盖原始字节；请先显式备份原文件并转换编码",
+        ));
+    }
+    // SAFE：除纯 UTF-8 外，已识别但解码有损的文本会带 U+FFFD；按原编码回写会把替换字符固化。
+    // 合法纯 UTF-8 中若本来就有 U+FFFD 不受影响（见下分支）。
+    if encoding != TextEncoding::Utf8 && text.contains('\u{FFFD}') {
+        return Err(OrditexError::read_only(
+            "文本含解码替换字符 U+FFFD（编码有损），拒绝写回覆盖原文件；原始字节已保留，请先备份并显式转换",
+        ));
+    }
     match encoding {
-        TextEncoding::Utf8 | TextEncoding::Unknown | TextEncoding::Utf8Bom => {
+        TextEncoding::Unknown => unreachable!("rejected above"),
+        TextEncoding::Utf8 | TextEncoding::Utf8Bom => {
             let mut out = Vec::with_capacity(text.len() + 3);
             if include_bom || encoding == TextEncoding::Utf8Bom {
                 out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
@@ -332,7 +346,6 @@ pub fn encode(text: &str, encoding: TextEncoding, include_bom: bool) -> Result<V
             Ok(out)
         }
         TextEncoding::Utf16Le | TextEncoding::Utf16Be => {
-            // 手写 UTF-16 编码：编码器行为完全可控（BOM 只由 include_bom 决定）。
             let le = encoding == TextEncoding::Utf16Le;
             let mut out = Vec::with_capacity(text.len() * 2 + 2);
             if include_bom {
@@ -428,4 +441,43 @@ mod tests {
         assert_eq!(r.encoding, TextEncoding::Unknown);
         assert_eq!(r.action, EncodingAction::Unsupported);
     }
+
+    #[test]
+    fn unknown_and_lossy_encodings_refuse_editable_writeback() {
+        // 报告里的未知二进制样本：decode 只能给出 lossy 文本；encode 必须拒绝，不得按 UTF-8 覆盖原字节。
+        let raw = [0x00u8, 0xFF, 0xFE, 0x80, 0x81, 0x82, 0x00];
+        let d = decode(&raw);
+        assert_eq!(d.encoding, TextEncoding::Unknown);
+        assert!(d.had_errors && d.text.contains('\u{FFFD}'));
+        let before = raw.to_vec();
+        let e = encode(&d.text, d.encoding, d.had_bom).unwrap_err();
+        assert_eq!(e.code, orditex_core::ErrCode::ReadOnly, "{e}");
+        assert!(e.message.contains("未知") || e.message.contains("拒绝"));
+        assert_eq!(raw.to_vec(), before, "拒绝发生在编码阶段，调用方无字节可写，原字节保持");
+
+        // 已识别编码但解码有损：UTF-8 BOM 后接非法 0xFF → 带 U+FFFD；按 Utf8Bom 回写会固化替换字符，必须拒绝。
+        let bad_utf8 = [0xEFu8, 0xBB, 0xBF, b'a', 0xFF, b'b'];
+        let d8 = decode(&bad_utf8);
+        assert_eq!(d8.encoding, TextEncoding::Utf8Bom);
+        assert!(d8.had_errors && d8.text.contains('\u{FFFD}'));
+        let e = encode(&d8.text, d8.encoding, d8.had_bom).unwrap_err();
+        assert_eq!(e.code, orditex_core::ErrCode::ReadOnly, "{e}");
+        assert!(e.message.contains("U+FFFD") || e.message.contains("有损"));
+
+        // UTF-16 孤立代理项 → replacement char；回写同样拒绝。
+        let bad_u16 = [0xFFu8, 0xFE, 0x00, 0xD8];
+        let d16 = decode(&bad_u16);
+        assert_eq!(d16.encoding, TextEncoding::Utf16Le);
+        assert!(d16.had_errors && d16.text.contains('\u{FFFD}'));
+        assert_eq!(encode(&d16.text, d16.encoding, d16.had_bom).unwrap_err().code, orditex_core::ErrCode::ReadOnly);
+
+        // 合法纯 UTF-8 本来就含 U+FFFD 字符不算解码损失，仍可正常写回。
+        assert_eq!(encode("原文\u{FFFD}保留", TextEncoding::Utf8, false).unwrap(), "原文\u{FFFD}保留".as_bytes());
+        // 健康 GBK/UTF-16 正常往返不受影响。
+        let gbk = encode("第一章海风", TextEncoding::Gbk, false).unwrap();
+        assert_eq!(decode(&gbk).text, "第一章海风");
+        let u16le = encode("海风", TextEncoding::Utf16Le, true).unwrap();
+        assert_eq!(decode(&u16le).text, "海风");
+    }
+
 }

@@ -11,6 +11,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use orditex_core::layout::doc_slug;
 use orditex_core::{OrditexError, Result};
@@ -22,6 +23,46 @@ use crate::util::{ensure_dir, io_error, join_rel, normalize_rel, read_bytes};
 
 /// 接管令牌的有效期：拿着令牌的进程崩了，超过这个时间就让别人重试。
 pub(crate) const CLAIM_TTL: Duration = Duration::from_secs(30);
+
+static LOCK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 原子发布完整锁记录：先写同目录唯一临时文件 → flush → fsync 全部内容 → 无覆盖地原子发布到 `.lock`。
+/// 不再 `create_new(.lock)` 后分步写内容，因此任何竞争进程只会看到「不存在」或「完整记录」，
+/// 不会看到空/半截锁而被误判 pid=0 死锁抢占。临时文件失败一律清理；绝不覆盖已存在锁。
+fn publish_lock_file(path: &Path, json: &[u8]) -> Result<bool> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "doc.lock".into());
+    let n = LOCK_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp = dir.join(format!(".{fname}.{}.{}.tmp", std::process::id(), n));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(json)?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_error(&tmp, e));
+    }
+    // std::fs::rename 在 Windows 也可能替换既有目标；这里统一用 hard_link 的
+    // 「目标存在即 AlreadyExists」原子无覆盖发布，发布的是已经 fsync 的完整同一文件，再删临时名。
+    let publish = std::fs::hard_link(&tmp, path).map(|_| ());
+    match publish {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(false)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(io_error(path, e))
+        }
+    }
+}
 
 /// 默认「锁太旧」阈值：超过它就认为持有者已经不在了（崩溃没清理的情况）。
 pub const DEFAULT_STALE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
@@ -168,16 +209,9 @@ impl LockManager {
             .map_err(|e| OrditexError::general(format!("锁序列化失败: {e}")))?;
         json.push(b'\n');
 
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                f.write_all(&json).map_err(|e| io_error(&path, e))?;
-                f.flush().map_err(|e| io_error(&path, e))?;
-                // fsync：崩溃后锁文件必须真实存在，否则会出现两个写者。
-                f.sync_all().map_err(|e| io_error(&path, e))?;
-                drop(f);
-                Ok(DocLock { manager: self.clone(), doc, info, released: false })
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        match publish_lock_file(&path, &json) {
+            Ok(true) => Ok(DocLock { manager: self.clone(), doc, info, released: false }),
+            Ok(false) => {
                 let holder = self.read(&doc).unwrap_or(None);
                 // 持有者已经不在了（崩溃 / 被强杀）→ 接管，别让用户手工删锁文件。
                 // 复用 `steal_if_stale`：它按 pid 死活 + 年龄判定；年龄给得很宽
@@ -202,7 +236,7 @@ impl LockManager {
                     "文档 {doc} 正被另一个写者持有（{who}）：等它保存并让出，或在那边执行 doc.close 释放",
                 )))
             }
-            Err(e) => Err(io_error(&path, e)),
+            Err(e) => Err(e),
         }
     }
 
@@ -212,14 +246,15 @@ impl LockManager {
             return Ok(None);
         }
         let bytes = read_bytes(&path)?;
-        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-            return Ok(Some(LockInfo { pid: 0, ts: String::new(), doc: normalize_rel(doc), pid_start: None }));
+        if bytes.is_empty() || bytes.iter().all(|b| b.is_ascii_whitespace()) || serde_json::from_slice::<LockInfo>(&bytes).is_err() {
+            // LOCK-M01：空/残缺锁文件绝不当成 pid=0 死锁自动抢占（可能只是旧实现发布到一半）。
+            // 现在发布端已原子化，若磁盘仍出现损坏/空锁，只可能是异常残留：保留原文件、明确报错，由用户核对清理。
+            return Err(OrditexError::locked(format!(
+                "锁文件损坏或为空，无法确认持有者，不自动抢占：{}（核对无写者后可手动移除）",
+                path.display()
+            )));
         }
-        match serde_json::from_slice::<LockInfo>(&bytes) {
-            Ok(info) => Ok(Some(info)),
-            // 写锁的进程刚好被杀：内容不完整。按 pid 0（= 死）处理，可被抢占。
-            Err(_) => Ok(Some(LockInfo { pid: 0, ts: String::new(), doc: normalize_rel(doc), pid_start: None })),
-        }
+        Ok(serde_json::from_slice::<LockInfo>(&bytes).ok())
     }
 
     pub fn is_held(&self, doc: &str) -> Result<bool> {
@@ -283,16 +318,8 @@ impl LockManager {
             let mut json = serde_json::to_vec(&mine)
                 .map_err(|e| OrditexError::general(format!("锁序列化失败: {e}")))?;
             json.push(b'\n');
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => {
-                    f.write_all(&json).map_err(|e| io_error(&path, e))?;
-                    f.flush().map_err(|e| io_error(&path, e))?;
-                    f.sync_all().map_err(|e| io_error(&path, e))?;
-                    Ok(true)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(io_error(&path, e)),
-            }
+            // 同样用「临时完整文件 → fsync → 原子无覆盖发布」，不留空锁窗口。
+            publish_lock_file(&path, &json)
         })();
         let _ = std::fs::remove_file(&claim);
         result
@@ -342,12 +369,8 @@ impl LockManager {
                 continue;
             }
             let Ok(bytes) = read_bytes(&path) else { continue };
-            let info = serde_json::from_slice::<LockInfo>(&bytes).unwrap_or(LockInfo {
-                pid: 0,
-                ts: String::new(),
-                doc: path.display().to_string(),
-                pid_start: None,
-            });
+            // 空/残缺锁文件不是「死锁证据」：跳过并保留，绝不自动删。
+            let Ok(info) = serde_json::from_slice::<LockInfo>(&bytes) else { continue };
             if is_stale(&info, now, stale_after) {
                 let doc = if info.doc.is_empty() { path.display().to_string() } else { info.doc.clone() };
                 remove_file(&path)?;
@@ -660,14 +683,58 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_lock_file_is_treated_as_dead() {
+    fn corrupt_or_empty_lock_is_preserved_and_never_reclaimed() {
         let dir = tmpdir("corrupt");
         let lm = LockManager::new(&dir);
         std::fs::create_dir_all(lm.dir()).unwrap();
-        std::fs::write(lm.path_for("a.md"), b"{\"pid\":12").unwrap();
-        let info = lm.read("a.md").unwrap().unwrap();
-        assert_eq!(info.pid, 0);
-        assert!(lm.steal_if_stale("a.md", Duration::from_secs(3600)).unwrap());
+        for bytes in [b"{\"pid\":12".as_slice(), b"".as_slice(), b"   \n".as_slice()] {
+            std::fs::write(lm.path_for("a.md"), bytes).unwrap();
+            let err = lm.read("a.md").unwrap_err();
+            assert_eq!(err.code, orditex_core::ErrCode::Locked);
+            assert!(lm.steal_if_stale("a.md", Duration::from_secs(3600)).is_err(), "残缺锁不可自动抢占");
+            assert!(lm.try_lock("a.md").is_err(), "残缺锁挡住新写者，等待人工核对");
+            assert_eq!(std::fs::read(lm.path_for("a.md")).unwrap(), bytes, "残缺证据原样保留");
+            assert!(lm.sweep_stale(Duration::from_secs(0)).unwrap().is_empty(), "sweep 不删残缺锁");
+            assert_eq!(std::fs::read(lm.path_for("a.md")).unwrap(), bytes);
+        }
+        remove_dir_all_force(&dir);
+    }
+
+    /// LOCK-M01 并发：多线程同时抢同一把锁，恰好一个成功；持锁期间锁文件从第一可见瞬间就是完整记录，
+    /// 不存在空文件窗口；落败者全部 Locked；释放后可再次唯一成功，且无临时文件残留。
+    #[test]
+    fn concurrent_try_lock_is_single_writer_and_never_publishes_empty_file() {
+        let dir = tmpdir("concurrent");
+        let lm = LockManager::new(&dir);
+        for round in 0..40 {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(12));
+            let mut threads = Vec::new();
+            for _ in 0..12 {
+                let lm2 = lm.clone();
+                let b = barrier.clone();
+                let doc = format!("race-{round}.md");
+                threads.push(std::thread::spawn(move || {
+                    b.wait();
+                    lm2.try_lock(&doc)
+                }));
+            }
+            let mut held = Vec::new();
+            let mut locked_errs = 0;
+            for t in threads {
+                match t.join().unwrap() {
+                    Ok(l) => held.push(l),
+                    Err(e) => { assert_eq!(e.code, orditex_core::ErrCode::Locked, "{e}"); locked_errs += 1; }
+                }
+            }
+            assert_eq!(held.len(), 1, "round {round}: 单写者必须恰好一个赢家，实际 {}，落败 {locked_errs}", held.len());
+            assert_eq!(locked_errs, 11);
+            let doc = format!("race-{round}.md");
+            let bytes = std::fs::read(lm.path_for(&doc)).unwrap();
+            assert!(serde_json::from_slice::<LockInfo>(&bytes).is_ok(), "持锁文件在任意可读时刻都已是完整 JSON");
+            drop(held);
+            let leftovers: Vec<_> = std::fs::read_dir(lm.dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+            assert!(leftovers.is_empty(), "临时锁文件应全部清理：{leftovers:?}");
+        }
         remove_dir_all_force(&dir);
     }
 }

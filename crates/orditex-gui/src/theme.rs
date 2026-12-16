@@ -875,6 +875,17 @@ pub fn selection_overlay() -> Color32 {
 }
 
 /// 两色混合（t=0 -> a，t=1 -> b）。专注模式的降明度也走它，别在调用点写死色值。
+/// Theme-owned RGBA constructor for translucent ink/borders and color-math tests.
+pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 { Color32::from_rgba_unmultiplied(r, g, b, a) }
+/// Same RGB hue, explicit alpha (unmultiplied color -> premultiplied Color32).
+pub fn alpha(c: Color32, a: u8) -> Color32 { Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a) }
+/// Premultiplied-channel color interpolation including alpha, owned by the palette layer.
+pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_premultiplied(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()), ch(a.a(), b.a()))
+}
+
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let f = |x: u8, y: u8| -> u8 {

@@ -139,7 +139,7 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut OrditexApp) {
                     if page != 1 { clear_font_menu(ctx); }
                     // ---- 内容区：只滚当前页；标题/分类/底栏固定 ----
                     let frame_inner_max = max_h - 32.0;
-                    let content_max_h = (frame_inner_max - 24.0 - 8.0 - tabs_h - 8.0 - 8.0 - 28.0).max(60.0);
+                    let content_max_h = (frame_inner_max - 24.0 - 8.0 - tabs_h - 8.0 - 8.0 - 50.0).max(60.0);
                     egui::ScrollArea::vertical()
                         .id_salt("f43_prefs_content")
                         .auto_shrink([false, true])
@@ -155,7 +155,7 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut OrditexApp) {
                         });
                     ui.add_space(8.0);
 
-                    // ---- 底栏：保存 / 恢复默认 / 配置路径（所有页共用） -----------------------------------
+                    // ---- 底栏：保存 / 恢复默认；配置路径单独一行、限宽省略、可选中复制、悬停看完整路径 ----
                     ui.horizontal(|ui| {
                         if ui.button(if zh { "保存" } else { "Save" }).clicked() {
                             app.persist_config();
@@ -166,6 +166,7 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut OrditexApp) {
                             app.config.lang = keep_lang;
                             app.zoom = app.config.zoom;
                             app.hot_exit = app.config.hot_exit != HotExit::Off;
+                            app.apply_view_prefs_for_current_mode();
                             // P5：恢复默认也要把运行时主题/明暗/外观草稿一起复位（以前只改 config，屏幕不变到重启）。
                             crate::ui::appearance::clear_state(ctx);
                             theme::set_mode(app.config.theme_mode());
@@ -176,14 +177,21 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut OrditexApp) {
                             page = 0;
                             changed = true;
                         }
-                        ui.label(
-                            egui::RichText::new(
-                                crate::config::Config::path().map(|p| p.display().to_string()).unwrap_or_default(),
-                            )
-                            .size(10.5)
-                            .color(theme::ink_faint()),
-                        );
                     });
+                    ui.add_space(3.0);
+                    let full_path = crate::config::Config::path().map(|p| p.display().to_string()).unwrap_or_default();
+                    if !full_path.is_empty() {
+                        ui.allocate_ui_with_layout(egui::vec2(inner_w, 16.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            let resp = ui.add(
+                                egui::Label::new(egui::RichText::new(&full_path).size(10.5).color(theme::ink_faint()))
+                                    .truncate()
+                                    .selectable(true),
+                            );
+                            resp.on_hover_text(full_path.clone());
+                        });
+                    }
                 });
         });
 

@@ -51,6 +51,33 @@ fn replace_file(_dest: &Path, _tmp: &Path) -> bool {
     false
 }
 
+/// 把已 fsync 的临时文件发布到目标。已存在时：Windows 只允许 `ReplaceFileW`（保留 ACL/ADS/EFS），
+/// 失败就返回错误，绝不降级成会丢元数据的普通 rename；Unix 的 rename 本身原子替换。
+fn publish_replace(path: &Path, tmp: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            // Antivirus/indexers may briefly hold the target after another process wrote it.
+            // ReplaceFileW then yields 5/32/33/1175; retry the atomic replace, never downgrade to rename.
+            const TRANSIENT: [i32; 4] = [5, 32, 33, 1175];
+            let mut last = std::io::Error::last_os_error();
+            for attempt in 0..8 {
+                if replace_file(path, tmp) { return Ok(()); }
+                last = std::io::Error::last_os_error();
+                let transient = last.raw_os_error().map(|c| TRANSIENT.contains(&c)).unwrap_or(false);
+                if !transient || attempt == 7 { break; }
+                std::thread::sleep(std::time::Duration::from_millis(15u64 << attempt.min(5)));
+            }
+            return Err(last);
+        }
+        std::fs::rename(tmp, path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, path)
+    }
+}
+
 /// 如果是符号链接，返回它指向的真实路径（只解析一层，和 Windows 的写入语义一致：
 /// 中间层链接由文件系统在打开时自己跟）。不是链接就原样返回。
 fn resolve_symlink(path: &Path) -> std::path::PathBuf {
@@ -98,9 +125,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         f.sync_all()?;
         drop(f);
         // 目标已存在 → 用 ReplaceFileW 保留它的 ACL / ADS / EFS；否则直接 rename。
-        if !(path.exists() && replace_file(path, &tmp)) {
-            std::fs::rename(&tmp, path)?;
-        }
+        publish_replace(path, &tmp)?;
         Ok(())
     })();
 
@@ -112,9 +137,10 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
             let retry = (|| -> std::io::Result<()> {
                 let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp2)?;
                 f.write_all(data)?;
+                f.flush()?;
                 f.sync_all()?;
                 drop(f);
-                std::fs::rename(&tmp2, path)
+                publish_replace(path, &tmp2)
             })();
             if retry.is_ok() {
                 sync_parent(path);
@@ -176,6 +202,9 @@ pub fn write_atomic_stream<F>(path: &Path, f: F) -> Result<()>
 where
     F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 {
+    // SAFE：与 write_atomic 一致，先解开符号链接，写它指向的真实文件；不能把链接目录项替换成普通文件。
+    let resolved = resolve_symlink(path);
+    let path = resolved.as_path();
     if path.exists() {
         if path.is_dir() {
             return Err(orditex_core::OrditexError::general(format!(
@@ -201,7 +230,7 @@ where
         let _ = std::fs::remove_file(&tmp);
         return Err(io_error(path, e));
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = publish_replace(path, &tmp) {
         let _ = std::fs::remove_file(&tmp);
         return Err(io_error(path, e));
     }

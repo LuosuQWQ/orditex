@@ -484,10 +484,14 @@ fn place_archive(tmp: &Path, out: &Path, force: bool) -> Result<()> {
     match std::fs::rename(tmp, out) {
         Ok(()) => Ok(()),
         Err(first) => {
-            // 某些文件系统上 rename 不能替换既有文件：仅当明确 force 时才「删旧 → 再改名」
+            // 某些文件系统上 rename 不能替换既有文件：force 时改用原子替换（临时已 fsync），
+            // 先把新包原子换上再删临时文件；失败旧备份仍在，绝不再「先删旧、rename 失败两版都失」。
             if out.exists() && force && out.is_file() {
-                let _ = std::fs::remove_file(out);
-                std::fs::rename(tmp, out).map_err(|e| OrditexError::general(format!("备份写到位失败（{}）：{e}；原文件已被移除", out.display())))
+                let bytes = std::fs::read(tmp)
+                    .map_err(|e| OrditexError::general(format!("备份写到位失败（读取校验过的临时包 {}）：{e}；旧备份未动", tmp.display())))?;
+                crate::atomic::write_atomic(out, &bytes)?;
+                let _ = std::fs::remove_file(tmp);
+                Ok(())
             } else {
                 Err(OrditexError::general(format!("备份写到位失败（{}）：{first}", out.display())))
             }

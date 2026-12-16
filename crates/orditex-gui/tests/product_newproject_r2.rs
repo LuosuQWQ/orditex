@@ -468,6 +468,6 @@ fn ime_composition_and_commit_frame_enter_are_guarded_for_self_drawn_new_project
     g.settle(8); g.tap(Key::Enter); let _ = g.settle(5);
     assert!(!g.app.new_project_dlg.open && g.app.project.is_some(), "守卫窗口后再 Enter 应成功创建：{:?}", g.app.last_error);
     assert_eq!(g.app.project.as_ref().unwrap().root().parent(), Some(loc.as_path()));
-    assert!(!g.app.doc().show_welcome && g.doc_text().is_empty()); assert_eq!(g.app.docs[0].buffer.slice(0..g.app.docs[0].buffer.len_bytes()).to_string(), g_doc, "原后台草稿内容不动");
+    assert!(!g.app.doc().show_welcome && g.doc_text().is_empty()); let new_root=g.app.project.as_ref().unwrap().root().to_path_buf(); assert!(g.app.docs.iter().all(|d|d.path.as_ref().map(|p|p.starts_with(&new_root)).unwrap_or(false)),"PROJ-M05：新建工程后只保留新工程内有效本，旧文件模式干净标签已关闭"); assert!(!g.app.docs.iter().any(|d|g_doc==d.buffer.slice(0..d.buffer.len_bytes())),"旧后台 Draft 不混入新工程会话");
     let _ = std::fs::remove_dir_all(&base);
 }

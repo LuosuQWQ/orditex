@@ -180,16 +180,16 @@ fn c03_wal_torn_tail_is_skipped() {
         f.flush().unwrap();
     }
 
-    let records = wal.read("a.md").unwrap();
-    assert_eq!(records.len(), 1, "半条 / 垃圾行必须被跳过，不能崩：{records:?}");
-    let replay = wal.replay("a.md", "文").unwrap();
-    assert_eq!(replay.text, "甲文");
-    assert_eq!((replay.applied, replay.skipped.len()), (1, 0));
-
-    let rec = wal.replay_all().unwrap();
-    assert_eq!(rec.len(), 1);
-    assert_eq!(rec[0].applied, 1);
-    assert_eq!(read_text(&path), "甲文");
+    // WAL-M01 新契约：撕尾/垃圾行不再静默跳过；明确 Corrupt/NeedsRecovery，停止重放，保留原始 WAL 字节。
+    let torn = std::fs::read(wal.path_for("a.md")).unwrap();
+    let e = wal.read("a.md").unwrap_err();
+    assert_eq!(e.code, orditex_core::ErrCode::HashMismatch, "{e}");
+    assert!(e.message.contains("corrupt") && e.message.contains("原始 WAL 完整保留"), "{e}");
+    let e = wal.replay("a.md", "文").unwrap_err();
+    assert_eq!(e.code, orditex_core::ErrCode::HashMismatch);
+    assert!(wal.replay_all().is_err());
+    assert_eq!(std::fs::read(wal.path_for("a.md")).unwrap(), torn, "损坏/残尾 WAL 必须原样保留供恢复，不得删除或截断");
+    assert_eq!(read_text(&path), "文", "未通过校验时不写正文，旧正文保持原文件字节");
     remove_dir_all_force(&dir);
 }
 

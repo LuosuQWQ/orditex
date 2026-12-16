@@ -25,6 +25,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use orditex_core::layout::{doc_slug, WalRecord};
 use orditex_core::{ErrCode, OrditexError, Result};
 
@@ -50,15 +52,43 @@ pub struct SkippedRecord {
     pub reason: String,
 }
 
+/// 重放结果的语义分类：**空文本也可能是合法恢复结果**（全选删除后崩溃），必须与「没有记录」区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayOutcome {
+    /// WAL 里没有任何可应用记录（也没有已落盘记录）。
+    NoRecords,
+    /// 有记录且成功应用，最终正文为空——这是「删到空稿」的有效恢复，不是未重放。
+    ReplayedEmpty,
+    /// 有记录且成功应用，最终正文非空。
+    ReplayedNonEmpty,
+    /// 只有已经落盘、留作水印核对的记录。
+    AlreadyApplied,
+    /// 有记录但偏移非法被跳过，没有实际应用。
+    SkippedOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replay {
     pub text: String,
+    /// NoRecords / ReplayedEmpty / ReplayedNonEmpty / AlreadyApplied / SkippedOnly。
+    pub outcome: ReplayOutcome,
     /// 成功应用的记录数。
     pub applied: usize,
     /// 未应用（偏移非法 / 非字符边界 / 文档不符）的记录。
     pub skipped: Vec<SkippedRecord>,
     /// 这次**没有**再应用、因为正文里已经有的记录数（见 [`Wal::mark_applied`]）。
     pub already_applied: usize,
+}
+
+impl Replay {
+    /// 是否真的从 WAL 恢复了编辑（包括合法恢复为空文档）。
+    pub fn recovered(&self) -> bool {
+        self.applied > 0
+    }
+    /// 是否属于「合法重放后正文为空」：调用方不得用 `text.is_empty()` 判断未重放。
+    pub fn recovered_empty(&self) -> bool {
+        self.outcome == ReplayOutcome::ReplayedEmpty
+    }
 }
 
 /// 正文已落盘的证据：`.applied` 水印，记「落盘内容的 hash + 已经覆盖到哪一条 seq」。
@@ -229,23 +259,24 @@ impl Wal {
             map.insert(key.clone(), Channel { file, seq, last_sync: std::time::Instant::now() });
         }
         let ch = map.get_mut(&key).expect("channel just inserted");
-        ch.seq += 1;
+        let next_seq = ch.seq + 1;
         let record = WalRecord {
-            seq: ch.seq,
+            seq: next_seq,
             doc: doc.clone(),
             start,
             end,
             text: text.to_string(),
             ts: ts.to_string(),
         };
-        let mut line = serde_json::to_string(&record)
-            .map_err(|e| OrditexError::general(format!("WAL 序列化失败: {e}")))?;
-        line.push('\n');
-        // 每次编辑都写进**操作系统缓存**（进程被杀也不丢），fsync 按 200ms 节流
+        let line = encode_wal_line(&record)?;
+        // 每次编辑都写进**操作系统缓存**（进程被杀也不丢），fsync 按 200ms 节流。
+        // WAL-M01：部分写/写失败绝不能提交 seq 后继续在同通道追加（否则下一条粘在残片后）；失败立即废掉通道，原始残片保留供恢复。
         use std::io::Write;
-        ch.file
-            .write_all(line.as_bytes())
-            .map_err(|e| io_error(&path, e))?;
+        if let Err(e) = ch.file.write_all(&line) {
+            map.remove(&key);
+            return Err(io_error(&path, e));
+        }
+        ch.seq = next_seq;
         if ch.last_sync.elapsed() >= SYNC_EVERY {
             // 节流 fsync：这一步失败先不打断输入，但**不更新 `last_sync`**（下次立刻重试），
             // 保存前的 `sync()` 才是硬关卡（ST-06）。
@@ -290,7 +321,7 @@ impl Wal {
         }
     }
 
-    /// 读取某文档的 WAL 记录（按 seq 升序）。崩溃留下的坏行会跳过。
+    /// 读取某文档的 WAL 记录（按 seq 升序）。损坏/撕裂/校验失败返回明确错误且不修改原文件。
     pub fn read(&self, doc: &str) -> Result<Vec<WalRecord>> {
         self.sync(doc)?;
         let path = self.active_path(doc);
@@ -328,14 +359,28 @@ impl Wal {
                 None
             };
             match reason {
-                Some(reason) => skipped.push(SkippedRecord { seq: rec.seq, reason }),
+                Some(reason) => {
+                    // WAL-M01：一旦某条记录偏移/结构不确定，后续记录可能基于缺失此编辑的版本计算偏移；
+                    // 不继续应用后面的「合法」记录，保留原 WAL 报给调用方。
+                    skipped.push(SkippedRecord { seq: rec.seq, reason });
+                    break;
+                }
                 None => {
                     out.replace_range(rec.start..rec.end, &rec.text);
                     applied += 1;
                 }
             }
         }
-        Ok(Replay { text: out, applied, skipped, already_applied: already })
+        let outcome = if applied > 0 {
+            if out.is_empty() { ReplayOutcome::ReplayedEmpty } else { ReplayOutcome::ReplayedNonEmpty }
+        } else if !skipped.is_empty() {
+            ReplayOutcome::SkippedOnly
+        } else if already > 0 {
+            ReplayOutcome::AlreadyApplied
+        } else {
+            ReplayOutcome::NoRecords
+        };
+        Ok(Replay { text: out, outcome, applied, skipped, already_applied: already })
     }
 
     /// 打开（必要时新建）这篇文档的写通道。slug 撞名时退到带哈希的备用文件（ST-10）。
@@ -467,7 +512,8 @@ impl Wal {
                         || !text.is_char_boundary(r.end)
                     {
                         skipped += 1;
-                        continue;
+                        all_ok = false;
+                        break;
                     }
                     text.replace_range(r.start..r.end, &r.text);
                     applied += 1;
@@ -553,47 +599,24 @@ fn sync_channel(ch: &mut Channel, path: &Path) -> Result<()> {
 fn open_channel(path: &Path, doc: &str) -> Result<(std::fs::File, u64)> {
     use std::io::{Seek, SeekFrom};
     let mut seq = 0u64;
-    let mut good_end = 0u64;
     if path.exists() {
         let bytes = read_bytes(path)?;
-        let mut offset = 0usize;
-        for line in bytes.split(|b| *b == b'\n') {
-            let line_start = offset;
-            offset += line.len() + 1; // 含换行
-            if line.is_empty() {
-                good_end = (line_start + 1) as u64; // 空行也算完整
-                continue;
+        // WAL-M01：先严格校验整份现有 WAL。任何坏行/残尾/校验失败都拒绝打开写通道，
+        // 不再「截掉残尾继续追加」——那会销毁唯一恢复证据。
+        let records = parse_wal_bytes(path, &bytes)?;
+        for r in &records {
+            if normalize_rel(&r.doc) != doc {
+                return Err(OrditexError::conflict(format!(
+                    "WAL slug 冲突：{} 同时对应 {:?} 与 {:?}",
+                    path.display(),
+                    r.doc,
+                    doc
+                )));
             }
-            match serde_json::from_slice::<WalRecord>(line) {
-                Ok(r) => {
-                    if normalize_rel(&r.doc) != doc {
-                        return Err(OrditexError::conflict(format!(
-                            "WAL slug 冲突：{} 同时对应 {:?} 与 {:?}",
-                            path.display(),
-                            r.doc,
-                            doc
-                        )));
-                    }
-                    seq = seq.max(r.seq);
-                    // 只有以换行结尾的行才算完整：最后一行没换行就是残尾
-                    if offset <= bytes.len() {
-                        good_end = offset as u64;
-                    }
-                }
-                Err(_) => break, // 残尾：从这里往后都不可信
-            }
-        }
-        if good_end < bytes.len() as u64 {
-            // 截断残尾（只截，不改内容）
-            let f = std::fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map_err(|e| io_error(path, e))?;
-            f.set_len(good_end).map_err(|e| io_error(path, e))?;
+            seq = seq.max(r.seq);
         }
     }
     // 全新的 WAL（之前没有 / 是空文件）：上一轮留下的水印必须清掉。
-    // 否则新记录的 seq 从 1 重新数，会被旧水印 {seq: N} 误判成「已经落盘」，编辑就丢了。
     let fresh = !path.exists() || std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
     if fresh {
         let _ = std::fs::remove_file(path.with_extension("applied"));
@@ -603,7 +626,6 @@ fn open_channel(path: &Path, doc: &str) -> Result<(std::fs::File, u64)> {
         .append(true)
         .open(path)
         .map_err(|e| io_error(path, e))?;
-    // 追加模式在 Windows 上不能 set_len，这里显式定位到末尾（防御：别粘在残尾后）
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     file.seek(SeekFrom::Start(len)).map_err(|e| io_error(path, e))?;
     Ok((file, seq))
@@ -614,31 +636,88 @@ struct ParsedWal {
     records: Vec<WalRecord>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WalFrame {
+    v: u8,
+    record: WalRecord,
+    checksum: u64,
+}
+
+const WAL_FRAME_VERSION: u8 = 1;
+
+fn wal_record_checksum(record: &WalRecord) -> Result<u64> {
+    let canonical = serde_json::to_vec(record)
+        .map_err(|e| OrditexError::general(format!("WAL 校验序列化失败: {e}")))?;
+    Ok(fnv1a64(&canonical))
+}
+
+fn encode_wal_line(record: &WalRecord) -> Result<Vec<u8>> {
+    let checksum = wal_record_checksum(record)?;
+    let frame = WalFrame { v: WAL_FRAME_VERSION, record: record.clone(), checksum };
+    let mut line = serde_json::to_string(&frame)
+        .map_err(|e| OrditexError::general(format!("WAL 序列化失败: {e}")))?;
+    line.push('\n');
+    Ok(line.into_bytes())
+}
+
+fn wal_corrupt(path: &Path, line: usize, offset: usize, reason: &str) -> OrditexError {
+    OrditexError::hash_mismatch(format!(
+        "WAL corrupt / needs recovery：{} 第 {line} 条记录（字节偏移 {offset}）{reason}；已停止后续重放，原始 WAL 完整保留，未删除或改写",
+        path.display()
+    ))
+}
+
+/// 严格解析 WAL：每条必须是**以换行结尾的完整帧**（带版本+校验和）；兼容历史无帧纯 WalRecord JSON 行（仍须完整换行且可解析）。
+/// 遇到第一条坏/残/校验不符记录立即停止并返回 Err；不会读取后续行，更不会改写文件。
+fn parse_wal_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<WalRecord>> {
+    use serde::Deserialize;
+    let mut records = Vec::new();
+    let mut start = 0usize;
+    let mut line_no = 0usize;
+    while start < bytes.len() {
+        line_no += 1;
+        let Some(rel) = bytes[start..].iter().position(|b| *b == b'\n') else {
+            return Err(wal_corrupt(path, line_no, start, "残余半行（缺少换行 framing）"));
+        };
+        let raw = &bytes[start..start + rel];
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            return Err(wal_corrupt(path, line_no, start, "空白/残缺记录帧"));
+        }
+        let text = std::str::from_utf8(raw)
+            .map_err(|_| wal_corrupt(path, line_no, start, "非法 UTF-8 字节"))?;
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|e| wal_corrupt(path, line_no, start, &format!("JSON 解析失败（{e}）")))?;
+        if value.get("record").is_some() || value.get("checksum").is_some() || value.get("v").is_some() {
+            let frame = WalFrame::deserialize(&value)
+                .map_err(|e| wal_corrupt(path, line_no, start, &format!("校验收据结构非法（{e}）")))?;
+            if frame.v != WAL_FRAME_VERSION {
+                return Err(wal_corrupt(path, line_no, start, &format!("不支持的 WAL 帧版本 {}", frame.v)));
+            }
+            let want = wal_record_checksum(&frame.record)?;
+            if frame.checksum != want {
+                return Err(wal_corrupt(path, line_no, start, &format!("checksum 不符（记录 {:016x} != 实算 {:016x}）", frame.checksum, want)));
+            }
+            records.push(frame.record);
+        } else {
+            // 向后兼容旧版本已落盘的完整 JSON 行；内容仍受完整换行/UTF-8/字段类型校验。
+            let r = WalRecord::deserialize(&value)
+                .map_err(|e| wal_corrupt(path, line_no, start, &format!("旧式记录字段非法（{e}）")))?;
+            records.push(r);
+        }
+        start += rel + 1;
+    }
+    records.sort_by_key(|r| r.seq);
+    Ok(records)
+}
+
 fn read_records(path: &Path) -> Result<ParsedWal> {
     if !path.exists() {
         return Ok(ParsedWal::default());
     }
     let bytes = read_bytes(path)?;
-    // 半行 / 非法 UTF-8 不致命：按 lossy 拆行，坏行跳过。
-    let text = String::from_utf8_lossy(&bytes);
-    let mut records = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<WalRecord>(line) {
-            Ok(r) => records.push(r),
-            Err(e) => {
-                if cfg!(debug_assertions) {
-                    eprintln!("[orditex-store] 跳过损坏 WAL 行 {}: {e}", path.display());
-                }
-            }
-        }
-    }
-    records.sort_by_key(|r| r.seq);
+    let records = parse_wal_bytes(path, &bytes)?;
     Ok(ParsedWal { records })
 }
-
 /// 便捷函数：把一条编辑写进 WAL 或提示整篇落盘。
 pub fn append_or_flush(
     wal: &Wal,
@@ -675,36 +754,28 @@ mod tests {
         dir
     }
 
-    /// 崩溃留下的半行：打开通道时要**截断**，而不是让下一条编辑粘上去。
+    /// WAL-M01：崩溃留下的半行绝不能被静默截掉/继续追加——必须报 Corrupt/NeedsRecovery 并保留原始字节。
     #[test]
-    fn torn_tail_is_truncated_not_glued() {
+    fn torn_tail_is_refused_and_preserved_not_truncated_or_glued() {
         let dir = tmpdir("torn");
         let wal = Wal::new(&dir);
-        // 先正常写两条
         wal.append_at("a.md", 0, 0, "一", "t1").unwrap();
-        wal.append_at("a.md", 1, 1, "二", "t2").unwrap();
-        wal.cleanup("a.md").unwrap();
-        // 重新造一个"写到一半进程被杀"的文件：两条完整 + 半条
+        wal.append_at("a.md", 0, 0, "二", "t2").unwrap();
+        wal.close_channel("a.md");
         let path = wal.path_for("a.md");
-        let good = format!(
-            "{}\n{}\n",
-            serde_json::to_string(&WalRecord { seq: 1, doc: "a.md".into(), start: 0, end: 0, text: "一".into(), ts: "t1".into() }).unwrap(),
-            serde_json::to_string(&WalRecord { seq: 2, doc: "a.md".into(), start: 0, end: 0, text: "二".into(), ts: "t2".into() }).unwrap(),
-        );
-        std::fs::write(&path, format!("{good}{{\"seq\":3,\"doc\":\"a.md\",\"st")).unwrap();
+        let mut data = std::fs::read(&path).unwrap();
+        data.extend_from_slice(b"{\"v\":1,\"record\":{\"seq\":3,\"doc\":\"a.md\",\"st");
+        std::fs::write(&path, &data).unwrap();
 
-        // 再追加一条：必须排在两条完整记录之后，且残尾被截掉
-        let r = wal.append_at("a.md", 0, 0, "三", "t3").unwrap();
-        assert!(matches!(r, WalAppend::Recorded(ref rec) if rec.seq == 3), "seq 应当接在 2 之后：{r:?}");
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("\"st\"") || !text.ends_with("st"), "残尾应当在：{text}");
-        for line in text.lines() {
-            assert!(serde_json::from_str::<WalRecord>(line).is_ok(), "每行都得是完整 JSON：{line}");
-        }
-        // 三条记录都是"在 0 处插入"（0 永远是字符边界），基础文本给空串
-        let replay = wal.replay("a.md", "").unwrap();
-        assert_eq!(replay.applied, 3, "三条都要能重放：{replay:?}");
-        assert!(replay.skipped.is_empty(), "不该有跳过：{:?}", replay.skipped);
+        let err = wal.append_at("a.md", 0, 0, "三", "t3").unwrap_err();
+        assert_eq!(err.code, ErrCode::HashMismatch, "撕裂 WAL 必须报损坏: {err}");
+        assert!(err.message.contains("corrupt") || err.message.contains("needs recovery"));
+        assert!(err.message.contains("原始 WAL 完整保留"));
+        assert_eq!(std::fs::read(&path).unwrap(), data, "拒绝继续写后原文件（含残尾）逐字节不变，不被截断");
+        let err = wal.replay("a.md", "").unwrap_err();
+        assert_eq!(err.code, ErrCode::HashMismatch);
+        assert_eq!(std::fs::read(&path).unwrap(), data, "重放失败也不得删/改唯一证据");
+        assert!(wal.list_files().unwrap().contains(&path));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -752,16 +823,119 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_line_is_skipped() {
+    fn corrupt_middle_record_is_reported_and_original_wal_preserved() {
         let dir = tmpdir("corrupt");
         let wal = Wal::new(&dir);
         wal.append_at("a.md", 0, 0, "A", "t").unwrap();
+        wal.close_channel("a.md");
         let path = wal.path_for("a.md");
         let mut data = std::fs::read(&path).unwrap();
         data.extend_from_slice(b"{\"seq\":2,\"doc\":\"a.md\"");
-        std::fs::write(&path, data).unwrap();
-        let replay = wal.replay("a.md", "x").unwrap();
-        assert_eq!(replay.text, "Ax");
+        std::fs::write(&path, &data).unwrap();
+        let err = wal.replay("a.md", "x").unwrap_err();
+        assert_eq!(err.code, ErrCode::HashMismatch);
+        assert!(err.message.contains("corrupt") && err.message.contains("needs recovery"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), data, "坏行和好前缀都原样保留，不静默丢弃也不删文件");
+        assert!(wal.list_files().unwrap().contains(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WAL-M01 攻击性：带版本+校验和的新帧，中间记录 JSON 仍合法但 checksum 被翻一位 → 绝不应用后续记录，不删文件。
+    #[test]
+    fn checksum_mismatch_in_middle_stops_replay_and_preserves_bytes() {
+        let dir = tmpdir("checksum");
+        let wal = Wal::new(&dir);
+        wal.append_at("a.md", 0, 0, "A", "t1").unwrap();
+        wal.append_at("a.md", 1, 1, "B", "t2").unwrap();
+        wal.append_at("a.md", 2, 2, "C", "t3").unwrap();
+        wal.close_channel("a.md");
+        let path = wal.path_for("a.md");
+        let good = std::fs::read(&path).unwrap();
+        let mut lines: Vec<Vec<u8>> = good.split_inclusive(|b| *b == b'\n').map(|l| l.to_vec()).collect();
+        assert_eq!(lines.len(), 3);
+        // 只改中间帧 checksum 的最后一个十六进制数字，保持 JSON/UTF-8/换行全部合法。
+        let key = b"\"checksum\":";
+        let pos = lines[1].windows(key.len()).position(|w| w == key).expect("checksum field") + key.len();
+        let digit = lines[1][pos + 15];
+        let flipped = if digit == b'0' { b'1' } else { b'0' };
+        lines[1][pos + 15] = flipped;
+        let tampered: Vec<u8> = lines.concat();
+        std::fs::write(&path, &tampered).unwrap();
+        let err = wal.replay("a.md", "").unwrap_err();
+        assert_eq!(err.code, ErrCode::HashMismatch);
+        assert!(err.message.contains("checksum"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), tampered, "坏校验帧原样保留");
+        let err_all = wal.replay_all().unwrap_err();
+        assert_eq!(err_all.code, ErrCode::HashMismatch);
+        assert!(path.exists(), "replay_all 不得删除坏 WAL");
+        assert_eq!(std::fs::read(&path).unwrap(), tampered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn half_line_only_bad_utf8_and_good_bad_good_are_never_silently_discarded() {
+        let dir = tmpdir("attacks");
+        let wal = Wal::new(&dir);
+        std::fs::create_dir_all(wal.dir()).unwrap();
+        // 1) 仅半行 JSON：非空文件没有可解析完整记录，replay_all 不得当空文件删除。
+        let path = wal.path_for("half.md");
+        let half = b"{\"v\":1,\"record\":{\"seq\":1,\"doc\":\"half.md\"".to_vec();
+        std::fs::write(&path, &half).unwrap();
+        let err = wal.replay_all().unwrap_err();
+        assert_eq!(err.code, ErrCode::HashMismatch);
+        assert_eq!(std::fs::read(&path).unwrap(), half, "半行文件保留");
+        assert!(wal.replay("half.md", "旧正文").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), half);
+        let _ = std::fs::remove_file(&path);
+        // 2) 坏 UTF-8 字节行：不能 lossy 当坏 JSON 跳过后继续，也不得删除。
+        let path = wal.path_for("utf.md");
+        let mut bad = encode_wal_line(&WalRecord { seq: 1, doc: "utf.md".into(), start: 0, end: 0, text: "A".into(), ts: "t".into() }).unwrap();
+        bad.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        bad.extend_from_slice(&encode_wal_line(&WalRecord { seq: 3, doc: "utf.md".into(), start: 0, end: 0, text: "C".into(), ts: "t".into() }).unwrap());
+        std::fs::write(&path, &bad).unwrap();
+        let err = wal.replay_all().unwrap_err();
+        assert_eq!(err.code, ErrCode::HashMismatch);
+        assert!(err.message.contains("UTF-8"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), bad);
+        let _ = std::fs::remove_file(&path);
+        // 3) 好-坏-好：中间坏帧（非法 JSON）后的第 3 条合法记录不得应用；原文件全部保留。
+        let path = wal.path_for("gbg.md");
+        let mut gbg = encode_wal_line(&WalRecord { seq: 1, doc: "gbg.md".into(), start: 0, end: 0, text: "A".into(), ts: "t".into() }).unwrap();
+        gbg.extend_from_slice(b"{\"v\":1,\"record\":BROKEN}\n");
+        gbg.extend_from_slice(&encode_wal_line(&WalRecord { seq: 3, doc: "gbg.md".into(), start: 1, end: 1, text: "C".into(), ts: "t".into() }).unwrap());
+        std::fs::write(&path, &gbg).unwrap();
+        let err = wal.replay("gbg.md", "x").unwrap_err();
+        assert!(err.message.contains("corrupt") && err.message.contains("第 2 条"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), gbg, "好-坏-好 整份原样保留，绝不删掉坏行或静默返回 AxC");
+        assert!(wal.replay_all().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), gbg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WAL-M02：合法全删重放结果为空必须被识别为 ReplayedEmpty，与 NoRecords 明确区分。
+    #[test]
+    fn replay_of_valid_delete_to_empty_is_replayed_empty_not_no_records() {
+        let dir = tmpdir("emptyreplay");
+        let wal = Wal::new(&dir);
+        let none = wal.replay("missing.md", "abc").unwrap();
+        assert_eq!(none.outcome, ReplayOutcome::NoRecords);
+        assert_eq!(none.text, "abc");
+        assert!(!none.recovered() && !none.recovered_empty());
+        wal.append_at("doc.md", 0, 3, "", "clear-all").unwrap();
+        wal.close_channel("doc.md");
+        let rep = wal.replay("doc.md", "abc").unwrap();
+        assert_eq!(rep.text, "", "合法全删后恢复正文就是空");
+        assert_eq!(rep.applied, 1);
+        assert!(rep.skipped.is_empty());
+        assert_eq!(rep.outcome, ReplayOutcome::ReplayedEmpty);
+        assert!(rep.recovered() && rep.recovered_empty(), "调用方必须用 recovered/outcome 判断，不能用 text.is_empty()");
+        // replay_all 也应把空结果写盘并移除 WAL（已应用证据：磁盘为空文件，不是旧 abc）。
+        let abs = dir.join("doc.md");
+        std::fs::write(&abs, b"abc").unwrap();
+        let rec = wal.replay_all().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].applied, 1);
+        assert_eq!(std::fs::read(&abs).unwrap(), b"");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

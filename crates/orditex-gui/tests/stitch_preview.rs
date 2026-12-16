@@ -1337,3 +1337,429 @@ fn r3_sidebar_order_badges_visible_only_when_engaged_geometry_style_a11y_and_cle
     }
     rm(&dir);
 }
+
+// ============================================================ 2026-12-16 独立审计 STITCH-M01/M02/M04/M05/M06 回归
+
+/// STITCH-M01：CRLF+BOM 来源里按真实 Enter 插入换行 → 第一次保存（磁盘/内存基线统一规范为 CRLF）
+/// → 再改一次 → 第二次保存必须成功、不被误判成外部冲突；LF 来源进多个真实换行仍是 LF；只写改过的来源。
+/// 覆盖 b 未打开 / b 同时作为普通标签打开 两分支。
+#[test]
+fn audit_m01_crlf_enter_repeated_save_keeps_baseline_and_source_tabs_in_sync() {
+    for open_b in [false, true] {
+        let tag = if open_b { "m01-crlf-open" } else { "m01-crlf-closed" };
+        let (dir, p) = fixture(tag);
+        let mut h = H::new(1280.0, 800.0);
+        attach(&mut h, p);
+        let c_before = read_bytes(&dir, "c.md");
+        let d_before = read_bytes(&dir, "d.md");
+        if open_b {
+            // b 与 a 都作为普通标签打开，最后激活 a（隐式基础）；b 仍开在普通标签里。
+            h.app.open_file_at(dir.join("b.md"));
+            h.settle(4);
+            h.app.open_file_at(dir.join("a.md"));
+            h.settle(4);
+            let _ = ctrl_click_row(&mut h, "b.md");
+        } else {
+            let _ = ctrl_click_row(&mut h, "a.md");
+            let _ = ctrl_click_row(&mut h, "b.md");
+        }
+        assert!(preview_idx(&h).is_some(), "预览应创建");
+        let a_before = read_bytes(&dir, "a.md");
+        let b_start = A_TEXT.len() + STITCH_SEP.len();
+        // 在 CRLF 来源 b 的正文里按真实 Enter（编辑器插入裸 LF，与 CRLF 原文混排）。
+        let cur = b_start + B_TEXT.find("Beta one.").unwrap() + "Beta one.".len();
+        h.app.doc_mut().cursor = cur;
+        h.app.doc_mut().anchor = None;
+        let _ = h.idle();
+        h.tap(Key::Enter);
+        assert!(h.app.doc().dirty, "真实 Enter 使预览变脏");
+        let edited = active_text(&h);
+        assert!(edited.contains("Beta one.\n\r\n"), "编辑器插入的是裸 LF，与 CRLF 混排：{edited:?}");
+
+        // 第一次保存：磁盘 b 被规范为全 CRLF；预览基线/original/已打开标签同步为同一规范文本。
+        h.chord(ctrl(), Key::S);
+        assert!(preview_idx(&h).is_some(), "首次保存后预览仍开着");
+        assert!(!h.app.doc().dirty, "首次保存成功并清脏");
+        let want_b = "# B\r\n\r\nBeta one.\r\n\r\nBeta two.\r\n";
+        let mut want_bytes = vec![0xEF, 0xBB, 0xBF];
+        want_bytes.extend_from_slice(want_b.as_bytes());
+        assert_eq!(read_bytes(&dir, "b.md"), want_bytes, "b 首次保存：BOM 保留 + 全部 CRLF（含新回车）");
+        assert_eq!(read_bytes(&dir, "a.md"), a_before, "只改 b：a 原始字节一个不动");
+        assert_eq!(read_bytes(&dir, "c.md"), c_before);
+        assert_eq!(read_bytes(&dir, "d.md"), d_before);
+        let meta = h.app.doc().stitch.clone().expect("preview meta");
+        assert_eq!(meta.sources[1].original, want_b, "首次保存后内存 original 必须是规范化后的 CRLF 文本");
+        assert_eq!(meta.baseline, format!("{A_TEXT}{STITCH_SEP}{want_b}"), "baseline 同步为规范文本");
+        assert!(h.app.sidebar.stitch_notice.is_none(), "首次保存后不应残留错误：{:?}", h.app.sidebar.stitch_notice);
+        if open_b {
+            let b_open = h.app.docs.iter().find(|d| d.stitch.is_none() && d.path.as_deref() == Some(dir.join("b.md").as_path())).expect("b 普通标签还在");
+            assert_eq!(b_open.buffer.slice(0..b_open.buffer.len_bytes()).to_string(), want_b, "b 的普通标签同步为规范化后的 CRLF 文本");
+            assert!(!b_open.dirty, "b 标签写回后干净");
+            assert_eq!(b_open.disk_hash, orditex_store::fnv1a64(want_b.as_bytes()), "b 标签 disk_hash 与磁盘解码文本一致");
+        }
+
+        // 第二次保存：再改 b 一个字，不应再报「内容已变化」冲突。
+        let pos = active_text(&h).find("Beta two.").unwrap() + "Beta two.".len();
+        h.app.doc_mut().cursor = pos;
+        h.app.doc_mut().anchor = None;
+        let _ = h.idle();
+        h.type_text("二改");
+        assert!(h.app.doc().dirty);
+        h.chord(ctrl(), Key::S);
+        assert!(!h.app.doc().dirty, "CRLF 来源第二次保存必须成功：{:?}", h.app.sidebar.stitch_notice);
+        assert!(h.app.sidebar.stitch_notice.is_none(), "第二次保存不应有冲突/错误提示：{:?}", h.app.sidebar.stitch_notice);
+        let want_b2 = "# B\r\n\r\nBeta one.\r\n\r\nBeta two.二改\r\n";
+        let mut want_bytes2 = vec![0xEF, 0xBB, 0xBF];
+        want_bytes2.extend_from_slice(want_b2.as_bytes());
+        assert_eq!(read_bytes(&dir, "b.md"), want_bytes2, "第二次保存把新改动按 CRLF+BOM 写回");
+        assert_eq!(read_bytes(&dir, "a.md"), a_before, "第二次仍只写 b，a 不动");
+        let meta = h.app.doc().stitch.clone().unwrap();
+        assert_eq!(meta.sources[1].original, want_b2);
+
+        // 再在 LF 来源 a 里按真实 Enter：写回仍是纯 LF（无任何 \r），且只写 a，b 保持上一步结果。
+        let b_bytes_before_a = read_bytes(&dir, "b.md");
+        let a_cur = active_text(&h).find("Alpha one.").unwrap() + "Alpha one.".len();
+        h.app.doc_mut().cursor = a_cur;
+        h.app.doc_mut().anchor = None;
+        let _ = h.idle();
+        h.tap(Key::Enter);
+        let _ = h.idle();
+        h.chord(ctrl(), Key::S);
+        assert!(!h.app.doc().dirty, "LF 来源 Enter 后保存成功：{:?}", h.app.sidebar.stitch_notice);
+        let want_a = "# A\n\nAlpha one.\n\nAlpha two.\n";
+        assert_eq!(read_bytes(&dir, "a.md"), want_a.as_bytes(), "LF 来源写回保持纯 LF，含新增真实换行");
+        assert!(!read_bytes(&dir, "a.md").contains(&b'\r'), "LF 来源绝不能被写成 CRLF");
+        assert_eq!(read_bytes(&dir, "b.md"), b_bytes_before_a, "只改 a 的这一轮不写 b");
+        rm(&dir);
+    }
+}
+
+/// STITCH-M01（混合行尾）：多数派为 LF 的混合行尾来源改写后按保存策略规范为全 LF、连续两次保存成功，
+/// 未改来源（b）原始 BOM+CRLF 字节不动。
+#[test]
+fn audit_m01_mixed_line_endings_normalize_and_save_twice() {
+    let (dir, p) = fixture("m01-mixed");
+    let mixed = "# A\r\n\r\nAlpha one.\nAlpha two.\n";
+    write_bytes(&dir, "a.md", mixed.as_bytes());
+    let b_before = read_bytes(&dir, "b.md");
+    let mut h = H::new(1280.0, 800.0);
+    attach(&mut h, p);
+    let _ = ctrl_click_row(&mut h, "a.md");
+    let _ = ctrl_click_row(&mut h, "b.md");
+    assert!(preview_idx(&h).is_some());
+    h.app.doc_mut().cursor = 0;
+    h.app.doc_mut().anchor = None;
+    let _ = h.idle();
+    h.type_text("改");
+    assert!(h.app.doc().dirty);
+    h.chord(ctrl(), Key::S);
+    assert!(!h.app.doc().dirty, "混合行尾来源首次保存成功：{:?}", h.app.sidebar.stitch_notice);
+    let want_a1 = "改# A\n\nAlpha one.\nAlpha two.\n";
+    assert_eq!(read_bytes(&dir, "a.md"), want_a1.as_bytes(), "多数派 LF 的混合行尾统一成 LF");
+    assert_eq!(read_bytes(&dir, "b.md"), b_before, "未改的 CRLF+BOM 来源 b 逐字节不动");
+    // 再改一次：基线已同步规范文本，第二次保存成功。
+    h.app.doc_mut().cursor = 0;
+    h.app.doc_mut().anchor = None;
+    let _ = h.idle();
+    h.type_text("再");
+    h.chord(ctrl(), Key::S);
+    assert!(!h.app.doc().dirty, "混合行尾来源第二次保存成功：{:?}", h.app.sidebar.stitch_notice);
+    assert_eq!(read_bytes(&dir, "a.md"), "再改# A\n\nAlpha one.\nAlpha two.\n".as_bytes());
+    assert_eq!(read_bytes(&dir, "b.md"), b_before);
+    rm(&dir);
+}
+
+/// STITCH-M02（纯函数）：分隔符首/中/尾的插入、删除、替换一律不归任何来源，plan 报告 separator_touched；
+/// 来源边界（紧贴前篇末尾/后篇开头）插入仍按既有合同归属；正文三篇独立修改各自正确归属。
+#[test]
+fn audit_m02_separator_internal_edits_stay_unattributed_and_body_edits_map_exactly() {
+    use orditex_gui::stitch::plan_distribution;
+    let a = "甲\n";
+    let b = "乙\n";
+    let m = meta_of(&[a, b]);
+    let base = m.baseline.clone();
+    assert_eq!(base, "甲\n\n\n乙\n");
+    assert_eq!((m.sources[0].start, m.sources[0].end), (0, 4));
+    assert_eq!((m.sources[1].start, m.sources[1].end), (6, 10));
+    assert_eq!(m.sources[0].end + 2, m.sources[1].start, "合成区 = 4..6 两枚换行");
+    let seps = [
+        ("替换第二枚合成换行", format!("{}X{}", &base[..5], &base[6..])),
+        ("替换第一枚合成换行", format!("{}Y{}", &base[..4], &base[5..])),
+        ("分隔中间插入", format!("{}X{}", &base[..5], &base[5..])),
+        ("分隔开头插入", format!("{}X{}", &base[..4], &base[4..])),
+        ("分隔末尾插入", format!("{}X{}", &base[..6], &base[6..])),
+        ("删除第二枚合成换行", format!("{}{}", &base[..5], &base[6..])),
+        ("删除第一枚合成换行", format!("{}{}", &base[..4], &base[5..])),
+        ("删除整段分隔", format!("{}{}", &base[..4], &base[6..])),
+        ("整段分隔替换为 XY", format!("{}XY{}", &base[..4], &base[6..])),
+    ];
+    for (name, cur) in &seps {
+        let plan = plan_distribution(&m, cur);
+        // 注意：「分隔开头插入」在字节4=上一篇末尾边界，按既有合同其实归前篇 A —— 单独断言。
+        if *name == "分隔开头插入" {
+            assert!(!plan.separator_touched, "{name}: 紧贴上一篇末尾边界插入按合同归前篇");
+            assert_eq!(plan.texts, vec![format!("{a}X"), b.to_string()], "{name}");
+            continue;
+        }
+        if *name == "分隔末尾插入" {
+            assert!(!plan.separator_touched, "{name}: 紧贴下一篇开头插入按合同归后篇");
+            assert_eq!(plan.texts, vec![a.to_string(), format!("X{b}")], "{name}");
+            continue;
+        }
+        assert!(plan.separator_touched, "{name}: 改合成区分隔必须报告 separator_touched，cur={cur:?}");
+        assert_eq!(plan.texts, vec![a.to_string(), b.to_string()], "{name}: 分隔符内部修改不得归给任何来源（cur={cur:?}）");
+        assert_eq!(orditex_gui::stitch::distribute_text(&m, cur), vec![a.to_string(), b.to_string()], "{name}: distribute_text 不得把文字挪进后篇末尾");
+    }
+    // 三篇正文各自修改：分隔符不参与归属，未改的 B 原样。
+    let m3 = meta_of(&["A1\n", "B2\n", "C3✓\n"]);
+    let plan = plan_distribution(&m3, "A1!\n\n\nB2\n\n\nC3✓?\n");
+    assert!(!plan.separator_touched);
+    assert_eq!(plan.texts, vec!["A1!\n".to_string(), "B2\n".to_string(), "C3✓?\n".to_string()]);
+    // 正文跨篇替换（起点在真实来源内、跨过分隔到后篇）：保留既有合同——插入归起点来源 A，B 只少被覆盖前缀。
+    let m2 = meta_of(&["甲乙丙\n", "子丑寅\n"]);
+    let plan = plan_distribution(&m2, "甲乙REPL丑寅\n");
+    assert!(!plan.separator_touched);
+    assert_eq!(plan.texts, vec!["甲乙REPL".to_string(), "丑寅\n".to_string()]);
+}
+
+/// STITCH-M02（真实帧保存）：在预览里选中分隔符换行替换成文字 → Ctrl+S 被拒绝、来源一字节不写、
+/// 预览保持脏并显示可见提示；撤销分隔修改后正常正文编辑仍可保存且只写改过的来源。
+#[test]
+fn audit_m02_separator_edit_rejects_save_with_visible_notice_and_no_source_writes() {
+    let (dir, p) = fixture("m02-ui");
+    let a_before = read_bytes(&dir, "a.md");
+    let b_before = read_bytes(&dir, "b.md");
+    let c_before = read_bytes(&dir, "c.md");
+    let mut h = H::new(1280.0, 800.0);
+    attach(&mut h, p);
+    let _ = ctrl_click_row(&mut h, "a.md");
+    let _ = ctrl_click_row(&mut h, "b.md");
+    assert!(preview_idx(&h).is_some());
+    let meta = h.app.doc().stitch.clone().unwrap();
+    let gap_start = meta.sources[0].end;
+    let gap_end = meta.sources[1].start;
+    // 真实编辑路径：选中两枚合成换行并输入 X（替换合成区）。
+    h.app.doc_mut().anchor = Some(gap_start);
+    h.app.doc_mut().cursor = gap_end;
+    let _ = h.idle();
+    h.type_text("X");
+    assert!(h.app.doc().dirty);
+    let tampered = active_text(&h);
+    assert!(!tampered.contains(&format!("{A_TEXT}{STITCH_SEP}{B_TEXT}")), "合成空白确实被改");
+    h.chord(ctrl(), Key::S);
+    assert!(preview_idx(&h).is_some(), "拒绝保存后预览仍在");
+    assert!(h.app.doc().dirty, "拒绝保存后预览保持脏");
+    assert_eq!(active_text(&h), tampered, "拒绝保存不改可见缓冲、不静默挪字/重置");
+    assert_eq!(read_bytes(&dir, "a.md"), a_before, "分隔修改被拒绝：a 一字节不写");
+    assert_eq!(read_bytes(&dir, "b.md"), b_before, "分隔修改被拒绝：b 一字节不写");
+    assert_eq!(read_bytes(&dir, "c.md"), c_before);
+    let notice = h.app.sidebar.stitch_notice.clone().unwrap_or_default();
+    assert!(notice.contains("保存拼接预览失败") && notice.contains("合成换行"), "要有明确可见提示：{notice}");
+
+    // 撤销分隔修改，回到正常正文；再在 A 正文里改一个字 → 保存成功，只写 A。
+    h.chord(ctrl(), Key::Z);
+    h.app.doc_mut().cursor = 0;
+    h.app.doc_mut().anchor = None;
+    let _ = h.idle();
+    h.type_text("甲改");
+    h.chord(ctrl(), Key::S);
+    assert!(!h.app.doc().dirty, "撤销分隔修改后的正常正文保存应成功：{:?}", h.app.sidebar.stitch_notice);
+    assert_eq!(read_bytes(&dir, "a.md"), format!("甲改{A_TEXT}").into_bytes());
+    assert_eq!(read_bytes(&dir, "b.md"), b_before, "只改 A：B 原始 BOM+CRLF 字节仍不动");
+    rm(&dir);
+}
+
+/// STITCH-M05：大稿（两篇共 ~100000 字符）+ 连续 1000 字未保存键入，分摊/diff 内存有界、没有卡死；
+/// 全选替换（整篇不同）走有界退化仍快速返回且编辑应用回旧文本精确等于新文本。
+#[test]
+fn audit_m05_large_unsaved_run_and_full_replace_are_bounded_and_correct() {
+    use orditex_gui::stitch::{diff_edits, distribute_text, Edit};
+    fn apply(old: &str, edits: &[Edit]) -> String {
+        let mut out = String::with_capacity(old.len() + 4096);
+        let mut pos = 0usize;
+        for e in edits {
+            assert!(pos <= e.start && e.start <= e.end && e.end <= old.len(), "edits 必须按旧位置升序、互不重叠");
+            assert!(old.is_char_boundary(e.start) && old.is_char_boundary(e.end));
+            out.push_str(&old[pos..e.start]);
+            out.push_str(&e.insert);
+            pos = e.end;
+        }
+        out.push_str(&old[pos..]);
+        out
+    }
+    // 小输入仍与旧实现一样细粒度（公共前后缀裁剪不改变最小编辑脚本的落点）。
+    let old_small = "abcXYZdef";
+    let new_small = "abc123def";
+    let es = diff_edits(old_small, new_small);
+    assert_eq!(apply(old_small, &es), new_small);
+    assert!(es.iter().any(|e| e.start == 3 && e.end == 6 && e.insert == "123"), "{es:?}");
+
+    // ~100000 字符的两篇来源（各 5 万 ASCII 字符 + 换行）。
+    let a = format!("{}\n", "a".repeat(50_000));
+    let b = format!("{}\n", "b".repeat(50_000));
+    let meta = meta_of(&[&a, &b]);
+    let baseline = meta.baseline.clone();
+    assert!(baseline.len() > 100_000);
+    let insert_at = baseline.find(&"b".repeat(100)).unwrap() + 5_000;
+    let mut current = baseline.clone();
+    let t0 = std::time::Instant::now();
+    let mut last_len = 0usize;
+    for k in 0..1000usize {
+        // 模拟实时分摊：每键入一个字都从固定 baseline 调一次 distribute_text。
+        current.insert(insert_at + k, 'X');
+        let texts = distribute_text(&meta, &current);
+        assert_eq!(texts[0], a, "只改 B：A 始终原样");
+        assert_eq!(texts[1].len(), b.len() + k + 1, "第 {} 次键入后 B 应恰好多 {} 个字符", k + 1, k + 1);
+        last_len = texts[1].len();
+    }
+    let elapsed = t0.elapsed();
+    // 正确性：B 的结果 = 原 B 在相对位置插入 1000 个 X。
+    let rel = insert_at - (a.len() + STITCH_SEP.len());
+    let mut want_b = b.clone();
+    want_b.insert_str(rel, &"X".repeat(1000));
+    let final_texts = distribute_text(&meta, &current);
+    assert_eq!(final_texts[0], a);
+    assert_eq!(final_texts[1], want_b);
+    assert_eq!(last_len, want_b.len());
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "100000 字符基线 + 1000 字连续未保存的 1000 次分摊耗时过长（{:?}），可能仍是无界 Myers",
+        elapsed
+    );
+    eprintln!("audit_m05: 1000 次大稿分摊耗时 {elapsed:?}");
+
+    // 全选替换：新文本与旧文本几乎每个字符都不同（旧实现会克隆 O(N) 行 trace → 数 GB / 卡死）。
+    let z = "Z".repeat(baseline.len());
+    let t1 = std::time::Instant::now();
+    let edits = diff_edits(&baseline, &z);
+    assert_eq!(apply(&baseline, &edits), z, "有界退化后编辑应用回旧文本仍精确等于新文本");
+    let texts = distribute_text(&meta, &z);
+    assert_eq!(texts.len(), 2);
+    assert!(!texts[0].is_empty() && texts[0].chars().all(|c| c == 'Z'), "全选替换的插入文字按合同归起点来源 A");
+    let replace_elapsed = t1.elapsed();
+    assert!(
+        replace_elapsed < std::time::Duration::from_secs(10),
+        "100000 字符全选替换的有界 diff/分摊耗时过长（{replace_elapsed:?}）"
+    );
+    eprintln!("audit_m05: 100000 字符全选替换 diff+分摊耗时 {replace_elapsed:?}, edits={}", edits.len());
+}
+
+/// STITCH-M04：预览建立后再把来源 B 锁定（manifest/工程状态已锁定，B 没开普通标签）→ Ctrl+S 必须拒绝，
+/// 且预检在任何写入之前完成：同次也改了 A，A 的磁盘字节同样一个都不动；解锁后重试才写回。
+#[test]
+fn audit_m04_dynamic_lock_after_preview_blocks_save_before_any_write() {
+    let (dir, p) = fixture("m04-dynamic-lock");
+    let a_before = read_bytes(&dir, "a.md");
+    let b_before = read_bytes(&dir, "b.md");
+    let mut h = H::new(1280.0, 800.0);
+    attach(&mut h, p);
+    let _ = ctrl_click_row(&mut h, "a.md");
+    let _ = ctrl_click_row(&mut h, "b.md");
+    assert!(preview_idx(&h).is_some());
+    // 同时真实编辑 A 与 B（B 未作为普通标签打开）。
+    h.type_text("甲");
+    let b_pos = active_text(&h).find("Beta one.").unwrap();
+    h.app.doc_mut().cursor = b_pos;
+    h.app.doc_mut().anchor = None;
+    let _ = h.idle();
+    h.type_text("乙");
+    let edited = active_text(&h);
+    // 预览建立之后才在工程里锁定 B（与侧栏右键锁定同一工程 manifest 状态）。
+    h.app.project.as_mut().unwrap().set_locked("b.md", true).unwrap();
+    h.app.sidebar.invalidate();
+    let _ = h.settle(2);
+    h.chord(ctrl(), Key::S);
+    assert!(preview_idx(&h).is_some() && h.app.doc().dirty, "动态锁定后保存必须失败：预览仍在且仍脏");
+    assert_eq!(active_text(&h), edited, "失败不得丢编辑");
+    assert_eq!(read_bytes(&dir, "a.md"), a_before, "预检在写入前完成：同次改过的 A 也不能先写一半");
+    assert_eq!(read_bytes(&dir, "b.md"), b_before, "被锁定的 B 绝不能被覆盖");
+    let notice = h.app.sidebar.stitch_notice.clone().unwrap_or_default();
+    assert!(notice.contains("保存拼接预览失败") && notice.contains("锁定"), "错误应可见并点明锁定：{notice}");
+    // 解锁后重试：两篇都写回，保存成功。
+    h.app.project.as_mut().unwrap().set_locked("b.md", false).unwrap();
+    h.app.sidebar.invalidate();
+    let _ = h.settle(2);
+    h.chord(ctrl(), Key::S);
+    assert!(!h.app.doc().dirty, "解锁后重试应保存成功：{:?}", h.app.sidebar.stitch_notice);
+    assert_eq!(read_bytes(&dir, "a.md"), format!("甲{A_TEXT}").into_bytes());
+    let b_after = read_bytes(&dir, "b.md");
+    let mut b_txt = String::from_utf8(b_after.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b_after).to_vec()).unwrap();
+    if b_after.starts_with(&[0xEF, 0xBB, 0xBF]) { /* 已剥离 */ } else { b_txt = String::from_utf8(b_after.clone()).unwrap(); }
+    assert!(b_txt.contains("乙Beta one."), "解锁后 B 写回：{b_txt:?}");
+    rm(&dir);
+}
+
+/// STITCH-M03 / M06（stitch.rs 可提供的保护 API）：普通「另存为 / 保存为项目 / 拆窗保存」入口
+/// 必须先调用 `stitch_refuse_foreign_save`：对预览返回 true、可见提示、不产生任何文件、预览仍脏且无路径。
+#[test]
+fn audit_m03_foreign_save_guard_api_refuses_preview_and_keeps_it_dirty() {
+    let (dir, p) = fixture("m03-guard");
+    let a_before = read_bytes(&dir, "a.md");
+    let b_before = read_bytes(&dir, "b.md");
+    let mut h = H::new(1280.0, 800.0);
+    attach(&mut h, p);
+    let _ = ctrl_click_row(&mut h, "a.md");
+    let _ = ctrl_click_row(&mut h, "b.md");
+    h.type_text("甲改");
+    assert!(h.app.doc().dirty);
+    let before_files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.file_name())).collect();
+    // 保护 API：等同接在 save_as / save_into_project / detach_tab_ex 入口。
+    assert!(h.app.stitch_refuse_foreign_save("另存为"), "拼接预览必须拒绝普通另存入口");
+    assert!(h.app.stitch_refuse_foreign_save("保存为项目"), "拼接预览必须拒绝保存为项目入口");
+    assert!(preview_idx(&h).is_some(), "拒绝后预览仍在");
+    assert!(h.app.doc().dirty, "拒绝后预览仍脏（不能像旧 bug 一样被清脏）");
+    assert_eq!(active_path(&h), None, "预览必须保持无磁盘路径");
+    let notice = h.app.sidebar.stitch_notice.clone().unwrap_or_default();
+    assert!(notice.contains("不能用于拼接预览") && notice.contains("Ctrl+S"), "应有可见引导：{notice}");
+    let after_files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.file_name())).collect();
+    assert_eq!(before_files.len(), after_files.len(), "没有任何新文件（尤其没有合并稿/预览标题文件）");
+    assert_eq!(read_bytes(&dir, "a.md"), a_before);
+    assert_eq!(read_bytes(&dir, "b.md"), b_before);
+    // 随后真正的 Ctrl+S 仍走拼接写回：只写改过的 A。
+    h.chord(ctrl(), Key::S);
+    assert!(!h.app.doc().dirty);
+    assert_eq!(read_bytes(&dir, "a.md"), format!("甲改{A_TEXT}").into_bytes());
+    assert_eq!(read_bytes(&dir, "b.md"), b_before);
+    rm(&dir);
+}
+
+
+#[test]
+fn audit_m03_real_foreign_save_entries_and_document_save_fallback_refuse_stitch() {
+    let (dir, p) = fixture("m03-wired");
+    let a_before = read_bytes(&dir, "a.md");
+    let b_before = read_bytes(&dir, "b.md");
+    let mut h = H::new(1280.0, 800.0);
+    attach(&mut h, p);
+    let _ = ctrl_click_row(&mut h, "a.md");
+    let _ = ctrl_click_row(&mut h, "b.md");
+    h.type_text("接线改");
+    assert!(h.app.doc().dirty && h.app.doc().stitch.is_some() && h.app.doc().path.is_none());
+    let before_files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.file_name())).collect();
+    // 1) 实际「保存为项目」入口：在任何写盘/open_folder 前拒绝。
+    let out_dir = dir.join("merged-project-out");
+    h.app.save_into_project(&out_dir);
+    assert!(!out_dir.exists(), "保存为项目不得为预览创建工程目录或合并稿");
+    assert!(h.app.doc().dirty, "保存为项目拒绝后预览仍脏");
+    assert!(active_path(&h).is_none(), "拒绝后仍无普通文件路径");
+    let n1 = h.app.sidebar.stitch_notice.clone().unwrap_or_default(); assert!(n1.contains("保存为项目") && n1.contains("不能用于拼接预览") && n1.contains("没有写入任何文件"), "保存为项目应有可见拒绝说明：{n1}");
+    // 2) 最终兜底 Document::save：任何未来普通保存入口也不能写合并稿/清脏/改路径。
+    assert!(!h.app.doc_mut().save(), "Document::save 必须拒绝 stitch 预览");
+    assert!(h.app.doc().dirty, "兜底拒绝后 dirty 保持");
+    assert!(h.app.doc().path.is_none(), "兜底拒绝不授予普通路径");
+    let se = h.app.doc().save_error.clone().unwrap_or_default(); assert!(se.contains("拼接预览不能直接保存") && se.contains("Ctrl+S"), "save_error 可见且引导专用写回：{se}");
+    // 3) 实际「另存为」命令入口（菜单/Ctrl+Shift+S 走 run_command）：不开普通另存、不写、仍脏。
+    h.app.run_command(orditex_core::CommandId::DocSaveAs);
+    assert!(h.app.doc().dirty && active_path(&h).is_none(), "另存为命令拒绝后仍脏且无路径");
+    let n2 = h.app.sidebar.stitch_notice.clone().unwrap_or_default(); assert!(n2.contains("拼接预览不另存为新文件") && n2.contains("Ctrl+S"), "另存为命令有可见提示：{n2}");
+    // 4) 项目 SaveAs 命令（DocSaveAs 的另一分支/同命令）：再次确认无输出；目录原有文件数/来源字节均不变。
+    let after_files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.file_name())).collect();
+    assert_eq!(before_files.len(), after_files.len(), "所有普通保存入口均不得在来源目录或别处落下合并稿/预览标题文件");
+    assert_eq!(read_bytes(&dir, "a.md"), a_before, "拒绝路径不得改来源 A"); assert_eq!(read_bytes(&dir, "b.md"), b_before, "拒绝路径不得改来源 B");
+    // 5) 之后专用 Ctrl+S 仍把修改写回来源并清脏（拒绝没有破坏预览状态）。
+    h.chord(ctrl(), Key::S);
+    assert!(!h.app.doc().dirty, "专用写回仍正常工作");
+    assert_eq!(read_bytes(&dir, "a.md"), format!("接线改{A_TEXT}").into_bytes());
+    assert_eq!(read_bytes(&dir, "b.md"), b_before);
+    rm(&dir);
+}

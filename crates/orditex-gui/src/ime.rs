@@ -7,10 +7,151 @@
 //! 这里绕开它，直接 `ImmGetCompositionStringW(GCS_COMPSTR)` 轮询：
 //! - **只读预编辑串用于显示**（最终上屏文字系统会以正常文本送进来，那条路是通的）
 //! - 点别处时 `ImmNotifyIME(NI_COMPOSITIONSTR, CPS_CANCEL)` 主动结束组合
+//!
+//! ## NAT-M01（2026-12-16）：多视口隔离
+//!
+//! 以前 OS 观察状态（组合中/开始结束序号）、VK_PROCESSKEY 队列、预编辑轮询、候选窗坐标缓存
+//! 全是**一份进程级/线程级共享量**，IMM 上下文还总是 `GetActiveWindow()`。主窗与拆窗同线程同帧绘制时，
+//! 主窗可能读到子窗的 HIMC、把子窗的预编辑写进共享 `app.ime_preedit`，或者拿主窗的客户区坐标去摆子窗候选。
+//!
+//! 现在：
+//! - 每个原生窗口（HWND）拥有独立的 [`WindowImeState`]：组合态、开始/结束序号、keydown 队列、坐标缓存；
+//!   `ImmGetContext(target)` / `ImmNotifyIME(target)` / `ImmSet*Window(target)` / `ClientToScreen(target)`
+//!   全部显式使用**目标视口自己的 HWND**，不再问 `GetActiveWindow()`；
+//! - 新调用点（app/editor 接线）用 `*_for(hwnd, …)`，或在绘制某视口的闭包里 `let _scope = ime::enter_target(hwnd);`
+//!   让其中既有的 `set_position(x,y)` / `composition()` / `cancel_composition()` 自动路由到该 HWND；
+//! - 旧的无 HWND API 保留给单窗口与既有测试：有作用域用作用域，没有才退回 `GetActiveWindow()`（兼容态）；
+//! - 子类化记录处理 `WM_NCDESTROY`：链回原窗口过程并移除记录/该窗口状态，HWND 复用不会漏挂或读旧缓存。
 
+use std::collections::VecDeque;
+
+/// 原始 PROCESSKEY lParam 条目的标记位（低 32 位存 lParam）。虚拟键换算只在 UI 线程取队列时做。
+pub const RAW_PROCESSKEY_FLAG: u64 = 1 << 32;
+
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
+pub const WM_KILLFOCUS: u32 = 0x0008;
+pub const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
+pub const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
+pub const WM_IME_COMPOSITION: u32 = 0x010F;
+pub const GCS_COMPREADSTR_BIT: u32 = 0x0001;
+pub const GCS_COMPSTR_BIT: u32 = 0x0008;
+pub const VK_PROCESSKEY: usize = 0xE5;
+
+/// 纯函数（真机日志归纳）：这一条窗口消息是否表示「输入法接管了一次按键」。
+/// 只认 `WM_KEYDOWN` / `WM_SYSKEYDOWN` 且 `wParam == VK_PROCESSKEY(0xE5)`；
+/// 普通 keydown（如组合结束后的 Backspace `wp=0x08`）、keyup、WM_CHAR 都不算。
+pub fn is_ime_processkey_keydown(msg: u32, wp: usize) -> bool {
+    matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && wp == VK_PROCESSKEY
+}
+
+/// 单个原生窗口（HWND）的 IME 观察状态机。**纯数据、无 FFI**，可直接多实例单测。
+///
+/// 每个窗口一份：一个窗口里的组合/按键/坐标变化绝不会写到另一个窗口的状态里。
+#[derive(Debug, Clone, Default)]
+pub struct WindowImeState {
+    composing: bool,
+    start_seq: u64,
+    end_seq: u64,
+    consumed: VecDeque<u64>,
+    last_position: Option<(i32, i32)>,
+}
+
+impl WindowImeState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn composing(&self) -> bool {
+        self.composing
+    }
+    pub fn start_seq(&self) -> u64 {
+        self.start_seq
+    }
+    pub fn end_seq(&self) -> u64 {
+        self.end_seq
+    }
+    pub fn last_position(&self) -> Option<(i32, i32)> {
+        self.last_position
+    }
+    pub fn consumed_len(&self) -> usize {
+        self.consumed.len()
+    }
+
+    /// OS 级开始组合。已经处于组合中（START 后补 COMPOSITION）不重复计开始。
+    pub fn on_start(&mut self) {
+        if !self.composing {
+            self.composing = true;
+            self.start_seq = self.start_seq.wrapping_add(1);
+        }
+    }
+
+    /// `WM_IME_COMPOSITION` 的 lParam 位标志：带 COMPSTR/COMPREADSTR 才是"仍在写预编辑串"；
+    /// 纯 RESULTSTR 是上屏结果不收尾也不当开始。
+    pub fn on_composition(&mut self, flags: u32) {
+        let chars = flags & (GCS_COMPSTR_BIT | GCS_COMPREADSTR_BIT);
+        if chars != 0 && !self.composing {
+            self.composing = true;
+            self.start_seq = self.start_seq.wrapping_add(1);
+        }
+    }
+
+    /// 输入法结束组合（即使开始没被观察到也会让结束序号自增，供退格守卫武装）。
+    pub fn on_end(&mut self) {
+        self.composing = false;
+        self.end_seq = self.end_seq.wrapping_add(1);
+    }
+
+    /// 窗口失焦：清残留组合态；不计 END 序号（不是输入法结束组合，不该武装退格守卫）。
+    pub fn on_kill_focus(&mut self) {
+        self.composing = false;
+    }
+
+    pub fn enqueue_vk(&mut self, vk: u32) {
+        if self.consumed.len() < 64 {
+            self.consumed.push_back(vk as u64);
+        }
+    }
+
+    pub fn enqueue_raw_lparam(&mut self, lp: isize) {
+        if self.consumed.len() < 64 {
+            self.consumed.push_back(RAW_PROCESSKEY_FLAG | (lp as u32 as u64));
+        }
+    }
+
+    pub fn take_raw(&mut self) -> Vec<u64> {
+        self.consumed.drain(..).collect()
+    }
+
+    /// 把一条到达本窗口的消息喂给状态机（只做内存状态更新；不在窗口过程里调用任何系统 API）。
+    pub fn on_window_message(&mut self, msg: u32, wp: usize, lp: isize) {
+        if is_ime_processkey_keydown(msg, wp) {
+            self.enqueue_raw_lparam(lp);
+        }
+        match msg {
+            WM_IME_STARTCOMPOSITION => self.on_start(),
+            WM_IME_COMPOSITION => self.on_composition(lp as u32),
+            WM_IME_ENDCOMPOSITION => self.on_end(),
+            WM_KILLFOCUS => self.on_kill_focus(),
+            _ => {}
+        }
+    }
+
+    /// 候选窗位置缓存：只有该窗口上次成功落点不是这里才需要再写 IME。
+    pub fn wants_position(&self, x: i32, y: i32) -> bool {
+        self.last_position != Some((x, y))
+    }
+
+    /// 记录一次成功写给该窗口的位置。只影响这一个窗口。
+    pub fn remember_position(&mut self, x: i32, y: i32) {
+        self.last_position = Some((x, y));
+    }
+}
 #[cfg(windows)]
 mod imp {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use super::{
+        WindowImeState, GCS_COMPREADSTR_BIT, GCS_COMPSTR_BIT, RAW_PROCESSKEY_FLAG, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+        WM_IME_STARTCOMPOSITION, WM_KILLFOCUS,
+    };
     type Hwnd = isize;
     type Himc = isize;
 
@@ -18,142 +159,44 @@ mod imp {
     const GCS_COMPSTR: u32 = 0x0008;
     const NI_COMPOSITIONSTR: u32 = 0x0015;
     const CPS_CANCEL: u32 = 0x0004;
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetActiveWindow() -> Hwnd;
-    }
+    const GWLP_WNDPROC: i32 = -4;
+    const MAPVK_VSC_TO_VK_EX: u32 = 3;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
+    struct Point { x: i32, y: i32 }
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
+    struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct CompositionForm {
-        style: u32,
-        point: Point,
-        area: Rect,
-    }
-
+    struct CompositionForm { style: u32, point: Point, area: Rect }
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct CandidateForm {
-        index: u32,
-        style: u32,
-        point: Point,
-        area: Rect,
-    }
-
+    struct CandidateForm { index: u32, style: u32, point: Point, area: Rect }
     const CFS_POINT: u32 = 0x0002;
     const CFS_CANDIDATEPOS: u32 = 0x0040;
 
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn GetActiveWindow() -> Hwnd;
+        fn IsWindow(hwnd: Hwnd) -> i32;
         fn ClientToScreen(hwnd: Hwnd, p: *mut Point) -> i32;
-    }
-
-    // ---- 2026-12-15 第二轮：OS 级组合态观察（监听 WM_IME_START/END/COMPOSITION）----
-    //
-    // 实机第二轮反馈：搜狗把拼音画在自己的组合窗，IMM 串为空；winit/egui 的
-    // Enabled/Disabled 事件在用户环境也没能可靠覆盖组合期。这里在 orditex 自己的窗口过程上
-    // 只读观察这三条 WM_IME_* 消息，把「OS 认为正在组合」记进全局原子量，供编辑器查询。
-    // 不修改/不拦截任何消息：处理完一律 CallWindowProcW 链回安装前的原窗口过程。
-    // 挂钩按 hwnd 去重、记录各自的 prev（与 ipc.rs 同一套稳妥做法：绝不共用 prev、绝不套娃）。
-    const WM_KILLFOCUS: u32 = 0x0008;
-    const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
-    const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
-    const WM_IME_COMPOSITION: u32 = 0x010F;
-    const GCS_COMPREADSTR_BIT: u32 = 0x0001;
-    const GCS_COMPSTR_BIT: u32 = 0x0008;
-    const GCS_RESULTSTR_BIT: u32 = 0x0800;
-    const GWLP_WNDPROC: i32 = -4;
-
-    // ---- 2026-12-15 第三轮：搜狗（TSF）组合期按键识别 ----
-    //
-    // 真机原始消息证据（搜狗 16.7.0.4912，Win11 22631）：
-    //   打字/退格期间**没有** WM_IME_STARTCOMPOSITION / WM_IME_COMPOSITION / WM_IME_ENDCOMPOSITION，
-    //   winit 也没有产生任何 egui Ime 事件；每个组合中的按键（字母、Backspace）都是
-    //   `WM_KEYDOWN wp=0xE5 (VK_PROCESSKEY)`，lParam 低字是原始扫描码（Backspace=0x0E）。
-    //   winit 用 ImmGetVirtualKey 还原出真实键，再作为普通 `egui::Event::Key` 交给应用，
-    //   于是「组合中按 Backspace」看起来和普通退格一模一样 → 编辑器删了正文。
-    // 所以「这个按键是否被输入法接管」只能从这条原始消息判断：VK_PROCESSKEY 的 keydown
-    // 一律记进本线程队列，应用按顺序把对应的 egui Key 事件判为输入法已消费、不再当编辑命令。
-    const WM_KEYDOWN: u32 = 0x0100;
-    const WM_SYSKEYDOWN: u32 = 0x0104;
-    const VK_PROCESSKEY: usize = 0xE5;
-    const MAPVK_VSC_TO_VK_EX: u32 = 3;
-
-    thread_local! {
-        /// 当前线程（= 窗口线程 = egui 主线程）上被输入法以 VK_PROCESSKEY 接管的 keydown，按到达顺序排队。
-        static CONSUMED_KEYS: std::cell::RefCell<std::collections::VecDeque<u64>> =
-            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
-    }
-
-    /// 记录一次「输入法已接管的 keydown」。WndProc 观察者调用；供上报/诊断与队列对齐。
-    pub fn note_ime_consumed_key(vk: u32) {
-        CONSUMED_KEYS.with(|q| {
-            let mut q = q.borrow_mut();
-            if q.len() < 64 {
-                q.push_back(vk as u64);
-            }
-        });
-    }
-
-    const RAW_PROCESSKEY_FLAG: u64 = 1 << 32;
-
-    /// 窗口观察者只登记原始 lParam，绝不在窗口过程里调用键盘布局/输入法 API。
-    pub fn note_ime_raw_processkey(lp: isize) {
-        CONSUMED_KEYS.with(|q| {
-            let mut q = q.borrow_mut();
-            if q.len() < 64 {
-                q.push_back(RAW_PROCESSKEY_FLAG | (lp as u32 as u64));
-            }
-        });
-    }
-
-    /// 应用在 UI 线程取走队列：原始 lParam 在这里（窗口过程之外）才换算成虚拟键码。
-    pub fn take_ime_consumed_keys() -> Vec<u32> {
-        let raw: Vec<u64> = CONSUMED_KEYS.with(|q| q.borrow_mut().drain(..).collect());
-        let mut out = Vec::with_capacity(raw.len());
-        for e in raw {
-            if e & RAW_PROCESSKEY_FLAG != 0 {
-                out.push(unsafe { resolve_processkey_vk((e as u32) as isize) });
-            } else {
-                out.push(e as u32);
-            }
-        }
-        if !out.is_empty() && std::env::var_os("ORDITEX_IME_LOG").is_some() {
-            os_log(&format!("take-consumed {out:x?}"));
-        }
-        out
-    }
-
-    static OS_COMPOSING: AtomicBool = AtomicBool::new(false);
-    static OS_START_SEQ: AtomicU64 = AtomicU64::new(0);
-    static OS_END_SEQ: AtomicU64 = AtomicU64::new(0);
-    /// 每个被观察的 hwnd → 安装前的原窗口过程（按 hwnd 各记各的，不共用）。
-    static OS_HOOKED: std::sync::Mutex<Vec<(isize, isize)>> = std::sync::Mutex::new(Vec::new());
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
         fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
         fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
         fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
         fn CallWindowProcW(prev: isize, hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
         fn DefWindowProcW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+    }
+
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmGetContext(hwnd: Hwnd) -> Himc;
+        fn ImmReleaseContext(hwnd: Hwnd, himc: Himc) -> i32;
+        fn ImmGetCompositionStringW(himc: Himc, index: u32, buf: *mut u16, len: u32) -> i32;
+        fn ImmNotifyIME(himc: Himc, action: u32, index: u32, value: u32) -> i32;
+        fn ImmSetCompositionWindow(himc: Himc, form: *const CompositionForm) -> i32;
+        fn ImmSetCandidateWindow(himc: Himc, form: *const CandidateForm) -> i32;
     }
 
     fn os_log_enabled() -> bool {
@@ -171,30 +214,189 @@ mod imp {
         }
     }
 
-    /// `WM_KEYDOWN wp=VK_PROCESSKEY` 的真实虚拟键码：**只**从 lParam 的扫描码换算。
-    ///
-    /// 2026-12-15 第四轮用户真机反馈「更新后微软拼音直接不显示，输入框也没有」：
-    /// 第三轮曾在这里调用 `ImmGetVirtualKey(hwnd)`（理由：winit 自己也这么还原原键）。
-    /// 但观察者是挂在窗口过程链上的后来者，在输入法正在处理按键的当口额外查询 IMM 并非无害——
-    /// 用户机器上微软拼音（TSF/IMM 兼容层）的组合同步被打断，候选窗/预编辑整个不出现；
-    /// 测试机同版本只是碰巧仍显示。观察者必须严格只读 Win32 消息：去掉一切 IMM 调用，
-    /// VK 仅由 `MapVirtualKeyW(lParam 扫描码)` 纯换算得到（不依赖也不改变任何输入法状态）。
+    fn env_flag(k: &str) -> bool {
+        std::env::var_os(k).is_some()
+    }
+
+    // ======================================================== 每窗口状态注册表 + 线程路由
+
+    /// 每个 HWND 一份 IME 观察状态（组合态、序号、keydown 队列、坐标缓存）。
+    /// 与 OS_HOOKED 分开存：合成/单测登记的状态不会让 watch_hwnd 误以为已经装过子类。
+    pub(super) static STATES: std::sync::Mutex<Vec<(isize, WindowImeState)>> = std::sync::Mutex::new(Vec::new());
+    /// 每个被观察的 hwnd → 安装前的原窗口过程（按 hwnd 各记各的，不共用）。
+    static OS_HOOKED: std::sync::Mutex<Vec<(isize, isize)>> = std::sync::Mutex::new(Vec::new());
+    static LAST_POLL_TARGET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
+
+    fn with_state<R>(hwnd: isize, f: impl FnOnce(&mut WindowImeState) -> R) -> Option<R> {
+        if hwnd <= 0 {
+            return None;
+        }
+        let mut all = STATES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, st)) = all.iter_mut().find(|(h, _)| *h == hwnd) {
+            Some(f(st))
+        } else {
+            None
+        }
+    }
+
+    fn state_or_insert<R>(hwnd: isize, f: impl FnOnce(&mut WindowImeState) -> R) -> Option<R> {
+        if hwnd <= 0 {
+            return None;
+        }
+        let mut all = STATES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = all.iter().position(|(h, _)| *h == hwnd) {
+            return Some(f(&mut all[pos].1));
+        }
+        all.push((hwnd, WindowImeState::new()));
+        let idx = all.len() - 1;
+        Some(f(&mut all[idx].1))
+    }
+
+    pub(super) fn drop_state(hwnd: isize) {
+        if hwnd > 0 {
+            STATES.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, _)| *h != hwnd);
+        }
+    }
+
+    thread_local! {
+        /// 旧单窗口/合成测试直接 `note_ime_consumed_key` 登记的队列（不绑定真实 HWND）。
+        static IMPLICIT_KEYS: std::cell::RefCell<std::collections::VecDeque<u64>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+        /// 当前线程正在为哪个目标 HWND 绘制/处理输入（>0 有效）。由 `enter_target`/`with_target` 设置。
+        static TARGET: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        /// 旧 app 绘制拆窗时打开：仅影响**没有显式目标**的兼容调用。
+        static SUPPRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// RAII 目标视口作用域：drop 时恢复上一层目标（支持嵌套）。`!Send`，只能在本 UI 线程用。
+    pub struct TargetScope {
+        previous: isize,
+        _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+
+    impl Drop for TargetScope {
+        fn drop(&mut self) {
+            TARGET.with(|t| t.set(self.previous));
+        }
+    }
+
+    /// 进入「现在正在为 `hwnd` 这个视口绘制/读输入」的作用域。此后闭包内所有旧的无 HWND IME API
+    /// （`set_position` / `composition` / `cancel_composition` / `os_composing` / `take_ime_consumed_keys`）
+    /// 都只看这个 HWND 自己的上下文与状态，不再问 `GetActiveWindow()`。
+    pub fn enter_target(hwnd: isize) -> TargetScope {
+        let previous = TARGET.with(|t| t.replace(if hwnd > 0 { hwnd } else { 0 }));
+        TargetScope { previous, _not_send: std::marker::PhantomData }
+    }
+
+    pub fn with_target<R>(hwnd: isize, f: impl FnOnce() -> R) -> R {
+        let _scope = enter_target(hwnd);
+        f()
+    }
+
+    /// 当前线程显式绑定的目标 HWND（无作用域返回 None）。
+    pub fn current_target() -> Option<isize> {
+        let h = TARGET.with(|t| t.get());
+        if h > 0 { Some(h) } else { None }
+    }
+
+    fn active_hwnd() -> isize {
+        unsafe { GetActiveWindow() }
+    }
+
+    // ======================================================== keydown 队列（每窗口独立）
+
+    fn push_implicit(e: u64) {
+        IMPLICIT_KEYS.with(|q| {
+            let mut q = q.borrow_mut();
+            if q.len() < 64 {
+                q.push_back(e);
+            }
+        });
+    }
+
+    /// 记录一次「输入法已接管的 keydown」（旧 API）。显式目标作用域内会记到那个 HWND 自己的队列。
+    pub fn note_ime_consumed_key(vk: u32) {
+        if let Some(h) = current_target() {
+            let _ = state_or_insert(h, |s| s.enqueue_vk(vk));
+        } else {
+            push_implicit(vk as u64);
+        }
+    }
+
+    /// 窗口观察者只登记原始 lParam（旧 API，供无 HWND 的合成测试）。
+    pub fn note_ime_raw_processkey(lp: isize) {
+        push_implicit(RAW_PROCESSKEY_FLAG | (lp as u32 as u64));
+    }
+
+    /// 显式某个 HWND 的队列：登记一个已解析的虚拟键码（测试/诊断）。
+    pub fn note_ime_consumed_key_for(hwnd: isize, vk: u32) {
+        let _ = state_or_insert(hwnd, |s| s.enqueue_vk(vk));
+    }
+
+    /// 显式某个 HWND 的队列：登记窗口过程收到的原始 PROCESSKEY lParam（不在 WndProc 里换算）。
+    pub fn note_ime_raw_processkey_for(hwnd: isize, lp: isize) {
+        let _ = state_or_insert(hwnd, |s| s.enqueue_raw_lparam(lp));
+    }
+
     unsafe fn resolve_processkey_vk(lp: isize) -> u32 {
         unsafe {
             let scan = ((lp as usize >> 16) & 0xFF) as u32;
             let ext = if (lp as usize) & (1 << 24) != 0 { 0xE000 } else { 0 };
             let mapped = MapVirtualKeyW(scan | ext, MAPVK_VSC_TO_VK_EX);
-            if mapped != 0 {
-                mapped
-            } else {
-                MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX)
-            }
+            if mapped != 0 { mapped } else { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) }
         }
     }
 
-    /// 2026-12-15 第三轮真机诊断（只在 `ORDITEX_IME_LOG` 下调用）：把到达本窗口的
-    /// IME / 退格 / 回车相关原始消息逐条写进 orditex-ime.log，用于判定搜狗的按键与组合事件走哪条路。
-    fn raw_log(hwnd: isize, msg: u32, wp: usize, lp: isize) {
+    fn resolve_raw(raw: Vec<u64>) -> Vec<u32> {
+        let mut out = Vec::with_capacity(raw.len());
+        for e in raw {
+            if e & RAW_PROCESSKEY_FLAG != 0 {
+                out.push(unsafe { resolve_processkey_vk((e as u32) as isize) });
+            } else {
+                out.push(e as u32);
+            }
+        }
+        if !out.is_empty() && env_flag("ORDITEX_IME_LOG") {
+            os_log(&format!("take-consumed {out:x?}"));
+        }
+        out
+    }
+
+    /// 只取指定 HWND 自己的 keydown 队列并换算原始 lParam。别的窗口的队列原封不动。
+    pub fn take_ime_consumed_keys_for(hwnd: isize) -> Vec<u32> {
+        let raw: Vec<u64> = with_state(hwnd, |s| s.take_raw()).unwrap_or_default();
+        resolve_raw(raw)
+    }
+
+    /// 旧 API：取走隐式合成队列 + 当前目标（显式作用域，否则当前活动窗口）的队列。
+    pub fn take_ime_consumed_keys() -> Vec<u32> {
+        let mut raw: Vec<u64> = IMPLICIT_KEYS.with(|q| q.borrow_mut().drain(..).collect());
+        let target = current_target().unwrap_or_else(active_hwnd);
+        if target > 0 {
+            if let Some(mut v) = with_state(target, |s| s.take_raw()) {
+                raw.append(&mut v);
+            }
+        }
+        resolve_raw(raw)
+    }
+
+    fn poll_log_once(hwnd: isize) {
+        if !env_flag("ORDITEX_IME_LOG") {
+            return;
+        }
+        let prev = LAST_POLL_TARGET.swap(hwnd, std::sync::atomic::Ordering::SeqCst);
+        if prev != hwnd {
+            let cur = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+            let known = OS_HOOKED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(h, _)| *h == hwnd).map(|(_, p)| *p);
+            os_log(&format!(
+                "poll-target hwnd={hwnd} curproc={cur:#x} observer={} prev_recorded={known:?}",
+                cur == os_observer_proc as *const () as usize as isize
+            ));
+        }
+    }
+    // ======================================================== OS 观察者 + 生命周期清理
+
+    fn raw_log(hwnd: isize, msg: u32, wp: usize, lp: isize, composing: bool) {
         let keyish = matches!(msg, 0x0100 | 0x0101 | 0x0104 | 0x0105 | 0x0102 | 0x0109);
         let interesting = matches!(msg, 0x010D..=0x0110 | 0x0281..=0x0286 | 0x0288 | 0x0051)
             || (keyish && matches!(wp, 0x08 | 0x0D | 0xE5 | 0x20));
@@ -206,98 +408,72 @@ mod imp {
             .map(|d| d.as_millis() % 100000)
             .unwrap_or(0);
         let name = match msg {
-            0x0100 => "WM_KEYDOWN",
-            0x0101 => "WM_KEYUP",
-            0x0104 => "WM_SYSKEYDOWN",
-            0x0105 => "WM_SYSKEYUP",
-            0x0102 => "WM_CHAR",
-            0x0109 => "WM_UNICHAR",
-            0x0051 => "WM_INPUTLANGCHANGEREQUEST",
-            0x0281 => "WM_IME_SETCONTEXT",
-            0x0282 => "WM_IME_NOTIFY",
-            0x0283 => "WM_IME_CONTROL",
-            0x0284 => "WM_IME_COMPOSITIONFULL",
-            0x0285 => "WM_IME_SELECT",
-            0x0286 => "WM_IME_CHAR",
-            0x0288 => "WM_IME_REQUEST",
-            0x010D => "WM_IME_STARTCOMPOSITION",
-            0x010E => "WM_IME_ENDCOMPOSITION",
-            0x010F => "WM_IME_COMPOSITION",
-            0x0110 => "WM_IME_KEYDOWN",
-            _ => "WM_",
+            0x0100 => "WM_KEYDOWN", 0x0101 => "WM_KEYUP", 0x0104 => "WM_SYSKEYDOWN", 0x0105 => "WM_SYSKEYUP",
+            0x0102 => "WM_CHAR", 0x0109 => "WM_UNICHAR", 0x0051 => "WM_INPUTLANGCHANGEREQUEST",
+            0x0281 => "WM_IME_SETCONTEXT", 0x0282 => "WM_IME_NOTIFY", 0x0283 => "WM_IME_CONTROL",
+            0x0284 => "WM_IME_COMPOSITIONFULL", 0x0285 => "WM_IME_SELECT", 0x0286 => "WM_IME_CHAR",
+            0x0288 => "WM_IME_REQUEST", 0x010D => "WM_IME_STARTCOMPOSITION", 0x010E => "WM_IME_ENDCOMPOSITION",
+            0x010F => "WM_IME_COMPOSITION", 0x0110 => "WM_IME_KEYDOWN", _ => "WM_",
         };
-        // 诊断也在 UI 线程外只记原始消息；不再在窗口过程里调 GetWindowLongPtrW / MapVirtualKey。
-        os_log(&format!(
-            "raw t={t} hwnd={hwnd} {name}({msg:#06x}) wp={wp:#x} lp={lp:#x} active={}",
-            OS_COMPOSING.load(Ordering::SeqCst)
-        ));
+        os_log(&format!("raw t={t} hwnd={hwnd} {name}({msg:#06x}) wp={wp:#x} lp={lp:#x} active={composing}"));
     }
 
-    /// 观察者窗口过程：只更新原子状态，然后原样链回该 hwnd 自己的上一个窗口过程。
+    fn prev_of(hwnd: isize) -> isize {
+        OS_HOOKED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(h, _)| *h == hwnd).map(|(_, p)| *p).unwrap_or(0)
+    }
+
+    /// 观察者窗口过程：只更新**本 hwnd 自己**的状态，然后原样链回该 hwnd 自己的上一个窗口过程。
     unsafe extern "system" fn os_observer_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
         unsafe {
-            if super::is_ime_processkey_keydown(msg, wp) {
-                // 输入法接管了这一下按键（搜狗 TSF 的字母/退格/回车/空格都走这里）。
-                // **这里只做内存入队**：不调用 MapVirtualKey / IMM / GetWindowLongPtr 等任何系统 API，
-                // 换算虚拟键码推迟到 UI 线程 take_ime_consumed_keys() 里做。
-                note_ime_raw_processkey(lp);
-                if os_log_enabled() {
+            if msg == 0x0082 /* WM_NCDESTROY */ {
+                // IME-m01：先摘掉记录（含该窗口状态），再链回原过程，防止 HWND 复用后漏挂/读旧组合态。
+                let prev = {
+                    let mut hooked = OS_HOOKED.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = hooked.iter().position(|(h, _)| *h == hwnd) { hooked.remove(pos).1 } else { 0 }
+                };
+                drop_state(hwnd);
+                os_log(&format!("WM_NCDESTROY hwnd={hwnd} unhooked prev={prev:#x}"));
+                return if prev != 0 { CallWindowProcW(prev, hwnd, msg, wp, lp) } else { DefWindowProcW(hwnd, msg, wp, lp) };
+            }
+            let before = with_state(hwnd, |s| s.composing()).unwrap_or(false);
+            if os_log_enabled() {
+                raw_log(hwnd, msg, wp, lp, before);
+            }
+            // 关键：这里只做内存状态更新（入队/布尔/序号）。不调用 MapVirtualKey / IMM / GetWindowLongPtr。
+            let mut changed_log: Option<String> = None;
+            {
+                let mut all = STATES.lock().unwrap_or_else(|e| e.into_inner());
+                let pos = match all.iter().position(|(h, _)| *h == hwnd) {
+                    Some(p) => p,
+                    None => { all.push((hwnd, WindowImeState::new())); all.len() - 1 }
+                };
+                let st = &mut all[pos].1;
+                st.on_window_message(msg, wp, lp);
+                if super::is_ime_processkey_keydown(msg, wp) && os_log_enabled() {
                     os_log(&format!("enqueue_raw hwnd={hwnd} wp={wp:#x} lp={lp:#x}"));
                 }
-            }
-            if os_log_enabled() {
-                raw_log(hwnd, msg, wp, lp);
-            }
-            match msg {
-                WM_IME_STARTCOMPOSITION => {
-                    let was = OS_COMPOSING.swap(true, Ordering::SeqCst);
-                    if !was {
-                        OS_START_SEQ.fetch_add(1, Ordering::SeqCst);
-                    }
-                    os_log(&format!("start hwnd={hwnd} was={was}"));
-                }
-                WM_IME_COMPOSITION => {
+                if msg == WM_IME_STARTCOMPOSITION {
+                    changed_log = Some(format!("start hwnd={hwnd} was={before} seq={}", st.start_seq()));
+                } else if msg == WM_IME_COMPOSITION {
                     let flags = lp as u32;
-                    let chars = flags & (GCS_COMPSTR_BIT | GCS_COMPREADSTR_BIT);
-                    // 纯 RESULTSTR 是「上屏结果」，随后会有 ENDCOMPOSITION；不拿它当开始。
-                    // 带 COMPSTR/COMPREADSTR 说明还在写预编辑串（Hangul 的 END 后补发 RESULT 不会误置真）。
-                    if chars != 0 && !OS_COMPOSING.load(Ordering::SeqCst) {
-                        OS_COMPOSING.store(true, Ordering::SeqCst);
-                        OS_START_SEQ.fetch_add(1, Ordering::SeqCst);
+                    if flags & (GCS_COMPSTR_BIT | GCS_COMPREADSTR_BIT) != 0 && !before {
+                        changed_log = Some(format!("composition-start hwnd={hwnd} flags={flags:#x} seq={}", st.start_seq()));
                     }
-                    if std::env::var("ORDITEX_IME_LOG").is_ok() {
-                        os_log(&format!("composition hwnd={hwnd} flags={flags:#x} chars={chars:#x} active={}", OS_COMPOSING.load(Ordering::SeqCst)));
-                    }
+                } else if msg == WM_IME_ENDCOMPOSITION {
+                    changed_log = Some(format!("end hwnd={hwnd} was={before} end_seq={}", st.end_seq()));
+                } else if msg == WM_KILLFOCUS && before {
+                    changed_log = Some(format!("killfocus reset hwnd={hwnd}"));
                 }
-                WM_IME_ENDCOMPOSITION => {
-                    let was = OS_COMPOSING.swap(false, Ordering::SeqCst);
-                    OS_END_SEQ.fetch_add(1, Ordering::SeqCst);
-                    os_log(&format!("end hwnd={hwnd} was={was}"));
-                }
-                WM_KILLFOCUS => {
-                    // 窗口失焦：组合不可能还在本窗口继续；清掉残留「组合中」，防止焦点回来后键被永久吞掉。
-                    // 不计 END 序号（不是输入法结束组合，不该武装退格守卫）。
-                    if OS_COMPOSING.swap(false, Ordering::SeqCst) {
-                        os_log("killfocus reset active");
-                    }
-                }
-                _ => {}
             }
-            // 按 hwnd 查安装时记下的前一个窗口过程；查不到就退回 DefWindowProc，绝不递归自己。
-            let prev = OS_HOOKED
-                .lock()
-                .ok()
-                .and_then(|v| v.iter().find(|(h, _)| *h == hwnd).map(|(_, p)| *p))
-                .unwrap_or(0);
-            if prev != 0 {
-                CallWindowProcW(prev, hwnd, msg, wp, lp)
-            } else {
-                DefWindowProcW(hwnd, msg, wp, lp)
+            if let Some(m) = changed_log {
+                os_log(&m);
             }
+            let prev = prev_of(hwnd);
+            if prev != 0 { CallWindowProcW(prev, hwnd, msg, wp, lp) } else { DefWindowProcW(hwnd, msg, wp, lp) }
         }
     }
 
-    /// 给一个 orditex 窗口装上只读 IME 消息观察者（可重复调用；同一 hwnd 只装一次）。
+    /// 给一个 orditex 窗口装上只读 IME 消息观察者（可重复调用；同一存活 hwnd 只装一次）。
     pub fn watch_hwnd(hwnd: isize) {
         if hwnd == 0 {
             return;
@@ -307,84 +483,74 @@ mod imp {
         if hooked.iter().any(|(h, _)| *h == hwnd) {
             return;
         }
+        if unsafe { IsWindow(hwnd) } == 0 {
+            os_log(&format!("install reject invalid hwnd={hwnd}"));
+            return;
+        }
         let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, os_observer_proc as *const () as usize as isize) };
         if prev == 0 {
             os_log(&format!("install failed hwnd={hwnd}"));
             return;
         }
         hooked.push((hwnd, prev));
+        drop(hooked);
+        // 新窗口/复用后的新 HWND：状态从干净的一份开始，绝不继承旧窗口的预编辑或坐标缓存。
+        let _ = state_or_insert(hwnd, |_| ());
         os_log(&format!("installed hwnd={hwnd} prev={prev:#x} observer={:#x}", os_observer_proc as *const () as usize));
     }
 
-    /// OS 级组合态（观察到的 WM_IME_START/COMPOSITION 之后、END 之前为真）。
+    /// 指定 HWND 的 OS 级组合态（只看这个窗口自己的 WM_IME_START/COMPOSITION…END）。
+    pub fn os_composing_for(hwnd: isize) -> bool {
+        with_state(hwnd, |s| s.composing()).unwrap_or(false)
+    }
+    pub fn os_end_seq_for(hwnd: isize) -> u64 {
+        with_state(hwnd, |s| s.end_seq()).unwrap_or(0)
+    }
+    pub fn os_start_seq_for(hwnd: isize) -> u64 {
+        with_state(hwnd, |s| s.start_seq()).unwrap_or(0)
+    }
+
+    /// 旧 API：当前目标（显式作用域优先，否则系统活动窗口）的组合态。兼容单窗口调用点。
     pub fn os_composing() -> bool {
-        OS_COMPOSING.load(Ordering::SeqCst)
+        let h = current_target().unwrap_or_else(active_hwnd);
+        os_composing_for(h)
     }
-
-    /// OS 级组合结束序号：每收到一次 WM_IME_ENDCOMPOSITION 自增（含开始未被观察到的极短组合）。
     pub fn os_end_seq() -> u64 {
-        OS_END_SEQ.load(Ordering::SeqCst)
+        let h = current_target().unwrap_or_else(active_hwnd);
+        os_end_seq_for(h)
     }
-
-    /// OS 级组合开始序号（诊断 / 日志用）。
     pub fn os_start_seq() -> u64 {
-        OS_START_SEQ.load(Ordering::SeqCst)
+        let h = current_target().unwrap_or_else(active_hwnd);
+        os_start_seq_for(h)
     }
+    // ======================================================== IMM 预编辑与候选位置（全部显式目标 HWND）
 
-    #[link(name = "imm32")]
-    unsafe extern "system" {
-        fn ImmGetContext(hwnd: Hwnd) -> Himc;
-        fn ImmReleaseContext(hwnd: Hwnd, himc: Himc) -> i32;
-        fn ImmGetCompositionStringW(himc: Himc, index: u32, buf: *mut u16, len: u32) -> i32;
-        fn ImmNotifyIME(himc: Himc, action: u32, index: u32, value: u32) -> i32;
-        fn ImmSetCompositionWindow(himc: Himc, form: *const CompositionForm) -> i32;
-        fn ImmSetCandidateWindow(himc: Himc, form: *const CandidateForm) -> i32;
-    }
-
-    thread_local! {
-        static LAST: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
-        /// 当前正在画"拆出去的窗口"：IME 相关的主动干预全部跳过
-        static SUPPRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    /// 画子窗口时打开；画完记得关
+    /// 画"拆出去的窗口"时打开；画完记得关。**仅影响没有显式目标作用域的旧兼容调用**：
+    /// 显式 `*_for(hwnd,…)` 或 `enter_target(hwnd)` 作用域内按目标窗口自己的上下文工作，不受此开关影响。
     pub fn set_suppressed(on: bool) {
         SUPPRESS.with(|s| s.set(on));
     }
-
     pub fn suppressed() -> bool {
         SUPPRESS.with(|s| s.get())
     }
 
-    /// 从两份候选串里挑一个能用的。
-    ///
-    /// **微软拼音**：`GCS_COMPREADSTR` 是空的，只有 `GCS_COMPSTR` 有值（形如 `a's'd`，带音节分隔符）。
-    /// **搜狗**：两个都空（它的拼音画在自己的组合窗里）。
-    /// 所以顺序是"read 优先、空则 comp"，两者都空就返回空串（调用方据此决定不画）。
-    ///
-    /// ⚠️ 别在这条路上再调 `ImmAssociateContextEx`：2026-12-13 实测，
-    /// 每帧 `ImmAssociateContextEx(hwnd, NULL, IACE_DEFAULT)` 会把 winit 建好的上下文**重置**，
-    /// 之后输入法就不再往里面写串了 —— 表现是"拼音一直读不到"。退掉这一句，串立刻回来。
+    /// 从两份候选串里挑一个能用的。微软拼音 READSTR 空而 COMPSTR 有；搜狗两个都空（自带组合窗）。
+    /// ⚠️ 别在这条路上再调 `ImmAssociateContextEx`：实测会重置 winit 建好的上下文，之后拼音一直读不到。
     pub(super) fn prefer(read: String, comp: String) -> String {
         if !read.is_empty() { read } else { comp }
     }
 
-    fn with_context<T>(f: impl FnOnce(Himc) -> T) -> Option<T> {
+    /// 用**指定窗口自己的** HIMC 执行操作。绝不回退到 GetActiveWindow：目标无效/无上下文就返回 None。
+    fn with_context_for<T>(hwnd: Hwnd, f: impl FnOnce(Himc) -> T) -> Option<T> {
         unsafe {
-            let hwnd = GetActiveWindow();
-            if hwnd == 0 {
+            if hwnd == 0 || IsWindow(hwnd) == 0 {
                 return None;
             }
-            // 每次轮询顺带确保当前活动窗口已被观察（启动时 win::polish 也装过一次）。
-            if std::env::var_os("ORDITEX_IME_LOG").is_some() {
-                static LAST_POLL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
-                if LAST_POLL.swap(hwnd as isize, Ordering::SeqCst) != hwnd as isize {
-                    let cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-                    let known = OS_HOOKED.lock().ok().and_then(|v| v.iter().find(|(h, _)| *h == hwnd).map(|(_, p)| *p));
-                    os_log(&format!("poll-active hwnd={hwnd} curproc={cur:#x} observer={} prev_recorded={known:?}", cur == os_observer_proc as *const () as usize as isize));
-                }
-            }
+            // 每次轮询顺带确保这个目标窗口已被观察（按 hwnd 去重；销毁后新 HWND 会重新挂）。
             watch_hwnd(hwnd);
+            if hwnd != current_target().unwrap_or(0) {
+                poll_log_once(hwnd);
+            }
             let himc = ImmGetContext(hwnd);
             if himc == 0 {
                 return None;
@@ -410,125 +576,134 @@ mod imp {
         }
     }
 
-    /// 组合串。
-    ///
-    /// 用 **GCS_COMPREADSTR**（"读音"，就是 nihao），不是 GCS_COMPSTR：
-    /// 实测（真机、微软拼音）COMPSTR 返回的是带声调的拼音 `ń é b āo`，
-    /// 画到编辑区里完全是乱码；READSTR 才是打字的人看到的那串字母。
-    pub fn composition() -> String {
-        with_context(|himc| unsafe {
+    fn log_comp(read: &str, comp: &str) {
+        if !env_flag("ORDITEX_IME_LOG") || (read.is_empty() && comp.is_empty()) {
+            return;
+        }
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("orditex-ime.log") {
+            let _ = writeln!(f, "comp read={read:?} compstr={comp:?}");
+        }
+    }
+
+    /// 指定 HWND 的预编辑串。只读该窗口自己的 HIMC。多窗口绘制时各读各的，互不覆盖。
+    pub fn composition_for(hwnd: isize) -> String {
+        with_context_for(hwnd, |himc| unsafe {
             let read = read_str(himc, GCS_COMPREADSTR);
             let comp = read_str(himc, GCS_COMPSTR);
-            if std::env::var("ORDITEX_IME_LOG").is_ok() && (!read.is_empty() || !comp.is_empty()) {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("orditex-ime.log") {
-                    let _ = writeln!(f, "comp read={read:?} compstr={comp:?}");
-                }
-            }
+            log_comp(&read, &comp);
             prefer(read, comp)
         })
         .unwrap_or_default()
     }
 
-    /// 把候选窗摆到光标下方。
-    ///
-    /// 关键调研结论（Chromium `ImeInput::MoveImeWindow`、imgui）：
-    /// - 中文输入法用 **CFS_CANDIDATEPOS**（候选窗左上角就是这个点）
-    /// - winit 自己用的是 `CFS_EXCLUDE`（"避开这块矩形"），矩形整行高时会被推下去一行
-    /// 所以我们在 winit 之后再设一次，用 CANDIDATEPOS，坐标换算成**屏幕坐标**。
-    /// 只在**组合进行中**、且位置变化时调一次。
-    ///
-    /// 教训（用户验收 V01）：之前每帧都调 `ImmSetCompositionWindow`，
-    /// 结果微软拼音**直接不出输入法**了 —— 组合窗的位置不该由应用每帧重设。
-    /// 现在只动候选窗，用中文输入法的正确风格 `CFS_CANDIDATEPOS`。
-    pub fn set_position(client_x: f32, client_y: f32) {
-        // 同进程多视口：子窗口的坐标是它自己的客户区，而 `with_context` 拿到的是
-        // **主窗口**的输入上下文——照着子窗口的坐标摆，会把主窗口的候选窗挪飞。
+    /// 旧 API：有显式目标作用域就只读那个 HWND；否则兼容模式抑制期间返回空（不拿活动子窗串污染当前绘制）；
+    /// 其余仍读 GetActiveWindow 的上下文（单窗口路径与原行为一致）。
+    pub fn composition() -> String {
+        if let Some(h) = current_target() {
+            return composition_for(h);
+        }
         if suppressed() {
+            return String::new();
+        }
+        let hwnd = active_hwnd();
+        if hwnd == 0 {
+            return String::new();
+        }
+        composition_for(hwnd)
+    }
+
+    /// 把**指定 HWND** 的候选窗摆到它自己客户区坐标 `(client_x, client_y)`（物理像素）对应的屏幕位置。
+    /// CFS_POINT 客户区坐标给组合窗；CFS_CANDIDATEPOS 屏幕坐标（目标 HWND 的 ClientToScreen）给候选窗。
+    /// 只在位置相对**本窗口上次成功位置**变化时写一次；每帧无条件设组合窗会把微软拼音弄坏（V01）。
+    pub fn set_position_for(hwnd: isize, client_x: f32, client_y: f32) {
+        if hwnd <= 0 {
             return;
         }
         let key = ((client_x.round() as i32), (client_y.round() as i32));
-        if LAST.with(|l| l.get()) == Some(key) {
+        let wants = with_state(hwnd, |s| s.wants_position(key.0, key.1)).unwrap_or(true);
+        if !wants {
             return;
         }
-        if std::env::var("ORDITEX_IME_LOG").is_ok() {
+        if env_flag("ORDITEX_IME_LOG") {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("orditex-ime.log") {
-                let _ = writeln!(f, "set_position({}, {})", key.0, key.1);
+                let _ = writeln!(f, "set_position(hwnd={hwnd}, {}, {})", key.0, key.1);
             }
         }
-        LAST.with(|l| l.set(Some(key)));
-
-        let _ = with_context(|himc| unsafe {
-            // 组合窗：客户区坐标，落在光标处。**只在组合中、位置变化时**调 —
-            // 之前每帧无条件调会把微软拼音直接弄坏（用户验收 V01）。
-            // 但不设的话搜狗会把组合串画到下一行（winit 传的是 y+height）。
-            let comp = CompositionForm {
-                style: CFS_POINT,
-                point: Point { x: key.0, y: key.1 },
-                // rcArea 必须清零：留着旧值会让搜狗按"避开这块"重新摆
-                area: Rect::default(),
-            };
-            // `ORDITEX_IME_NOCOMP=1`：不设组合窗位置，单独验证"只回答
-            // IMR_QUERYCHARPOSITION 够不够"（有些输入法被组合窗位置带偏）
-            if std::env::var("ORDITEX_IME_NOCOMP").is_err() {
+        let applied = with_context_for(hwnd, |himc| unsafe {
+            let comp = CompositionForm { style: CFS_POINT, point: Point { x: key.0, y: key.1 }, area: Rect::default() };
+            // `ORDITEX_IME_NOCOMP=1`：不设组合窗位置，单独验证"只回答 IMR_QUERYCHARPOSITION 够不够"。
+            if !env_flag("ORDITEX_IME_NOCOMP") {
                 ImmSetCompositionWindow(himc, &comp);
             }
-
-            // 候选窗：屏幕坐标，光标正下方。
-            // ⚠️ 这一段在 2026-12-12 被改成过 `CFS_POINT + 全下标`（参照 JDK 8183504），
-            // 在测试机（搜狗）上位置确实变准了，但用户机上（微软拼音）反而更歪，
-            // 用户结论是"不仅搜狗没好，微软的也坏了" —— 已回滚到这里。
-            // （那个候选窗钩子的实现已于 2026-12-14 删除，见 docs/25 第九节 9.1）
-            let hwnd = GetActiveWindow();
+            // 候选窗屏幕坐标 = 目标窗口客户区原点 + 它自己窗口内的光标点。用目标 HWND，不用 GetActiveWindow。
             let mut screen = Point { x: key.0, y: key.1 };
-            if hwnd != 0 {
-                ClientToScreen(hwnd, &mut screen);
+            if ClientToScreen(hwnd, &mut screen) != 0 {
+                let cand = CandidateForm { index: 0, style: CFS_CANDIDATEPOS, point: screen, area: Rect::default() };
+                ImmSetCandidateWindow(himc, &cand);
             }
-            let cand = CandidateForm {
-                index: 0,
-                style: CFS_CANDIDATEPOS,
-                point: screen,
-                area: Rect::default(),
-            };
-            ImmSetCandidateWindow(himc, &cand);
         });
+        // 只有真拿到该窗口 HIMC 才记坐标：没上下文时下次仍重试，不提前把位置"缓存掉"。
+        if applied.is_some() {
+            let _ = with_state(hwnd, |s| s.remember_position(key.0, key.1));
+        }
     }
 
-    pub fn cancel_composition() {
-        let _ = with_context(|himc| unsafe {
+    /// 旧 API：显式作用域内（即使旧 app 仍把 SUPPRESS 开着）按作用域目标执行；否则抑制期间不动。
+    pub fn set_position(client_x: f32, client_y: f32) {
+        if let Some(h) = current_target() {
+            set_position_for(h, client_x, client_y);
+            return;
+        }
+        if suppressed() {
+            return;
+        }
+        let hwnd = active_hwnd();
+        if hwnd != 0 {
+            set_position_for(hwnd, client_x, client_y);
+        }
+    }
+
+    /// 取消**指定 HWND** 的组合。点它的编辑器只取消它自己的预编辑，不误伤另一个视口正在进行的组合。
+    pub fn cancel_composition_for(hwnd: isize) {
+        let _ = with_context_for(hwnd, |himc| unsafe {
             ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
         });
     }
-}
 
-/// 纯函数（真机日志归纳）：这一条窗口消息是否表示「输入法接管了一次按键」。
-/// 只认 `WM_KEYDOWN` / `WM_SYSKEYDOWN` 且 `wParam == VK_PROCESSKEY(0xE5)`；
-/// 普通 keydown（如组合结束后的 Backspace `wp=0x08`）、keyup、WM_CHAR 都不算。
-pub fn is_ime_processkey_keydown(msg: u32, wp: usize) -> bool {
-    matches!(msg, 0x0100 | 0x0104) && wp == 0xE5
+    /// 旧 API：显式作用域优先；否则兼容模式抑制期间不动（旧实现漏了抑制检查，会让主窗绘制取消活动子窗组合）。
+    pub fn cancel_composition() {
+        if let Some(h) = current_target() {
+            cancel_composition_for(h);
+            return;
+        }
+        if suppressed() {
+            return;
+        }
+        let hwnd = active_hwnd();
+        if hwnd != 0 {
+            cancel_composition_for(hwnd);
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use imp::{
-    cancel_composition, composition, note_ime_consumed_key, note_ime_raw_processkey, os_composing, os_end_seq, os_start_seq, set_position,
-    set_suppressed, suppressed, take_ime_consumed_keys, watch_hwnd,
+    cancel_composition, cancel_composition_for, composition, composition_for, current_target, enter_target, note_ime_consumed_key,
+    note_ime_consumed_key_for, note_ime_raw_processkey, note_ime_raw_processkey_for, os_composing, os_composing_for, os_end_seq,
+    os_end_seq_for, os_start_seq, os_start_seq_for, set_position, set_position_for, set_suppressed, suppressed,
+    take_ime_consumed_keys, take_ime_consumed_keys_for, watch_hwnd, with_target, TargetScope,
 };
-
 /// 把「IME 以 VK_PROCESSKEY 接管的按键队列」与 winit 还原出的 `egui::Key` 对账（只应在 `Key{pressed:true}` 上调用）：
 /// - 队列空 → 这是普通按键，返回 false；
 /// - 从队首起找到与该键对应同一个虚拟键的条目（或该 egui 键不在映射表内）→ 返回 true：输入法已消费，应用不得再处理；
-/// - 途中虚拟键对不上的队首（winit 没产出 Key 事件的修饰键/扩展键等）→ 丢弃并继续找；找不到就返回 false，
-///   绝不把眼前这个真实按键错吞，也不让无用条目挡在后面真正对应的条目之前。
-pub fn ime_consumed_key_matches(queue: &mut std::collections::VecDeque<u32>, key: egui::Key) -> bool {
+/// - 途中虚拟键对不上的队首 → 丢弃并继续找；找不到返回 false，绝不把真实按键错吞，也不让无用条目挡住后面的正确条目。
+pub fn ime_consumed_key_matches(queue: &mut VecDeque<u32>, key: egui::Key) -> bool {
     while let Some(vk) = queue.pop_front() {
         match vk_for_egui_key(key) {
-            // 队首与这个 egui 键对应同一个虚拟键：就是它。
             Some(k) if k == vk => return true,
-            // 不认识的 egui 键：按位置对应当前队首（调用方只在按下事件上调用）。
             None => return true,
-            // 队首不是这个键：它多半是 winit 没有产出 Key 事件的条目（硬件修饰键、扩展键等），
-            // 丢弃后继续找；不能让它挡住后面真正对应的条目，也不能把当前真实按键错吞。
             _ => continue,
         }
     }
@@ -539,27 +714,14 @@ pub fn ime_consumed_key_matches(queue: &mut std::collections::VecDeque<u32>, key
 pub fn vk_for_egui_key(key: egui::Key) -> Option<u32> {
     use egui::Key;
     Some(match key {
-        Key::ArrowDown => 0x28,
-        Key::ArrowLeft => 0x25,
-        Key::ArrowRight => 0x27,
-        Key::ArrowUp => 0x26,
-        Key::Escape => 0x1B,
-        Key::Tab => 0x09,
-        Key::Backspace => 0x08,
-        Key::Enter => 0x0D,
-        Key::Space => 0x20,
-        Key::Insert => 0x2D,
-        Key::Delete => 0x2E,
-        Key::Home => 0x24,
-        Key::End => 0x23,
-        Key::PageUp => 0x21,
-        Key::PageDown => 0x22,
+        Key::ArrowDown => 0x28, Key::ArrowLeft => 0x25, Key::ArrowRight => 0x27, Key::ArrowUp => 0x26,
+        Key::Escape => 0x1B, Key::Tab => 0x09, Key::Backspace => 0x08, Key::Enter => 0x0D, Key::Space => 0x20,
+        Key::Insert => 0x2D, Key::Delete => 0x2E, Key::Home => 0x24, Key::End => 0x23, Key::PageUp => 0x21, Key::PageDown => 0x22,
         Key::A => 0x41, Key::B => 0x42, Key::C => 0x43, Key::D => 0x44, Key::E => 0x45,
         Key::F => 0x46, Key::G => 0x47, Key::H => 0x48, Key::I => 0x49, Key::J => 0x4A,
         Key::K => 0x4B, Key::L => 0x4C, Key::M => 0x4D, Key::N => 0x4E, Key::O => 0x4F,
         Key::P => 0x50, Key::Q => 0x51, Key::R => 0x52, Key::S => 0x53, Key::T => 0x54,
-        Key::U => 0x55, Key::V => 0x56, Key::W => 0x57, Key::X => 0x58, Key::Y => 0x59,
-        Key::Z => 0x5A,
+        Key::U => 0x55, Key::V => 0x56, Key::W => 0x57, Key::X => 0x58, Key::Y => 0x59, Key::Z => 0x5A,
         Key::Num0 => 0x30, Key::Num1 => 0x31, Key::Num2 => 0x32, Key::Num3 => 0x33, Key::Num4 => 0x34,
         Key::Num5 => 0x35, Key::Num6 => 0x36, Key::Num7 => 0x37, Key::Num8 => 0x38, Key::Num9 => 0x39,
         Key::Comma => 0xBC, Key::Period => 0xBE, Key::Minus => 0xBD, Key::Plus => 0xBB,
@@ -569,63 +731,251 @@ pub fn vk_for_egui_key(key: egui::Key) -> Option<u32> {
     })
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
-    use super::imp::prefer;
+    use super::*;
 
     #[test]
     fn compstr_is_used_when_readstr_is_empty() {
-        // 微软拼音：READSTR 空、COMPSTR 有（带音节分隔符）
-        assert_eq!(prefer(String::new(), "a's'd".into()), "a's'd");
+        assert_eq!(imp::prefer(String::new(), "a's'd".into()), "a's'd");
     }
-
     #[test]
     fn readstr_wins_when_both_present() {
-        assert_eq!(prefer("nihao".into(), "nǐ'hǎo".into()), "nihao");
+        assert_eq!(imp::prefer("nihao".into(), "nǐ'hǎo".into()), "nihao");
+    }
+    #[test]
+    fn both_empty_means_no_preedit() {
+        assert_eq!(imp::prefer(String::new(), String::new()), "");
     }
 
     #[test]
-    fn both_empty_means_no_preedit() {
-        assert_eq!(prefer(String::new(), String::new()), "");
+    fn two_windows_have_independent_composition_state_and_sequences() {
+        let mut main = WindowImeState::new();
+        let mut child = WindowImeState::new();
+        main.on_window_message(WM_IME_STARTCOMPOSITION, 0, 0);
+        assert!(main.composing() && !child.composing(), "主窗开始组合不得把子窗标成组合中");
+        assert_eq!((main.start_seq(), main.end_seq()), (1, 0));
+        assert_eq!((child.start_seq(), child.end_seq()), (0, 0));
+
+        child.on_window_message(WM_IME_COMPOSITION, 0, GCS_COMPSTR_BIT as isize);
+        assert!(child.composing(), "子窗带 COMPSTR 的 COMPOSITION 在自己状态里置组合");
+        assert!(main.composing(), "子窗组合不得清掉主窗的组合态");
+        assert_eq!((child.start_seq(), child.end_seq()), (1, 0));
+
+        child.on_window_message(WM_IME_ENDCOMPOSITION, 0, 0);
+        assert!(!child.composing());
+        assert_eq!((child.start_seq(), child.end_seq()), (1, 1), "END 只推进子窗自己的序号");
+        assert!(main.composing() && main.end_seq() == 0, "子窗结束不得结束主窗组合");
+
+        main.on_window_message(WM_KILLFOCUS, 0, 0);
+        assert!(!main.composing(), "主窗失焦只清主窗");
+        assert_eq!(main.end_seq(), 0, "失焦不是 IME END，不推进 end_seq");
+        assert_eq!(child.end_seq(), 1, "主窗失焦不影响子窗序号");
+    }
+
+    #[test]
+    fn already_composing_does_not_double_count_and_result_only_does_not_start() {
+        let mut a = WindowImeState::new();
+        a.on_window_message(WM_IME_COMPOSITION, 0, 0x0800); // 纯 RESULTSTR
+        assert!(!a.composing());
+        assert_eq!(a.start_seq(), 0);
+        a.on_window_message(WM_IME_COMPOSITION, 0, GCS_COMPREADSTR_BIT as isize);
+        assert!(a.composing() && a.start_seq() == 1);
+        a.on_window_message(WM_IME_STARTCOMPOSITION, 0, 0);
+        a.on_window_message(WM_IME_COMPOSITION, 0, GCS_COMPSTR_BIT as isize);
+        assert_eq!(a.start_seq(), 1, "已经组合中，再收到 START/COMPOSITION 不重复计开始");
+        a.on_window_message(WM_IME_ENDCOMPOSITION, 0, 0);
+        assert_eq!(a.end_seq(), 1);
+        let mut b = WindowImeState::new();
+        b.on_window_message(WM_IME_ENDCOMPOSITION, 0, 0); // 极短组合：没观察到开始也 END
+        assert_eq!((b.start_seq(), b.end_seq()), (0, 1));
+        b.on_window_message(WM_IME_STARTCOMPOSITION, 0, 0);
+        b.on_window_message(WM_IME_ENDCOMPOSITION, 0, 0);
+        assert_eq!((b.start_seq(), b.end_seq()), (1, 2));
+    }
+
+    #[test]
+    fn position_cache_is_per_window_and_starts_empty_after_recreation() {
+        let mut main = WindowImeState::new();
+        let mut child = WindowImeState::new();
+        assert!(main.wants_position(120, 40) && child.wants_position(120, 40), "默认都要摆一次");
+        main.remember_position(120, 40);
+        assert!(!main.wants_position(120, 40), "主窗同一位置不重复写 IME");
+        assert!(main.wants_position(121, 40), "主窗光标移动要重摆");
+        assert!(child.wants_position(120, 40), "子窗即使同坐标也有自己的缓存，主窗记过不代表子窗记过");
+        child.remember_position(120, 40);
+        assert!(!child.wants_position(120, 40));
+        assert!(child.wants_position(300, 80));
+        main.remember_position(300, 80);
+        assert!(main.wants_position(120, 40), "缓存是最近一次成功位置，不会被旧值锁死");
+        let fresh = WindowImeState::new();
+        assert_eq!(fresh.last_position(), None);
+        assert!(fresh.wants_position(300, 80), "HWND 销毁重建后的新状态缓存为空，不继承旧窗口坐标");
+    }
+
+    #[test]
+    fn consumed_key_queues_are_per_window_and_ordered() {
+        let mut a = WindowImeState::new();
+        let mut b = WindowImeState::new();
+        a.enqueue_vk(0x4E);
+        a.enqueue_vk(0x49);
+        b.enqueue_vk(0x08);
+        assert_eq!((a.consumed_len(), b.consumed_len()), (2, 1));
+        assert_eq!(a.take_raw(), vec![0x4E, 0x49]);
+        assert!(a.take_raw().is_empty(), "取走后自己的队列清空");
+        assert_eq!(b.take_raw(), vec![0x08], "取 a 的队列绝不能取走 b 的按键");
+        a.enqueue_raw_lparam(0x0031_0001);
+        let raw = a.take_raw();
+        assert_eq!(raw.len(), 1);
+        assert_ne!(raw[0] & RAW_PROCESSKEY_FLAG, 0, "原始条目保持未换算标记");
+        assert_eq!(b.consumed_len(), 0);
+    }
+
+    #[test]
+    fn key_queue_caps_at_64_per_window_without_affecting_another() {
+        let mut a = WindowImeState::new();
+        let mut b = WindowImeState::new();
+        for i in 0..100u32 {
+            a.enqueue_vk(i);
+        }
+        b.enqueue_vk(0x42);
+        assert_eq!(a.take_raw().len(), 64, "每窗口队列有界 64，防无界增长");
+        assert_eq!(b.take_raw(), vec![0x42]);
+        assert_eq!(RAW_PROCESSKEY_FLAG, 1u64 << 32);
+    }
+
+    #[test]
+    fn processkey_predicate_only_accepts_keydown_vk_processkey() {
+        assert!(is_ime_processkey_keydown(WM_KEYDOWN, VK_PROCESSKEY));
+        assert!(is_ime_processkey_keydown(WM_SYSKEYDOWN, VK_PROCESSKEY));
+        assert!(!is_ime_processkey_keydown(0x0101, VK_PROCESSKEY), "keyup 不算");
+        assert!(!is_ime_processkey_keydown(WM_KEYDOWN, 0x08), "普通 Backspace 是编辑键");
+        assert!(!is_ime_processkey_keydown(0x0102, VK_PROCESSKEY), "WM_CHAR 不算");
+        let mut s = WindowImeState::new();
+        s.on_window_message(WM_KEYDOWN, VK_PROCESSKEY, 0x000E_0001);
+        s.on_window_message(WM_KEYDOWN, 0x08, 0x000E_0001); // 组合结束后的普通退格：不入队
+        let raw = s.take_raw();
+        assert_eq!(raw.len(), 1);
+        assert!(raw[0] & RAW_PROCESSKEY_FLAG != 0);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn registry_queues_are_isolated_by_hwnd_and_raw_is_translated_on_take() {
+        let a = 0x7101isize;
+        let b = 0x7102isize;
+        let _ = take_ime_consumed_keys_for(a);
+        let _ = take_ime_consumed_keys_for(b);
+        note_ime_consumed_key_for(a, 0x4E);
+        note_ime_raw_processkey_for(b, 0x000E_0001); // Backspace 原始 lParam
+        note_ime_consumed_key_for(a, 0x08);
+        assert_eq!(take_ime_consumed_keys_for(b), vec![0x08], "B 的原始扫描码只在取 B 时换算");
+        assert_eq!(take_ime_consumed_keys_for(a), vec![0x4E, 0x08], "A 自己的顺序保持");
+        assert!(take_ime_consumed_keys_for(a).is_empty());
+        assert!(take_ime_consumed_keys_for(b).is_empty());
+        watch_hwnd(0x7101); // 合成状态不是真实子类：watch_hwnd 对假 HWND 拒绝且不影响队列
+        assert!(take_ime_consumed_keys_for(a).is_empty());
+    }
+
+    #[test]
+    fn synthetic_os_state_is_isolated_by_hwnd() {
+        let a = 0x7111isize;
+        let b = 0x7112isize;
+        {
+            let mut all = imp::STATES.lock().unwrap_or_else(|e| e.into_inner());
+            all.push((a, WindowImeState::new()));
+            all.push((b, WindowImeState::new()));
+            all.iter_mut().find(|(h, _)| *h == a).unwrap().1.on_start();
+            all.iter_mut().find(|(h, _)| *h == b).unwrap().1.on_end();
+        }
+        assert!(os_composing_for(a) && !os_composing_for(b));
+        assert_eq!((os_start_seq_for(a), os_end_seq_for(a)), (1, 0));
+        assert_eq!((os_start_seq_for(b), os_end_seq_for(b)), (0, 1));
+        imp::drop_state(a);
+        imp::drop_state(b);
+        assert!(!os_composing_for(a));
+    }
+
+    #[test]
+    fn enter_target_routes_legacy_apis_per_window_and_restores_stack() {
+        let a = 0x7121isize;
+        let b = 0x7122isize;
+        let _ = take_ime_consumed_keys_for(a);
+        let _ = take_ime_consumed_keys_for(b);
+        assert_eq!(current_target(), None);
+        {
+            let _outer = enter_target(a);
+            assert_eq!(current_target(), Some(a));
+            note_ime_consumed_key(0x4E); // 作用域内旧的登记 API 路由到 A
+            {
+                let _inner = enter_target(b);
+                assert_eq!(current_target(), Some(b));
+                note_ime_consumed_key(0x08);
+            }
+            assert_eq!(current_target(), Some(a), "内层 drop 恢复外层目标");
+        }
+        assert_eq!(current_target(), None, "全部 drop 后恢复无线程目标");
+        assert_eq!(take_ime_consumed_keys_for(a), vec![0x4E], "A 只拿到作用域给 A 的键");
+        assert_eq!(take_ime_consumed_keys_for(b), vec![0x08], "B 只拿到作用域给 B 的键");
+        let _g = enter_target(a);
+        let inner = enter_target(0);
+        assert_eq!(current_target(), None);
+        drop(inner);
+        assert_eq!(current_target(), Some(a));
     }
 }
 
 #[cfg(not(windows))]
-pub fn composition() -> String {
-    String::new()
-}
-
+pub fn composition() -> String { String::new() }
+#[cfg(not(windows))]
+pub fn composition_for(_hwnd: isize) -> String { String::new() }
 #[cfg(not(windows))]
 pub fn cancel_composition() {}
-
+#[cfg(not(windows))]
+pub fn cancel_composition_for(_hwnd: isize) {}
 #[cfg(not(windows))]
 pub fn set_position(_client_x: f32, _client_y: f32) {}
-
+#[cfg(not(windows))]
+pub fn set_position_for(_hwnd: isize, _client_x: f32, _client_y: f32) {}
 #[cfg(not(windows))]
 pub fn watch_hwnd(_hwnd: isize) {}
-
 #[cfg(not(windows))]
-pub fn os_composing() -> bool {
-    false
-}
-
+pub fn os_composing() -> bool { false }
 #[cfg(not(windows))]
-pub fn os_end_seq() -> u64 {
-    0
-}
-
+pub fn os_composing_for(_hwnd: isize) -> bool { false }
 #[cfg(not(windows))]
-pub fn os_start_seq() -> u64 {
-    0
-}
-
+pub fn os_end_seq() -> u64 { 0 }
+#[cfg(not(windows))]
+pub fn os_end_seq_for(_hwnd: isize) -> u64 { 0 }
+#[cfg(not(windows))]
+pub fn os_start_seq() -> u64 { 0 }
+#[cfg(not(windows))]
+pub fn os_start_seq_for(_hwnd: isize) -> u64 { 0 }
 #[cfg(not(windows))]
 pub fn note_ime_consumed_key(_vk: u32) {}
-
+#[cfg(not(windows))]
+pub fn note_ime_consumed_key_for(_hwnd: isize, _vk: u32) {}
 #[cfg(not(windows))]
 pub fn note_ime_raw_processkey(_lp: isize) {}
-
 #[cfg(not(windows))]
-pub fn take_ime_consumed_keys() -> Vec<u32> {
-    Vec::new()
-}
+pub fn note_ime_raw_processkey_for(_hwnd: isize, _lp: isize) {}
+#[cfg(not(windows))]
+pub fn take_ime_consumed_keys() -> Vec<u32> { Vec::new() }
+#[cfg(not(windows))]
+pub fn take_ime_consumed_keys_for(_hwnd: isize) -> Vec<u32> { Vec::new() }
+#[cfg(not(windows))]
+pub fn set_suppressed(_on: bool) {}
+#[cfg(not(windows))]
+pub fn suppressed() -> bool { false }
+#[cfg(not(windows))]
+pub fn enter_target(_hwnd: isize) -> TargetScope { TargetScope }
+#[cfg(not(windows))]
+pub fn with_target<R>(_hwnd: isize, f: impl FnOnce() -> R) -> R { f() }
+#[cfg(not(windows))]
+pub fn current_target() -> Option<isize> { None }
+#[cfg(not(windows))]
+pub struct TargetScope;

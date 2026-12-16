@@ -371,7 +371,7 @@ fn file_mode_delete_without_project_uses_system_recycle_bin_not_dot_orditex() {
 }
 
 #[test]
-fn files_view_with_project_open_routes_project_docs_to_trash() {
+fn files_view_with_project_open_cannot_bypass_project_delete_protection() {
     let (dir, project) = fixture("filesproj");
     let mut h = H::new(1280.0, 800.0);
     h.app.project = Some(project);
@@ -391,11 +391,12 @@ fn files_view_with_project_open_routes_project_docs_to_trash() {
         h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>()
     );
     let ok = actions::delete_row(&mut h.app, "封面.md", 1.0);
-    assert!(ok, "文件视图（即使开着工程）按文件模式普通删除：{:?}", h.app.last_error);
-    assert!(!dir.join("封面.md").exists());
-    assert!(TrashStore::new(&dir).list().unwrap().is_empty(), "文件视图不再路由到工程 .orditex/trash");
-    assert!(h.app.deleted_file_undo.is_some(), "文件模式删除可在应用内撤销");
-    assert!(sidebar_toast(&h).contains("已删除"));
+    assert!(!ok, "PROJ-M03：工程打开时 Files 页不能绕过工程保护直接删除受管稿");
+    assert!(dir.join("封面.md").is_file(), "受管原稿必须仍在磁盘");
+    assert!(h.app.project.as_ref().unwrap().node("封面.md").is_some(), "manifest 节点仍在");
+    assert!(TrashStore::new(&dir).list().unwrap().is_empty(), "未执行任何删除/不进隐藏回收站");
+    assert!(h.app.deleted_file_undo.is_none(), "受管稿绝不进普通文件删除撤销路径");
+    assert!(h.app.last_error.clone().unwrap_or_default().contains("文件") || sidebar_toast(&h).contains("不能"), "有明确保护提示：{:?} / {}", h.app.last_error, sidebar_toast(&h));
     rm(&dir);
 }
 

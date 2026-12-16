@@ -339,9 +339,31 @@ impl Project {
         Ok(project)
     }
 
+    /// 严格打开**已经存在的工程**：manifest 不存在返回 NotFound；损坏/非 UTF-8/版本过高/权限拒绝原样返回错误，
+    /// 不把异常伪装成「没有工程」。调用方只有在 `code == NotFound` 时才可走新建流程。
+    pub fn open_existing(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref();
+        if !root.is_dir() {
+            return Err(OrditexError::not_found(format!("工程目录不存在: {}", root.display())));
+        }
+        let path = manifest_path(root);
+        if !path.exists() {
+            return Err(OrditexError::not_found(format!("工程清单不存在: {}", path.display())));
+        }
+        Self::open(root)
+    }
+
     /// 新建工程：建 `.orditex/`、写 `project.json` 与 `.gitignore`。
+    /// PROJ-M01：目标目录已有任何 `project.json`（合法/损坏/未来版本）都拒绝新建，绝不覆盖重建。
     pub fn create(root: impl AsRef<Path>, title: &str) -> Result<Self> {
         let root = root.as_ref();
+        let existing = manifest_path(root);
+        if existing.exists() {
+            return Err(OrditexError::conflict(format!(
+                "目标已经是工程（已有 {}），拒绝覆盖重建；请用打开工程，若清单损坏请先备份再人工恢复",
+                existing.display()
+            )));
+        }
         ensure_dir(root)?;
         ensure_dir(&orditex_dir(root))?;
         let manifest = ProjectManifest::new(title, clock::rfc3339(clock::now()));
@@ -1690,6 +1712,54 @@ mod tests {
         assert_eq!(err.code, orditex_core::ErrCode::PermissionDenied);
         perms.set_readonly(false);
         std::fs::set_permissions(&path, perms).unwrap();
+        remove_dir_all_force(&dir);
+    }
+
+    /// PROJ-M01：损坏/未来版本 manifest 必须明确报错，Project::create 绝不把它们当「没有工程」覆盖重建。
+    #[test]
+    fn corrupt_or_future_manifest_is_never_treated_as_absent_or_overwritten_by_create() {
+        let dir = tmpdir("proj-m01");
+        let _p = Project::create(&dir, "保真").unwrap();
+        let mf = manifest_path(&dir);
+        let original_valid = std::fs::read(&mf).unwrap();
+
+        // 1) 非法 JSON：open/open_existing 明确解析错误；create 拒绝且字节不变。
+        let corrupt = b"{ this is not json\n\x00";
+        std::fs::write(&mf, corrupt).unwrap();
+        let e_open = Project::open(&dir).err().expect("损坏 manifest 不能打开成功");
+        assert!(e_open.message.contains("解析失败") || e_open.message.contains("UTF-8"), "{e_open}");
+        let e_existing = Project::open_existing(&dir).err().expect("严格打开必须报错");
+        assert_ne!(e_existing.code, orditex_core::ErrCode::NotFound, "损坏不能伪装成不存在");
+        let e_create = Project::create(&dir, "攻击者新标题").err().expect("已有损坏 manifest 时 create 必须拒绝");
+        assert_eq!(e_create.code, orditex_core::ErrCode::Conflict, "{e_create}");
+        assert_eq!(std::fs::read(&mf).unwrap(), corrupt, "损坏 manifest 原字节完整保留，未被重建覆盖");
+
+        // 2) 非 UTF-8 字节同样保留。
+        let bad_utf8 = [0xFFu8, 0xFE, 0x00, 0x80, b'\n'];
+        std::fs::write(&mf, &bad_utf8).unwrap();
+        assert!(Project::open(&dir).is_err());
+        assert!(Project::create(&dir, "x").is_err());
+        assert_eq!(std::fs::read(&mf).unwrap(), bad_utf8);
+
+        // 3) 合法 JSON 但未来版本：明确 UnsupportedFormat；create 拒绝且版本/原始字节不变。
+        let mut v: serde_json::Value = serde_json::from_slice(&original_valid).unwrap();
+        v["version"] = serde_json::json!(999_999u64);
+        let future = serde_json::to_vec_pretty(&v).unwrap();
+        std::fs::write(&mf, &future).unwrap();
+        let e_future = Project::open(&dir).err().expect("未来版本不能打开");
+        assert_eq!(e_future.code, orditex_core::ErrCode::UnsupportedFormat, "{e_future}");
+        assert!(e_future.message.contains("999999") || e_future.message.contains("高于"));
+        let e_future_create = Project::create(&dir, "x").err().expect("未来版本 manifest 时 create 必须拒绝");
+        assert_eq!(e_future_create.code, orditex_core::ErrCode::Conflict, "{e_future_create}");
+        assert_eq!(std::fs::read(&mf).unwrap(), future, "未来版本 manifest 未被 version:1 覆盖");
+
+        // 4) 真正不存在：open_existing 才是 NotFound；新目录 create 正常。
+        let fresh = tmpdir("proj-m01-fresh");
+        let e_absent = Project::open_existing(&fresh).err().unwrap();
+        assert_eq!(e_absent.code, orditex_core::ErrCode::NotFound, "仅确认不存在才允许新建");
+        let created = Project::create(&fresh, "新工程").unwrap();
+        assert_eq!(created.manifest().title, "新工程");
+        remove_dir_all_force(&fresh);
         remove_dir_all_force(&dir);
     }
 

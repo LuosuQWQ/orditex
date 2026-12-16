@@ -663,7 +663,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             let round = egui::Rounding::same(rect.height() * 0.5);
             let fill = theme::accent_wash();
             let ac = theme::accent();
-            let border = egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 165);
+            let border = theme::alpha(ac, 165);
             let text_color = theme::accent();
             painter.rect_filled(rect, round, fill);
             painter.rect_stroke(rect, round, egui::Stroke::new(1.0_f32, border));
@@ -1263,6 +1263,14 @@ pub(crate) fn commit_rename(app: &mut OrditexApp, key: &str, new_name: &str) {
     let Some(row) = app.sidebar.rows.iter().find(|r| r.key == key).cloned() else {
         return;
     };
+    // PROJ-M03：工程打开时 Files 投影里的受管文件不能在普通文件模式改名（会绕过锁定/归档并让 manifest 失配）。
+    if app.project.is_some() && app.sidebar.mode() == Mode::Files {
+        if let Some(rel) = super::actions::managed_project_rel(app, key) {
+            let zh = app.lang == crate::i18n::Lang::Zh;
+            let msg = if app.project.as_ref().map(|p| p.is_locked(&rel)).unwrap_or(false) { if zh { "不能从「文件」页重命名已锁定的受管文档：请先在 Binder 解锁。" } else { "A locked managed document cannot be renamed from the Files view. Unlock it in the Binder first." } } else if zh { "受工程管理的文件不能在「文件」页重命名：请回到 Binder 重命名以同步工程清单与保护规则。" } else { "Project-managed files cannot be renamed from the Files view. Rename in the Binder so the manifest and protections stay in sync." };
+            app.last_error = Some(msg.to_string()); app.sidebar.toast(msg, ui_time(app)); return;
+        }
+    }
     // 没有工程也要能改名：用侧栏当前的根目录（用户验收 S10 就撞在这条上——
     // 单文件打开的窗口点 F2 什么都不发生，只弹一句"只有工程模式支持重命名"）。
     let root = match app.project.as_ref() {
@@ -1476,6 +1484,16 @@ pub fn open_row(app: &mut OrditexApp, key: &str) {
                     doc.readonly = true;
                     app.last_error = Some(msg);
                 }
+                // PROJ-M02/M03：无论从 Binder 还是 Files 页打开，都按持久 manifest 回填锁；
+                // Files 投影打开受管归档稿只读，不能借文件页绕过工程的归档保护。
+                app.bind_persisted_lock_to_doc(&mut doc);
+                if app.project.is_some() && app.sidebar.mode() == Mode::Files {
+                    if let Some(p) = app.project.as_ref() {
+                        if let Some(r) = crate::app::OrditexApp::rel_in_project(p.root(), &abs) {
+                            if orditex_store::project::is_archived_path(&r) { doc.readonly = true; }
+                        }
+                    }
+                }
                 app.docs.push(doc);
                 app.active = app.docs.len() - 1;
             }
@@ -1493,8 +1511,14 @@ pub fn apply_drop(app: &mut OrditexApp, src: &str, target: &str, into: bool) {
     use std::path::Path;
     let now = ui_time(app);
     if src == target { return; }
-    // 文件模式没有 manifest：拖拽是真实文件系统移动（文件/文件夹不变，只搬普通文件进文件夹或移回浏览根）。
-    if app.project.is_none() && app.sidebar.mode() == Mode::Files {
+    // PROJ-M04：开着工程时 Files 页是工程的投影，不能把相对 key 当工程根拼路径去移动另一个根级同名文件。
+    // 该投影统一禁用拖拽移动（Binder 才是工程内移动的受保护入口）；未开工程的文件模式仍走真实绝对路径移动。
+    if app.sidebar.mode() == Mode::Files {
+        if app.project.is_some() {
+            let zh = app.lang == crate::i18n::Lang::Zh;
+            let msg = if zh { "工程打开时，「文件」页不执行拖拽移动（避免把子目录相对路径当工程根而误移其它同名文件）。请切回 Binder 移动工程文档。" } else { "Drag-and-drop is disabled in the Files view while a project is open, so a relative path can never move a different same-named root file. Switch to the Binder to move managed documents." };
+            app.last_error = Some(msg.to_string()); app.sidebar.toast(msg, now); return;
+        }
         apply_drop_files(app, src, target, now);
         return;
     }

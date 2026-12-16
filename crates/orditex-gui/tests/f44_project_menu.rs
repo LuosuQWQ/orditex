@@ -227,7 +227,6 @@ const PROJECT_ONLY: &[Entry] = &[
     Entry { menu_zh: "在工程中查找…", menu_en: "Search in project…", pal_id: "ui.project_search", pal_zh: "在工程中查找", pal_en: "Search in project", shortcut: Some("nav.project_search"), action: titlebar::MenuAction::ProjectSearch },
     Entry { menu_zh: "项目内替换…", menu_en: "Replace in project…", pal_id: "edit.project_replace", pal_zh: "项目内替换", pal_en: "Replace in project", shortcut: Some("edit.project_replace"), action: titlebar::MenuAction::ShowReplace },
     Entry { menu_zh: "版本历史…", menu_en: "Version history…", pal_id: "view.history", pal_zh: "版本历史", pal_en: "Version history", shortcut: Some("view.history"), action: titlebar::MenuAction::ShowHistory },
-    Entry { menu_zh: "回收站…", menu_en: "Trash…", pal_id: "view.trash", pal_zh: "回收站", pal_en: "Trash", shortcut: None, action: titlebar::MenuAction::ShowTrash },
     Entry { menu_zh: "写作统计…", menu_en: "Writing stats…", pal_id: "view.stats", pal_zh: "写作统计", pal_en: "Writing stats", shortcut: None, action: titlebar::MenuAction::ShowStats },
     Entry { menu_zh: "卡片", menu_en: "Corkboard", pal_id: "view.board", pal_zh: "卡片", pal_en: "Corkboard", shortcut: Some("view.board"), action: titlebar::MenuAction::ShowBoard },
     Entry { menu_zh: "工程体检 / 备份…", menu_en: "Project health & backup…", pal_id: "view.health", pal_zh: "工程体检 / 备份", pal_en: "Project health & backup", shortcut: Some("view.health"), action: titlebar::MenuAction::ShowHealth },
@@ -370,7 +369,7 @@ fn file_mode_hides_switch_project_menu_and_scoped_palette() {
     assert!(tray_empty(&h.app.view_switch_hits));
 }
 
-// ============================================================ 2. 工程模式：工程菜单出现、10 项归位且中英/键位/三入口名字一致；顶栏三态可见可点
+// ============================================================ 2. 工程模式：工程菜单出现、有效项归位且中英/键位/三入口名字一致；顶栏三态可见可点
 
 #[test]
 fn project_mode_menu_items_have_consistent_names_keys_and_two_state_view_switch() {
@@ -497,7 +496,7 @@ fn project_mode_menu_items_have_consistent_names_keys_and_two_state_view_switch(
     assert!(h.app.board_open && h.app.project.is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
-// ============================================================ 3. 工程菜单十项逐一点击：每一项都打开自己真正的面板 / 动作
+// ============================================================ 3. 工程菜单有效项逐一点击：每一项都打开自己真正的面板 / 动作
 
 #[test]
 fn every_project_menu_item_clicks_and_reaches_its_real_action() {
@@ -522,10 +521,7 @@ fn every_project_menu_item_clicks_and_reaches_its_real_action() {
                 assert!(h.app.history_open, "版本历史… 应打开版本历史");
                 h.app.history_open = false;
             }
-            MenuAction::ShowTrash => {
-                assert!(h.app.trash_open, "回收站… 应在 Binder 展开回收站节点");
-                h.app.close_trash();
-            }
+            MenuAction::ShowTrash => panic!("UX-M03：已撤除的回收站不能作为可点击工程菜单项重新出现"),
             MenuAction::ShowInspector => {
                 assert!(h.app.inspector_open, "检查器… 应打开检查器");
                 h.app.inspector_open = false;

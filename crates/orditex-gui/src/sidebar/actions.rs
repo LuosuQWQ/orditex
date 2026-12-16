@@ -619,39 +619,36 @@ pub fn set_locked(app: &mut OrditexApp, key: &str, locked: bool, now: f64) -> bo
         toast(app, msg, now);
         return false;
     }
-    let Some(project) = app.project.as_mut() else { return false };
-    let abs = project.doc_path(key).ok();
-    match project.set_locked(key, locked) {
+    let root = app.project.as_ref().expect("project").root().to_path_buf();
+    let abs = app.project.as_ref().expect("project").doc_path(key).ok();
+    // ARCH-M03：先改内存并尝试落盘；写盘失败立即把内存锁定态回滚并从磁盘重载，绝不更新 docs/detached 或报成功。
+    let outcome: Result<(), (bool, orditex_core::OrditexError)> = {
+        let project = app.project.as_mut().expect("project");
+        match project.set_locked(key, locked) {
+            Err(e) => Err((false, e)),
+            Ok(()) => match project.save_if_dirty() {
+                Ok(_) => Ok(()),
+                Err(e) => { let _ = project.set_locked(key, !locked); Err((true, e)) }
+            },
+        }
+    };
+    match outcome {
         Ok(()) => {
-            let _ = project.save_if_dirty();
             if let Some(abs) = abs {
-                for d in app.docs.iter_mut() {
-                    if d.path.as_deref() == Some(abs.as_path()) {
-                        d.locked = locked;
-                    }
-                }
-                for w in app.detached.iter_mut() {
-                    if w.doc.path.as_deref() == Some(abs.as_path()) {
-                        w.doc.locked = locked;
-                    }
-                }
+                for d in app.docs.iter_mut() { if d.path.as_deref() == Some(abs.as_path()) { d.locked = locked; } }
+                for w in app.detached.iter_mut() { if w.doc.path.as_deref() == Some(abs.as_path()) { w.doc.locked = locked; } }
             }
+            app.last_error = None;
             app.sidebar.invalidate();
-            toast(
-                app,
-                if locked {
-                    if zh { "已锁定".to_string() } else { "Locked".to_string() }
-                } else if zh {
-                    "已解锁".to_string()
-                } else {
-                    "Unlocked".to_string()
-                },
-                now,
-            );
+            toast(app, if locked { if zh { "已锁定".to_string() } else { "Locked".to_string() } } else if zh { "已解锁".to_string() } else { "Unlocked".to_string() }, now);
             true
         }
-        Err(e) => {
-            app.last_error = Some(format!("{}", e));
+        Err((wrote_disk, e)) => {
+            if wrote_disk { if let Ok(fresh) = orditex_store::Project::open(&root) { app.project = Some(fresh); } }
+            let msg = if zh { format!("{}未生效：工程清单写盘失败（{e}）。文档保持原来的锁定状态，未改动正文。", if locked { "锁定" } else { "解锁" }) } else { format!("{} did not take effect: writing the project manifest failed ({e}). The document keeps its previous lock state; no text was changed.", if locked { "Lock" } else { "Unlock" }) };
+            app.last_error = Some(msg.clone());
+            toast(app, msg, now);
+            app.sidebar.invalidate();
             false
         }
     }
@@ -685,6 +682,102 @@ fn project_trash_rel(app: &OrditexApp, key: &str) -> Option<String> {
         Mode::Files => None,
         Mode::Toc => None,
     }
+}
+
+/// 侧栏一行对应的真实绝对路径（Files 页键可能是相对浏览根/子目录；优先用行自带绝对 path）。
+fn sidebar_row_abs(app: &OrditexApp, key: &str) -> Option<std::path::PathBuf> {
+    if let Some(row) = app.sidebar.rows.iter().find(|r| r.key == key) {
+        if let Some(p) = row.path.as_ref() {
+            if p.is_absolute() { return Some(p.clone()); }
+            let base = app.sidebar.browse.clone().or_else(|| app.sidebar_root())?;
+            return Some(base.join(p));
+        }
+    }
+    let kp = std::path::Path::new(key);
+    if kp.is_absolute() { return Some(kp.to_path_buf()); }
+    let base = app.sidebar.browse.clone().or_else(|| app.sidebar_root())?;
+    Some(base.join(key.replace('/', std::path::MAIN_SEPARATOR_STR)))
+}
+
+/// PROJ-M03/M04：把任意投影（Binder 或 Files）的侧栏行归一到当前工程的受管相对路径。
+/// 只有 manifest 登记节点或归档区路径才算受管；工程目录里未登记的散项仍按普通文件处理。
+pub(crate) fn managed_project_rel(app: &OrditexApp, key: &str) -> Option<String> {
+    let p = app.project.as_ref()?;
+    match app.sidebar.mode() {
+        Mode::Binder => {
+            let rel = key.replace('\\', "/").trim_end_matches('/').to_string();
+            if rel.is_empty() { return None; }
+            if p.node(&rel).is_some() || orditex_store::project::is_archived_path(&rel) { Some(rel) } else { None }
+        }
+        Mode::Files => {
+            let abs = sidebar_row_abs(app, key)?;
+            let rel = crate::app::OrditexApp::rel_in_project(p.root(), &abs)?;
+            if rel.is_empty() { return None; }
+            if p.node(&rel).is_some() || orditex_store::project::is_archived_path(&rel) { Some(rel) } else { None }
+        }
+        Mode::Toc => None,
+    }
+}
+
+/// ARCH-M01：归档永久删除/清空成功后，把两个窗口里指向已删归档文件的标签转为无路径的未保存草稿。
+/// 保留用户内存里的文字；清掉普通保存路径，任何 Ctrl+S/自动保存都不可能写回已删除的 `.orditex/archive/...` 复活孤儿。
+fn orphan_deleted_archive_tabs(app: &mut OrditexApp, root: &std::path::Path, abs: &std::path::Path, whole_archive: bool) -> usize {
+    let archive_dir = root.join(OrditexStoreProjectArchiveDir);
+    let hit = |p: &std::path::Path| -> bool {
+        if whole_archive { p.starts_with(&archive_dir) } else { p == abs || std::fs::canonicalize(p).ok().zip(std::fs::canonicalize(abs).ok()).map(|(a, b)| a == b).unwrap_or(false) }
+    };
+    fn orphan(doc: &mut crate::app::Document) -> bool {
+        if doc.stitch.is_some() { return false; }
+        doc.path = None; doc.dirty = true; doc.locked = false; doc.readonly = false; doc.save_error = None; doc.io = crate::io::DocIo::scratch(); true
+    }
+    let mut n = 0usize;
+    for d in app.docs.iter_mut() { if d.path.as_deref().map(&hit).unwrap_or(false) && orphan(d) { n += 1; } }
+    for w in app.detached.iter_mut() { if w.doc.path.as_deref().map(&hit).unwrap_or(false) && orphan(&mut w.doc) { n += 1; } }
+    n
+}
+const OrditexStoreProjectArchiveDir: &str = ".orditex/archive";
+
+/// ARCH-M02 GUI 侧补偿：破坏性归档操作前快照整个归档目录（含 origins 元数据），失败时把仍缺失的原文件还原。
+struct ArchiveSnapshot { files: Vec<(std::path::PathBuf, Vec<u8>)>, origins: Option<Vec<u8>> }
+fn snapshot_dir_files(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, Vec<u8>)>) -> std::io::Result<()> {
+    if !dir.exists() { return Ok(()); }
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.path());
+    for e in entries {
+        let p = e.path();
+        if p.is_dir() { snapshot_dir_files(&p, out)?; } else if p.is_file() { out.push((p.clone(), std::fs::read(&p)?)); }
+    }
+    Ok(())
+}
+fn take_archive_snapshot(app: &mut OrditexApp) -> Option<ArchiveSnapshot> {
+    let zh = app.lang == crate::i18n::Lang::Zh;
+    let root = app.project.as_ref()?.root().to_path_buf();
+    let mut files = Vec::new();
+    if let Err(e) = snapshot_dir_files(&root.join(OrditexStoreProjectArchiveDir), &mut files) {
+        app.last_error = Some(if zh { format!("归档操作未开始：无法读取归档备份快照（{e}）。没有删除任何文件。") } else { format!("Archive operation did not start: could not snapshot files for rollback ({e}). Nothing was deleted.") });
+        return None;
+    }
+    let op = root.join(".orditex/archive-origins.json");
+    let origins = if op.is_file() { match std::fs::read(&op) { Ok(b) => Some(b), Err(e) => { app.last_error = Some(format!("归档操作未开始：无法备份 origins（{e}）。没有删除任何文件。")); return None; } } } else { None };
+    Some(ArchiveSnapshot { files, origins })
+}
+fn restore_archive_snapshot(root: &std::path::Path, snap: &ArchiveSnapshot) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (p, bytes) in &snap.files {
+        if !p.starts_with(root) { continue; } // 绝不写到工程根之外
+        if p.exists() { continue; }
+        if let Some(parent) = p.parent() { if let Err(e) = std::fs::create_dir_all(parent) { errors.push(format!("{}: {e}", p.display())); continue; } }
+        if let Err(e) = std::fs::write(p, bytes) { errors.push(format!("{}: {e}", p.display())); }
+    }
+    if let Some(orig) = &snap.origins {
+        let op = root.join(".orditex/archive-origins.json");
+        if let Some(parent)=op.parent(){ let _=std::fs::create_dir_all(parent); }
+        if let Err(e) = std::fs::write(&op, orig) { errors.push(format!("{}: {e}", op.display())); }
+    }
+    errors
+}
+fn reopen_project_disk(app: &mut OrditexApp, root: &std::path::Path) -> bool {
+    match orditex_store::Project::open(root) { Ok(fresh) => { app.project = Some(fresh); app.sidebar.invalidate(); true }, Err(_) => false }
 }
 
 /// 工程里的节点删除 = 移进回收站（F-24）：move_to_trash → 落盘 → 关标签 → rescan → toast。
@@ -760,47 +853,49 @@ fn delete_row_to_trash(app: &mut OrditexApp, rel: &str, row_key: &str, now: f64)
     true
 }
 
-/// 从归档中右键删除一份文档：从 manifest 摘掉节点并真正删除 `.orditex/archive/...` 文件（只影响这一份）。
+/// 从归档中右键删除一份文档：先快照，再删文件，最后摘 manifest 并落盘；任一步失败补偿回滚，不伪成功（ARCH-M01/M02）。
 fn delete_archived_doc(app: &mut OrditexApp, key: &str, now: f64) -> bool {
     let zh = app.lang == crate::i18n::Lang::Zh;
     let Some(root) = app.project.as_ref().map(|p| p.root().to_path_buf()) else { return false; };
     let abs = root.join(key.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let before_manifest = app.project.as_ref().and_then(|p| p.node(key).cloned());
+    if before_manifest.is_none() { app.last_error = Some(if zh { "归档里找不到这份文档".into() } else { "Not found in the archive".to_string() }); return false; }
+    let Some(snap) = take_archive_snapshot(app) else { return false; };
     fn drop_node(nodes: &mut Vec<orditex_core::layout::ManifestNode>, key: &str) -> bool {
-        if let Some(pos) = nodes.iter().position(|n| n.path == key) {
-            nodes.remove(pos);
-            return true;
-        }
-        for n in nodes.iter_mut() {
-            if drop_node(&mut n.children, key) { return true; }
-        }
+        if let Some(pos) = nodes.iter().position(|n| n.path == key) { nodes.remove(pos); return true; }
+        for n in nodes.iter_mut() { if drop_node(&mut n.children, key) { return true; } }
         false
     }
-    let removed_node = { let p = app.project.as_mut().unwrap(); drop_node(&mut p.manifest_mut().roots, key) };
-    if !removed_node {
-        app.last_error = Some(if zh { "归档里找不到这份文档".into() } else { "Not found in the archive".to_string() });
-        return false;
-    }
-    if let Err(e) = app.project.as_mut().unwrap().save_if_dirty() {
-        app.last_error = Some(format!("删除归档文档失败（manifest 未写入）：{e}"));
-        return false;
-    }
+    // 先删磁盘文件（有快照可还原）；失败时 manifest 尚未改。
     if abs.is_file() {
         if let Err(e) = std::fs::remove_file(&abs) {
-            app.last_error = Some(if zh { format!("删除归档文档失败：{e}") } else { format!("Could not delete archived document: {e}") });
+            app.last_error = Some(if zh { format!("删除归档文档失败：{e}；清单与其它归档文件未改动") } else { format!("Could not delete archived document: {e}; manifest and other archived files were not changed") });
             return false;
         }
     }
-    app.docs.retain(|d| d.path.as_deref() != Some(abs.as_path()));
-    if app.docs.is_empty() {
-        app.docs.push(crate::app::Document::untitled(app.lang));
+    let outcome: Result<(), orditex_core::OrditexError> = (|| {
+        let p = app.project.as_mut().expect("project");
+        if !drop_node(&mut p.manifest_mut().roots, key) { return Err(orditex_core::OrditexError::general("归档里找不到这份文档")); }
+        p.save_if_dirty().map(|_| ())
+    })();
+    if let Err(e) = outcome {
+        let restore_errs = restore_archive_snapshot(&root, &snap);
+        let reopened = reopen_project_disk(app, &root);
+        let mut msg = if zh { format!("删除归档文档失败（manifest 未写入）：{e}；已尝试恢复原归档文件与清单") } else { format!("Could not delete archived document (manifest not written): {e}; attempted to restore archived files and manifest") };
+        if !restore_errs.is_empty() { msg.push_str(&format!("；未能恢复：{}", restore_errs.join("; "))); }
+        if !reopened { msg.push_str("；磁盘工程清单未能重载，请重开工程核对"); }
+        app.last_error = Some(msg);
+        return false;
     }
+    let orphaned = orphan_deleted_archive_tabs(app, &root, &abs, false);
+    if app.docs.is_empty() { app.docs.push(crate::app::Document::untitled(app.lang)); }
     app.active = app.active.min(app.docs.len().saturating_sub(1));
-    if app.sidebar.selected.as_deref() == Some(key) {
-        app.sidebar.selected = None;
-    }
+    if app.sidebar.selected.as_deref() == Some(key) { app.sidebar.selected = None; }
     rescan_project(app);
     app.sidebar.invalidate();
-    toast(app, if zh { "已从归档删除".to_string() } else { "Deleted from archive".to_string() }, now);
+    let mut msg = if zh { "已从归档删除".to_string() } else { "Deleted from archive".to_string() };
+    if orphaned > 0 { msg.push_str(&if zh { format!("；{orphaned} 个已打开标签转为未保存草稿，不会写回已删除文件") } else { format!("; {orphaned} open tab(s) became unsaved drafts and will not write back to the deleted file") }); }
+    toast(app, msg, now);
     true
 }
 
@@ -810,6 +905,18 @@ fn delete_archived_doc(app: &mut OrditexApp, key: &str, now: f64) -> bool {
 ///   不创建任何 in-app 回收站目录、不调用系统回收站。失败原件不动。
 pub fn delete_row(app: &mut OrditexApp, key: &str, now: f64) -> bool {
     let zh = app.lang == crate::i18n::Lang::Zh;
+    // PROJ-M03：开着工程时的 Files 页也是工程的投影，受管节点（锁定/归档/普通）绝不能落入普通文件删除绕过保护。
+    if app.project.is_some() && app.sidebar.mode() == Mode::Files {
+        if let Some(rel) = managed_project_rel(app, key) {
+            let p = app.project.as_ref().expect("project");
+            let archived = orditex_store::project::is_archived_path(&rel) || p.node(&rel).map(|n| n.meta.archived).unwrap_or(false);
+            let locked = p.is_locked(&rel);
+            let msg = if archived { if zh { "不能从「文件」页删除受管归档稿：请在 Binder 的归档节点里按归档流程处理。文件与清单均未改动。".to_string() } else { "Managed archived documents cannot be deleted from the Files view. Use the Archive node in the Binder; nothing was changed.".to_string() } }
+                else if locked { if zh { "没有删除：这份受管文档已锁定。请先在 Binder 解锁，不能从「文件」页绕过工程锁。文件与清单均未改动。".to_string() } else { "Not deleted: this managed document is locked. Unlock it in the Binder first; the Files view cannot bypass project locks. Nothing was changed.".to_string() } }
+                else { if zh { "「文件」页不能直接删除工程受管文档：请回到 Binder 按工程保护流程处理，以免绕过归档/回收站与清单同步。文件与清单均未改动。".to_string() } else { "Project-managed documents cannot be deleted directly from the Files view. Use the Binder so archive/project protection and manifest stay in sync. Nothing was changed.".to_string() } };
+            app.last_error = Some(msg.clone()); toast(app, msg, now); return false;
+        }
+    }
     if app.project.is_some()
         && app.sidebar.mode() == Mode::Binder
         && orditex_store::project::is_archived_path(key)
@@ -879,45 +986,75 @@ pub fn delete_row(app: &mut OrditexApp, key: &str, now: f64) -> bool {
         }
     }
 }
-/// 清空归档（保留归档文件夹）。
+/// 清空归档（保留归档文件夹）。ARCH-M01/M02：成功才把打开的归档标签转孤稿；失败按快照补偿恢复已删文件与磁盘清单，绝不伪成功。
 pub fn clear_archive(app: &mut OrditexApp, now: f64) -> bool {
     let zh = app.lang == crate::i18n::Lang::Zh;
-    let Some(project) = app.project.as_mut() else { return false };
-    match project.clear_archive() {
-        Ok(n) => {
-            let _ = project.save_if_dirty();
+    let Some(root) = app.project.as_ref().map(|p| p.root().to_path_buf()) else { return false; };
+    let Some(snap) = take_archive_snapshot(app) else { return false; };
+    let outcome: Result<(usize, Option<orditex_core::OrditexError>), orditex_core::OrditexError> = {
+        let project = app.project.as_mut().expect("project");
+        match project.clear_archive() {
+            Err(e) => Err(e),
+            Ok(n) => match project.save_if_dirty() { Ok(_) => Ok((n, None)), Err(e) => Ok((n, Some(e))) },
+        }
+    };
+    match outcome {
+        Ok((n, None)) => {
+            let orphaned = orphan_deleted_archive_tabs(app, &root, &root.join(OrditexStoreProjectArchiveDir), true);
+            app.trash_entries = None;
             app.sidebar.invalidate();
-            toast(
-                app,
-                if zh { format!("归档已清空（{n} 份）") } else { format!("Archive cleared ({n})") },
-                now,
-            );
+            let mut msg = if zh { format!("归档已清空（{n} 份）") } else { format!("Archive cleared ({n})") };
+            if orphaned > 0 { msg.push_str(&if zh { format!("；{orphaned} 个已打开标签转为未保存草稿，不会写回已删除文件") } else { format!("; {orphaned} open tab(s) became unsaved drafts and will not write back to deleted files") }); }
+            toast(app, msg, now);
             true
         }
-        Err(e) => {
-            app.last_error = Some(format!("{}", e));
+        other => {
+            let (why, during_save) = match other { Ok((_, Some(e))) => (format!("{e}"), true), Err(e) => (format!("{e}"), false), Ok((_, None)) => unreachable!() };
+            let restore_errs = restore_archive_snapshot(&root, &snap);
+            let reopened = reopen_project_disk(app, &root);
+            let mut msg = if during_save { if zh { format!("清空归档未生效：工程清单写盘失败（{why}）。已尝试恢复所有已删除的归档文件与原清单。") } else { format!("Clearing the archive did not take effect: saving the manifest failed ({why}). Attempted to restore every deleted archived file and the previous manifest.") } } else { if zh { format!("清空归档失败：{why}。已尝试恢复先前已删除的归档文件，清单保持原样。") } else { format!("Clearing the archive failed: {why}. Attempted to restore files deleted before the failure; the manifest is unchanged.") } };
+            if !restore_errs.is_empty() { msg.push_str(&format!("；未能恢复：{}", restore_errs.join("; "))); }
+            if !reopened { msg.push_str("；磁盘工程清单未能重载，请重开工程核对"); }
+            app.sidebar.invalidate();
+            app.last_error = Some(msg.clone());
+            toast(app, msg, now);
             false
         }
     }
 }
 
-/// 删除归档文件夹（连内容一起）。
+/// 删除归档文件夹（连内容一起）。GUI 菜单已不暴露；直接调用也走快照补偿与真实结果，不伪成功。
 pub fn delete_archive(app: &mut OrditexApp, now: f64) -> bool {
     let zh = app.lang == crate::i18n::Lang::Zh;
-    let Some(project) = app.project.as_mut() else { return false };
-    match project.delete_archive() {
-        Ok(n) => {
-            let _ = project.save_if_dirty();
+    let Some(root) = app.project.as_ref().map(|p| p.root().to_path_buf()) else { return false; };
+    let Some(snap) = take_archive_snapshot(app) else { return false; };
+    let outcome: Result<(usize, Option<orditex_core::OrditexError>), orditex_core::OrditexError> = {
+        let project = app.project.as_mut().expect("project");
+        match project.delete_archive() {
+            Err(e) => Err(e),
+            Ok(n) => match project.save_if_dirty() { Ok(_) => Ok((n, None)), Err(e) => Ok((n, Some(e))) },
+        }
+    };
+    match outcome {
+        Ok((n, None)) => {
+            let orphaned = orphan_deleted_archive_tabs(app, &root, &root.join(OrditexStoreProjectArchiveDir), true);
+            app.trash_entries = None;
             app.sidebar.invalidate();
-            toast(
-                app,
-                if zh { format!("归档文件夹已删除（{n} 份）") } else { format!("Archive folder deleted ({n})") },
-                now,
-            );
+            let mut msg = if zh { format!("归档文件夹已删除（{n} 份）") } else { format!("Archive folder deleted ({n})") };
+            if orphaned > 0 { msg.push_str(&if zh { format!("；{orphaned} 个已打开标签转为未保存草稿，不会写回已删除文件") } else { format!("; {orphaned} open tab(s) became unsaved drafts and will not write back to deleted files") }); }
+            toast(app, msg, now);
             true
         }
-        Err(e) => {
-            app.last_error = Some(format!("{}", e));
+        other => {
+            let (why, during_save) = match other { Ok((_, Some(e))) => (format!("{e}"), true), Err(e) => (format!("{e}"), false), Ok((_, None)) => unreachable!() };
+            let restore_errs = restore_archive_snapshot(&root, &snap);
+            let reopened = reopen_project_disk(app, &root);
+            let mut msg = if during_save { if zh { format!("删除归档文件夹未生效：工程清单写盘失败（{why}）。已尝试恢复归档目录与原清单。") } else { format!("Deleting the archive folder did not take effect: saving the manifest failed ({why}). Attempted to restore the archive folder and previous manifest.") } } else { if zh { format!("删除归档文件夹失败：{why}。已尝试恢复被部分删除的归档文件，清单保持原样。") } else { format!("Deleting the archive folder failed: {why}. Attempted to restore partially deleted archived files; the manifest is unchanged.") } };
+            if !restore_errs.is_empty() { msg.push_str(&format!("；未能恢复：{}", restore_errs.join("; "))); }
+            if !reopened { msg.push_str("；磁盘工程清单未能重载，请重开工程核对"); }
+            app.sidebar.invalidate();
+            app.last_error = Some(msg.clone());
+            toast(app, msg, now);
             false
         }
     }

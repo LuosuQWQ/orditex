@@ -464,9 +464,10 @@ fn board_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert!(item.3 == MenuAction::ShowBoard, "菜单项应派发 ShowBoard");
     // 插入没挤掉邻居
     assert!(!view.iter().any(|(l, _, _, _)| l.contains("检查器")), "批 A：检查器已迁到侧栏右键，不再在工程菜单");
-    for keep in ["版本历史", "回收站", "写作统计"] {
+    for keep in ["版本历史", "写作统计", "工程体检"] {
         assert!(view.iter().any(|(l, _, _, _)| l.contains(keep)), "工程菜单少了「{keep}」");
     }
+    assert!(!view.iter().any(|(l, _, _, _)| l.contains("回收站") || l.contains("Trash")), "UX-M03：已撤除的回收站不得再出现在工程菜单");
     assert!(!view.iter().any(|(l, _, _, _)| l.contains("人物与设定") || l.contains("大纲") || l.contains("连续预览")), "工程菜单不应再有人物与设定/大纲/旧只读连续预览：{:?}", view.iter().map(|i| i.0).collect::<Vec<_>>());
     app.lang = Lang::En;
     let en_view: Vec<String> = menu_items(&app, 4).into_iter().map(|(l, _, _, _)| l.to_string()).collect();
@@ -480,9 +481,10 @@ fn board_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert_eq!(pit.2, "Corkboard");
     assert!(!has_cjk(pit.2), "命令面板英文名夹了中文");
     assert!(!pal.iter().any(|(id, ..)| *id == "view.inspector"), "批 A：检查器通用 palette 入口已撤");
-    for keep in ["view.history", "view.trash", "view.stats"] {
+    for keep in ["view.history", "view.stats"] {
         assert!(pal.iter().any(|(id, _, _)| *id == keep), "命令面板原有条目 {keep} 还在");
     }
+    assert!(!pal.iter().any(|(id, ..)| *id == "view.trash"), "UX-M03：旧回收站入口已从命令面板撤除");
     for gone in ["view.mentions", "view.outline", "view.favorites", "view.saved_searches", "view.collection"] {
         assert!(!pal.iter().any(|(id, _, _)| *id == gone), "已撤入口不该留在命令面板：{gone}");
     }

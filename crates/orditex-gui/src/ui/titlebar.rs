@@ -426,12 +426,11 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
                 MenuAction::ToggleTheme,
             ),
         ],
-        // 4 = 工程（仅 `app.project.is_some()`）：项目搜索/全库替换 + 版本/回收站/检查器/统计/卡片/体检。
+        // 4 = 工程（仅 `app.project.is_some()`）：项目搜索/全库替换 + 版本/检查器/统计/卡片/体检（旧回收站 UI 已撤除，不列入入口）。
         4 if app.project.is_some() => vec![
             (t("在工程中查找…", "Search in project…"), crate::shortcuts::hint("nav.project_search"), None, MenuAction::ProjectSearch),
             (t("项目内替换…", "Replace in project…"), crate::shortcuts::hint("edit.project_replace"), None, MenuAction::ShowReplace),
             (t("版本历史…", "Version history…"), crate::shortcuts::hint("view.history"), None, MenuAction::ShowHistory),
-            (t("回收站…", "Trash…"), "", None, MenuAction::ShowTrash),
             (t("写作统计…", "Writing stats…"), crate::shortcuts::hint("view.stats"), None, MenuAction::ShowStats),
             (t("卡片", "Corkboard"), crate::shortcuts::hint("view.board"), None, MenuAction::ShowBoard),
             (t("工程体检 / 备份…", "Project health & backup…"), crate::shortcuts::hint("view.health"), None, MenuAction::ShowHealth),
