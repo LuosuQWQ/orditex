@@ -531,6 +531,8 @@ pub struct NewProjectConfirm {
     pub ok_hit: Rect,
     pub cancel_hit: Rect,
     pub x_hit: Rect,
+    /// 「打开已有工程」命中区（仅阻塞项是带 manifest 的有效 Orditex 工程时存在）。
+    pub open_existing_hit: Rect,
 }
 
 /// 纯函数：给定默认 basename 与序号，生成带编号的工程 basename（中文全角括号，英文半角）。
@@ -564,13 +566,17 @@ pub fn draw_parent_confirm(ctx: &egui::Context, app: &mut OrditexApp) {
         });
     let mut act_ok = false;
     let mut act_cancel = false;
+    let mut act_open_existing = false;
     let title = if zh { "新建工程" } else { "New project" };
     let candidate = st.candidate_name.clone();
     let blocked = st.blocked_name.clone();
+    let blocked_path = st.parent.join(&blocked);
+    let can_open_existing = orditex_store::project::manifest_path(&blocked_path).is_file();
     let notice = st.notice.clone();
     let mut ok_hit = Rect::NOTHING;
     let mut cancel_hit = Rect::NOTHING;
     let mut x_hit = Rect::NOTHING;
+    let mut open_existing_hit = Rect::NOTHING;
     let area = egui::Area::new(egui::Id::new("new_project_confirm_area"))
         .order(egui::Order::Tooltip)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -613,6 +619,15 @@ pub fn draw_parent_confirm(ctx: &egui::Context, app: &mut OrditexApp) {
                         let ok_resp = kit::button(ui, ok_rect, kit::Button { id: egui::Id::new("new_project_confirm_ok"), label: &ok_label, kind: kit::ButtonKind::Primary, on: theme::surface(), enabled: true, busy: None, a11y: &ok_label, font: font.clone() });
                         ok_hit = ok_rect;
                         if kit::activated(ui, &ok_resp) { act_ok = true; }
+                        if can_open_existing {
+                            ui.add_space(8.0);
+                            let open_label = if zh { "打开已有工程" } else { "Open existing project" };
+                            let open_w = (ui.painter().layout_no_wrap(open_label.to_string(), font.clone(), theme::ink()).size().x + 34.0).max(128.0);
+                            let (open_rect, _) = ui.allocate_exact_size(Vec2::new(open_w, 32.0), Sense::hover());
+                            let open_resp = kit::button(ui, open_rect, kit::Button { id: egui::Id::new("new_project_confirm_open_existing"), label: open_label, kind: kit::ButtonKind::Secondary, on: theme::surface(), enabled: true, busy: None, a11y: open_label, font: font.clone() });
+                            open_existing_hit = open_rect;
+                            if kit::activated(ui, &open_resp) { act_open_existing = true; }
+                        }
                         ui.add_space(8.0);
                         let (cancel_rect, _) = ui.allocate_exact_size(Vec2::new(cancel_w, 32.0), Sense::hover());
                         let cancel_resp = kit::button(ui, cancel_rect, kit::Button { id: egui::Id::new("new_project_confirm_cancel"), label: cancel_label, kind: kit::ButtonKind::Secondary, on: theme::surface(), enabled: true, busy: None, a11y: cancel_label, font });
@@ -625,7 +640,19 @@ pub fn draw_parent_confirm(ctx: &egui::Context, app: &mut OrditexApp) {
     st.ok_hit = ok_hit;
     st.cancel_hit = cancel_hit;
     st.x_hit = x_hit;
-    app.new_project_confirm = Some(st);
+    st.open_existing_hit = open_existing_hit;
+    app.new_project_confirm = Some(st.clone());
+    if act_open_existing && can_open_existing {
+        if app.open_existing_project_at(&blocked_path) {
+            app.new_project_confirm = None;
+            motion::reset_enter(ctx, mid);
+            return;
+        }
+        // 打开失败：留在确认框并显示原因，绝不新建或改动旧工程。
+        st.notice = app.last_error.take().or_else(|| Some(if zh { "无法打开已有工程。" } else { "Could not open the existing project." }.into()));
+        app.new_project_confirm = Some(st);
+        return;
+    }
     if act_cancel || esc {
         app.new_project_confirm = None;
         motion::reset_enter(ctx, mid);

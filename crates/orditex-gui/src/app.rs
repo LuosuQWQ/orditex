@@ -4059,7 +4059,7 @@ pub fn default_save_name(doc: &Document) -> String {
             self.last_error = Some(if zh { "同名工程太多，找不到可用编号。没有创建任何文件。".into() } else { "Too many same-named projects; no free numbered name was found. Nothing was created.".to_string() });
             return;
         };
-        self.new_project_confirm = Some(crate::ui::new_project::NewProjectConfirm { parent: parent.to_path_buf(), blocked_name: blocked.to_string(), candidate_name: candidate, notice: None, panel: egui::Rect::NOTHING, ok_hit: egui::Rect::NOTHING, cancel_hit: egui::Rect::NOTHING, x_hit: egui::Rect::NOTHING });
+        self.new_project_confirm = Some(crate::ui::new_project::NewProjectConfirm { parent: parent.to_path_buf(), blocked_name: blocked.to_string(), candidate_name: candidate, notice: None, panel: egui::Rect::NOTHING, ok_hit: egui::Rect::NOTHING, cancel_hit: egui::Rect::NOTHING, x_hit: egui::Rect::NOTHING, open_existing_hit: egui::Rect::NOTHING });
     }
 
     /// 原子 reservation：create_dir Ok 才 Project::create 并 attach；Ok(false)=候选刚被占用（竞争），Err=可见错误且清掉半截空目录。

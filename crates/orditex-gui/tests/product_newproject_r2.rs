@@ -471,3 +471,26 @@ fn ime_composition_and_commit_frame_enter_are_guarded_for_self_drawn_new_project
     assert!(!g.app.doc().show_welcome && g.doc_text().is_empty()); let new_root=g.app.project.as_ref().unwrap().root().to_path_buf(); assert!(g.app.docs.iter().all(|d|d.path.as_ref().map(|p|p.starts_with(&new_root)).unwrap_or(false)),"PROJ-M05：新建工程后只保留新工程内有效本，旧文件模式干净标签已关闭"); assert!(!g.app.docs.iter().any(|d|g_doc==d.buffer.slice(0..d.buffer.len_bytes())),"旧后台 Draft 不混入新工程会话");
     let _ = std::fs::remove_dir_all(&base);
 }
+// r2-9：默认名撞上已有有效工程时，冲突确认框也必须能直接打开旧工程，绝不新建编号目录或改旧稿。
+#[test]
+fn collision_confirmation_offers_direct_open_of_existing_project_without_creating_anything() {
+    let base = root("r2-confirm-open-existing"); let parent = base.join("parent"); std::fs::create_dir_all(&parent).unwrap();
+    let old = parent.join("未命名工程.orditex"); std::fs::create_dir_all(&old).unwrap(); std::fs::write(old.join("旧稿.md"), "# 旧稿\n\n不可改动").unwrap();
+    let _p = orditex_store::Project::create(&old, "旧工程").unwrap();
+    let before: Vec<_> = std::fs::read_dir(&parent).unwrap().flatten().map(|e| e.file_name()).collect();
+    let mut h = H::new(); h.app.begin_new_project_in_parent(&parent);
+    assert!(h.app.new_project_confirm.is_some(), "同名有效工程应进入冲突确认");
+    let out = h.settle(4);
+    let txt = painted(&out);
+    assert!(txt.contains("打开已有工程") && txt.contains("新建工程") && txt.contains("未命名工程（1）.orditex"), "确认框应提供直接打开/新建编号两路：{txt}");
+    let hit = h.app.new_project_confirm.as_ref().unwrap().open_existing_hit;
+    assert!(hit.width() > 0.0 && hit.height() > 0.0, "打开已有工程按钮必须有真实命中区");
+    let _ = h.click_at(hit.center()); let _ = h.settle(6);
+    assert!(h.app.project.as_ref().map(|p| p.root() == old.as_path()).unwrap_or(false), "应直接打开原工程：{:?}", h.app.last_error);
+    assert!(h.app.new_project_confirm.is_none(), "打开成功后确认框关闭");
+    let after: Vec<_> = std::fs::read_dir(&parent).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(before, after, "不能偷偷创建（1）目录或其它文件");
+    assert!(!parent.join("未命名工程（1）.orditex").exists());
+    assert_eq!(std::fs::read_to_string(old.join("旧稿.md")).unwrap(), "# 旧稿\n\n不可改动");
+    let _ = std::fs::remove_dir_all(&base);
+}
