@@ -700,7 +700,12 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         _ => rest_targets(first_left, w, TAB_GAP, n),
     };
     let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.05);
-    let (mut next_xs, moving) = step_toward(&xs, &targets, dt, ANIM_TAU);
+    // 批 D：重排挤让插值纳入 motion 策略；Off/Reduced 立即落位不突跳、不排帧。
+    let (mut next_xs, moving) = if crate::ui::motion::enabled(ui.ctx()) {
+        step_toward(&xs, &targets, dt, ANIM_TAU)
+    } else {
+        (targets.clone(), false)
+    };
     // 被拖的那个直接用跟手 x，别让它跟在插值后面拖泥带水
     if let Some(st) = held {
         if let Some(v) = st.from.and_then(|f| next_xs.get_mut(f)) {
@@ -752,6 +757,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         drawn.push(draw_rect);
 
         let doc_serial = app.docs[i].serial;
+        // 批 D：新出现的标签纸片淡入（BASE 160ms），Off 首帧即满不透明；最终宽度/位置/命中不变。
+        let tab_alpha = crate::ui::motion::enter(ui.ctx(), egui::Id::new(("tab_enter", doc_serial)), true, crate::ui::motion::BASE);
+        let mut tab_painter = painter.clone();
+        tab_painter.multiply_opacity(tab_alpha);
+        let painter = tab_painter;
         let bar_mark = egui::Id::new(("tab_active_bar", doc_serial));
         if !active && !dragging { crate::ui::motion::reset_enter(ui.ctx(), bar_mark); }
         if dragging {

@@ -446,12 +446,14 @@ struct Active {
     preset: usize,
     /// 自定义四原色（已校验/修正后的值）；Some 时优先于预设，二者不混用。
     custom: Option<ThemeSpec>,
+    /// 当前 custom 来自用户保存预设时的稳定 id；None = 未保存自定义色。
+    user: Option<&'static str>,
 }
 
 fn state() -> &'static Mutex<Active> {
     static STATE: OnceLock<Mutex<Active>> = OnceLock::new();
     STATE.get_or_init(|| {
-        Mutex::new(Active { preset: default_index(), custom: None })
+        Mutex::new(Active { preset: default_index(), custom: None, user: None })
     })
 }
 
@@ -511,6 +513,7 @@ pub fn set_preset(id: &str) -> bool {
         let mut st = lock_state();
         st.preset = idx;
         st.custom = None;
+        st.user = None;
     }
     refresh();
     true
@@ -519,8 +522,18 @@ pub fn set_preset(id: &str) -> bool {
 /// 当前主题 id：预设的 id，或自定义时的 `"custom"`。
 pub fn preset_id() -> &'static str {
     let st = lock_state();
-    if st.custom.is_some() { return "custom"; }
+    if st.custom.is_some() { return st.user.unwrap_or("custom"); }
     PRESETS[st.preset.min(PRESETS.len() - 1)].id
+}
+/// 当前活动用户预设 id；未保存自定义/内置返回 None。
+pub fn active_user_id() -> Option<&'static str> { lock_state().user }
+/// 应用用户保存预设：四色存入同一 custom（浅/深共用），不改 PRESETS 静态。
+pub fn set_user_preset(id: &str, spec: ThemeSpec) -> bool {
+    let id = id.trim(); if id.is_empty() || PRESETS.iter().any(|p| p.id == id) { return false; }
+    let leaked: &'static str = Box::leak(id.to_string().into_boxed_str());
+    { let mut st = lock_state(); st.custom = Some(spec); st.user = Some(leaked); }
+    refresh();
+    true
 }
 
 /// 当前模式下的四原色（预设按 mode 取 light/dark；自定义同一组四色）。
@@ -543,6 +556,7 @@ pub fn set_custom(spec: ThemeSpec) -> ThemeCheck {
     {
         let mut st = lock_state();
         st.custom = Some(applied);
+        st.user = None;
     }
     refresh();
     check
@@ -556,16 +570,27 @@ pub fn set_spec(spec: ThemeSpec) -> ThemeCheck {
 /// 启动时按配置应用主题：`theme_custom` 能解析就用它（优先），否则用 `theme_preset`
 /// （空 / 未知 → 默认「宣纸·蓝黑」）。浅/深档由 `set_mode` 另行决定。
 pub fn apply_config(config: &crate::config::Config) {
-    if let Some(custom) = config.theme_custom.as_ref() {
-        if let Some(spec) = custom.to_spec() {
-            let _ = set_custom(spec);
-            return;
+    if let Some(uid) = config.theme_active_user.as_deref() {
+        if let Some(u) = config.theme_user_presets.iter().find(|u| u.id == uid) {
+            if let Some(spec) = u.spec() { let _ = set_user_preset(&u.id, spec); return; }
+        }
+    }
+    if config.theme_active_user.is_none() {
+        if let Some(custom) = config.theme_custom.as_ref() {
+            if let Some(spec) = custom.to_spec() { let _ = set_custom(spec); return; }
         }
     }
     let id = config.theme_preset.trim();
-    if id.is_empty() || !set_preset(id) {
-        let _ = set_preset(DEFAULT_PRESET);
+    if let Some(u) = config.theme_user_presets.iter().find(|u| u.id == id) {
+        if let Some(spec) = u.spec() { let _ = set_user_preset(&u.id, spec); return; }
     }
+    let hidden = |pid: &str| config.theme_hidden_presets.iter().any(|h| h == pid);
+    if let Some(p) = preset_by_id(id) { if !hidden(p.id) { let _ = set_preset(p.id); return; } }
+    if let Some(p) = PRESETS.iter().find(|p| !hidden(p.id)) { let _ = set_preset(p.id); return; }
+    if let Some(u) = config.theme_user_presets.iter().find(|u| u.spec().is_some()) {
+        if let Some(spec) = u.spec() { let _ = set_user_preset(&u.id, spec); return; }
+    }
+    let _ = set_preset(DEFAULT_PRESET);
 }
 
 // ==================================================================== 对比度护栏与校验

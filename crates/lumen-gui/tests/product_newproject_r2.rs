@@ -144,7 +144,13 @@ fn dialog_opens_default_documents_or_remembers_valid_parent_and_autosuggests_ava
         assert!(st.name.starts_with("未命名工程（") && st.name.ends_with("）.lumen"), "全角中文编号：{}", st.name);
         assert_eq!(st.auto_suggested.as_deref(), Some(st.name.as_str()));
         let notice = st.notice.clone().unwrap_or_default();
-        assert!(notice.contains("已有同名工程，已建议新名称") && notice.contains(&st.name), "轻说明：{notice}");
+        let default_valid = docs.join(default_project_basename(true)).join(".lumen").join("project.json").is_file();
+        if default_valid {
+            assert_eq!(notice, "已存在同名工程。", "已有合法工程时文案极简");
+            assert_eq!(st.existing_project.as_deref(), Some(docs.join(default_project_basename(true)).as_path()), "检测到可直接打开的已有工程");
+            let txt = painted(&out);
+            assert!(txt.contains("直接打开项目") && txt.contains("新建为（"), "应提供直接打开项目/新建为编号两选项：\n{txt}");
+        } else { assert!(notice.contains("已有同名工程或文件，已建议新名称") && notice.contains(&st.name), "轻说明：{notice}"); }
         assert!(st.can_submit && st.error.is_none(), "预填可用名主按钮直接可用，无需再点确认");
         assert!(painted(&out).contains(&st.name), "预填名/路径应真实画出");
     } else { assert_eq!(st.name, "未命名工程.lumen"); assert!(st.auto_suggested.is_none() && st.notice.is_none()); }
@@ -191,11 +197,11 @@ fn existing_default_directory_or_regular_file_autosuggests_number_and_enter_crea
     h.app.new_project(&h.ctx); let out = h.settle(4);
     let st = h.app.new_project_dlg.clone();
     assert_eq!(st.location, p1.to_string_lossy()); assert_eq!(st.name, "未命名工程（1）.lumen");
-    assert_eq!(st.auto_suggested.as_deref(), Some("未命名工程（1）.lumen")); assert_eq!(st.notice.as_deref().map(|n| n.contains("已有同名工程，已建议新名称") && n.contains("（1）")), Some(true));
+    assert_eq!(st.auto_suggested.as_deref(), Some("未命名工程（1）.lumen")); assert_eq!(st.notice.as_deref().map(|n| n.contains("已有同名工程或文件，已建议新名称") && n.contains("（1）")), Some(true)); assert!(st.existing_project.is_none() && st.hits.open_existing == Rect::NOTHING, "普通非工程目录不提供打开项目");
     assert!(st.can_submit && st.error.is_none()); assert_eq!(st.target, Some(p1.join("未命名工程（1）.lumen")));
     assert!(!p1.join("未命名工程（1）.lumen").exists(), "打开/预填阶段绝不预先创建候选");
     let txt = painted(&out);
-    assert!(txt.contains("未命名工程（1）.lumen") && txt.contains("已有同名工程，已建议新名称"), "轻说明与候选需可见");
+    assert!(txt.contains("未命名工程（1）.lumen") && txt.contains("已有同名工程或文件，已建议新名称") && txt.contains("新建为（1）"), "轻说明/候选/动态主按钮需可见"); assert!(!txt.contains("直接打开项目"), "普通非工程目录没有打开项目选项");
     assert_eq!(String::from_utf8(std::fs::read(&keep).unwrap()).unwrap(), "# 旧稿\n原有内容\n"); assert_eq!(std::fs::metadata(&old).unwrap().modified().unwrap(), dm); assert_eq!(std::fs::metadata(&keep).unwrap().modified().unwrap(), fm);
     // 正常路径零额外点击：预填可用名，直接 Enter 即创建真实（1），恰好一个真实空白稿无 ghost。
     h.tap(Key::Enter); let _ = h.settle(5);
@@ -421,8 +427,8 @@ fn enter_success_from_welcome_opens_one_real_blank_doc_remembers_parent_and_next
     let sess = lumen_gui::session::load(&made, std::process::id()).expect("真实工程会话"); assert_eq!(sess.tabs.len(), 1); assert_eq!(sess.tabs[0].path, real_path.to_string_lossy()); assert!(sess.tabs.iter().all(|t| !t.path.is_empty()));
     // 再次打开：记住的父目录优先，默认名已被自己占用 → 打开即建议（1）并说明；Esc 不改刚建好的工程和父目录。
     h.app.new_project(&h.ctx); let out = h.settle(4);
-    let st = h.app.new_project_dlg.clone(); assert_eq!(PathBuf::from(&st.location), parent); assert_eq!(st.name, "未命名工程（1）.lumen"); assert!(st.notice.as_deref().unwrap_or("").contains("已有同名工程，已建议新名称") && st.can_submit);
-    assert!(painted(&out).contains("未命名工程（1）.lumen"));
+    let st = h.app.new_project_dlg.clone(); assert_eq!(PathBuf::from(&st.location), parent); assert_eq!(st.name, "未命名工程（1）.lumen"); assert_eq!(st.notice.as_deref(), Some("已存在同名工程。")); assert_eq!(st.existing_project.as_deref(), Some(made.as_path())); assert!(st.can_submit);
+    let txt = painted(&out); assert!(txt.contains("未命名工程（1）.lumen") && txt.contains("直接打开项目") && txt.contains("新建为（1）"));
     assert_eq!(h.app.project.as_ref().map(|p| p.root().to_path_buf()), Some(made.clone()), "再次打开对话框不改当前工程");
     h.tap(Key::Escape);
     assert_eq!(h.app.project.as_ref().map(|p| p.root().to_path_buf()), Some(made.clone())); assert!(!parent.join("未命名工程（1）.lumen").exists());

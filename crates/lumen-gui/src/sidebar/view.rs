@@ -468,6 +468,11 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         // R3：当前有效拼接序列里的位置（1-based，含隐式基础；只读查询，不在这里改状态）。
         let stitch_order = app.stitch_badge_for(&row.key);
         app.sidebar.row_hits.push((row.key.clone(), row_rect));
+        // 批 D：新建/新出现的侧栏文件行走 motion BASE 淡入（Off 首帧完整），仅绘制层 alpha，命中/布局不变。
+        let row_enter = crate::ui::motion::enter(ui.ctx(), egui::Id::new(("sb_row_enter", row.key.as_str())), true, crate::ui::motion::BASE);
+        let mut row_painter = painter.clone();
+        row_painter.multiply_opacity(row_enter);
+        let painter = row_painter;
         // 文件行 = ListItem：读屏名字是标题；显式追加补「已选入」，进入拼接的再补当前顺序位置。
         let mut row_name = row.title.clone();
         let zh_ui = app.lang == crate::i18n::Lang::Zh;
@@ -936,14 +941,14 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut LumenApp) {
         let pointer_down = ui.input(|i| i.pointer.any_down());
         if drag.active && pointer_down && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
-                // 原行降淡（可选）：用底面墨色半透明覆盖源行，仅拖动期间。
-                if let Some((_, src)) = app.sidebar.row_hits.iter().find(|(k, _)| k == &drag.key) {
-                    let fade = theme::sidebar().gamma_multiply(0.62);
-                    painter.rect_filled(*src, egui::Rounding::same(theme::RADIUS_SMALL), fade);
-                }
                 let title = app.sidebar.rows.iter().find(|r| r.key == drag.key).map(|r| r.title.clone()).unwrap_or_else(|| drag.key.clone());
                 let ghost_id = egui::Id::new(("drag_ghost", drag.key.as_str()));
                 let grow = crate::ui::motion::enter(ui.ctx(), ghost_id, true, crate::ui::motion::TICK);
+                // 原行随 ghost 抬起 90ms 内从 1.0→0.62 渐淡；ghost 自身 0.55→1.0 渐入；位置始终 1:1 跟手无回弹。
+                if let Some((_, src)) = app.sidebar.row_hits.iter().find(|(k, _)| k == &drag.key) {
+                    let fade = theme::sidebar().gamma_multiply(1.0 - 0.38 * grow);
+                    painter.rect_filled(*src, egui::Rounding::same(theme::RADIUS_SMALL), fade);
+                }
                 let mut gp = ui.painter_at(area);
                 gp.multiply_opacity(0.55 + 0.45 * grow); // 首帧已可见，90ms 内到完整纸片浓度
                 let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);

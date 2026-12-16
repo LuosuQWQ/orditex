@@ -24,6 +24,7 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut LumenApp) {
     }
     let mid = egui::Id::new("prefs_dialog_enter");
     if !app.prefs_open {
+        clear_font_menu(ctx);
         crate::ui::motion::reset_enter(ctx, mid);
         return;
     }
@@ -35,7 +36,7 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut LumenApp) {
     let page_id = egui::Id::new("f43_prefs_page");
     // Esc = 关闭；但拾色浮层开着时 Esc 只收拾色盘（由 appearance 消费），不关整个设置；IME 组合期不抢 Esc。
     let picker_open = crate::ui::appearance::picker_open(ctx);
-    if !picker_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
+    if !picker_open && !crate::ui::appearance::preset_form_open(ctx) && !font_menu_is_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
         open = false;
     }
 
@@ -135,6 +136,7 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut LumenApp) {
                     }
                     ui.add_space(8.0);
 
+                    if page != 1 { clear_font_menu(ctx); }
                     // ---- 内容区：只滚当前页；标题/分类/底栏固定 ----
                     let frame_inner_max = max_h - 32.0;
                     let content_max_h = (frame_inner_max - 24.0 - 8.0 - tabs_h - 8.0 - 8.0 - 28.0).max(60.0);
@@ -199,81 +201,243 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut LumenApp) {
     }
     if !open {
         app.prefs_open = false;
+        clear_font_menu(ctx);
         // 每次关闭设置清掉页签选择与外观草稿/拾色态：下次打开回到「外观」页、从当前生效四色重建。
         ctx.data_mut(|d| d.remove::<u8>(page_id));
         crate::ui::appearance::clear_state(ctx);
     }
 }
+// ============================================================ 批 D：kit 风格受控字体下拉（纸面/细边/阴影/动画/键盘/滚动/a11y）
+const FONT_MENU_STATE: &str = "lumen_font_menu_state_v1";
+const FONT_ROW_H: f32 = 30.0;
+const FONT_MAX_ROWS: usize = 7;
+const FONT_FIELD_H: f32 = 32.0;
+
+#[derive(Clone, Debug)]
+struct FontMenuState {
+    open: Option<&'static str>,
+    active: usize,
+    scroll: f32,
+    anchor: egui::Rect,
+    popup: egui::Rect,
+}
+impl Default for FontMenuState { fn default() -> Self { Self { open: None, active: 0, scroll: 0.0, anchor: egui::Rect::NOTHING, popup: egui::Rect::NOTHING } } }
+fn font_menu_state(ctx: &egui::Context) -> FontMenuState { ctx.data(|d| d.get_temp::<FontMenuState>(egui::Id::new(FONT_MENU_STATE)).unwrap_or_default()) }
+fn set_font_menu_state(ctx: &egui::Context, st: FontMenuState) { ctx.data_mut(|d| d.insert_temp(egui::Id::new(FONT_MENU_STATE), st)); }
+fn font_menu_enter_id(id: &'static str) -> egui::Id { egui::Id::new(("font_menu_enter", id)) }
+pub fn font_menu_is_open(ctx: &egui::Context) -> bool { font_menu_state(ctx).open.is_some() }
+fn close_font_menu(ctx: &egui::Context, st: &mut FontMenuState) { if let Some(id) = st.open.take() { crate::ui::motion::reset_enter(ctx, font_menu_enter_id(id)); } st.active = 0; st.scroll = 0.0; st.popup = egui::Rect::NOTHING; }
+fn clear_font_menu(ctx: &egui::Context) { let mut st = font_menu_state(ctx); close_font_menu(ctx, &mut st); st.anchor = egui::Rect::NOTHING; set_font_menu_state(ctx, st); }
+
+fn font_scroll_to_active(st: &mut FontMenuState, rows: usize) {
+    let visible_rows = rows.min(FONT_MAX_ROWS).max(1);
+    let top = st.active as f32 * FONT_ROW_H;
+    let bottom = top + FONT_ROW_H;
+    let view_h = visible_rows as f32 * FONT_ROW_H;
+    if top < st.scroll { st.scroll = top; }
+    if bottom > st.scroll + view_h { st.scroll = bottom - view_h; }
+    let max_scroll = (rows as f32 * FONT_ROW_H - view_h).max(0.0);
+    st.scroll = st.scroll.clamp(0.0, max_scroll);
+}
+
+/// 自绘字体选择器：按钮 surface_2/细边/hover 淡墨/focus accent_wash；弹层 surface+细边+shadow、最多7行可滚动、
+/// QUICK 淡入+4pt 落位（Off 即时）、键盘 Up/Down/Enter/Esc、点外关闭、a11y ComboBox/ListBoxOption。
+fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_label: &str, selected: Option<&std::path::Path>, options: &[(String, std::path::PathBuf)], zh: bool) -> Option<Option<std::path::PathBuf>> {
+    let mut st = font_menu_state(ctx);
+    let auto_label = if zh { "自动" } else { "Auto" };
+    let selected_idx = selected.and_then(|p| options.iter().position(|(_, q)| q == p || q.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()))).map(|i| i + 1).unwrap_or(0);
+    let rows = options.len() + 1;
+    let label_at = |idx: usize| -> String { if idx == 0 { auto_label.to_string() } else { options.get(idx - 1).map(|(n, _)| n.clone()).unwrap_or_default() } };
+    let current_label = label_at(selected_idx);
+    let field_w = (ui.available_width() - 2.0).clamp(220.0, 340.0);
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(field_w, FONT_FIELD_H), egui::Sense::hover());
+    let was_open = st.open == Some(id);
+    let access_name = if zh { format!("{field_label}：{current_label}") } else { format!("{field_label}: {current_label}") };
+    let resp = crate::ui::a11y::interact_with(ui, rect, egui::Id::new(("font_select", id)), egui::Sense::click(), eframe::egui::accesskit::Role::ComboBox, access_name.as_str(), |b| { b.set_expanded(was_open); });
+    let state = crate::ui::kit::state_of(&resp, false);
+    let rest_bg = theme::surface_2();
+    let target_bg = match state {
+        crate::ui::kit::State::Hover | crate::ui::kit::State::Pressed => crate::ui::kit::tint(rest_bg, state),
+        crate::ui::kit::State::Focus => theme::accent_wash(),
+        _ => rest_bg,
+    };
+    let bg = if state == crate::ui::kit::State::Focus { crate::ui::motion::snap_color(ctx, egui::Id::new(("font_select_bg", id)), target_bg) } else { crate::ui::motion::color(ctx, egui::Id::new(("font_select_bg", id)), target_bg, crate::ui::motion::TICK) };
+    let p = ui.painter();
+    p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), bg);
+    let border = if state == crate::ui::kit::State::Focus { theme::accent() } else if resp.hovered() || was_open { theme::line_strong() } else { theme::line() };
+    p.rect_stroke(rect, egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.0_f32, border));
+    if state == crate::ui::kit::State::Focus { crate::ui::kit::focus_bar(p, rect); }
+    let tx = rect.left() + 12.0;
+    let arrow_x = rect.right() - 16.0;
+    let tw = (arrow_x - 10.0 - tx).max(40.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(current_label.clone(), egui::FontId::new(13.0, egui::FontFamily::Proportional), theme::ink());
+    job.wrap = egui::text::TextWrapping::truncate_at_width(tw);
+    let galley = p.layout_job(job);
+    p.galley(egui::pos2(tx, rect.center().y - galley.size().y * 0.5), galley, theme::ink());
+    let c = egui::pos2(arrow_x, rect.center().y);
+    let ac = if resp.hovered() || state == crate::ui::kit::State::Focus { theme::ink() } else { theme::ink_dim() };
+    let st_arrow = egui::Stroke::new(1.35_f32, ac);
+    if was_open {
+        p.line_segment([egui::pos2(c.x - 4.0, c.y + 2.0), c], st_arrow);
+        p.line_segment([c, egui::pos2(c.x + 4.0, c.y + 2.0)], st_arrow);
+    } else {
+        p.line_segment([egui::pos2(c.x - 4.0, c.y - 2.0), c], st_arrow);
+        p.line_segment([c, egui::pos2(c.x + 4.0, c.y - 2.0)], st_arrow);
+    }
+    if resp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
+
+    let mut picked: Option<Option<std::path::PathBuf>> = None;
+    if resp.clicked() {
+        if was_open { close_font_menu(ctx, &mut st); }
+        else {
+            st.open = Some(id); st.active = selected_idx; st.scroll = 0.0; font_scroll_to_active(&mut st, rows);
+            st.anchor = rect;
+        }
+    } else if !was_open && crate::ui::kit::activated(ui, &resp) {
+        st.open = Some(id); st.active = selected_idx; st.scroll = 0.0; font_scroll_to_active(&mut st, rows); st.anchor = rect;
+    }
+    let now_open = st.open == Some(id);
+    if now_open {
+        st.anchor = rect;
+        if was_open {
+            // 键盘：Esc 只收下拉不关设置；Up/Down 移动活动项并滚动可视；Enter 采用。
+            let (esc, up, down, enter) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::Enter)));
+            if esc { close_font_menu(ctx, &mut st); }
+            else {
+                if up { st.active = if st.active == 0 { rows - 1 } else { st.active - 1 }; font_scroll_to_active(&mut st, rows); }
+                if down { st.active = (st.active + 1) % rows; font_scroll_to_active(&mut st, rows); }
+                if enter {
+                    let idx = st.active.min(rows - 1);
+                    picked = Some(if idx == 0 { None } else { Some(options[idx - 1].1.clone()) });
+                    close_font_menu(ctx, &mut st);
+                }
+            }
+        }
+        if st.open == Some(id) {
+            let visible_rows = rows.min(FONT_MAX_ROWS).max(1);
+            let pad = 4.0_f32;
+            let view_h = visible_rows as f32 * FONT_ROW_H;
+            let popup_h = view_h + pad * 2.0;
+            let screen = ctx.screen_rect();
+            let below = rect.bottom() + 4.0;
+            let top = if below + popup_h <= screen.bottom() - 8.0 { below } else { (rect.top() - 4.0 - popup_h).max(screen.top() + 8.0) };
+            let popup_x = rect.left().min(screen.right() - field_w - 8.0).max(screen.left() + 8.0);
+            let base = egui::Rect::from_min_size(egui::pos2(popup_x, top), egui::vec2(field_w, popup_h));
+            // 滚轮只在弹层上滚选项，最多7行；活动项始终跟随键盘。
+            if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
+                if base.contains(ptr) {
+                    // 只让弹层消费滚轮，不在背后同时滚动设置页。
+                    let dy = ctx.input_mut(|i| { let d = i.raw_scroll_delta.y; if d.abs() > 0.1 { i.raw_scroll_delta.y = 0.0; i.smooth_scroll_delta.y = 0.0; } d });
+                    if dy.abs() > 0.1 { let max_scroll = (rows as f32 * FONT_ROW_H - view_h).max(0.0); st.scroll = (st.scroll - dy).clamp(0.0, max_scroll); }
+                }
+            }
+            let enter_id = font_menu_enter_id(id);
+            let alpha = crate::ui::motion::enter(ctx, enter_id, true, crate::ui::motion::QUICK);
+            let dy = crate::ui::motion::slide_in(ctx, enter_id, true, crate::ui::motion::QUICK, crate::ui::motion::SLIDE_POPOVER);
+            let draws = base.translate(egui::vec2(0.0, dy));
+            // 动画期间命中仍用最终矩形 base；点击选项用 screen 坐标。
+            egui::Area::new(egui::Id::new(("font_menu_popup", id))).order(egui::Order::Tooltip).fixed_pos(draws.min).show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                ui.set_min_size(base.size());
+                let pr = egui::Rect::from_min_size(draws.min, base.size());
+                let _ = ui.allocate_rect(pr, egui::Sense::hover());
+                crate::ui::a11y::region(ui, pr, egui::Id::new(("font_menu_list", id)), eframe::egui::accesskit::Role::ListBox, field_label);
+                let pp = ui.painter();
+                pp.rect_filled(pr.translate(egui::vec2(0.0, 2.0)), egui::Rounding::same(theme::RADIUS_CARD), theme::shadow());
+                pp.rect_filled(pr, egui::Rounding::same(theme::RADIUS_CARD), theme::surface());
+                pp.rect_stroke(pr, egui::Rounding::same(theme::RADIUS_CARD), egui::Stroke::new(1.0_f32, theme::line()));
+                let content = pr.shrink2(egui::vec2(4.0, pad));
+                let clip = pp.with_clip_rect(content);
+                let first = (st.scroll / FONT_ROW_H).floor().max(0.0) as usize;
+                let last = ((st.scroll + view_h) / FONT_ROW_H).ceil() as usize + 1;
+                let pointer = ctx.input(|i| i.pointer.hover_pos());
+                let mut hovered_idx: Option<usize> = None;
+                for idx in first..last.min(rows) {
+                    let row_y = content.top() - st.scroll + idx as f32 * FONT_ROW_H;
+                    let row_rect = egui::Rect::from_min_size(egui::pos2(content.left(), row_y), egui::vec2(content.width(), FONT_ROW_H));
+                    let rr = row_rect.intersect(content);
+                    if rr.height() <= 0.5 { continue; }
+                    let screen_rect = egui::Rect::from_min_size(egui::pos2(pr.left() + rr.left() - pr.left(), rr.top()), rr.size());
+                    let r = crate::ui::a11y::interact_with(ui, screen_rect, egui::Id::new(("font_option", id, idx)), egui::Sense::click(), eframe::egui::accesskit::Role::ListBoxOption, label_at(idx).as_str(), |b| { b.set_selected(idx == selected_idx); });
+                    if r.hovered() { hovered_idx = Some(idx); }
+                    if r.clicked() && was_open {
+                        picked = Some(if idx == 0 { None } else { Some(options[idx - 1].1.clone()) });
+                        close_font_menu(ctx, &mut st);
+                    }
+                }
+                if let Some(h) = hovered_idx { if st.open == Some(id) && h != st.active { st.active = h; } }
+                for idx in first..last.min(rows) {
+                    let row_y = content.top() - st.scroll + idx as f32 * FONT_ROW_H;
+                    let row_rect = egui::Rect::from_min_size(egui::pos2(content.left(), row_y), egui::vec2(content.width(), FONT_ROW_H));
+                    if !row_rect.intersects(content) { continue; }
+                    // 选中项始终保留 accent_sel + 左墨条；鼠标/键盘活动项即使不是选中项也有淡墨 hover 底，两者清晰区分。
+                    if idx == selected_idx {
+                        clip.rect_filled(row_rect.shrink2(egui::vec2(0.0, 1.0)), egui::Rounding::same(theme::RADIUS_SMALL), theme::accent_sel());
+                        clip.rect_filled(egui::Rect::from_min_size(egui::pos2(row_rect.left() + 4.0, row_rect.center().y - 8.0), egui::vec2(2.0, 16.0)), egui::Rounding::same(1.0), theme::accent());
+                    } else if idx == st.active {
+                        clip.rect_filled(row_rect.shrink2(egui::vec2(0.0, 1.0)), egui::Rounding::same(theme::RADIUS_SMALL), theme::mix(theme::surface(), theme::ink(), 0.07));
+                    }
+                    let lc = if idx == st.active || idx == selected_idx { theme::ink() } else { theme::ink_dim() };
+                    let mut j = egui::text::LayoutJob::simple_singleline(label_at(idx), egui::FontId::new(12.5, egui::FontFamily::Proportional), lc);
+                    j.wrap = egui::text::TextWrapping::truncate_at_width((row_rect.width() - 24.0).max(30.0));
+                    let g = pp.layout_job(j);
+                    clip.galley(egui::pos2(row_rect.left() + 12.0, row_rect.center().y - g.size().y * 0.5), g, lc);
+                }
+                st.popup = pr;
+                let _ = base;
+            });
+            if picked.is_some() { close_font_menu(ctx, &mut st); }
+        }
+    } else {
+        st.popup = egui::Rect::NOTHING;
+    }
+    set_font_menu_state(ctx, st);
+    picked
+}
 /// 「字体与字号」页：中/英文字体下拉 + 正文字号（旧首选项控件原样搬入，egui 原生控件走 themed_style）。
 fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut LumenApp, zh: bool, changed: &mut bool) {
-    let fonts_list = crate::fonts::system_font_files();
-    ui.label(egui::RichText::new(if zh { "中文字体" } else { "CJK font" }).size(12.0).color(theme::ink_dim()));
-    egui::ComboBox::from_id_salt("font_cjk")
-        .selected_text(if app.config.font_cjk.is_empty() {
-            if zh { "自动".to_string() } else { "Auto".to_string() }
-        } else {
-            std::path::Path::new(&app.config.font_cjk)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| app.config.font_cjk.clone())
-        })
-        .show_ui(ui, |ui| {
-            if ui.selectable_label(app.config.font_cjk.is_empty(), if zh { "自动" } else { "Auto" }).clicked() {
-                app.config.font_cjk.clear();
-                *changed = true;
-            }
-            for (name, path) in fonts_list.iter() {
-                let sel = app.config.font_cjk == path.to_string_lossy();
-                if ui.selectable_label(sel, name).clicked() {
-                    app.config.font_cjk = path.to_string_lossy().to_string();
-                    *changed = true;
+    // 字体下拉只显示标准字体族/字重名（系统注册表友好名），不再是 ariali.ttf / ARIALN.TTF 原始文件名。
+    // 中文字体只列 CJK 能力字体，英文字体只列可用于拉丁正文的字体并过滤符号/图标字体；统一 kit 自绘受控弹层。
+    let ctx = ui.ctx().clone();
+    let all_fonts = crate::fonts::system_font_files();
+    let cjk_fonts = crate::fonts::cjk_font_files();
+    let latin_fonts = crate::fonts::latin_font_files();
+    // 点击弹层外任意位置先收起下拉（命中用上一帧最终矩形；弹层自身/锚点内交给后续处理）。
+    {
+        let mut st = font_menu_state(&ctx);
+        if let Some(open_id) = st.open {
+            if let Some(pos) = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten()) {
+                if !st.anchor.contains(pos) && !st.popup.contains(pos) {
+                    close_font_menu(&ctx, &mut st); set_font_menu_state(&ctx, st);
+                    let _ = open_id;
                 }
             }
-        });
+        }
+    }
+    ui.label(egui::RichText::new(if zh { "中文字体" } else { "CJK font" }).size(12.0).color(theme::ink_dim()));
+    let cjk_sel = if app.config.font_cjk.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_cjk)) };
+    if let Some(pick) = font_select(ui, &ctx, "font_cjk", if zh { "中文字体" } else { "CJK font" }, cjk_sel.as_deref(), &cjk_fonts, zh) {
+        match pick { Some(p) => app.config.font_cjk = p.to_string_lossy().into_owned(), None => app.config.font_cjk.clear() }
+        *changed = true;
+    }
     ui.add_space(6.0);
     ui.label(egui::RichText::new(if zh { "英文字体" } else { "Latin font" }).size(12.0).color(theme::ink_dim()));
-    egui::ComboBox::from_id_salt("font_latin")
-        .selected_text(if app.config.font_latin.is_empty() {
-            if zh { "自动".to_string() } else { "Auto".to_string() }
-        } else {
-            std::path::Path::new(&app.config.font_latin)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| app.config.font_latin.clone())
-        })
-        .show_ui(ui, |ui| {
-            if ui.selectable_label(app.config.font_latin.is_empty(), if zh { "自动" } else { "Auto" }).clicked() {
-                app.config.font_latin.clear();
-                *changed = true;
-            }
-            for (name, path) in fonts_list.iter() {
-                let sel = app.config.font_latin == path.to_string_lossy();
-                if ui.selectable_label(sel, name).clicked() {
-                    app.config.font_latin = path.to_string_lossy().to_string();
-                    *changed = true;
-                }
-            }
-        });
+    let latin_sel = if app.config.font_latin.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_latin)) };
+    if let Some(pick) = font_select(ui, &ctx, "font_latin", if zh { "英文字体" } else { "Latin font" }, latin_sel.as_deref(), &latin_fonts, zh) {
+        match pick { Some(p) => app.config.font_latin = p.to_string_lossy().into_owned(), None => app.config.font_latin.clear() }
+        *changed = true;
+    }
+    let _ = all_fonts;
     ui.add_space(16.0);
     ui.label(egui::RichText::new(if zh { "正文字号" } else { "Body text size" }).size(12.0).color(theme::ink_dim()));
     let mut zoom = app.config.zoom;
     ui.horizontal(|ui| {
-        if ui.button("A-").clicked() {
-            zoom = (zoom - 0.1).max(0.7);
-            *changed = true;
-        }
+        if ui.button("A-").clicked() { zoom = (zoom - 0.1).max(0.7); *changed = true; }
         ui.add(egui::Slider::new(&mut zoom, 0.7..=2.0).step_by(0.05).show_value(false));
-        if ui.button("A+").clicked() {
-            zoom = (zoom + 0.1).min(2.0);
-            *changed = true;
-        }
+        if ui.button("A+").clicked() { zoom = (zoom + 0.1).min(2.0); *changed = true; }
         ui.label(egui::RichText::new(format!("{:.0}%", zoom * 100.0)).size(11.5).color(theme::ink_faint()));
     });
-    if (zoom - app.config.zoom).abs() > 0.001 {
-        app.config.zoom = zoom;
-        app.zoom = zoom;
-        *changed = true;
-    }
+    if (zoom - app.config.zoom).abs() > 0.001 { app.config.zoom = zoom; app.zoom = zoom; *changed = true; }
 }
 
 /// 「语言与启动」页：界面语言两选 + 启动时显示欢迎页 / 直接新建。

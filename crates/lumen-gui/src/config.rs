@@ -10,7 +10,7 @@ use std::path::PathBuf;
 ///
 /// 只做数据搬运与 hex 解析；校验 / 自动修正由 `theme::set_custom` 负责。
 /// 任何一个色串不合法，`to_spec()` 就返回 None（加载时静默回退到预设，不崩）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeCustom {
     #[serde(default)]
     pub paper: String,
@@ -37,6 +37,59 @@ impl ThemeCustom {
     pub fn is_valid(&self) -> bool {
         self.to_spec().is_some()
     }
+}
+
+
+/// 用户自存主题预设：稳定 id、用户命名、同一套四色（浅/深共用）。仅 UI/配置持有，不改 theme::PRESETS。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeUserPreset {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub colors: ThemeCustom,
+}
+impl ThemeUserPreset {
+    pub fn spec(&self) -> Option<crate::theme::ThemeSpec> { self.colors.to_spec() }
+}
+pub const MAX_USER_THEME_PRESETS: usize = 32;
+pub const MAX_THEME_PRESET_NAME_CHARS: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeNameError { Empty, TooLong, Control, Duplicate, Limit }
+impl ThemeNameError {
+    pub fn message(self, zh: bool) -> String {
+        match (self, zh) {
+            (ThemeNameError::Empty, true) => "预设名称不能为空。".into(),
+            (ThemeNameError::Empty, false) => "Preset name cannot be empty.".into(),
+            (ThemeNameError::TooLong, true) => format!("预设名称最多 {MAX_THEME_PRESET_NAME_CHARS} 个字符。"),
+            (ThemeNameError::TooLong, false) => format!("Preset name can be at most {MAX_THEME_PRESET_NAME_CHARS} characters."),
+            (ThemeNameError::Control, true) => "预设名称不能包含控制字符。".into(),
+            (ThemeNameError::Control, false) => "Preset name cannot contain control characters.".into(),
+            (ThemeNameError::Duplicate, true) => "已有同名预设，请换一个名称。".into(),
+            (ThemeNameError::Duplicate, false) => "A preset with that name already exists. Choose another name.".into(),
+            (ThemeNameError::Limit, true) => format!("最多保存 {MAX_USER_THEME_PRESETS} 个自定义预设。"),
+            (ThemeNameError::Limit, false) => format!("You can save up to {MAX_USER_THEME_PRESETS} custom presets."),
+        }
+    }
+}
+/// 校验新预设名称：trim、1–24字符、禁控制字符、与内置中英显示名及已有用户预设忽略大小写/首尾空白重名、上限32。
+pub fn validate_user_preset_name(raw: &str, existing: &[ThemeUserPreset]) -> Result<String, ThemeNameError> {
+    let name = raw.trim();
+    if name.is_empty() { return Err(ThemeNameError::Empty); }
+    if name.chars().any(|c| c.is_control()) { return Err(ThemeNameError::Control); }
+    let norm = name.to_lowercase();
+    if crate::theme::presets().iter().any(|p| p.name_zh.trim().to_lowercase() == norm || p.name_en.trim().to_lowercase() == norm) { return Err(ThemeNameError::Duplicate); }
+    if existing.iter().any(|p| p.name.trim().to_lowercase() == norm) { return Err(ThemeNameError::Duplicate); }
+    if name.chars().count() > MAX_THEME_PRESET_NAME_CHARS { return Err(ThemeNameError::TooLong); }
+    if existing.len() >= MAX_USER_THEME_PRESETS { return Err(ThemeNameError::Limit); }
+    Ok(name.to_string())
+}
+/// 下一个稳定唯一 id（user-1, user-2…），与已有/内置 id 不冲突；改名不换 id。
+pub fn next_user_preset_id(existing: &[ThemeUserPreset]) -> String {
+    for n in 1..=u32::MAX { let id = format!("user-{n}"); if !existing.iter().any(|p| p.id == id) && crate::theme::preset_by_id(&id).is_none() { return id; } }
+    "user-fallback".into()
 }
 
 /// 去掉 UTF-8 BOM。
@@ -112,6 +165,15 @@ pub struct Config {
     /// 自定义主题四原色；Some 时优先于 `theme_preset`（预设与自定义二选一）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme_custom: Option<ThemeCustom>,
+    /// 用户保存的主题预设（创建顺序）。旧配置缺字段 = 空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub theme_user_presets: Vec<ThemeUserPreset>,
+    /// 被用户删除/隐藏的内置预设 id（只隐藏，不改 theme::PRESETS；可恢复）。默认空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub theme_hidden_presets: Vec<String>,
+    /// 当前活动选择是某个用户预设时的稳定 id；None = 内置或未保存的自定义色。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_active_user: Option<String>,
     /// 中文字体文件（绝对路径）。空 = 自动挑系统里最好看的那个。
     pub font_cjk: String,
     /// 拉丁/英文字体文件（绝对路径）。空 = 自动。
@@ -153,6 +215,9 @@ impl Default for Config {
             theme: String::new(),
             theme_preset: String::new(),
             theme_custom: None,
+            theme_user_presets: Vec::new(),
+            theme_hidden_presets: Vec::new(),
+            theme_active_user: None,
             font_cjk: String::new(),
             font_latin: String::new(),
             show_welcome: true,
@@ -246,7 +311,8 @@ impl Config {
         }
         // 预设 id：认不出就清空（= 默认蓝黑），不因为手改坏配置就换到没见过的主题
         let pid = self.theme_preset.trim().to_string();
-        if pid.is_empty() || crate::theme::preset_by_id(&pid).is_none() {
+        let pid_is_user = self.theme_user_presets.iter().any(|u| u.id == pid && u.spec().is_some());
+        if pid.is_empty() || (crate::theme::preset_by_id(&pid).is_none() && !pid_is_user) {
             self.theme_preset.clear();
         } else {
             self.theme_preset = pid;
@@ -255,6 +321,24 @@ impl Config {
         if self.theme_custom.as_ref().map(|c| !c.is_valid()).unwrap_or(false) {
             self.theme_custom = None;
         }
+        // 用户预设：丢非法/重复 id/重复名/坏色，截断到32；不因手改坏配置崩溃。
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_names = std::collections::HashSet::new();
+        let mut keep = Vec::new();
+        for mut u in std::mem::take(&mut self.theme_user_presets) {
+            u.id = u.id.trim().to_string(); u.name = u.name.trim().to_string();
+            let norm = u.name.to_lowercase();
+            if u.id.is_empty() || u.id == "custom" || crate::theme::preset_by_id(&u.id).is_some() { continue; }
+            if !keep.is_empty() && keep.len() >= MAX_USER_THEME_PRESETS { break; }
+            if validate_user_preset_name(&u.name, &[]).is_err() || u.colors.to_spec().is_none() { continue; }
+            if seen_ids.contains(&u.id) || seen_names.contains(&norm) { continue; }
+            seen_ids.insert(u.id.clone()); seen_names.insert(norm); keep.push(u);
+        }
+        self.theme_user_presets = keep;
+        let mut hk = Vec::new();
+        for id in std::mem::take(&mut self.theme_hidden_presets) { let id = id.trim().to_string(); if crate::theme::preset_by_id(&id).is_some() && !hk.contains(&id) { hk.push(id); } }
+        self.theme_hidden_presets = hk;
+        if let Some(uid) = self.theme_active_user.clone() { if !self.theme_user_presets.iter().any(|u| u.id == uid) { self.theme_active_user = None; } }
         if !(0.6..=2.5).contains(&self.zoom) || self.zoom.is_nan() {
             self.zoom = 1.0;
         }

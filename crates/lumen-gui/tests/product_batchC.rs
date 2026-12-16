@@ -153,12 +153,14 @@ fn welcome_after_closing_last_project_tab_hides_view_switch_and_restores_drag_re
     assert_eq!((sw.editor, sw.cards, sw.outline), (Rect::NOTHING, Rect::NOTHING, Rect::NOTHING), "欢迎态 app.view_switch_hits 必须清零不占位");
     let top = texts_in(&out, top_area).join("|");
     assert!(!top.contains("正文") && !top.contains("卡片") && !top.contains("Editor") && !top.contains("Corkboard"), "欢迎态顶栏实际输出不得含正文/卡片：{top}");
-    // 原切换托盘所在的中部整段恢复为标题栏拖动区：按下即 StartDrag。
+    // 原切换托盘所在的中部整段恢复为标题栏拖动区：按下即触发一次 Windows 原生移动（不再发 StartDrag）。
     let p = Pos2::new(640.0, 18.0);
+    let before_native = h.app.native_move_calls.len();
     let _ = h.frame(vec![Event::PointerMoved(p)]);
     let out_press = h.frame(vec![h.button(p, true)]);
     let cmds: Vec<ViewportCommand> = out_press.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
-    assert!(cmds.iter().any(|c| matches!(c, ViewportCommand::StartDrag)), "欢迎态标题栏中间整段应恢复可拖动：{cmds:?}");
+    assert_eq!(h.app.native_move_calls.len(), before_native + 1, "欢迎态标题栏中间整段应恢复可拖动：{:?}", h.app.native_move_calls);
+    assert!(!cmds.iter().any(|c| matches!(c, ViewportCommand::StartDrag)));
     let _ = h.frame(vec![h.button(p, false)]);
     let _ = h.settle(3);
     // 新建真实文本后恢复切换。

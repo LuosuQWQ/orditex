@@ -58,6 +58,12 @@ struct Draft {
     touched: [bool; 4],
     saved_note: Option<bool>,
     commit_error: Option<String>,
+    /// 保存为预设的内联表单：名称输入/错误/首次自动聚焦/回执。
+    save_open: bool,
+    save_name: String,
+    save_error: Option<String>,
+    save_focus_pending: bool,
+    preset_note: Option<String>,
 }
 
 impl Draft {
@@ -71,6 +77,11 @@ impl Draft {
             touched: [false; 4],
             saved_note: None,
             commit_error: None,
+            save_open: false,
+            save_name: String::new(),
+            save_error: None,
+            save_focus_pending: false,
+            preset_note: None,
         }
     }
     fn fresh() -> Self {
@@ -280,6 +291,17 @@ pub struct AppearanceHits {
     pub picker: Option<Rect>,
     pub preview: Rect,
     pub tray: Rect,
+    /// 用户预设卡槽位（稳定 id, rect），按创建顺序排在可见内置之后。
+    pub user_presets: Vec<(String, Rect)>,
+    /// 所有可见预设卡的删除热区（内置或用户预设 id）。
+    pub delete_presets: Vec<(String, Rect)>,
+    /// 保存为预设：入口按钮 / 内联名称框 / 保存确认 / 取消。
+    pub save_preset: Rect,
+    pub preset_name: Rect,
+    pub preset_confirm: Rect,
+    pub preset_cancel: Rect,
+    /// 恢复内置预设按钮（仅 hidden 非空时有矩形）。
+    pub restore_builtins: Rect,
 }
 
 impl Default for AppearanceHits {
@@ -293,6 +315,13 @@ impl Default for AppearanceHits {
             picker: None,
             preview: Rect::NOTHING,
             tray: Rect::NOTHING,
+            user_presets: Vec::new(),
+            delete_presets: Vec::new(),
+            save_preset: Rect::NOTHING,
+            preset_name: Rect::NOTHING,
+            preset_confirm: Rect::NOTHING,
+            preset_cancel: Rect::NOTHING,
+            restore_builtins: Rect::NOTHING,
         }
     }
 }
@@ -303,6 +332,10 @@ pub fn hits(ctx: &egui::Context) -> Option<AppearanceHits> {
 }
 
 /// 拾色浮层是否开着（prefs 外壳据此让 Esc 先关浮层而不是关整个设置）。
+/// 保存为预设的内联表单是否打开（prefs 外壳据此让 Esc 先取消表单，而非关闭设置）。
+pub fn preset_form_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Draft>(Id::new(DRAFT_ID)).map(|d| d.save_open).unwrap_or(false))
+}
 pub fn picker_open(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Draft>(Id::new(DRAFT_ID)).map(|d| d.picker.is_some()).unwrap_or(false))
 }
@@ -336,15 +369,17 @@ fn tray_columns(avail_w: f32) -> usize {
     }
 }
 
-fn tray_height(avail_w: f32) -> f32 {
+fn tray_height(avail_w: f32, count: usize) -> f32 {
     let cols = tray_columns(avail_w);
-    let rows = (6 + cols - 1) / cols;
+    // 全部删完（理论兜底）仍保留一行高度，容器不塌陷。
+    let rows = ((count.max(1) + cols - 1) / cols).max(1);
     TRAY_PAD * 2.0 + rows as f32 * CARD_H + (rows as f32 - 1.0).max(0.0) * GRID_GAP
 }
 
+
 /// 在一张预设色卡的纸页 `sheet` 上画：只有名字（已选加「● 使用中」）、左下「侧栏 + 纸面 + 正文」小窗、
 /// 右下 surface_2 托盘里的四色块。不显示任何描述/气质文案；全部用 `pal`（该预设自己的派生色）。
-fn paint_card_sheet(p: &egui::Painter, sheet: Rect, preset: &theme::ThemePreset, pal: &Pal, zh: bool, selected: bool) {
+fn paint_card_sheet(p: &egui::Painter, sheet: Rect, name: &str, pal: &Pal, zh: bool, selected: bool) {
     let paper = pal.paper;
     let ink = pal.ink;
     let dim = pal.ink_dim;
@@ -352,18 +387,18 @@ fn paint_card_sheet(p: &egui::Painter, sheet: Rect, preset: &theme::ThemePreset,
     let inner = sheet.shrink(CARD_PAD);
     let inner_w = inner.width().max(40.0);
     let name_font = font_prop(14.0);
-    let name = if zh { preset.name_zh } else { preset.name_en };
     let marker = if zh { "● 使用中" } else { "● In use" };
-    let mut name_max = inner_w;
+    // 右上角留给低调删除按钮（20×20），选中标记在其左侧；名字按剩余宽度省略，不改卡片尺寸/布局。
+    let mut name_max = (inner_w - 24.0).max(24.0);
     if selected {
         let mg = p.layout_no_wrap(marker.to_string(), font_prop(11.0), pal.accent);
         let mw = mg.size().x;
         p.galley(
-            Pos2::new(inner.right() - mw, inner.top() + (18.0 - mg.size().y) * 0.5),
+            Pos2::new(inner.right() - 24.0 - mw, inner.top() + (18.0 - mg.size().y) * 0.5),
             mg,
             pal.accent,
         );
-        name_max = (inner_w - mw - 6.0).max(24.0);
+        name_max = (inner_w - mw - 6.0 - 24.0).max(24.0);
     }
     draw_elided(p, name, name_font, ink, inner.min, name_max);
     let _ = dim;
@@ -396,61 +431,54 @@ fn paint_card_sheet(p: &egui::Painter, sheet: Rect, preset: &theme::ThemePreset,
     }
 }
 
-/// 纸样盘：`theme::chrome()` 托底，六张色卡按列排。返回被点击的预设 id（本帧）。
-fn paint_tray(
-    ui: &egui::Ui,
-    tray: Rect,
-    mode: Mode,
-    zh: bool,
-    hits: &mut AppearanceHits,
-) -> Option<&'static str> {
+/// 纸样盘：同一容器按原顺序渲染可见内置 + 用户保存预设（创建顺序）；同样纸墨卡、色点、使用中标记。返回本帧点击动作。
+fn paint_tray(ui: &egui::Ui, tray: Rect, mode: Mode, zh: bool, hits: &mut AppearanceHits, app: &LumenApp) -> Option<Act> {
     let p = ui.painter().clone();
     p.rect_filled(tray, egui::Rounding::same(theme::RADIUS_CARD), theme::chrome());
     let cols = tray_columns(tray.width());
     let cw = ((tray.width() - TRAY_PAD * 2.0 - (cols as f32 - 1.0) * GRID_GAP) / cols as f32).max(120.0);
-    let mut clicked = None;
-    for (i, preset) in theme::presets().iter().take(6).enumerate() {
-        let row = i / cols;
-        let col = i % cols;
-        let slot = Rect::from_min_size(
-            Pos2::new(
-                tray.left() + TRAY_PAD + col as f32 * (cw + GRID_GAP),
-                tray.top() + TRAY_PAD + row as f32 * (CARD_H + GRID_GAP),
-            ),
-            Vec2::new(cw, CARD_H),
-        );
-        hits.presets[i] = slot;
-        let selected = theme::preset_id() == preset.id;
-        let spec = preset.spec(mode);
+    let hidden = &app.config.theme_hidden_presets;
+    // (稳定 id, 本地化显示名, 四原色, 是否用户预设)
+    let mut cards: Vec<(String, String, ThemeSpec, bool)> = Vec::new();
+    for preset in theme::presets() {
+        if hidden.iter().any(|h| h == preset.id) { continue; }
+        cards.push((preset.id.to_string(), if zh { preset.name_zh } else { preset.name_en }.to_string(), preset.spec(mode), false));
+    }
+    for u in &app.config.theme_user_presets { if let Some(spec) = u.spec() { cards.push((u.id.clone(), u.name.clone(), spec, true)); } }
+    let active_id = theme::preset_id().to_string();
+    let mut clicked: Option<Act> = None;
+    let mut deleted: Option<String> = None;
+    for (pos, (id, name, spec, is_user)) in cards.iter().enumerate() {
+        let row = pos / cols; let col = pos % cols;
+        let slot = Rect::from_min_size(Pos2::new(tray.left() + TRAY_PAD + col as f32 * (cw + GRID_GAP), tray.top() + TRAY_PAD + row as f32 * (CARD_H + GRID_GAP)), Vec2::new(cw, CARD_H));
+        if !is_user { if let Some(orig) = theme::presets().iter().position(|x| x.id == id.as_str()) { hits.presets[orig] = slot; } } else { hits.user_presets.push((id.clone(), slot)); }
+        let selected = active_id == *id;
         let hx = spec.to_hex();
-        let name = if zh { preset.name_zh } else { preset.name_en };
-        // 读屏名字只报标准主题名；不朗读已撤下的气质描述。四色 hex 作为技术描述保留。
-        let a11y_name = name.to_string();
-        let a11y_desc = format!(
-            "paper {} · ink {} · accent {} · alert {}",
-            hx[0], hx[1], hx[2], hx[3]
-        );
-        let id = Id::new(("f43_appearance_preset", preset.id));
-        let resp = a11y::interact_with(ui, slot, id, Sense::click(), Role::RadioButton, a11y_name, |b| {
-            b.set_selected(selected);
-            b.set_toggled(if selected { Toggled::True } else { Toggled::False });
-            b.set_description(a11y_desc);
-        });
-        // 外槽状态层：Rest 融进 chrome 托盘；Hover 中性加深 7%、Pressed 13%；键盘 Focus accent_wash + 左条；选中 accent_sel。
+        let a11y_desc = format!("paper {} · ink {} · accent {} · alert {}", hx[0], hx[1], hx[2], hx[3]);
+        let card_id = Id::new(("f43_appearance_preset", id.as_str()));
+        let resp = a11y::interact_with(ui, slot, card_id, Sense::click(), Role::RadioButton, name.as_str(), |b| { b.set_selected(selected); b.set_toggled(if selected { Toggled::True } else { Toggled::False }); b.set_description(a11y_desc); });
         let fill = kit::state_tint_sel(theme::chrome(), &resp, selected);
         p.rect_filled(slot, egui::Rounding::same(theme::RADIUS_CARD), fill);
-        if resp.has_focus() {
-            kit::focus_bar(&p, slot);
-        }
-        let pal = Pal::derive(spec, mode);
-        paint_card_sheet(&p, slot.shrink(SHEET_INSET), preset, &pal, zh, selected);
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if kit::activated(ui, &resp) {
-            clicked = Some(preset.id);
-        }
+        if resp.has_focus() { kit::focus_bar(&p, slot); }
+        let pal = Pal::derive(*spec, mode);
+        let sheet = slot.shrink(SHEET_INSET);
+        paint_card_sheet(&p, sheet, name, &pal, zh, selected);
+        if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        // 低调的矢量 × 删除热区：始终可见（虚线感弱墨），hover/focus 加深，不抢卡片点击；删除优先于选择。
+        let del_rect = Rect::from_center_size(Pos2::new(sheet.right() - CARD_PAD - 8.0, sheet.top() + CARD_PAD + 9.0), Vec2::splat(20.0));
+        let del_name = if zh { format!("删除预设：{name}") } else { format!("Delete preset: {name}") };
+        let dresp = a11y::interact_with(ui, del_rect, Id::new(("f43_appearance_delete_preset", id.as_str())), Sense::click(), Role::Button, del_name.as_str(), |_| {});
+        if dresp.hovered() || dresp.has_focus() { p.rect_filled(del_rect, egui::Rounding::same(theme::RADIUS_SMALL), pal.hover); }
+        if dresp.has_focus() { p.rect_stroke(del_rect, egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.0_f32, pal.accent)); }
+        let xcol = if dresp.hovered() || dresp.has_focus() { pal.ink } else { pal.ink_dim };
+        kit::paint_close_x(&p, del_rect.center(), 3.6, egui::Stroke::new(1.35_f32, xcol));
+        hits.delete_presets.push((id.clone(), del_rect));
+        if dresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        if dresp.clicked() || dresp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+            deleted = Some(id.clone());
+        } else if resp.clicked() || kit::activated(ui, &resp) { clicked = Some(if *is_user { Act::UserPreset(id.clone()) } else { Act::Preset(id.clone()) }); }
     }
+    if let Some(id) = deleted { return Some(Act::DeletePreset(id)); }
     clicked
 }
 
@@ -552,94 +580,115 @@ fn runtime_apply(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-fn restore_runtime(mode: Mode, preset_id: &str, custom: Option<ThemeSpec>, ctx: &egui::Context) {
+fn restore_runtime(mode: Mode, preset_id: &str, custom: Option<ThemeSpec>, user: Option<&str>, ctx: &egui::Context) {
     theme::set_mode(mode);
-    if let Some(c) = custom {
-        let _ = theme::set_custom(c);
-    } else {
-        let _ = theme::set_preset(preset_id);
-    }
+    if let (Some(uid), Some(c)) = (user, custom) { let _ = theme::set_user_preset(uid, c); }
+    else if let Some(c) = custom { let _ = theme::set_custom(c); }
+    else { let _ = theme::set_preset(preset_id); }
     runtime_apply(ctx);
 }
-
-fn rollback(app: &mut LumenApp, ctx: &egui::Context, old_cfg: crate::config::Config, old_mode: Mode, old_pid: &str, old_custom: Option<ThemeSpec>) {
+fn rollback(app: &mut LumenApp, ctx: &egui::Context, old_cfg: crate::config::Config, old_mode: Mode, old_pid: &str, old_custom: Option<ThemeSpec>, old_user: Option<String>) {
     app.config = old_cfg;
-    restore_runtime(old_mode, old_pid, old_custom, ctx);
+    restore_runtime(old_mode, old_pid, old_custom, old_user.as_deref(), ctx);
 }
-
-/// 选预设：全局即时换肤 + 写 config.theme_preset、清 theme_custom；写盘失败则**配置与运行时都回滚**并返回错误摘要。
+type RtSnap = (crate::config::Config, Mode, &'static str, Option<ThemeSpec>, Option<String>);
+fn snapshot(app: &LumenApp) -> RtSnap { (app.config.clone(), theme::mode(), theme::preset_id(), theme::custom_spec(), theme::active_user_id().map(|s| s.to_string())) }
 fn commit_preset(app: &mut LumenApp, ctx: &egui::Context, id: &str) -> Result<(), String> {
-    let old_cfg = app.config.clone();
-    let old_mode = theme::mode();
-    let old_pid = theme::preset_id();
-    let old_custom = theme::custom_spec();
-    if !theme::set_preset(id) {
-        return Err(format!("unknown preset: {id}"));
-    }
-    app.config.theme_preset = id.to_string();
-    app.config.theme_custom = None;
+    let (old_cfg, old_mode, old_pid, old_custom, old_user) = snapshot(app);
+    if !theme::set_preset(id) { return Err(format!("unknown preset: {id}")); }
+    app.config.theme_preset = id.to_string(); app.config.theme_custom = None; app.config.theme_active_user = None;
     runtime_apply(ctx);
-    if app.persist_config() {
-        Ok(())
-    } else {
-        let detail = app.last_error.clone().unwrap_or_default();
-        rollback(app, ctx, old_cfg, old_mode, old_pid, old_custom);
-        Err(detail)
-    }
+    if app.persist_config() { Ok(()) } else { let detail = app.last_error.clone().unwrap_or_default(); rollback(app, ctx, old_cfg, old_mode, old_pid, old_custom, old_user); Err(detail) }
 }
-
-/// 切明暗：只影响预设（自定义四色同一组，不随 mode 变）。失败回滚 config.theme 与运行时。
 fn commit_mode(app: &mut LumenApp, ctx: &egui::Context, m: Mode) -> Result<(), String> {
-    let old_cfg = app.config.clone();
-    let old_mode = theme::mode();
-    let old_pid = theme::preset_id();
-    let old_custom = theme::custom_spec();
-    theme::set_mode(m);
-    app.config.theme = m.as_str().to_string();
-    runtime_apply(ctx);
-    if app.persist_config() {
-        Ok(())
-    } else {
-        let detail = app.last_error.clone().unwrap_or_default();
-        rollback(app, ctx, old_cfg, old_mode, old_pid, old_custom);
-        Err(detail)
-    }
+    let (old_cfg, old_mode, old_pid, old_custom, old_user) = snapshot(app);
+    theme::set_mode(m); app.config.theme = m.as_str().to_string(); runtime_apply(ctx);
+    if app.persist_config() { Ok(()) } else { let detail = app.last_error.clone().unwrap_or_default(); rollback(app, ctx, old_cfg, old_mode, old_pid, old_custom, old_user); Err(detail) }
 }
-
-/// 提交自定义四色：`set_custom(raw)` 内部先校验并在不达标时采用修正候选；config 存**生效值**（不是 raw）。
-/// 写盘失败则回滚运行时 + config，返回错误摘要。
 fn commit_custom(app: &mut LumenApp, ctx: &egui::Context, raw: ThemeSpec) -> Result<ThemeSpec, String> {
-    let old_cfg = app.config.clone();
-    let old_mode = theme::mode();
-    let old_pid = theme::preset_id();
-    let old_custom = theme::custom_spec();
-    let _check = theme::set_custom(raw);
-    let eff = theme::current_spec();
-    app.config.theme_custom = Some(crate::config::ThemeCustom::from_spec(eff));
+    let (old_cfg, old_mode, old_pid, old_custom, old_user) = snapshot(app);
+    let _check = theme::set_custom(raw); let eff = theme::current_spec();
+    app.config.theme_custom = Some(crate::config::ThemeCustom::from_spec(eff)); app.config.theme_active_user = None;
     runtime_apply(ctx);
-    if app.persist_config() {
-        Ok(eff)
+    if app.persist_config() { Ok(eff) } else { let detail = app.last_error.clone().unwrap_or_default(); rollback(app, ctx, old_cfg, old_mode, old_pid, old_custom, old_user); Err(detail) }
+}
+fn activate_user(app: &mut LumenApp, u: &crate::config::ThemeUserPreset, spec: ThemeSpec) {
+    let _ = theme::set_user_preset(&u.id, spec);
+    app.config.theme_preset = u.id.clone(); app.config.theme_custom = Some(crate::config::ThemeCustom::from_spec(spec)); app.config.theme_active_user = Some(u.id.clone());
+}
+fn commit_user_preset(app: &mut LumenApp, ctx: &egui::Context, id: &str) -> Result<(), String> {
+    let (old_cfg, old_mode, old_pid, old_custom, old_user) = snapshot(app);
+    let Some(u) = app.config.theme_user_presets.iter().find(|u| u.id == id).cloned() else { return Err(format!("unknown user preset: {id}")); };
+    let Some(spec) = u.spec() else { return Err(format!("invalid user preset: {id}")); };
+    activate_user(app, &u, spec); runtime_apply(ctx);
+    if app.persist_config() { Ok(()) } else { let detail = app.last_error.clone().unwrap_or_default(); rollback(app, ctx, old_cfg, old_mode, old_pid, old_custom, old_user); Err(detail) }
+}
+fn commit_restore_builtins(app: &mut LumenApp, ctx: &egui::Context) -> Result<(), String> {
+    let (old_cfg, old_mode, old_pid, old_custom, old_user) = snapshot(app);
+    app.config.theme_hidden_presets.clear(); runtime_apply(ctx);
+    if app.persist_config() { Ok(()) } else { let detail = app.last_error.clone().unwrap_or_default(); rollback(app, ctx, old_cfg, old_mode, old_pid, old_custom, old_user); Err(detail) }
+}
+fn commit_delete_preset(app: &mut LumenApp, ctx: &egui::Context, id: &str) -> Result<(), String> {
+    let (old_cfg, old_mode, old_pid, old_custom, old_user) = snapshot(app);
+    let was_active = theme::preset_id() == id;
+    if let Some(idx) = theme::presets().iter().position(|p| p.id == id) {
+        if !app.config.theme_hidden_presets.iter().any(|h| h == id) { app.config.theme_hidden_presets.push(id.to_string()); }
+        if was_active {
+            let hidden = app.config.theme_hidden_presets.clone();
+            let next_builtin = theme::presets().iter().skip(idx + 1).find(|p| !hidden.iter().any(|h| h == p.id)).or_else(|| theme::presets().iter().take(idx).rev().find(|p| !hidden.iter().any(|h| h == p.id)));
+            let first_user = app.config.theme_user_presets.iter().find(|u| u.spec().is_some()).cloned();
+            if let Some(p) = next_builtin { let _ = theme::set_preset(p.id); app.config.theme_preset = p.id.to_string(); app.config.theme_custom = None; app.config.theme_active_user = None; }
+            else if let Some(u) = first_user { if let Some(spec) = u.spec() { activate_user(app, &u, spec); } }
+            else { app.config.theme_hidden_presets.retain(|h| h != theme::DEFAULT_PRESET); let _ = theme::set_preset(theme::DEFAULT_PRESET); app.config.theme_preset.clear(); app.config.theme_custom = None; app.config.theme_active_user = None; }
+        }
     } else {
-        let detail = app.last_error.clone().unwrap_or_default();
-        rollback(app, ctx, old_cfg, old_mode, old_pid, old_custom);
-        Err(detail)
+        app.config.theme_user_presets.retain(|u| u.id != id);
+        if app.config.theme_active_user.as_deref() == Some(id) { app.config.theme_active_user = None; }
+        if was_active {
+            let hidden = app.config.theme_hidden_presets.clone();
+            let next_builtin = theme::presets().iter().find(|p| !hidden.iter().any(|h| h == p.id)).map(|p| p.id);
+            let next_user = app.config.theme_user_presets.iter().find(|u| u.spec().is_some()).cloned();
+            if let Some(bid) = next_builtin { let _ = theme::set_preset(bid); app.config.theme_preset = bid.to_string(); app.config.theme_custom = None; app.config.theme_active_user = None; }
+            else if let Some(u) = next_user { if let Some(spec) = u.spec() { activate_user(app, &u, spec); } }
+            else { app.config.theme_hidden_presets.retain(|h| h != theme::DEFAULT_PRESET); let _ = theme::set_preset(theme::DEFAULT_PRESET); app.config.theme_preset.clear(); app.config.theme_custom = None; app.config.theme_active_user = None; }
+        }
     }
+    runtime_apply(ctx);
+    if app.persist_config() { Ok(()) } else { let detail = app.last_error.clone().unwrap_or_default(); rollback(app, ctx, old_cfg, old_mode, old_pid, old_custom, old_user); Err(detail) }
+}
+fn commit_save_user(app: &mut LumenApp, ctx: &egui::Context, name: &str, spec: ThemeSpec) -> Result<String, String> {
+    let (old_cfg, old_mode, old_pid, old_custom, old_user) = snapshot(app);
+    let clean = crate::config::validate_user_preset_name(name, &app.config.theme_user_presets).map_err(|e| e.message(app.lang == crate::i18n::Lang::Zh))?;
+    let id = crate::config::next_user_preset_id(&app.config.theme_user_presets);
+    let u = crate::config::ThemeUserPreset { id: id.clone(), name: clean, colors: crate::config::ThemeCustom::from_spec(spec) };
+    app.config.theme_user_presets.push(u.clone()); activate_user(app, &u, spec); runtime_apply(ctx);
+    if app.persist_config() { Ok(id) } else { let detail = app.last_error.clone().unwrap_or_default(); rollback(app, ctx, old_cfg, old_mode, old_pid, old_custom, old_user); Err(detail) }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
 enum Act {
-    Preset(&'static str),
+    Preset(String),
+    UserPreset(String),
+    DeletePreset(String),
+    RestoreBuiltins,
     Mode(Mode),
     CommitCustom,
+    SavePreset,
 }
 
 // ==================================================================== 绘制：整页
 
 /// 画「外观」页（由 `ui::prefs::draw_prefs` 在设置外壳的内容滚动区里调用）。
 /// `inner_w` 是内容可用宽；所有颜色来自 theme 角色或局部 `Pal`，无字面色。
+fn visible_preset_count(app: &LumenApp) -> usize {
+    theme::presets().iter().filter(|p| !app.config.theme_hidden_presets.iter().any(|h| h == p.id)).count()
+        + app.config.theme_user_presets.iter().filter(|u| u.spec().is_some()).count()
+}
+
 pub fn draw_page(ui: &mut egui::Ui, app: &mut LumenApp, ctx: &egui::Context, zh: bool, inner_w: f32) {
     let mut hits = AppearanceHits::default();
     let mut draft = ctx.data(|d| d.get_temp::<Draft>(Id::new(DRAFT_ID))).unwrap_or_else(Draft::fresh);
+    if !draft.save_open { crate::ui::motion::reset_enter(ctx, Id::new("f43_appearance_save_form")); }
     let mode_now = theme::mode();
     let mut explicit: Option<Act> = None;
     let mut blur_commit = false;
@@ -688,34 +737,44 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut LumenApp, ctx: &egui::Context, zh:
     let eval0 = evaluate_draft(&draft.hex, mode_now, draft.last_good);
     let preview_pal = Pal::derive(eval0.effective, mode_now);
     let wide = inner_w >= 760.0;
+    let preset_count = visible_preset_count(app);
     if wide {
         let left_w = (inner_w - PREVIEW_W - 16.0).max(240.0);
-        let tray_h = tray_height(left_w);
+        let tray_h = tray_height(left_w, preset_count);
         let row_h = tray_h.max(PREVIEW_H);
         let (_, row) = ui.allocate_space(Vec2::new(inner_w, row_h));
         let tray_rect = Rect::from_min_size(row.min, Vec2::new(left_w, tray_h));
         let preview_rect = Rect::from_min_size(Pos2::new(row.left() + left_w + 16.0, row.top()), Vec2::new(PREVIEW_W, PREVIEW_H));
         hits.tray = tray_rect;
         hits.preview = preview_rect;
-        if let Some(id) = paint_tray(ui, tray_rect, mode_now, zh, &mut hits) {
-            if explicit.is_none() {
-                explicit = Some(Act::Preset(id));
-            }
+        if let Some(act) = paint_tray(ui, tray_rect, mode_now, zh, &mut hits, app) {
+            if explicit.is_none() { explicit = Some(act); }
         }
         paint_preview(&p, preview_rect, &preview_pal, zh);
     } else {
-        let tray_h = tray_height(inner_w);
+        let tray_h = tray_height(inner_w, preset_count);
         let (_, tray_rect) = ui.allocate_space(Vec2::new(inner_w, tray_h));
         hits.tray = tray_rect;
-        if let Some(id) = paint_tray(ui, tray_rect, mode_now, zh, &mut hits) {
-            if explicit.is_none() {
-                explicit = Some(Act::Preset(id));
-            }
+        if let Some(act) = paint_tray(ui, tray_rect, mode_now, zh, &mut hits, app) {
+            if explicit.is_none() { explicit = Some(act); }
         }
         ui.add_space(16.0);
         let (_, preview_rect) = ui.allocate_space(Vec2::new(inner_w, PREVIEW_H));
         hits.preview = preview_rect;
         paint_preview(&p, preview_rect, &preview_pal, zh);
+    }
+
+    // ---------------- 恢复内置预设：仅当有隐藏内置时出现；保留用户预设与当前选择 ----------------
+    if !app.config.theme_hidden_presets.is_empty() {
+        ui.add_space(8.0);
+        let (_, rr) = ui.allocate_space(Vec2::new(inner_w, 28.0));
+        let label = if zh { "恢复内置预设" } else { "Restore built-in presets" };
+        let font = font_prop(12.0);
+        let tw = p.layout_no_wrap(label.to_string(), font.clone(), theme::ink()).size().x;
+        let rect = Rect::from_min_size(Pos2::new(rr.left(), rr.top()), Vec2::new((tw + 28.0).max(124.0), 28.0));
+        hits.restore_builtins = rect;
+        let resp = kit::button(ui, rect, kit::Button { id: Id::new("f43_appearance_restore_builtins"), label, kind: kit::ButtonKind::Ghost, on: surface, enabled: true, busy: None, a11y: label, font });
+        if kit::activated(ui, &resp) && explicit.is_none() { explicit = Some(Act::RestoreBuiltins); }
     }
 
     // ---------------- 自定四色（装帧台） ----------------
@@ -822,7 +881,7 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut LumenApp, ctx: &egui::Context, zh:
         draft.last_good = eval.effective;
     }
 
-    // ---------------- 应用按钮 + 保存回执 ----------------
+    // ---------------- 应用 / 保存为预设 + 内联命名表单 ----------------
     ui.add_space(12.0);
     let (_, apply_row) = ui.allocate_space(Vec2::new(inner_w, 30.0));
     let apply_label = if zh { "应用" } else { "Apply" };
@@ -831,32 +890,67 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut LumenApp, ctx: &egui::Context, zh:
     let abw = (atw + 32.0).max(116.0);
     let apply_rect = Rect::from_min_size(Pos2::new(apply_row.left(), apply_row.top() + 1.0), Vec2::new(abw, 28.0));
     hits.apply_custom = apply_rect;
-    let aresp = kit::button(
-        ui,
-        apply_rect,
-        kit::Button {
-            id: Id::new("f43_appearance_apply_custom"),
-            label: apply_label,
-            kind: kit::ButtonKind::Primary,
-            on: surface,
-            enabled: eval.valid,
-            busy: None,
-            a11y: apply_label,
-            font: apply_font,
-        },
-    );
-    if kit::activated(ui, &aresp) {
-        explicit = Some(Act::CommitCustom);
+    let aresp = kit::button(ui, apply_rect, kit::Button { id: Id::new("f43_appearance_apply_custom"), label: apply_label, kind: kit::ButtonKind::Primary, on: surface, enabled: eval.valid, busy: None, a11y: apply_label, font: apply_font });
+    if kit::activated(ui, &aresp) { explicit = Some(Act::CommitCustom); }
+    let save_label = if zh { "保存为预设" } else { "Save as preset" };
+    let save_font = font_prop(12.5);
+    let stw = p.layout_no_wrap(save_label.to_string(), save_font.clone(), theme::ink()).size().x;
+    let sbw = (stw + 28.0).max(124.0);
+    let save_rect = Rect::from_min_size(Pos2::new(apply_rect.right() + 8.0, apply_row.top() + 1.0), Vec2::new(sbw, 28.0));
+    hits.save_preset = save_rect;
+    let sresp = kit::button(ui, save_rect, kit::Button { id: Id::new("f43_appearance_save_preset"), label: save_label, kind: kit::ButtonKind::Secondary, on: surface, enabled: eval.valid, busy: None, a11y: save_label, font: save_font });
+    let save_clicked = kit::activated(ui, &sresp);
+    let mut confirm_name: Option<String> = None;
+    let mut cancel_form = false;
+    if let Some(note) = draft.preset_note.as_deref().filter(|_| draft.commit_error.is_none() && eval.valid) {
+        p.text(Pos2::new(apply_row.right(), apply_row.center().y), Align2::RIGHT_CENTER, note, font_prop(11.5), theme::ink_dim());
+    } else if !eval.valid {
+        let reason = if zh { "修正颜色格式后可保存" } else { "Fix the color format to save" };
+        p.text(Pos2::new(apply_row.right(), apply_row.center().y), Align2::RIGHT_CENTER, reason, font_prop(11.5), theme::ink_dim());
+    } else if draft.saved_note == Some(true) {
+        p.text(Pos2::new(apply_row.right(), apply_row.center().y), Align2::RIGHT_CENTER, if zh { "已应用" } else { "Applied" }, font_prop(11.5), theme::ink_dim());
     }
-    if draft.saved_note == Some(true) && draft.commit_error.is_none() {
-        p.text(
-            Pos2::new(apply_row.right(), apply_row.center().y),
-            Align2::RIGHT_CENTER,
-            if zh { "已应用" } else { "Applied" },
-            font_prop(11.5),
-            theme::ink_dim(),
-        );
+    if draft.save_open && eval.valid {
+        ui.add_space(8.0);
+        let form_alpha = crate::ui::motion::enter(ctx, Id::new("f43_appearance_save_form"), true, crate::ui::motion::QUICK);
+        ui.set_opacity(form_alpha);
+        let fp = ui.painter().clone();
+        let (_, form_row) = ui.allocate_space(Vec2::new(inner_w, 32.0));
+        let confirm_label = if zh { "保存" } else { "Save" };
+        let cancel_label = if zh { "取消" } else { "Cancel" };
+        let btn_font = font_prop(12.5);
+        let cw = (p.layout_no_wrap(confirm_label.to_string(), btn_font.clone(), theme::paper()).size().x + 30.0).max(74.0);
+        let xw = (p.layout_no_wrap(cancel_label.to_string(), btn_font.clone(), theme::ink()).size().x + 26.0).max(64.0);
+        let confirm_rect = Rect::from_min_size(Pos2::new(form_row.right() - cw, form_row.top() + 1.0), Vec2::new(cw, 28.0));
+        let cancel_rect = Rect::from_min_size(Pos2::new(confirm_rect.left() - xw - 6.0, form_row.top() + 1.0), Vec2::new(xw, 28.0));
+        let input_rect = Rect::from_min_size(Pos2::new(form_row.left(), form_row.top() + 1.0), Vec2::new((cancel_rect.left() - form_row.left() - 10.0).max(120.0), 28.0));
+        hits.preset_name = input_rect; hits.preset_confirm = confirm_rect; hits.preset_cancel = cancel_rect;
+        let name_id = Id::new("f43_appearance_preset_name");
+        let touched_name = ui.memory(|m| m.has_focus(name_id));
+        fp.rect_filled(input_rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::paper());
+        fp.rect_stroke(input_rect, egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.0_f32, if touched_name { theme::accent() } else { theme::line() }));
+        let hint = if zh { "预设名称" } else { "Preset name" };
+        let nresp = ui.put(input_rect.shrink2(Vec2::new(8.0, 3.0)), egui::TextEdit::singleline(&mut draft.save_name).id(name_id).hint_text(hint).font(FontId::new(13.0, FontFamily::Proportional)).frame(false).margin(Vec2::ZERO).desired_width(input_rect.width() - 16.0));
+        if draft.save_focus_pending { nresp.request_focus(); draft.save_focus_pending = false; }
+        if nresp.changed() { draft.save_error = None; draft.preset_note = None; }
+        let cpresp = kit::button(ui, confirm_rect, kit::Button { id: Id::new("f43_appearance_preset_confirm"), label: confirm_label, kind: kit::ButtonKind::Primary, on: surface, enabled: true, busy: None, a11y: confirm_label, font: btn_font.clone() });
+        let xresp = kit::button(ui, cancel_rect, kit::Button { id: Id::new("f43_appearance_preset_cancel"), label: cancel_label, kind: kit::ButtonKind::Ghost, on: surface, enabled: true, busy: None, a11y: cancel_label, font: btn_font });
+        let enter = nresp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty();
+        if (enter && app.ime_preedit.is_empty()) || kit::activated(ui, &cpresp) { confirm_name = Some(draft.save_name.clone()); }
+        if esc || kit::activated(ui, &xresp) { cancel_form = true; }
+        if let Some(pos) = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten()) {
+            if !input_rect.contains(pos) && !confirm_rect.contains(pos) && !cancel_rect.contains(pos) && !save_rect.contains(pos) { cancel_form = true; }
+        }
+        if let Some(err) = draft.save_error.as_deref() { fp.text(Pos2::new(input_rect.left(), form_row.bottom() + 3.0), Align2::LEFT_CENTER, err, font_prop(11.5), theme::danger()); }
+        if let Some(note) = draft.preset_note.as_deref() { fp.text(Pos2::new(input_rect.left(), form_row.bottom() + 3.0), Align2::LEFT_CENTER, note, font_prop(11.5), theme::ink_dim()); }
+        ui.set_opacity(1.0);
     }
+    if cancel_form {
+        draft.save_open = false; draft.save_name.clear(); draft.save_error = None; draft.save_focus_pending = false;
+        ctx.memory_mut(|m| m.surrender_focus(Id::new("f43_appearance_preset_name")));
+    }
+    if save_clicked && eval.valid && !cancel_form { draft.save_open = true; draft.save_name.clear(); draft.save_error = None; draft.save_focus_pending = true; draft.preset_note = None; draft.saved_note = None; }
 
     // ---------------- 校验/写盘提示：只在有话要说时出现，不自动消失 ----------------
     if let Some(err) = &draft.commit_error {
@@ -900,11 +994,11 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut LumenApp, ctx: &egui::Context, zh:
         }
     }
     if let Some(idx) = draft.picker {
-        if esc_for_picker && !matches!(explicit, Some(Act::Preset(_)) | Some(Act::Mode(_))) {
+        if esc_for_picker && !matches!(explicit, Some(Act::Preset(_)) | Some(Act::UserPreset(_)) | Some(Act::DeletePreset(_)) | Some(Act::RestoreBuiltins) | Some(Act::Mode(_))) {
             draft.picker = None;
             draft.picker_rect = None;
             close_commit = true;
-        } else if !matches!(explicit, Some(Act::Preset(_)) | Some(Act::Mode(_))) {
+        } else if !matches!(explicit, Some(Act::Preset(_)) | Some(Act::UserPreset(_)) | Some(Act::DeletePreset(_)) | Some(Act::RestoreBuiltins) | Some(Act::Mode(_))) {
             let swatch_rects = hits.swatches;
             let done = draw_picker(ctx, &swatch_rects, idx, &mut draft, zh, &mut hits);
             if done {
@@ -914,7 +1008,7 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut LumenApp, ctx: &egui::Context, zh:
             }
         }
     }
-    if matches!(explicit, Some(Act::Preset(_)) | Some(Act::Mode(_))) {
+    if matches!(explicit, Some(Act::Preset(_)) | Some(Act::UserPreset(_)) | Some(Act::DeletePreset(_)) | Some(Act::RestoreBuiltins) | Some(Act::Mode(_))) {
         draft.picker = None;
         draft.picker_rect = None;
         close_commit = false;
@@ -922,64 +1016,61 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut LumenApp, ctx: &egui::Context, zh:
     hits.picker = if draft.picker.is_some() { draft.picker_rect } else { None };
 
     let edited = draft.touched.iter().any(|t| *t);
+    let old_active = theme::preset_id().to_string();
     let action = match explicit {
         Some(a) => Some(a),
-        // 失焦/回车/收拾色盘只在用户真的改过某一支时才提交；仅仅点进去看看、开一下色盘又关掉，不会把预设顶成自定义。
         None if (close_commit || blur_commit) && edited => Some(Act::CommitCustom),
         None => None,
     };
     let cfg_path = crate::config::Config::path().map(|p| p.display().to_string());
     let cfg_path_str = cfg_path.as_deref();
     match action {
-        Some(Act::Preset(id)) => match commit_preset(app, ctx, id) {
+        Some(Act::Preset(id)) => match commit_preset(app, ctx, &id) {
+            Ok(()) => { draft = Draft::from_theme(theme::current_spec()); draft.saved_note = Some(true); }
+            Err(detail) => { draft.saved_note = Some(false); draft.commit_error = Some(commit_failure_message(zh, cfg_path_str, &detail)); }
+        },
+        Some(Act::UserPreset(id)) => match commit_user_preset(app, ctx, &id) {
+            Ok(()) => { draft = Draft::from_theme(theme::current_spec()); draft.saved_note = Some(true); }
+            Err(detail) => { draft.saved_note = Some(false); draft.commit_error = Some(commit_failure_message(zh, cfg_path_str, &detail)); }
+        },
+        Some(Act::DeletePreset(id)) => match commit_delete_preset(app, ctx, &id) {
             Ok(()) => {
-                draft = Draft::from_theme(theme::current_spec());
-                draft.saved_note = Some(true);
+                if theme::preset_id() != old_active || theme::custom_spec().is_none() && old_active == "custom" { draft = Draft::from_theme(theme::current_spec()); }
+                draft.saved_note = None; draft.commit_error = None;
+                draft.preset_note = Some(if zh { "已删除预设" } else { "Preset deleted" }.to_string());
             }
-            Err(detail) => {
-                draft.saved_note = Some(false);
-                draft.commit_error = Some(commit_failure_message(zh, cfg_path_str, &detail));
-            }
+            Err(detail) => { draft.saved_note = Some(false); draft.commit_error = Some(commit_failure_message(zh, cfg_path_str, &detail)); }
+        },
+        Some(Act::RestoreBuiltins) => match commit_restore_builtins(app, ctx) {
+            Ok(()) => { draft.preset_note = Some(if zh { "已恢复内置预设" } else { "Built-in presets restored" }.to_string()); draft.commit_error = None; }
+            Err(detail) => { draft.commit_error = Some(commit_failure_message(zh, cfg_path_str, &detail)); }
         },
         Some(Act::Mode(m)) => {
             let was_custom = theme::preset_id() == "custom";
             match commit_mode(app, ctx, m) {
-                Ok(()) => {
-                    if !was_custom {
-                        draft = Draft::from_theme(theme::current_spec());
-                    }
-                    draft.saved_note = Some(true);
-                    draft.commit_error = None;
-                }
-                Err(detail) => {
-                    draft.saved_note = Some(false);
-                    draft.commit_error = Some(commit_failure_message(zh, cfg_path_str, &detail));
-                }
+                Ok(()) => { if !was_custom { draft = Draft::from_theme(theme::current_spec()); } draft.saved_note = Some(true); draft.commit_error = None; }
+                Err(detail) => { draft.saved_note = Some(false); draft.commit_error = Some(commit_failure_message(zh, cfg_path_str, &detail)); }
             }
         }
         Some(Act::CommitCustom) => {
             if let Some(raw) = eval.parsed {
                 match commit_custom(app, ctx, raw) {
-                    Ok(eff) => {
-                        draft.last_good = eff;
-                        draft.touched = [false; 4];
-                        draft.saved_note = Some(true);
-                        draft.commit_error = None;
-                        draft.picker = None;
-                        draft.picker_rect = None;
-                    }
-                    Err(detail) => {
-                        // 失败已回滚运行时与 config：草稿也回到当前生效配色，样张/色块不再展示未生效的候选。
-                        let msg = commit_failure_message(zh, cfg_path_str, &detail);
-                        draft = Draft::from_theme(theme::current_spec());
-                        draft.saved_note = Some(false);
-                        draft.commit_error = Some(msg);
-                    }
+                    Ok(eff) => { draft.last_good = eff; draft.touched = [false; 4]; draft.saved_note = Some(true); draft.commit_error = None; draft.picker = None; draft.picker_rect = None; }
+                    Err(detail) => { let msg = commit_failure_message(zh, cfg_path_str, &detail); draft = Draft::from_theme(theme::current_spec()); draft.saved_note = Some(false); draft.commit_error = Some(msg); }
                 }
             }
-            // 语法不合法：不调用 set_custom、不写盘；错误说明已经在上面常驻显示。
         }
-        None => {}
+        Some(Act::SavePreset) | None => {}
+    }
+    // 保存表单确认：先校验名称/上限；有效色用 eval.effective（自动修正后的实际值）。失败保留输入/错误并回滚运行时。
+    if let Some(name) = confirm_name {
+        match crate::config::validate_user_preset_name(&name, &app.config.theme_user_presets) {
+            Err(e) => { draft.save_open = true; draft.save_name = name; draft.save_error = Some(e.message(zh)); draft.save_focus_pending = true; }
+            Ok(_) => match commit_save_user(app, ctx, &name, eval.effective) {
+                Ok(_) => { draft = Draft::from_theme(eval.effective); draft.save_open = false; draft.save_name.clear(); draft.save_error = None; draft.saved_note = None; draft.preset_note = Some(if zh { "已保存为预设" } else { "Saved as preset" }.to_string()); ctx.memory_mut(|m| m.surrender_focus(Id::new("f43_appearance_preset_name"))); }
+                Err(_detail) => { draft = Draft::from_theme(theme::current_spec()); draft.save_open = true; draft.save_name = name; draft.save_focus_pending = true; draft.save_error = Some(if zh { "保存失败，未写入配置；原配色已恢复。" } else { "Could not save the preset; previous colors were restored." }.to_string()); }
+            },
+        }
     }
     hits.picker = if draft.picker.is_some() { draft.picker_rect } else { None };
     ctx.data_mut(|d| {

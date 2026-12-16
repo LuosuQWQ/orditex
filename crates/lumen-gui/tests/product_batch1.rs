@@ -120,7 +120,9 @@ fn titlebar_blank_press_emits_startdrag_and_double_click_still_toggles_maximize(
     let p = Pos2::new(700.0, 18.0);
     let _ = h.frame(vec![Event::PointerMoved(p)]);
     let out = h.frame(vec![h.button(p, true)]);
-    assert!(has_cmd(&out, |c| matches!(c, ViewportCommand::StartDrag)), "标题栏空白一按下就应发 StartDrag（不再等拖动阈值）：{:?}", out.viewport_output.values().map(|v| v.commands.clone()).collect::<Vec<_>>());
+    assert_eq!(h.app.native_move_calls.len(), 1, "标题栏空白一按下就应直接进入 Windows 原生移动一次");
+    assert!(!has_cmd(&out, |c| matches!(c, ViewportCommand::StartDrag)), "不再发 winit StartDrag");
+    assert!(!has_cmd(&out, |c| matches!(c, ViewportCommand::Maximized(_))), "普通窗口按下不应切最大化");
     let _ = h.frame(vec![h.button(p, false)]);
     let _ = h.settle(20);
 
@@ -129,11 +131,13 @@ fn titlebar_blank_press_emits_startdrag_and_double_click_still_toggles_maximize(
     let _ = d.click_at(p);
     let out = d.click_at(p);
     assert!(d.app.maximized, "空白区双击应切换最大化状态");
+    assert_eq!(d.app.native_move_calls.len(), 1, "双击只在第一击启动一次原生移动；第二击留给双击切换");
     assert!(has_cmd(&out, |c| matches!(c, ViewportCommand::Maximized(true))), "双击应发 Maximized(true)：{:?}", out.viewport_output.values().map(|v| v.commands.clone()).collect::<Vec<_>>());
     d.settle(80);
     let _ = d.click_at(p);
     let out = d.click_at(p);
     assert!(!d.app.maximized, "再双击应还原");
+    assert_eq!(d.app.native_move_calls.len(), 2, "第二次双击也只第一击原生移动一次");
     assert!(has_cmd(&out, |c| matches!(c, ViewportCommand::Maximized(false))));
 }
 

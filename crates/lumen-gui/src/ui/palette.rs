@@ -93,7 +93,6 @@ fn items() -> Vec<Item> {
         Item { id: "doc.open", zh: "打开文件", en: "Open file", action: Action::OpenFile },
         Item { id: "doc.save", zh: "保存", en: "Save", action: Action::Command(DocSave) },
         Item { id: "doc.save_as", zh: "另存为", en: "Save as", action: Action::Command(DocSaveAs) },
-        Item { id: "doc.close", zh: "关闭标签", en: "Close tab", action: Action::Command(DocClose) },
         Item {
             id: "ui.detach",
             zh: "在新窗口打开",
@@ -103,7 +102,6 @@ fn items() -> Vec<Item> {
         Item { id: "fmt.bold", zh: "粗体", en: "Bold", action: Action::Command(FmtBold) },
         Item { id: "fmt.italic", zh: "斜体", en: "Italic", action: Action::Command(FmtItalic) },
         Item { id: "fmt.strike", zh: "删除线", en: "Strikethrough", action: Action::Command(FmtStrike) },
-        Item { id: "fmt.inline_code", zh: "行内代码", en: "Inline code", action: Action::Command(FmtInlineCode) },
         Item { id: "fmt.heading", zh: "标题", en: "Heading", action: Action::Command(FmtHeading) },
         Item { id: "fmt.quote", zh: "引用", en: "Blockquote", action: Action::Command(FmtQuote) },
         Item { id: "fmt.list_bullet", zh: "无序列表", en: "Bullet list", action: Action::Command(FmtListBullet) },
@@ -123,7 +121,6 @@ fn items() -> Vec<Item> {
         },
         Item { id: "ui.project_search", zh: "在工程中查找", en: "Search in project", action: Action::ProjectSearch },
         Item { id: "ui.prefs", zh: "首选项", en: "Preferences", action: Action::OpenPrefs },
-        Item { id: "ui.import_report", zh: "导入报告", en: "Import report", action: Action::ShowImportReport },
         Item { id: "ui.typewriter", zh: "打字机模式", en: "Typewriter mode", action: Action::ToggleTypewriter },
         Item { id: "edit.tidy_typography", zh: "整理中文排版", en: "Tidy typography", action: Action::TidyTypography },
         Item { id: "edit.insert_image", zh: "插入图片…", en: "Insert image…", action: Action::InsertImage },

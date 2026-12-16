@@ -633,8 +633,7 @@ fn menu_click_outside_does_not_move_caret() {
     assert_eq!(h.app.doc().cursor, before, "点外面关菜单时不该移动光标");
 }
 
-/// G-33：删掉帮助菜单时「崩溃日志…」没搬走，`ShowCrashLog` 成了没有入口的死动作。
-/// 把「应用菜单有崩溃日志、文件菜单有导入报告」钉住。
+/// 应用菜单仍保留崩溃日志；文件菜单按用户要求不再挂「关闭标签 / 导入报告」（Ctrl+W/标签 × 仍关闭）。
 #[test]
 fn app_menu_exposes_the_crash_log_entry() {
     let app = LumenApp::new_for_test();
@@ -650,10 +649,8 @@ fn app_menu_exposes_the_crash_log_entry() {
         "lumen 菜单里没有崩溃日志入口：{app_menu:?}"
     );
     let file_menu = labels(1);
-    assert!(
-        file_menu.iter().any(|l| l.contains("导入报告")),
-        "文件菜单里没有导入报告入口：{file_menu:?}"
-    );
+    assert!(!file_menu.iter().any(|l| l.contains("导入报告") || l.contains("关闭标签")), "文件菜单已移除导入报告/关闭标签：{file_menu:?}");
+    assert!(file_menu.iter().any(|l| l.contains("新建工程")) && file_menu.iter().any(|l| l.contains("保存")), "文件菜单核心项仍在：{file_menu:?}");
 }
 
 /// 打开面板时（无论从哪条路径）都要把焦点交给输入框，否则打不进字（G-07）

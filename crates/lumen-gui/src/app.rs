@@ -1424,6 +1424,12 @@ pub struct LumenApp {
     pub snap_drag: crate::ui::snap_drag::SnapDrag,
     /// 标题栏 egui `drag_started()` 兜底信号，帧首泵消费一次。
     pub snap_drag_hint: bool,
+    /// 批 D：生产 new()=true 才真的调用 Win32 SendMessage 原生移动；new_for_test=false 仅记录探针，不阻塞。
+    pub native_move_runtime: bool,
+    /// 原生标题栏移动调用记录（真实 hwnd；无头测试通常为 0）：普通/最大按下沿各一次、F11 恢复普通后一次。
+    pub native_move_calls: Vec<isize>,
+    /// 上次启动原生移动按下时间/位置：第二击落入系统双击时间+距离时不再启动另一轮模态循环，留给 egui 双击切换最大化。
+    pub native_move_last_press: Option<(f64, egui::Pos2)>,
     /// F-27：人物与设定（提及表）浮层开着没
     pub mentions_open: bool,
     /// F-27：提及表面板状态（词表 / 输入 / 缓存索引 / 回执 / 热区，见 `ui::mentions`）
@@ -2326,6 +2332,9 @@ impl LumenApp {
             maximize_cmd_grace: 0,
             snap_drag: crate::ui::snap_drag::SnapDrag::default(),
             snap_drag_hint: false,
+            native_move_runtime: true,
+            native_move_calls: Vec::new(),
+            native_move_last_press: None,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -2785,6 +2794,9 @@ impl LumenApp {
             maximize_cmd_grace: 0,
             snap_drag: crate::ui::snap_drag::SnapDrag::default(),
             snap_drag_hint: false,
+            native_move_runtime: false,
+            native_move_calls: Vec::new(),
+            native_move_last_press: None,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -4696,14 +4708,42 @@ pub fn default_save_name(doc: &Document) -> String {
         if let Some(m) = real { self.maximized = m; }
     }
 
-    /// 每帧开头共用可靠泵：驱动 SnapDrag 纯状态机。
-    /// Tracking：按住且位移>4.5pt（或 drag_started 兜底）→只发 Maximized(false) 进入 Waiting；
-    /// Waiting：等真实 viewport 报告不再 maximized（或有限帧超时）且仍按住，才发首次 StartDrag；
-    /// Sent：同一次按住最多再重试2次、间隔2帧，已进入系统移动循环不会再收到帧故不重复；松键/取消立即 Idle 并清 suppress。
+    /// 批 D：真正的原生标题栏移动（Windows HTCAPTION 模态循环）。生产调用 Win32；无头只记录不阻塞。
+    pub fn perform_native_move_hwnd(&mut self, ctx: &egui::Context, hwnd: isize) -> bool {
+        self.native_move_calls.push(hwnd);
+        if self.native_move_runtime {
+            if hwnd != 0 { return crate::win::begin_native_move(hwnd); }
+            return false;
+        }
+        // new_for_test：不调用真实 SendMessage；仅请求一帧，模拟模态循环结束后恢复渲染。
+        ctx.request_repaint();
+        true
+    }
+
+    /// 标题栏普通/最大化按下沿：立即原生移动（系统自己负责最大化/Snap 还原、拖动、再吸附）。
+    /// 第二击落在系统双击时间/距离内则不再开第二轮移动，让 egui double_clicked 正常切换最大化；双击不移动窗口。
+    pub fn titlebar_native_move_pressed(&mut self, ctx: &egui::Context, pos: egui::Pos2, detached: bool) -> bool {
+        let now = ctx.input(|i| i.time);
+        let (dbl_ms, dbl_px) = if self.native_move_runtime { (crate::win::double_click_ms(), crate::win::double_click_distance_px()) } else { (500, 6.0) };
+        if let Some((t, p)) = self.native_move_last_press {
+            if now >= t && (now - t) * 1000.0 <= dbl_ms as f64 && p.distance(pos) <= dbl_px {
+                self.native_move_last_press = None; // 第二击：交给 egui 双击切换，不启动原生移动
+                return false;
+            }
+        }
+        self.native_move_last_press = Some((now, pos));
+        let hwnd = if detached {
+            let vid = ctx.viewport_id();
+            self.child_hwnd.iter().find(|(v, _)| *v == vid).map(|(_, h)| *h).unwrap_or(0)
+        } else if self.native_move_runtime { self.main_hwnd_now() } else { self.main_hwnd };
+        self.perform_native_move_hwnd(ctx, hwnd)
+    }
+
+    /// 每帧开头驱动全屏恢复后的原生移动：只等视口报告已退出全屏/最大化（或有限超时），触发一次 native move；不重试。
     fn pump_fullscreen_drag(&mut self, ctx: &egui::Context) {
         use crate::ui::snap_drag::{SnapAction, SnapFrame};
-        let (down, any, pos, real_max) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.any_down(), i.pointer.interact_pos(), i.viewport().maximized));
-        let f = SnapFrame { pointer_down: down, pointer_pos: pos, drag_started: std::mem::take(&mut self.snap_drag_hint), viewport_maximized: if self.motion_runtime { real_max } else { None } };
+        let (down, any, pos, real_max, real_fs) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.any_down(), i.pointer.interact_pos(), i.viewport().maximized, i.viewport().fullscreen));
+        let f = SnapFrame { pointer_down: down, pointer_pos: pos, drag_started: std::mem::take(&mut self.snap_drag_hint), viewport_maximized: if self.motion_runtime { real_max } else { None }, viewport_fullscreen: if self.motion_runtime { real_fs } else { None } };
         let actions = self.snap_drag.step(f);
         for a in actions {
             match a {
@@ -4712,7 +4752,10 @@ pub fn default_save_name(doc: &Document) -> String {
                     self.maximize_cmd_grace = 4;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                 }
-                SnapAction::StartDrag => { ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag); }
+                SnapAction::NativeMove => {
+                    let hwnd = if self.native_move_runtime { self.main_hwnd_now() } else { self.main_hwnd };
+                    self.perform_native_move_hwnd(ctx, hwnd);
+                }
             }
         }
         if !any && self.snap_drag.is_busy() { self.snap_drag.cancel(); }
@@ -7363,6 +7406,9 @@ impl LumenApp {
         } else {
             crate::ui::motion::install_policy(ctx, crate::ui::motion::Policy::Off);
         }
+        // 批 D：原生 egui 弹出层（工具栏溢出等）也跟随同一策略：Gentle=QUICK 淡入，Off/Reduced=0 即时。
+        let anim_t = if crate::ui::motion::enabled(ctx) { crate::ui::motion::QUICK } else { 0.0 };
+        if (ctx.style().animation_time - anim_t).abs() > 0.0001 { ctx.style_mut(|st| st.animation_time = anim_t); }
         if let Some(replace) = self.pending_find_mode.take() {
             self.find_origin = self.doc().cursor;
             self.find_open = true;

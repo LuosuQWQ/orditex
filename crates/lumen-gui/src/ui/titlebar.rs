@@ -96,14 +96,8 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp, detached: bool) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
 
-            // 左侧：品牌 + 菜单
-            let mut x = rect.left() + 12.0;
-            ui.painter().rect_filled(
-                egui::Rect::from_center_size(egui::pos2(x + 3.0, rect.center().y), egui::vec2(6.0, 6.0)),
-                egui::Rounding::same(1.5),
-                theme::morandi(0),
-            );
-            x += 14.0;
+            // 左侧：品牌 + 菜单（去掉 lumen 左侧装饰圆点；保留 20pt 内边距，菜单命中不贴窗口角落）。
+            let mut x = rect.left() + 20.0;
             // 菜单：`lumen | 文件 | 编辑 | 视图`；只有打开工程时才多出最右的「工程 / Project」。
             // 槽位编号固定（0..=3 老菜单，4=工程），增删可见菜单不会改变老菜单的命中 id / 用例定位。
             // 「帮助」整个去掉（用户要求）：「关于 / 快捷键」进了 lumen 下拉。
@@ -201,53 +195,41 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp, detached: bool) {
                     egui::pos2(x + 10.0, rect.top()),
                     egui::pos2((tray.left() - 8.0).max(x + 10.0), rect.bottom()),
                 );
-                drag_region(ctx, ui, app, left, "titlebar_drag");
+                drag_region(ctx, ui, app, left, "titlebar_drag", detached);
                 let right = Rect::from_min_max(
                     egui::pos2(tray.right() + 8.0, rect.top()),
                     egui::pos2(min_rect.left() - 8.0, rect.bottom()),
                 );
-                drag_region(ctx, ui, app, right, "titlebar_drag_right");
+                drag_region(ctx, ui, app, right, "titlebar_drag_right", detached);
             } else {
                 let drag = Rect::from_min_max(
                     egui::pos2(x + 10.0, rect.top()),
                     egui::pos2(min_rect.left() - 8.0, rect.bottom()),
                 );
-                drag_region(ctx, ui, app, drag, "titlebar_drag");
+                drag_region(ctx, ui, app, drag, "titlebar_drag", detached);
             }
         });
 }
 
 /// 标题栏空白处：拖动窗口 / 双击最大化（和旧行为一致，只是避开视图按钮所在托盘）。
-fn drag_region(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut LumenApp, drag: Rect, id: &str) {
+fn drag_region(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut LumenApp, drag: Rect, id: &str, detached: bool) {
     if drag.width() < 2.0 || drag.height() < 2.0 {
         return;
     }
     let resp = ui.interact(drag, egui::Id::new(id), Sense::click_and_drag());
-    // 实机修正：ViewportCommand::StartDrag 文档要求「左键刚按下时立即调用」；等 drag_started()
-    // （指针先移过阈值才为真）再发，Windows 原生拖窗常已错过按下时机，表现为标题栏按着拖不动。
-    // 按下沿立即发 StartDrag；drag_started 保留为兜底。双击仍由 release 后的 double_clicked 切换最大化。
-    // 批 A：全屏时按下标题栏空白不再是普通 StartDrag（会卡在全屏不可拖）——先退出全屏、恢复可移动小窗，
-    // 下一帧由 app.pump_fullscreen_drag 在仍按住时发一次 StartDrag。suppress 防同一按住周期重复发命令。
-    // 批 C：SnapDrag 状态机忙（Tracking/Waiting/Sent）时不重复启动；egui drag_started 只作兜底提示交下一帧泵消费。
-    if app.snap_drag.is_busy() {
-        if resp.drag_started() { app.snap_drag_hint = true; }
-        return;
-    }
+    // 批 D：Windows 原生标题栏移动。普通窗口与最大化（含 Snap）都在按下沿直接走 ReleaseCapture + WM_NCLBUTTONDOWN(HTCAPTION)；
+    // OS 自己负责从最大化还原小窗、跟随鼠标、再次 Snap，不再用 winit StartDrag/视口等待/重试。
+    // F11 全屏仍先退出并恢复进入前 bounds；下一帧等系统确认普通窗口后由 pump 触发一次原生移动。
+    // 第二击在系统双击时间/距离内不重复开模态循环，保留 egui double_clicked 切换最大化；按下时同帧也正确处理双击事件。
+    if app.snap_drag.is_busy() { return; }
     let pressed_here = resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed());
-    if pressed_here || resp.drag_started() {
+    if pressed_here {
         if app.fullscreen {
             app.leave_fullscreen_for_drag(ctx);
             return;
-        } else if app.maximized {
-            // 最大化：只记录按住起点，不立即恢复；泵在仍按住且位移>约4.5pt（或 drag_started 兜底）才先发 Maximized(false)。
-            if pressed_here {
-                let origin = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.press_origin())).unwrap_or_else(|| resp.rect.center());
-                app.snap_drag.begin_tracking(origin, crate::ui::snap_drag::DragKind::Maximized);
-            }
-            if resp.drag_started() { app.snap_drag_hint = true; }
-        } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
+        let pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.press_origin())).unwrap_or_else(|| resp.rect.center());
+        app.titlebar_native_move_pressed(ctx, pos, detached);
     }
     if resp.double_clicked() && !app.fullscreen {
         // 双击不拖：清掉跟踪态（若存在），正常切换最大化/还原。
@@ -392,10 +374,8 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
             (t("另存为…", "Save as…"), "", Some(DocSaveAs), MenuAction::Command),
             (t("导出为 Word…", "Export as Word…"), "", None, MenuAction::ExportDocx),
             (t("导出为 HTML…", "Export as HTML…"), "", None, MenuAction::ExportHtml),
-            (t("打开 Word 文档…", "Open Word doc… (saves back as .docx)"), "", None, MenuAction::ImportDocx),
+            (t("打开 Word 文档…", "Open Word document…"), "", None, MenuAction::ImportDocx),
             (t("保存为项目…", "Save as project…"), "", None, MenuAction::SaveAsProject),
-            (t("关闭标签", "Close tab"), "", Some(DocClose), MenuAction::Command),
-            (t("导入报告…", "Import report…"), "", None, MenuAction::ShowImportReport),
         ],
         // 2 = 编辑（只留通用：撤销重做、行内格式、单文件查找替换、排版、插图）
         2 => vec![
@@ -404,7 +384,6 @@ pub fn menu_items(app: &LumenApp, which: usize) -> Vec<(&'static str, &'static s
             (t("粗体", "Bold"), crate::shortcuts::hint("fmt.bold"), Some(FmtBold), MenuAction::Command),
             (t("斜体", "Italic"), "", Some(FmtItalic), MenuAction::Command),
             (t("删除线", "Strikethrough"), "", Some(FmtStrike), MenuAction::Command),
-            (t("行内代码", "Inline code"), "", Some(FmtInlineCode), MenuAction::Command),
             (t("查找…", "Find…"), crate::shortcuts::hint("nav.find"), None, MenuAction::Find),
             (t("替换…", "Replace…"), crate::shortcuts::hint("nav.replace"), None, MenuAction::Replace),
             (t("整理中文排版", "Tidy typography"), "", None, MenuAction::NormalizeCjk),
@@ -541,10 +520,11 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
     // L3 顶栏下拉：120ms settle 淡入（纯绘制透明度，命中/关闭逻辑仍即时且按最终矩形）。
     let mid = egui::Id::new(("titlebar_menu_enter", which, at.x.to_bits(), at.y.to_bits()));
     let alpha = crate::ui::motion::enter(ctx, mid, true, crate::ui::motion::QUICK);
+    let dy = crate::ui::motion::slide_in(ctx, mid, true, crate::ui::motion::QUICK, crate::ui::motion::SLIDE_POPOVER);
 
     egui::Area::new(egui::Id::new(("menu_area", which)))
         .order(egui::Order::Foreground)
-        .fixed_pos(at)
+        .fixed_pos(at + egui::vec2(0.0, dy))
         .show(ctx, |ui| {
             ui.set_opacity(alpha);
             egui::Frame::none()
@@ -583,6 +563,8 @@ fn draw_menu(ctx: &egui::Context, app: &mut LumenApp, which: usize, at: egui::Po
                 });
         });
 
+    // Esc 立即收起顶层菜单（不等待淡入/淡出）。
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { close = true; }
     // 只处理"打开之后"的点击：否则打开菜单的那一次点击会立刻把它关掉
     let now = ctx.input(|i| i.time);
     if now - app.menu_opened_at > 0.2 && ctx.input(|i| i.pointer.any_click()) {

@@ -172,22 +172,112 @@ pub fn loaded_font_files() -> Vec<(PathBuf, u64)> {
 /// 这次运行到底装没装粗体字体（小窗不装，编辑区会退化成"描边加粗"）
 static BOLD_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// 列出 `C:\Windows\Fonts` 里可用的字体文件（首选项的字体下拉用）。
-pub fn system_font_files() -> Vec<(String, std::path::PathBuf)> {
+/// Windows 注册表字体显示名 → 文件路径（`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts`）。
+/// 下拉框给用户看标准字体名（Arial Narrow / 微软雅黑），而不是 arialn.ttf / ARIALNB.TTF 这类内部文件名。
+#[cfg(windows)]
+fn registry_font_entries() -> Vec<(String, PathBuf)> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(key: isize, subkey: *const u16, options: u32, sam: u32, result: *mut isize) -> i32;
+        fn RegEnumValueW(key: isize, index: u32, name: *mut u16, name_len: *mut u32, reserved: *mut u32, typ: *mut u32, data: *mut u8, data_len: *mut u32) -> i32;
+        fn RegCloseKey(key: isize) -> i32;
+    }
+    use std::os::windows::ffi::OsStringExt;
+    const HKLM: isize = 0x8000_0002_u32 as i32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const KEY_WOW64_64KEY: u32 = 0x0100;
+    let sub: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts\0".encode_utf16().collect();
+    let mut hkey: isize = 0;
+    let rc = unsafe { RegOpenKeyExW(HKLM, sub.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut hkey) };
+    if rc != 0 { return Vec::new(); }
     let mut out = Vec::new();
+    let mut index: u32 = 0;
+    loop {
+        let mut name = [0u16; 512];
+        let mut nlen = name.len() as u32;
+        let mut data = [0u8; 2048];
+        let mut dlen = data.len() as u32;
+        let mut typ: u32 = 0;
+        let r = unsafe { RegEnumValueW(hkey, index, name.as_mut_ptr(), &mut nlen, std::ptr::null_mut(), &mut typ, data.as_mut_ptr(), &mut dlen) };
+        if r != 0 { break; }
+        index += 1;
+        if typ != 1 && typ != 2 { continue; }
+        let wide_name = &name[..(nlen as usize).min(name.len())];
+        let display = String::from_utf16_lossy(wide_name).trim_matches('\0').trim().to_string();
+        if display.is_empty() || dlen < 2 { continue; }
+        let wide_data: Vec<u16> = data[..dlen as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let raw_path = String::from_utf16_lossy(&wide_data).trim_matches('\0').trim().to_string();
+        if raw_path.is_empty() { continue; }
+        // 显示名去掉 "(TrueType)" / "(OpenType)" 等注册表后缀；保留族名与 Bold/Italic 等字重以区分变体。
+        let label = match display.rfind(" (") {
+            Some(pos) if display.ends_with(')') => display[..pos].trim().to_string(),
+            _ => display.clone(),
+        };
+        if label.is_empty() { continue; }
+        let mut p = PathBuf::from(raw_path.replace("\\", "/"));
+        if !p.is_absolute() { p = PathBuf::from(r"C:\Windows\Fonts").join(p); }
+        if p.is_file() { out.push((label, p)); }
+    }
+    unsafe { RegCloseKey(hkey); }
+    out
+}
+#[cfg(not(windows))] fn registry_font_entries() -> Vec<(String, PathBuf)> { Vec::new() }
+
+/// 全部字体选项（友好名称 + 路径），注册表优先、未注册文件用去扩展名文件名补足；按路径去重，按显示名排序。
+/// 不再把 ariali.ttf / ARIALN.TTF 之类内部文件名直接显示给用户。
+pub fn system_font_files() -> Vec<(String, PathBuf)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for (label, path) in registry_font_entries() {
+        let key = path.to_string_lossy().to_lowercase();
+        if seen.insert(key) { out.push((label, path)); }
+    }
     if let Ok(rd) = std::fs::read_dir(r"C:\Windows\Fonts") {
         for e in rd.flatten() {
             let p = e.path();
             let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-            if matches!(ext.as_str(), "ttf" | "ttc" | "otf") {
-                if let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
-                    out.push((name, p));
-                }
-            }
+            if !matches!(ext.as_str(), "ttf" | "ttc" | "otf") { continue; }
+            let key = p.to_string_lossy().to_lowercase();
+            if seen.contains(&key) { continue; }
+            let stem = p.file_stem().and_then(|x| x.to_str()).unwrap_or("").trim().to_string();
+            if stem.is_empty() { continue; }
+            // 未注册文件极少；至少去掉扩展名，避免把 .TTF 当字体名。
+            let label = stem.replace('_', " ");
+            if seen.insert(key) { out.push((label, p)); }
         }
     }
-    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then(a.1.cmp(&b.1)));
     out
+}
+
+/// 常见东亚/中日韩字体族判断（显示名或文件名）。无字体解析依赖，覆盖系统自带与常见开源 CJK 字体。
+fn is_cjk_font(label: &str, path: &std::path::Path) -> bool {
+    let hay = format!("{} {}", label.to_lowercase(), path.file_name().and_then(|x| x.to_str()).unwrap_or("").to_lowercase());
+    const KEYS: &[&str] = &["yahei", "雅黑", "simsun", "宋体", "nsimsun", "simhei", "黑体", "kaiti", "楷体", "fangsong", "仿宋", "dengxian", "等线", "jhenghei", "正黑", "mingliu", "细明体", "meiryo", "メイリオ", "yu gothic", "游ゴシック", "yu mincho", "游明朝", "ms gothic", "ms mincho", "msgothic", "msmincho", "malgun", "맑은", "batang", "gulim", "gungsuh", "noto sans cjk", "noto serif cjk", "source han", "思源", "pingfang", "苹方", "heiti", "songti", "hiragino", "wenquanyi", "sarasa", "lxgw", "霞鹜", "harmonyos", "鸿蒙", "华文", "方正", "stxihei", "stkaiti", "stheiti", "stsong", "stfangsong", "simsunb", "mingliub", "deng"];
+    KEYS.iter().any(|k| hay.contains(k))
+}
+
+/// 英文字体下拉：排除纯 CJK 字体与符号/图标字体，只列可用于拉丁正文的字体（友好显示名）。
+pub fn latin_font_files() -> Vec<(String, PathBuf)> {
+    system_font_files().into_iter().filter(|(label, path)| {
+        if is_cjk_font(label, path) { return false; }
+        let l = label.to_lowercase();
+        const ICON: &[&str] = &["wingding", "webding", "marlett", "segment mdl2", "segmdl2", "holomdl2", "fabric", "awesome", "symbola", "emoji", "icon", "braille", "music", "mdl2 assets"];
+        !ICON.iter().any(|k| l.contains(k))
+    }).collect()
+}
+
+/// 中文字体下拉：只列真正可用的 CJK 字体；若启发式没有命中，退回全列表（Auto 之外仍有选择）。
+pub fn cjk_font_files() -> Vec<(String, PathBuf)> {
+    let picked: Vec<(String, PathBuf)> = system_font_files().into_iter().filter(|(label, path)| is_cjk_font(label, path)).collect();
+    if picked.is_empty() { system_font_files() } else { picked }
+}
+
+/// 配置里存的是文件路径；在下拉选项里找回其友好名称；若文件未列出，回退去扩展名文件名（绝不显示 .ttf/.ttc 原始后缀）。
+pub fn font_display_name(path: &std::path::Path, options: &[(String, PathBuf)]) -> String {
+    if let Some((label, _)) = options.iter().find(|(_, p)| p == path || p.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy())) { return label.clone(); }
+    let stem = path.file_stem().and_then(|x| x.to_str()).unwrap_or("").trim().replace('_', " ");
+    if stem.is_empty() { path.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default() } else { stem }
 }
 
 /// 装进 egui：CJK 字体插到 Proportional 首位，等宽族把 CJK 追加为回退

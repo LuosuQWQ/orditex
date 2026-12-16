@@ -120,9 +120,10 @@ pub struct NewProjectHits {
     pub error: Rect,
     pub notice: Rect,
     pub suggestion: Rect,
+    pub open_existing: Rect,
 }
 impl Default for NewProjectHits {
-    fn default() -> Self { Self { panel: Rect::NOTHING, name: Rect::NOTHING, location: Rect::NOTHING, pick_folder: Rect::NOTHING, create: Rect::NOTHING, cancel: Rect::NOTHING, close_x: Rect::NOTHING, preview: Rect::NOTHING, error: Rect::NOTHING, notice: Rect::NOTHING, suggestion: Rect::NOTHING } }
+    fn default() -> Self { Self { panel: Rect::NOTHING, name: Rect::NOTHING, location: Rect::NOTHING, pick_folder: Rect::NOTHING, create: Rect::NOTHING, cancel: Rect::NOTHING, close_x: Rect::NOTHING, preview: Rect::NOTHING, error: Rect::NOTHING, notice: Rect::NOTHING, suggestion: Rect::NOTHING, open_existing: Rect::NOTHING } }
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +141,8 @@ pub struct NewProjectState {
     pub notice: Option<String>,
     pub error: Option<String>,
     pub suggestion: Option<String>,
+    /// 手动/默认同名且该路径是有效 Lumen 工程（有 manifest）：对话框内可直接打开。
+    pub existing_project: Option<PathBuf>,
     pub preview: String,
     pub target: Option<PathBuf>,
     pub can_submit: bool,
@@ -148,7 +151,7 @@ pub struct NewProjectState {
     pub hits: NewProjectHits,
 }
 impl Default for NewProjectState {
-    fn default() -> Self { Self { open: false, name: String::new(), location: String::new(), pick_folder_override: None, focus_pending: false, auto_suggested: None, notice: None, error: None, suggestion: None, preview: String::new(), target: None, can_submit: false, race_inject_occupy: None, hits: NewProjectHits::default() } }
+    fn default() -> Self { Self { open: false, name: String::new(), location: String::new(), pick_folder_override: None, focus_pending: false, auto_suggested: None, notice: None, error: None, suggestion: None, existing_project: None, preview: String::new(), target: None, can_submit: false, race_inject_occupy: None, hits: NewProjectHits::default() } }
 }
 
 fn resolve_parent(raw: &str) -> Option<PathBuf> {
@@ -166,6 +169,7 @@ pub struct NewProjectValidation {
     pub preview: String,
     pub error: Option<String>,
     pub suggestion: Option<String>,
+    pub existing_project: Option<PathBuf>,
     pub can_submit: bool,
 }
 
@@ -205,6 +209,7 @@ pub fn validate_new_project(parent_raw: &str, name_raw: &str, zh: bool) -> NewPr
         let sugg = first_available_numbered(&parent, &pname.folder, zh);
         v.error = Some(conflict_text(&pname.folder, sugg.as_deref(), zh));
         v.suggestion = sugg;
+        if lumen_store::project::manifest_path(&target).exists() { v.existing_project = Some(target.clone()); }
         v.normalized = Some(pname);
         v.target = Some(target);
         return v;
@@ -228,13 +233,32 @@ fn saved_parent_valid(p: &Path) -> bool {
     p.is_dir() && !crate::app::has_lumen_metadata_component(p) && !lumen_store::project::manifest_path(p).exists() && crate::app::enclosing_project_root_for_target(p).is_none()
 }
 
-fn prefill_for_parent(parent: &Path, zh: bool) -> (String, Option<String>, Option<String>) {
+fn prefill_for_parent(parent: &Path, zh: bool) -> (String, Option<String>, Option<String>, Option<PathBuf>) {
     let default = default_project_basename(zh);
+    let default_path = parent.join(default);
+    let existing_project = if occupied(parent, default) && lumen_store::project::manifest_path(&default_path).exists() { Some(default_path) } else { None };
     match first_available_project_name(parent, zh) {
-        Some(name) if name != default => { let notice = if zh { format!("已有同名工程，已建议新名称：{name}") } else { format!("A project with that name already exists; a new name has been suggested: {name}") }; (name.clone(), Some(name), Some(notice)) }
-        Some(name) => (name, None, None),
-        None => (default.to_string(), None, None),
+        Some(name) if name != default => {
+            let notice = if existing_project.is_some() {
+                if zh { "已存在同名工程。".to_string() } else { "A project with that name already exists.".to_string() }
+            } else if zh { format!("已有同名工程或文件，已建议新名称：{name}") } else { format!("A project or file with that name already exists; a new name has been suggested: {name}") };
+            (name.clone(), Some(name), Some(notice), existing_project)
+        }
+        Some(name) => (name, None, None, None),
+        None => (default.to_string(), None, None, None),
     }
+}
+
+/// 预填建议编号的活动主按钮短文：新建为（1）/ Create as (1)。只识别纯数字编号，其它情况保持「新建工程」。
+fn suggested_action_label(candidate: &str, zh: bool) -> Option<String> {
+    let (open, close) = if zh { ('（', '）') } else { ('(', ')') };
+    let start = candidate.find(open)?;
+    let rest = &candidate[start + open.len_utf8()..];
+    let end = rest.find(close)?;
+    let num = &rest[..end];
+    if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+        Some(if zh { format!("新建为（{num}）") } else { format!("Create as ({num})") })
+    } else { None }
 }
 
 impl LumenApp {
@@ -243,8 +267,8 @@ impl LumenApp {
         let zh = self.lang == Lang::Zh;
         let fallback = default_documents_dir();
         let parent = self.config.last_new_project_parent.as_deref().map(PathBuf::from).filter(|p| saved_parent_valid(p)).unwrap_or(fallback);
-        let (name, auto_suggested, notice) = prefill_for_parent(&parent, zh);
-        self.new_project_dlg = NewProjectState { open: true, name, location: parent.to_string_lossy().into_owned(), auto_suggested, notice, focus_pending: true, ..Default::default() };
+        let (name, auto_suggested, notice, existing_project) = prefill_for_parent(&parent, zh);
+        self.new_project_dlg = NewProjectState { open: true, name, location: parent.to_string_lossy().into_owned(), auto_suggested, notice, existing_project, focus_pending: true, ..Default::default() };
     }
 }
 
@@ -255,6 +279,7 @@ fn close_dialog(app: &mut LumenApp, ctx: &egui::Context) {
     app.new_project_dlg.notice = None;
     app.new_project_dlg.suggestion = None;
     app.new_project_dlg.auto_suggested = None;
+    app.new_project_dlg.existing_project = None;
     app.new_project_dlg.hits = NewProjectHits::default();
     ctx.memory_mut(|m| { m.surrender_focus(name_input_id()); m.surrender_focus(location_input_id()); m.surrender_focus(create_id()); m.surrender_focus(cancel_id()); });
 }
@@ -264,9 +289,9 @@ fn adopt_parent(st: &mut NewProjectState, dir: PathBuf, zh: bool) {
     let current_folder = normalize_project_name(&st.name).ok().map(|n| n.folder);
     let still_default = st.auto_suggested.is_some() || current_folder.as_deref().map(|f| f.eq_ignore_ascii_case(default)).unwrap_or(false);
     if still_default {
-        let (name, auto_suggested, notice) = prefill_for_parent(&dir, zh);
-        st.name = name; st.auto_suggested = auto_suggested; st.notice = notice;
-    } else { st.auto_suggested = None; st.notice = None; }
+        let (name, auto_suggested, notice, existing_project) = prefill_for_parent(&dir, zh);
+        st.name = name; st.auto_suggested = auto_suggested; st.notice = notice; st.existing_project = existing_project;
+    } else { st.auto_suggested = None; st.notice = None; st.existing_project = None; }
     st.error = None; st.suggestion = None;
 }
 
@@ -335,7 +360,7 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
         ui.painter().rect_filled(r, Rounding::ZERO, theme::scrim());
     });
 
-    let mut act_create = false; let mut act_cancel = false; let mut act_x = false; let mut act_pick = false; let mut act_use_suggestion = false;
+    let mut act_create = false; let mut act_cancel = false; let mut act_x = false; let mut act_pick = false; let mut act_use_suggestion = false; let mut act_open_existing = false;
     let title = if zh { "新建 Lumen 工程" } else { "New Lumen project" };
     let area = egui::Area::new(egui::Id::new("new_project_dialog_area")).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
         ui.set_opacity(alpha);
@@ -395,15 +420,20 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
 
             // ---- 实时验证（同帧）：预览最终完整路径、内联错误/建议、主按钮可用性。 ----
             let val = validate_new_project(&st.location, &st.name, zh);
+            let auto_active = val.error.is_none() && st.auto_suggested.as_deref().is_some() && st.auto_suggested.as_deref() == val.normalized.as_ref().map(|n| n.folder.as_str());
+            let previous_blocked_project = if auto_active { st.existing_project.clone() } else { None };
             st.error = val.error.clone();
             st.suggestion = val.suggestion.clone();
+            st.existing_project = val.existing_project.clone().or(previous_blocked_project);
             st.preview = val.preview.clone();
             st.target = val.target.clone();
             st.can_submit = val.can_submit;
             let cand_folder = val.normalized.as_ref().map(|n| n.folder.as_str());
-            st.notice = if val.error.is_none() && st.auto_suggested.as_deref().is_some() && st.auto_suggested.as_deref() == cand_folder {
+            st.notice = if auto_active {
                 let c = cand_folder.unwrap_or("");
-                Some(if zh { format!("已有同名工程，已建议新名称：{c}") } else { format!("A project with that name already exists; a new name has been suggested: {c}") })
+                Some(if st.existing_project.is_some() {
+                    if zh { "已存在同名工程。".to_string() } else { "A project with that name already exists.".to_string() }
+                } else if zh { format!("已有同名工程或文件，已建议新名称：{c}") } else { format!("A project or file with that name already exists; a new name has been suggested: {c}") })
             } else { None };
 
             ui.add_space(10.0);
@@ -419,6 +449,16 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
                 ui.add_space(10.0);
                 let r = kit::notice(ui, inner_w, notice, kit::Tone::Info);
                 st.hits.notice = r.rect;
+            }
+            if st.existing_project.is_some() {
+                ui.add_space(6.0);
+                let open_label = if zh { "直接打开项目" } else { "Open project" };
+                let ofont = FontId::new(12.5, FontFamily::Proportional);
+                let ow = (ui.painter().layout_no_wrap(open_label.to_string(), ofont.clone(), theme::ink()).size().x + 30.0).max(108.0);
+                let (orr, _) = ui.allocate_exact_size(Vec2::new(ow, 28.0), Sense::hover());
+                st.hits.open_existing = orr;
+                let oresp = kit::button(ui, orr, kit::Button { id: egui::Id::new("new_project_open_existing"), label: open_label, kind: kit::ButtonKind::Secondary, on: theme::paper(), enabled: true, busy: None, a11y: open_label, font: ofont });
+                if kit::activated(ui, &oresp) { act_open_existing = true; }
             }
             if let Some(err) = st.error.as_deref() {
                 ui.add_space(10.0);
@@ -439,16 +479,16 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
             let (row, _) = ui.allocate_exact_size(Vec2::new(inner_w, 32.0), Sense::hover());
             let font = FontId::new(13.0, FontFamily::Proportional);
             let measure = |label: &str| -> f32 { (ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::ink()).size().x + 34.0).max(92.0) };
-            let create_label = if zh { "新建工程" } else { "New project" };
+            let create_label = if auto_active { suggested_action_label(cand_folder.unwrap_or(""), zh).unwrap_or_else(|| if zh { "新建工程".to_string() } else { "New project".to_string() }) } else { if zh { "新建工程".to_string() } else { "New project".to_string() } };
             let cancel_label = if zh { "取消" } else { "Cancel" };
-            let cw = measure(create_label); let kw = measure(cancel_label);
+            let cw = measure(&create_label); let kw = measure(cancel_label);
             let create_rect = Rect::from_min_size(egui::pos2(row.right() - cw, row.top()), Vec2::new(cw, 32.0));
             let cancel_rect = Rect::from_min_size(egui::pos2(create_rect.left() - 10.0 - kw, row.top()), Vec2::new(kw, 32.0));
             st.hits.create = create_rect; st.hits.cancel = cancel_rect;
             let cresp = kit::button(ui, cancel_rect, kit::Button { id: cancel_id(), label: cancel_label, kind: kit::ButtonKind::Ghost, on: theme::paper(), enabled: true, busy: None, a11y: cancel_label, font: font.clone() });
             if kit::activated(ui, &cresp) { act_cancel = true; }
             let can_submit = st.can_submit;
-            let nresp = kit::button(ui, create_rect, kit::Button { id: create_id(), label: create_label, kind: kit::ButtonKind::Primary, on: theme::paper(), enabled: can_submit, busy: None, a11y: create_label, font });
+            let nresp = kit::button(ui, create_rect, kit::Button { id: create_id(), label: &create_label, kind: kit::ButtonKind::Primary, on: theme::paper(), enabled: can_submit, busy: None, a11y: &create_label, font });
             if kit::activated(ui, &nresp) { act_create = true; }
         });
     });
@@ -475,7 +515,14 @@ pub fn draw(ctx: &egui::Context, app: &mut LumenApp) {
         }
         return;
     }
-    let focused_button = focused == Some(create_id()) || focused == Some(cancel_id()) || focused == Some(close_id()) || focused == Some(suggestion_id()) || focused == Some(pick_folder_id());
+    if act_open_existing {
+        if let Some(path) = app.new_project_dlg.existing_project.clone() {
+            if app.open_existing_project_at(&path) { close_dialog(app, ctx); }
+            else { app.new_project_dlg.error = app.last_error.take().or_else(|| Some(if app.lang == Lang::Zh { "无法打开该工程。" } else { "Could not open the project." }.into())); }
+        }
+        return;
+    }
+    let focused_button = focused == Some(create_id()) || focused == Some(cancel_id()) || focused == Some(close_id()) || focused == Some(suggestion_id()) || focused == Some(pick_folder_id()) || focused == Some(egui::Id::new("new_project_open_existing"));
     let valid_now = app.new_project_dlg.can_submit;
     if (act_create || (enter_early && !composing && !app.ime_commit_enter_pending(now) && !focused_button)) && valid_now {
         submit_new_project(app, ctx);

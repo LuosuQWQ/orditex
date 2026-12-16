@@ -20,6 +20,10 @@ unsafe extern "system" {
     fn FindWindowW(class: *const u16, title: *const u16) -> isize;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn ReleaseCapture() -> i32;
+    fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn GetDoubleClickTime() -> u32;
+    fn GetSystemMetrics(index: i32) -> i32;
 }
 
 #[link(name = "dwmapi")]
@@ -107,6 +111,21 @@ unsafe extern "system" fn suffix_cb(hwnd: isize, lparam: isize) -> i32 {
 }
 
 /// 窗口的屏幕矩形 `(left, top, right, bottom)`，物理像素。真机验收用（IX-01 / IX-06）。
+/// 批 D：走 Windows 原生标题栏移动循环。
+/// `ReleaseCapture()` 释放鼠标捕获，再 `SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)`；
+/// DefWindowProc 在模态移动循环里用 OS 原生频率处理拖动、从最大化/Snap 还原小窗、再次吸附与松手。
+/// SendMessageW 会阻塞调用线程直到松开鼠标；返回后由调用方清状态。不再发 winit StartDrag。
+pub fn begin_native_move(hwnd: isize) -> bool {
+    if hwnd == 0 { return false; }
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    const HTCAPTION: usize = 2;
+    unsafe { ReleaseCapture(); SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0); }
+    true
+}
+/// 系统双击时间（毫秒）与距离阈值：自绘标题栏用来识别第二击，双击时不重复启动原生移动循环。
+pub fn double_click_ms() -> u64 { let v = unsafe { GetDoubleClickTime() }; if v == 0 { 500 } else { v as u64 } }
+pub fn double_click_distance_px() -> f32 { let x = unsafe { GetSystemMetrics(36) }; if x <= 0 { 6.0 } else { x as f32 } }
+
 pub fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
     if hwnd == 0 {
         return None;

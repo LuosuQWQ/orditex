@@ -445,10 +445,14 @@ fn draw_style_menu(ctx: &egui::Context, app: &mut LumenApp, at: egui::Pos2) {
         (if zh { "标题 6" } else { "Heading 6" }, "###### "),
     ];
     let mut picked: Option<&str> = None;
+    let menu_mid = egui::Id::new(("tb_style_menu_enter", at.x.to_bits(), at.y.to_bits()));
+    let menu_alpha = crate::ui::motion::enter(ctx, menu_mid, true, crate::ui::motion::QUICK);
+    let menu_dy = crate::ui::motion::slide_in(ctx, menu_mid, true, crate::ui::motion::QUICK, crate::ui::motion::SLIDE_POPOVER);
     egui::Area::new(egui::Id::new("tb_style_menu"))
         .order(egui::Order::Tooltip)
-        .fixed_pos(at)
+        .fixed_pos(at + egui::vec2(0.0, menu_dy))
         .show(ctx, |ui| {
+            ui.set_opacity(menu_alpha);
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))

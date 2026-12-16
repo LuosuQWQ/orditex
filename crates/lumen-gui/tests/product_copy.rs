@@ -217,7 +217,7 @@ fn palette_toolbar_about_board_and_new_project_drop_explanatory_copy_but_keep_la
     assert_eq!(get("view.history"), ("版本历史", "Version history"));
     assert_eq!(get("edit.project_replace"), ("项目内替换", "Replace in project"));
     assert_eq!(get("view.health"), ("工程体检 / 备份", "Project health & backup"));
-    assert_eq!(get("ui.import_report"), ("导入报告", "Import report"));
+    for removed in ["doc.close", "fmt.inline_code", "ui.import_report"] { assert!(!pal.iter().any(|(id, _, _)| *id == removed), "已撤入口 {removed} 不应留在 palette"); }
     for (id, zh, en) in &pal { assert!(!zh.contains(['（', '）']), "palette {id} 中文仍带解释性括号：{zh}"); assert!(!en.contains(['(', ')']), "palette {id} 英文仍带解释性括号：{en}"); assert!(!cjk(en), "palette {id} 英文夹中文：{en}"); assert!(!zh.contains("同一进程") && !zh.contains("全库替换")); }
     let mut h = H::new_editing(); let _ = h.settle(4); let nodes = a11y(&mut h, 5);
     let tb = |prefix: &str| nodes.iter().find(|n| n.role == "Button" && n.name.starts_with(prefix)).map(|n| n.name.clone());
@@ -229,7 +229,7 @@ fn palette_toolbar_about_board_and_new_project_drop_explanatory_copy_but_keep_la
     let get_sc = |id: &str| lumen_gui::shortcuts::ALL.iter().find(|s| s.id == id).unwrap();
     assert_eq!(get_sc("view.typewriter").zh, "打字机模式"); assert_eq!(get_sc("view.history").zh, "版本历史"); assert_eq!(get_sc("view.inspector").zh, "检查器"); assert_eq!(get_sc("view.board").zh, "卡片"); assert_eq!(get_sc("edit.project_replace").zh, "项目内替换"); assert_eq!(get_sc("nav.close_find").zh, "关闭查找");
     let mut sk = H::new_editing(); sk.app.shortcuts_open = true; let txt = painted(&sk.settle(4));
-    for want in ["快捷键", "新建文本文件", "打开文件", "关闭标签", "撤销", "重做", "粗体", "折叠/展开侧栏", "命令面板", "切换界面语言"] { assert!(txt.contains(want), "快捷键面板缺标准动作名「{want}」：\n{txt}"); }
+    for want in ["快捷键", "新建文本文件", "打开文件", "撤销", "重做", "粗体", "折叠/展开侧栏", "命令面板", "切换界面语言"] { assert!(txt.contains(want), "快捷键面板缺标准动作名「{want}」：\n{txt}"); }
     let mut a = H::new_editing(); a.app.lang = lumen_gui::i18n::Lang::Zh; a.app.about_open = true; let txt = painted(&a.settle(4));
     assert!(txt.contains("关于 lumen") && txt.contains("本地 Markdown 编辑器") && txt.contains("构建"));
     for gone in ["一个写东西用的编辑器", "Rust + egui", "纯本地"] { assert!(!txt.contains(gone), "关于浮层仍有旧文案「{gone}」：\n{txt}"); }

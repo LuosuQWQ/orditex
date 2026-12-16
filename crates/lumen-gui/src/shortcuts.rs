@@ -41,7 +41,6 @@ pub const ALL: &[Shortcut] = &[
     Shortcut { id: "doc.new", keys: "Ctrl+N", zh: "新建文本文件", en: "New text file", group: Group::File },
     Shortcut { id: "doc.open", keys: "Ctrl+O", zh: "打开文件", en: "Open file", group: Group::File },
     Shortcut { id: "doc.save", keys: "Ctrl+S", zh: "保存", en: "Save", group: Group::File },
-    Shortcut { id: "doc.close", keys: "Ctrl+W", zh: "关闭标签", en: "Close tab", group: Group::File },
     Shortcut { id: "edit.undo", keys: "Ctrl+Z", zh: "撤销", en: "Undo", group: Group::Edit },
     Shortcut { id: "edit.redo", keys: "Ctrl+Shift+Z", zh: "重做", en: "Redo", group: Group::Edit },
     Shortcut { id: "fmt.bold", keys: "Ctrl+Shift+B", zh: "粗体", en: "Bold", group: Group::Edit },
