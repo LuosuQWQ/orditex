@@ -160,6 +160,7 @@ pub fn header(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
 
     // 模式**自动出现**，不是靠点击循环（用户验收 I-13）：
     // 开工程→工程；有目录→目录；都没有→文件；两者都有→并排两个，点哪个用哪个。
+    // Project precedence: markdown headings may drive in-editor TOC features, never a project sidebar tab.
     let available = Mode::available(app.project.is_some(), !app.doc().toc.is_empty());
     if !available.contains(&app.sidebar.mode()) {
         app.sidebar.mode = Some(available[0]);

@@ -150,6 +150,9 @@ fn sidebar_modes_cycle_and_are_bilingual() {
     assert_eq!(Mode::Binder.next(), Mode::Files);
     assert_eq!(Mode::Files.next(), Mode::Toc);
     assert_eq!(Mode::Toc.next(), Mode::Binder);
+    assert_eq!(Mode::available(true, true), vec![Mode::Binder, Mode::Files], "project with markdown headings must not expose old 目录 tab");
+    assert_eq!(Mode::available(true, false), vec![Mode::Binder, Mode::Files]);
+    assert_eq!(Mode::available(false, true), vec![Mode::Toc, Mode::Files], "standalone imported book keeps TOC");
     for m in [Mode::Binder, Mode::Files, Mode::Toc] {
         let zh = m.title(Lang::Zh);
         let en = m.title(Lang::En);

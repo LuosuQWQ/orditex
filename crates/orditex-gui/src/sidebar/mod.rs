@@ -41,16 +41,15 @@ impl Mode {
     ///
     /// 设计变更（2026-12-11 用户验收 I-13）：
     /// 侧栏模式**不该靠点击循环切换**，而是跟着"你打开的是什么"自动出现：
-    /// - 开了工程 → 工程（Binder）
-    /// - 文档有目录（pdf/epub）→ 目录
+    /// - 开了工程 → 只有工程（Binder）与文件；工程稿的 Markdown 标题不再生成侧栏「目录」
+    /// - 非工程的独立导入文档有目录（pdf/epub）→ 目录 + 文件
     /// - 都不是 → 文件
-    /// 两者都成立时同时给出两个，点哪个用哪个。
     pub fn available(has_project: bool, has_toc: bool) -> Vec<Mode> {
         match (has_project, has_toc) {
-            // 有目录也给「文件」：用户明确要求"打开 pdf 之后文件去哪了"——
-            // 目录只是多一个视图，不该把文件浏览挤掉。
-            (true, true) => vec![Mode::Binder, Mode::Toc, Mode::Files],
-            (true, false) => vec![Mode::Binder, Mode::Files],
+            // Project mode has only Binder + Files. Markdown headings in a project document are NOT a
+            // sidebar mode; the old heading-outline "目录/Contents" tab must never surface inside a project.
+            (true, _) => vec![Mode::Binder, Mode::Files],
+            // Standalone imported read-only books (outside any project) may still expose their TOC.
             (false, true) => vec![Mode::Toc, Mode::Files],
             (false, false) => vec![Mode::Files],
         }

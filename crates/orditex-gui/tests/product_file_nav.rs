@@ -649,3 +649,18 @@ fn sidebar_drag_target_tracks_pointer_and_indicator_moves_off_source() {
     assert_eq!(order, vec!["a", "d", "b", "c"], "dropping upward before b commits exactly where the line pointed");
     rm(&dir);
 }
+
+#[test]
+fn project_with_headings_never_shows_removed_contents_mode_and_resets_stale_toc() {
+    use orditex_gui::sidebar::Mode;
+    let dir = nav_tmp("project-no-toc-tab");
+    std::fs::write(dir.join("第一章.md"), "# 第一章 标题\n\n正文。\n\n## 小节\n").unwrap();
+    let _p = orditex_store::Project::create(&dir, "目录隐藏").unwrap();
+    let mut h = H::base(); assert!(h.app.open_existing_project_at(&dir)); h.settle(8);
+    assert!(!h.app.doc().toc.is_empty(), "markdown headings are still scanned for editor features");
+    assert_eq!(Mode::available(true, !h.app.doc().toc.is_empty()), vec![Mode::Binder, Mode::Files], "project offers only Project and Files");
+    // Simulate stale persisted/CLI toc mode: next header draw falls back to Binder, never a third Contents tab.
+    h.app.sidebar.mode = Some(Mode::Toc); h.app.sidebar.invalidate(); h.settle(4);
+    assert_eq!(h.app.sidebar.mode(), Mode::Binder);
+    rm(&dir);
+}

@@ -53,8 +53,8 @@ Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 校验（SHA-256）：
 
-- `orditex-0.1.0-win64.zip`：`0852B16F3F49A0B0199BC788926A0C0308A1E2F05358DAE231A07FEF1FF99594`
-- `orditex.exe`: `46EC08FE9DED0257B5D964A412C0F0D65C8AC03D93B7A794B092BF96A880DB0B`
+- `orditex-0.1.0-win64.zip`：`5998E0141FA043911DDBDB0957ACBAFF0EEE021AAACA16E1FBB367F01110B0EE`
+- `orditex.exe`: `2A98BCB7029C04B2A7D7124C236E2800D5BE18E8128AC6DCDCF0FC682D5490DF`
 - `orditex-cli.exe`: `BD896CE2634AEFCD30404893C3C217D21181B571D766637EDE037493C0FE056F`
 
 当前构建**没有代码签名**。从网络下载后 Windows SmartScreen 可能提示未知发布者；确认来源与哈希后选择「更多信息 - 仍要运行」。仓库 Release 附件是官方来源。
@@ -174,7 +174,7 @@ cargo build --release -p orditex-gui -p orditex-cli
 - 仅支持 Windows 10/11 x64。项目处于 `0.1.0`，接口与工程格式仍可能演进。
 - 未提供代码签名；SmartScreen 可能提示。没有自动更新器。
 - 工程模式是 Orditex 自己的原生格式；其他写作软件（如 Scrivener）的工程需要先转换为 Orditex 工程。
-- 文件夹模式的卡片只支持进入浏览，不支持把文档拖到文件夹卡上移动；跨目录移动请用侧栏。
+- 文档卡可拖到另一张同文件夹文档卡调整顺序，也可拖到文件夹卡或侧栏文件夹移入该文件夹；跨工程移动仍请使用资源管理器。
 - 「清空用户数据」是强操作，只清理当前程序已知的位置，不扫描全盘孤立工程；执行前请备份。
 - 审计整改版修复了清空数据的重解析点越界删除、失败状态保留、WAL 损坏/空恢复/编码保护、退出确认、拼接保存与部分窗口和输入边界。跨多个来源文件或归档删除中途断电/强杀仍不保证全局事务；可编辑的脏拼接预览不自动持久化，请及时 Ctrl+S，重要工程先备份。
 - 历史 `.lumen` 数据目录和旧格式工程不会自动迁移。
