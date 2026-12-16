@@ -399,7 +399,11 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
     } else {
         st.popup = egui::Rect::NOTHING;
     }
-    set_font_menu_state(ctx, st);
+    // 页面里有两个下拉。处理非当前打开的那个时，绝不能把另一个下拉的 open/popup 状态覆盖成空。
+    // 只有本控件拥有（刚打开/刚关闭）或刚刚持有打开菜单时才写回全局状态。
+    if st.open == Some(id) || was_open {
+        set_font_menu_state(ctx, st);
+    }
     picked
 }
 /// 「字体与字号」页：中/英文字体下拉 + 正文字号（旧首选项控件原样搬入，egui 原生控件走 themed_style）。

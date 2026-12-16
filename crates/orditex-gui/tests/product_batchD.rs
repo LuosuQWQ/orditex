@@ -547,3 +547,42 @@ fn sidebar_drag_ghost_eases_in_while_following_pointer_one_to_one() {
     let _ = h.settle(30);
     assert!(enter(&h.ctx, ghost_id, true, TICK) <= 1.0);
 }
+
+#[test]
+fn font_dropdown_mouse_selects_cjk_rows_instead_of_falling_back_to_auto() {
+    use orditex_gui::fonts::{cjk_font_files, latin_font_files};
+    use orditex_gui::ui::prefs::font_menu_is_open;
+    let cjk = cjk_font_files(); let latin = latin_font_files();
+    assert!(cjk.len() > 2 && latin.len() > 2);
+    let mut h = H::new_editing(); open_prefs_page(&mut h, 1);
+    let cjk_rect = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).unwrap().rect;
+    let _ = h.click_at(cjk_rect.center());
+    assert!(font_menu_is_open(&h.ctx), "open CJK popup");
+    let _ = h.idle();
+    let pr = h.ctx.memory(|m| m.area_rect(egui::Id::new(("font_menu_popup", "font_cjk")))).expect("CJK popup");
+    // Row 1 (DengXian on this host) visually overlaps the Latin font button underneath.
+    // The opened CJK popup must own the click; the non-open Latin control must not clear its state.
+    let pick = Pos2::new(pr.left() + 70.0, pr.top() + 4.0 + 30.0 + 15.0);
+    let _ = h.click_at(pick);
+    assert!(!font_menu_is_open(&h.ctx), "click on first CJK row closes popup");
+    assert_eq!(h.app.config.font_cjk, cjk[0].1.to_string_lossy(), "mouse click must store the picked CJK path, not Auto");
+    assert_eq!(h.app.config.font_latin, "", "click through the CJK popup must not activate the Latin control underneath");
+    let txt = painted(&h.settle(3));
+    assert!(txt.contains(&cjk[0].0), "selected CJK friendly name should be shown");
+
+    // Reopen, pick a lower row (not merely the first real option) to exercise row mapping.
+    let _ = h.click_at(cjk_rect.center());
+    assert!(font_menu_is_open(&h.ctx), "reopen CJK popup");
+    let _ = h.idle();
+    let pr = h.ctx.memory(|m| m.area_rect(egui::Id::new(("font_menu_popup", "font_cjk")))).unwrap();
+    let third = Pos2::new(pr.left() + 70.0, pr.top() + 4.0 + 3.0 * 30.0 + 15.0);
+    let _ = h.click_at(third);
+    assert_eq!(h.app.config.font_cjk, cjk[2].1.to_string_lossy(), "third visible row selects third CJK option");
+    assert!(painted(&h.settle(3)).contains(&cjk[2].0));
+
+    // Selecting Auto explicitly still works and clears the override.
+    let _ = h.click_at(cjk_rect.center()); let _ = h.idle();
+    let pr = h.ctx.memory(|m| m.area_rect(egui::Id::new(("font_menu_popup", "font_cjk")))).unwrap();
+    let _ = h.click_at(Pos2::new(pr.left() + 70.0, pr.top() + 4.0 + 15.0));
+    assert!(h.app.config.font_cjk.is_empty(), "clicking Auto clears override");
+}
