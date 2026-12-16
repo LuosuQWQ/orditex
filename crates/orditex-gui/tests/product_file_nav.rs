@@ -614,3 +614,38 @@ fn card_to_folder_drop_moves_document_and_sidebar_click_returns_to_editor() {
     assert_eq!(h.app.main_view(), orditex_gui::ui::corkboard::MainView::Editor);
     rm(&dir);
 }
+
+#[test]
+fn sidebar_drag_target_tracks_pointer_and_indicator_moves_off_source() {
+    let dir = nav_tmp("drag-target-regression");
+    for (i, n) in ["a.md", "b.md", "c.md", "d.md"].iter().enumerate() { std::fs::write(dir.join(n), format!("# {n}\n{}", "字".repeat((i + 1) * 10))).unwrap(); }
+    let _p = orditex_store::Project::create(&dir, "拖拽回归").unwrap();
+    let mut h = H::base(); assert!(h.app.open_existing_project_at(&dir)); h.settle(6);
+    let src_rect = h.app.sidebar.row_hits.iter().find(|(k, _)| k == "d.md").unwrap().1;
+    let dst_rect = h.app.sidebar.row_hits.iter().find(|(k, _)| k == "b.md").unwrap().1;
+    let start = src_rect.center(); let dest = dst_rect.center();
+    let _ = h.frame(vec![Event::PointerMoved(start)]);
+    let _ = h.frame(vec![Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    let _ = h.frame(vec![Event::PointerMoved(dest)]);
+    let _ = h.idle(); let _ = h.idle();
+    let drag = h.app.sidebar.drag.clone().expect("active drag");
+    assert_eq!(drag.target.as_deref(), Some("b.md"), "upward drag must target b, never stay captured on source d: {drag:?}");
+    // The 2.5px morandi insertion line is painted at the top boundary of b, not at the dragged source row.
+    let out = h.idle();
+    fn lines(shape: &egui::Shape, o: &mut Vec<(egui::Pos2, egui::Pos2, egui::epaint::PathStroke)>) {
+        match shape {
+            egui::Shape::LineSegment { points, stroke } => o.push((points[0], points[1], stroke.clone())),
+            egui::Shape::Vec(v) => for x in v { lines(x, o); },
+            _ => {}
+        }
+    }
+    let mut got = Vec::new(); for cs in &out.shapes { lines(&cs.shape, &mut got); }
+    let line = got.iter().find(|(a, b, st)| (a.y - b.y).abs() < 0.1 && (a.x - b.x).abs() > 60.0 && (st.width - 2.5).abs() < 0.01 && st.color == egui::epaint::ColorMode::Solid(orditex_gui::theme::morandi(0))).expect("visible insertion line");
+    let ly = line.0.y;
+    assert!((ly - (dst_rect.top() + 1.0)).abs() < 0.6, "line y={ly} should sit on b top boundary {}, source top={}", dst_rect.top() + 1.0, src_rect.top());
+    let _ = h.frame(vec![Event::PointerButton { pos: dest, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    let _ = h.settle(4);
+    let order: Vec<String> = h.app.sidebar.rows.iter().filter(|r| r.kind == RowKind::Doc).map(|r| r.title.clone()).collect();
+    assert_eq!(order, vec!["a", "d", "b", "c"], "dropping upward before b commits exactly where the line pointed");
+    rm(&dir);
+}

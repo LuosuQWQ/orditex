@@ -936,7 +936,9 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         }
         // 落点判定（拖动中）
         if let Some(drag) = &app.sidebar.drag {
-            if drag.active && resp.hovered() {
+            // Use stable pointer hit geometry, not resp.hovered(): while dragging, egui keeps the source row
+            // hovered/captured, so target stayed stuck on the dragged row and the indicator never followed.
+            if drag.active && drag.key != row.key && pointer_in_row {
                 // 拖拽源分类：普通可归档文档 / 归档里待还原文档。
                 let (src_archived_doc, src_normal, src_can_archive) = app
                     .sidebar
