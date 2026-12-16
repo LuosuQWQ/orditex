@@ -448,6 +448,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let mut toggled: Option<String> = None;
     let mut drag_started: Option<(String, egui::Pos2)> = None;
     let mut drop_into: Option<(String, bool)> = None;
+    let mut drop_feedback: Option<(String, Rect, bool, bool)> = None;
     // 本帧的行矩形 / 行尾图标热区（用例和截图脚本都按它定位，见 `SidebarState::row_hits`）
     app.sidebar.row_hits.clear();
     app.sidebar.tail_hits.clear();
@@ -465,37 +466,10 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let mut open_in_new_tab: Option<String> = None;
     let file_browser = app.sidebar.mode() == Mode::Files;
 
-    // Live reflow preview: while dragging one document over a sibling, the displaced rows animate one slot
-    // up/down to open a hole at the drop position. Hit boxes stay at the stable pre-drag slots to avoid oscillation.
-    let reorder_live: Option<(usize, usize)> = app.sidebar.drag.as_ref().filter(|d| d.active && !d.into).and_then(|d| {
-        let target = d.target.as_deref()?;
-        let sidx = app.sidebar.rows.iter().position(|r| r.key == d.key)?;
-        let tidx = app.sidebar.rows.iter().position(|r| r.key == target)?;
-        let sr = &app.sidebar.rows[sidx]; let tr = &app.sidebar.rows[tidx];
-        let sp = sr.key.rsplit_once('/').map(|(p, _)| p);
-        let tp = tr.key.rsplit_once('/').map(|(p, _)| p);
-        let valid = !sr.archived && !tr.archived && matches!(sr.kind, RowKind::Doc | RowKind::External) && matches!(tr.kind, RowKind::Doc | RowKind::External) && sp == tp;
-        valid.then_some((sidx, tidx))
-    });
     for i in first..last {
         let row = app.sidebar.rows[i].clone();
         let y = area.top() + i as f32 * ROW_H - scroll;
-        let hit_rect = Rect::from_min_size(egui::pos2(area.left(), y), Vec2::new(area.width(), ROW_H));
-        let desired_shift = match reorder_live { Some((s, t)) if t > s && i > s && i <= t => -ROW_H, Some((s, t)) if t < s && i >= t && i < s => ROW_H, _ => 0.0 };
-        let shift_id = egui::Id::new(("sb_row_reflow", row.key.as_str()));
-        let shift = if reorder_live.is_some() {
-            let old: f32 = ui.ctx().data(|d| d.get_temp(shift_id).unwrap_or(0.0));
-            let dt = ui.input(|inp| inp.stable_dt).clamp(0.0, 0.05);
-            let next = if crate::ui::motion::enabled(ui.ctx()) {
-                let v = old + (desired_shift - old) * (1.0 - (-dt / 0.055).exp());
-                if (desired_shift - v).abs() < 0.35 { desired_shift } else { v }
-            } else { desired_shift };
-            ui.ctx().data_mut(|d| d.insert_temp(shift_id, next));
-            if (desired_shift - next).abs() > 0.05 { ui.ctx().request_repaint(); }
-            next
-        } else { ui.ctx().data_mut(|d| d.insert_temp(shift_id, 0.0_f32)); 0.0 };
-        let row_rect = hit_rect.translate(Vec2::new(0.0, shift));
-        if !row_rect.intersects(area.expand(ROW_H)) { continue; }
+        let row_rect = Rect::from_min_size(egui::pos2(area.left(), y), Vec2::new(area.width(), ROW_H));
         if !row_rect.intersects(area) {
             continue;
         }
@@ -504,7 +478,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         let stitch_on = app.sidebar.stitch_selected.iter().any(|k| k == &row.key);
         // R3：当前有效拼接序列里的位置（1-based，含隐式基础；只读查询，不在这里改状态）。
         let stitch_order = app.stitch_badge_for(&row.key);
-        app.sidebar.row_hits.push((row.key.clone(), hit_rect));
+        app.sidebar.row_hits.push((row.key.clone(), row_rect));
         // 批 D：新建/新出现的侧栏文件行走 motion BASE 淡入（Off 首帧完整），仅绘制层 alpha，命中/布局不变。
         let row_enter = crate::ui::motion::enter(ui.ctx(), egui::Id::new(("sb_row_enter", row.key.as_str())), true, crate::ui::motion::BASE);
         let mut row_painter = painter.clone();
@@ -521,7 +495,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         }
         let resp = a11y::interact_with(
             ui,
-            hit_rect,
+            row_rect,
             egui::Id::new(("sbrow", &row.key)),
             Sense::click_and_drag(),
             Role::ListItem,
@@ -533,7 +507,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         // 于是图标在自己出现的下一帧就消失、点不到（表现为"悬停有图标，一点就没了"）。
         let pointer_in_row = ui
             .input(|i| i.pointer.hover_pos())
-            .map(|p| hit_rect.contains(p))
+            .map(|p| row_rect.contains(p))
             .unwrap_or(false);
         let row_hovered = resp.hovered() || pointer_in_row;
 
@@ -997,23 +971,32 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 let into = target_plain_folder || (target_archive && src_can_archive);
                 if valid_drop { drop_into = Some((row.key.clone(), into)); }
                 // 落点提示线
-                // 落点反馈可用 motion 短过渡：墨色线/框在 90ms 内加深到位；Off 立即满浓度。
-                let fb_id = egui::Id::new(("sb_drop_feedback", &row.key));
-                let fb_t = crate::ui::motion::enter(ui.ctx(), fb_id, true, crate::ui::motion::TICK);
-                let fb_alpha = 0.45 + 0.55 * fb_t;
-                let mut fp = painter.clone();
-                fp.multiply_opacity(fb_alpha);
-                if !into {
-                    let dragging_down = app.sidebar.drag.as_ref().and_then(|d| d.target.as_deref().map(|t| (d.key.as_str(), t))).and_then(|(src, t)| Some(app.sidebar.rows.iter().position(|r| r.key == src)? < app.sidebar.rows.iter().position(|r| r.key == t)?)).unwrap_or(false);
-                    let ly = if dragging_down { row_rect.bottom() } else { row_rect.top() };
-                    fp.line_segment(
-                        [egui::pos2(row_rect.left() + 8.0, ly), egui::pos2(row_rect.right() - 8.0, ly)],
-                        egui::Stroke::new(2.0_f32, theme::morandi(0)),
-                    );
-                } else {
-                    fp.rect_stroke(row_rect.shrink2(Vec2::new(6.0, 1.0)), egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.5_f32, theme::morandi(0)));
-                }
+                let dragging_down = app.sidebar.drag.as_ref().and_then(|d| d.target.as_deref().map(|t| (d.key.as_str(), t))).and_then(|(src, t)| Some(app.sidebar.rows.iter().position(|r| r.key == src)? < app.sidebar.rows.iter().position(|r| r.key == t)?)).unwrap_or(false);
+                drop_feedback = Some((row.key.clone(), row_rect, into, dragging_down));
             }
+        }
+    }
+
+    // Drop indicator is painted after all rows so it is never covered by the next row's background.
+    // OUTSIDE/between siblings: warm morandi horizontal insertion line with a round start knob at the exact boundary.
+    // INSIDE a folder/archive: rounded outline around the destination row + inner left bar and soft wash.
+    if let Some((key, rr, into, down)) = drop_feedback {
+        let fb_id = egui::Id::new(("sb_drop_feedback", key));
+        let fb_t = crate::ui::motion::enter(ui.ctx(), fb_id, true, crate::ui::motion::TICK);
+        let mut fp = painter.clone();
+        fp.multiply_opacity(0.45 + 0.55 * fb_t);
+        let ink = theme::morandi(0);
+        if !into {
+            let ly = if down { rr.bottom() - 1.0 } else { rr.top() + 1.0 };
+            let x0 = rr.left() + 18.0; let x1 = rr.right() - 14.0;
+            fp.line_segment([egui::pos2(x0, ly), egui::pos2(x1, ly)], egui::Stroke::new(2.5, ink));
+            fp.circle_filled(egui::pos2(x0, ly), 3.0, ink);
+        } else {
+            let pill = rr.shrink2(Vec2::new(6.0, 2.0));
+            fp.rect_filled(pill, egui::Rounding::same(theme::RADIUS_SMALL), theme::mix(theme::sidebar(), ink, 0.12));
+            fp.rect_stroke(pill, egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.6, ink));
+            let bar = Rect::from_min_max(egui::pos2(rr.left() + 11.0, rr.top() + 7.0), egui::pos2(rr.left() + 14.5, rr.bottom() - 7.0));
+            fp.rect_filled(bar, egui::Rounding::same(1.75), ink);
         }
     }
 
@@ -1557,6 +1540,7 @@ fn open_row_with_policy(app: &mut OrditexApp, key: &str, force_new_tab: bool) {
             // 注意必须在任何尝试拿锁之前判断：重复加载同一篇会与自己的锁冲突并弹只读警告。
             if let Some(i) = app.docs.iter().position(|d| d.path.as_deref() == Some(abs.as_path())) {
                 app.active = i;
+                if app.board_open { app.board_close(); }
                 return;
             }
             let loaded = crate::app::Document::from_path(abs.clone());
@@ -1599,6 +1583,7 @@ fn open_row_with_policy(app: &mut OrditexApp, key: &str, force_new_tab: bool) {
                     app.active = app.docs.len() - 1;
                 }
                 app.sidebar.selected = Some(key.to_string());
+                if app.board_open { app.board_close(); }
             }
         }
         _ => {}

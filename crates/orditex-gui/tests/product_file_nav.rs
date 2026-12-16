@@ -590,3 +590,27 @@ fn cards_refresh_on_enter_and_action_removes_externally_deleted_folders() {
     assert!(dir.join("保留/甲.md").is_file());
     rm(&dir);
 }
+#[test]
+fn card_to_folder_drop_moves_document_and_sidebar_click_returns_to_editor() {
+    let dir = nav_tmp("cards-folder-drop-editor");
+    std::fs::create_dir_all(dir.join("卷")).unwrap();
+    std::fs::write(dir.join("卷/已有.md"), "# 已有\n").unwrap();
+    std::fs::write(dir.join("根.md"), "# 根\n\n要从卡片拖进文件夹").unwrap();
+    std::fs::write(dir.join("另一篇.md"), "# 另一篇\n\n从侧栏点开").unwrap();
+    let _p = orditex_store::Project::create(&dir, "卡片投递").unwrap();
+    let mut h = H::base(); assert!(h.app.open_existing_project_at(&dir)); h.settle(8);
+    h.app.board_open_panel(); h.settle(5);
+    assert!(h.app.board_move_doc_into_folder("根.md", "卷"), "card drop into folder should move: {:?}", h.app.last_error);
+    h.settle(5);
+    assert!(!dir.join("根.md").exists() && dir.join("卷/根.md").is_file(), "file physically moved into target folder");
+    assert!(h.app.board.docs.iter().any(|d| d.rel == "卷/根.md"), "board refreshed to moved document");
+    assert!(h.app.board_open);
+    // Single-click a sidebar document while cards are visible: switch to 正文 and show that document.
+    let pos = row_center(&h, "另一篇.md");
+    let _ = h.click_at(pos, 6);
+    assert!(!h.app.board_open, "clicking a Binder document must leave cards for 正文");
+    let active = h.app.docs.get(h.app.active).and_then(|d| d.path.as_ref()).cloned().unwrap_or_default();
+    assert_eq!(active.file_name().and_then(|s| s.to_str()), Some("另一篇.md"));
+    assert_eq!(h.app.main_view(), orditex_gui::ui::corkboard::MainView::Editor);
+    rm(&dir);
+}

@@ -205,8 +205,9 @@ fn alt_click_toggles_without_opening_filter_maps_cards_and_projects_are_independ
     let shown:std::collections::HashSet<String>=hits.cards.iter().map(|(r,_)|r.clone()).collect(); let expect:std::collections::HashSet<String>=["卷一/第一章.md","卷一/子/深入.md","根稿.md"].iter().map(|s|s.to_string()).collect(); assert_eq!(shown,expect,"仅收藏只画收藏文档；非收藏根/第二章/第三篇不显示：{shown:?}");
     let txt=painted(&out); assert!(txt.contains("第一章")&&txt.contains("深入")&&txt.contains("根稿")); assert!(!txt.contains("第三篇")&&!txt.contains("第二章"),"未收藏卡不应上屏");
     assert_eq!(h.app.board.cards_painted,hits.cards.len()); let didx=h.app.board_display_doc_indices(); assert_eq!(hits.cards.len(),didx.len()); for (rel,rect) in &hits.cards { let idx=didx.iter().find(|i|h.app.board.docs[**i].rel==*rel).expect("hit rel in displayed indices"); let ii: usize = *idx; assert_eq!(h.app.board.docs[ii].rel,*rel); let ts=texts_with_rect(&out); let title=&h.app.board.docs[ii].title; assert!(ts.iter().any(|(t,r)|t==title && rect.contains(r.center())),"卡 {rel} 矩形内应显示自己的标题 {title}：{ts:?}"); }
-    // 过滤后普通单击收藏卡选中对应文档（不打开）。
-    let c2=hits.card_of("卷一/子/深入.md").unwrap(); let _=h.click_at(c2.center()); assert_eq!(h.app.board.selected.as_deref(),Some("卷一/子/深入.md")); assert!(h.app.board_open);
+    // 过滤后普通单击收藏卡：选中并打开该文档回正文；重新进入卡片才能继续测筛选复位。
+    let c2=hits.card_of("卷一/子/深入.md").unwrap(); let _=h.click_at(c2.center()); let _=h.settle(4); assert_eq!(h.app.board.selected.as_deref(),Some("卷一/子/深入.md")); assert!(!h.app.board_open,"单击卡片应回正文显示该文档");
+    h.app.board_open_panel(); let _=h.settle(4);
     // 第二工程独立：无任何收藏；筛选仅收藏 → 空态短句、不白屏、无卡。
     let (dir2,p2)=fixture("d2-p2"); h.app.saved_ensure(); let root2=p2.root().to_path_buf(); h.app.project=Some(p2); h.app.sidebar.invalidate(); let _=h.settle(4); assert_eq!(h.app.board.filter,orditex_gui::ui::corkboard::BoardFilter::All,"切工程复位筛选"); assert_eq!(h.app.board.display,orditex_gui::ui::corkboard::BoardDisplay::Flat,"切工程复位平铺"); assert!(!h.app.board_is_favorite("根稿.md"),"收藏按工程独立"); assert!(h.app.board.hits.stars.is_empty());
     let _=h.click_at(h.app.board.hits.filter_favorites.center()); let out=h.settle(3); assert!(h.app.board.hits.cards.is_empty()); let txt=painted(&out); assert!(txt.contains("还没有收藏的文档。")&&!txt.contains("第一章")&&!txt.contains("第三篇"),"零收藏只给简短空态、不画文档卡：\n{txt}");

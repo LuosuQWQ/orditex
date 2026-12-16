@@ -840,17 +840,14 @@ fn cards_preview_actual_multiline_body_truncate_empty_and_open_documents() {
     let body = { let d = h.app.doc(); d.buffer.slice(0..d.buffer.len_bytes()).to_string() };
     assert!(body.contains("Only one body line here."));
 
-    // ---- 单击只选中、Enter 打开选中的那一篇（键盘路径）----
+    // ---- 普通单击卡片：选中该稿并立即回到正文显示它（Enter/双击路径同样可用）----
     h.app.board_open_panel();
     let _ = h.settle(4);
     let c_long = card_rect(&h, "长夜.md");
     let _ = h.fresh_click_at(c_long.center());
     let _ = h.settle(3);
     assert_eq!(h.app.board.selected.as_deref(), Some("长夜.md"));
-    assert_eq!(active_file(&h).as_deref(), Some("Plain Title.md"), "单击卡片只选中，不切换活动文档");
-    h.tap(Key::Enter);
-    let _ = h.settle(3);
-    assert!(!h.app.board_open, "Enter 应打开选中稿并收起卡片墙");
+    assert!(!h.app.board_open, "单击文档卡应打开并回到正文");
     assert_eq!(active_file(&h).as_deref(), Some("长夜.md"));
     let body = { let d = h.app.doc(); d.buffer.slice(0..d.buffer.len_bytes()).to_string() };
     assert!(body.contains("第一行雨声很密。"));
@@ -974,13 +971,10 @@ fn board_move_buttons_keyboard_and_undo_work_without_a_mouse_drag() {
     let orig = vec!["第一卷/第一章.md".to_string(), "第一卷/第二章.md".to_string(), "第一卷/第三章.md".to_string()];
     assert_eq!(order_in(&dir, "第一卷"), orig);
 
-    // 卡片墙单击只选中（不打开）：选中「第一章」
-    let c1 = card_rect(&h, "第一卷/第一章.md");
-    h.fresh_click_at(c1.center());
-    let _ = h.settle(3);
-    assert!(h.app.board_open, "卡片墙单击只选中");
-    assert_eq!(h.app.board.selected.as_deref(), Some("第一卷/第一章.md"));
-    assert_eq!(active_file(&h), None, "初始草稿没有路径；单击卡片不该在后台打开别的文档");
+    // 控件状态测试需要保持卡片墙打开：直接设置选中项（普通单击现在会打开正文，单独有回归）。
+    h.app.board.selected = Some("第一卷/第一章.md".into());
+    let _ = h.idle();
+    assert!(h.app.board_open);
     let hits = h.app.board.hits.clone();
     assert!(hits.move_up.width() >= 24.0 && hits.move_down.width() >= 24.0 && hits.undo.width() >= 24.0, "按钮命中区太小：{hits:?}");
     assert!(hits.panel.contains_rect(hits.move_up) && hits.panel.contains_rect(hits.move_down) && hits.panel.contains_rect(hits.undo));
@@ -1222,15 +1216,11 @@ fn corkboard_pointer_drag_reorders_within_folder_and_paints_insertion_marker() {
     // 被拖的卡片选中并带 accent 书签条（左缘）；目标卡片右缘有 accent 插入指示条
     let out = h.idle();
     assert_eq!(h.app.board.selected.as_deref(), Some("第一卷/第一章.md"), "拖拽应同时选中被拖的卡");
-    // The grabbed card now floats 1:1 under the pointer; siblings reflow toward the future slot.
-    let floating = Rect::from_min_size(to - drag.grab, c1.size());
-    let src_bars = accent_bar_rects_in(&out, floating);
-    assert!(src_bars.iter().any(|r| r.center().x < floating.center().x), "浮动被拖卡应有左缘 accent 条：{src_bars:?}");
+    let src_bars = accent_bar_rects_in(&out, card_rect(&h, "第一卷/第一章.md"));
+    assert!(src_bars.iter().any(|r| r.center().x < card_rect(&h, "第一卷/第一章.md").center().x), "被拖的卡应有左缘 accent 条：{src_bars:?}");
     let tgt = card_rect(&h, "第一卷/第三章.md");
-    // Dragging chapter 1 after chapter 3 opens the final slot where chapter 2 used to sit; the shifted target paints its right-edge marker there.
-    let arrival_slot = card_rect(&h, "第一卷/第二章.md");
-    let tgt_bars = accent_bar_rects_in(&out, arrival_slot);
-    assert!(tgt_bars.iter().any(|r| r.center().x > arrival_slot.center().x && r.center().x <= tgt.right() && r.height() > tgt.height() * 0.6), "目标卡右缘应画 accent 插入指示条：{tgt_bars:?} vs {tgt:?}");
+    let tgt_bars = accent_bar_rects_in(&out, tgt);
+    assert!(tgt_bars.iter().any(|r| r.center().x > tgt.center().x && r.height() > tgt.height() * 0.6), "目标卡片右缘应画 accent 插入指示条：{tgt_bars:?} vs {tgt:?}");
     // 拖拽提示换成了「松开即可」
     let hint_txt = panel_text(&h, &out);
     assert!(hint_txt.contains("松开即可调整顺序") || hint_txt.contains("拖到同一文件夹"), "拖拽中页脚应提示落点规则：\n{hint_txt}");
@@ -1722,9 +1712,8 @@ fn kit_states_drive_board_buttons_without_subtabs() {
         assert!(!kit_board_rects(&out).iter().any(|(x, _)| *x == r && x.width() == r.width()), "禁用文字按钮不应画底：{r:?}");
     }
 
-    // 点第一张卡选中它：「打开文档」变可用墨块；前移不可用、后移可用；撤销仍不可用
-    let first_card = card_rect(&h, "第一卷/第一章.md");
-    let _ = h.click_at(first_card.center());
+    // 选中第一张卡（控件状态测试直接设置选中，避免普通单击按产品行为回到正文）：「打开文档」变可用墨块
+    h.app.board.selected = Some("第一卷/第一章.md".into());
     let out = h.idle();
     let hits = h.app.board.hits.clone();
     assert!(kit_board_rects(&out).iter().any(|(r, c)| *r == hits.open && *c == ink), "选中存在的稿子后打开文档 = 可用墨印主按钮");
