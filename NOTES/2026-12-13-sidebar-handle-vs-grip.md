@@ -37,4 +37,4 @@
 - hover 截图在 laptop 上不可靠：**app 空闲不重绘**，`SetCursorPos` 挪动后如果不产生
   有效输入事件，画面不变 → 只能靠真机手感确认光标形状。
 
-717 测试全绿、不变量全过、`out\lumen-0.1.0-win64.zip` 5.34 MB。
+717 测试全绿、不变量全过、`out\orditex-0.1.0-win64.zip` 5.34 MB。

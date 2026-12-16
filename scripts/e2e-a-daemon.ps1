@@ -1,6 +1,6 @@
-param([string]$Q = "D:\DeepSeekHarnessWork\projects\lumen\work\e2e-a\queue", [int]$Minutes = 180)
+param([string]$Q = "D:\DeepSeekHarnessWork\projects\orditex\work\e2e-a\queue", [int]$Minutes = 180)
 $ErrorActionPreference = "Continue"
-. "D:\DeepSeekHarnessWork\projects\lumen\scripts\e2e-a-input.ps1"
+. "D:\DeepSeekHarnessWork\projects\orditex\scripts\e2e-a-input.ps1"
 $deadline = (Get-Date).AddMinutes($Minutes)
 while ((Get-Date) -lt $deadline) {
     $files = @(Get-ChildItem -Path $Q -Filter *.ps1 -File -ErrorAction SilentlyContinue | Sort-Object Name)

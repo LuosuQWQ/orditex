@@ -32,13 +32,13 @@
   - `IMN_OPENCANDIDATE` / `IMN_CHANGECANDIDATE` / `WM_IME_STARTCOMPOSITION` 时按 `CFS_EXCLUDE`
     把候选窗位置重设一遍（`dwIndex` 0..=3 全设）
 - `ime.rs` 的 `set_position` 也从"只设 index 0 + CFS_CANDIDATEPOS"改成"0..=3 + CFS_EXCLUDE（底边）"
-- 开关：`LUMEN_IME_POS=0` 整个关掉、`LUMEN_IME_NOCOMP=1` 不设组合窗、`LUMEN_IME_LOG=1` 出日志
+- 开关：`ORDITEX_IME_POS=0` 整个关掉、`ORDITEX_IME_NOCOMP=1` 不设组合窗、`ORDITEX_IME_LOG=1` 出日志
 - 6 个纯逻辑单测（`tests/candwnd.rs`）：客户区→屏幕换算、`rcDocument`、行高兜底、
   负尺寸不倒置、点↔像素倍率、倍率的除零兜底
 
 ## 还没对上的地方（下一步就三条实验）
 
-回了答案，候选窗仍在答案左上方 150–280px；`LUMEN_IME_NOCOMP=1` 也一样。
+回了答案，候选窗仍在答案左上方 150–280px；`ORDITEX_IME_NOCOMP=1` 也一样。
 按成本排序，下一步依次试：
 
 1. 记下 `dwCharPos`（输入法问的下标），看是不是 0；

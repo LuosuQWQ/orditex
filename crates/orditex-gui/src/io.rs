@@ -1,0 +1,463 @@
+//! 文档 I/O：编码 / 换行保持 + 原子写 + WAL + 锁。
+//! 所有落盘都经过 orditex-store，GUI 自己不做 `fs::write`。
+use std::path::{Path, PathBuf};
+
+use orditex_store::{
+    encoding, locks, newline, wal::Wal, write_atomic, DocLock, NewlineStyle, TextEncoding,
+};
+
+
+/// 大文件探测取样长度：头 256KB（编码/前几行）、尾 64KB（单行大文件的换行风格）
+const PROBE_HEAD: u64 = 256 * 1024;
+const PROBE_TAIL: u64 = 64 * 1024;
+
+fn read_probe(path: &Path, from: u64, len: u64) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    if from > 0 && f.seek(SeekFrom::Start(from)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    let _ = f.take(len).read_to_end(&mut buf);
+    buf
+}
+
+/// 大文件只读头尾取样，判断编码与换行（不把整篇读进内存）。
+///
+/// 取样判不出编码时**退回整篇读**：宁可慢一次，也不能把 GBK 猜成 UTF-8 再写坏文件。
+fn probe_large(path: &Path) -> (TextEncoding, bool, bool, NewlineStyle) {
+    let head = read_probe(path, 0, PROBE_HEAD);
+    let total = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let tail = if total > PROBE_HEAD {
+        read_probe(path, total.saturating_sub(PROBE_TAIL), PROBE_TAIL)
+    } else {
+        Vec::new()
+    };
+
+    let mut report = encoding::detect(&head);
+    if report.encoding == TextEncoding::Unknown {
+        // 取样正好切在多字节字符中间 → 往回退 1..3 个字节再判
+        for cut in 1..=3usize {
+            if head.len() > cut {
+                let r2 = encoding::detect(&head[..head.len() - cut]);
+                if r2.encoding != TextEncoding::Unknown {
+                    report = r2;
+                    break;
+                }
+            }
+        }
+    }
+    if report.encoding == TextEncoding::Unknown {
+        let all = std::fs::read(path).unwrap_or_default();
+        let d = encoding::decode(&all);
+        return (d.encoding, d.had_bom, d.had_errors, newline::detect(&d.text).style);
+    }
+
+    // 换行：头 + 分隔符 + 尾（分隔符防止把接缝处的 `\r`+`\n` 误判成 CRLF）
+    let mut sample = String::from_utf8_lossy(&head).into_owned();
+    if !tail.is_empty() {
+        sample.push('\u{1}');
+        sample.push_str(&String::from_utf8_lossy(&tail));
+    }
+    let nl = newline::detect(&sample).style;
+    let had_bom = !report.encoding.bom().is_empty();
+    (report.encoding, had_bom, report.had_errors, nl)
+}
+
+/// 覆盖前的最小安全阀（外部项目的教训：占位符读空 + 自动保存 = 静默数据丢失）。
+///
+/// 规则刻意保守——只在**确定异常**时拦：
+/// 1. 磁盘上 ≥1KB，而这次要写 0 字节
+/// 2. 磁盘上 ≥64KB，而这次写出来不到原来的 1%
+fn guard_against_data_loss(path: &Path, new_len: usize) -> orditex_core::Result<()> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(()); // 新文件，没有可比对象
+    };
+    let old = meta.len() as usize;
+    if old >= 1024 && new_len == 0 {
+        return Err(orditex_core::OrditexError::conflict(format!(
+            "拒绝保存：磁盘上的 {} 有 {old} 字节，这次要写成 0 字节。\
+             如果原文件是云端占位符（OneDrive 按需文件），先让它下载完再打开。",
+            path.display()
+        )));
+    }
+    if old >= 64 * 1024 && new_len * 100 < old {
+        return Err(orditex_core::OrditexError::conflict(format!(
+            "拒绝保存：{} 会从 {old} 字节缩到 {new_len} 字节（不足 1%）。\
+             确认是你要的结果再手动处理。",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+
+/// 磁盘戳：`(mtime 纳秒, 字节数)`。取不到返回 None。
+fn stamp_of(path: &Path) -> Option<(u64, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((mtime, md.len()))
+}
+
+/// 一个已打开文档的磁盘契约
+pub struct DocIo {
+    pub encoding: TextEncoding,
+    pub had_bom: bool,
+    pub newline: NewlineStyle,
+    /// 解码时有替换字符（原文件可能不是这个编码）
+    pub had_errors: bool,
+    wal: Option<Wal>,
+    /// 文档名（WAL 文件名）
+    doc_key: String,
+    lock: Option<DocLock>,
+    /// 拿锁失败的原因（非 None 时该文档应视为只读）
+    pub lock_err: Option<String>,
+    /// 打开/上次保存时的磁盘戳 `(mtime_ns, len)`。保存前比对，不一致就是"外部改过"。
+    pub disk_stamp: Option<(u64, u64)>,
+    /// 打开时从 WAL 重放了几条
+    pub replayed: usize,
+    /// 崩溃恢复出的问题（非 None 时：**不许清 WAL**，并且要告诉用户）
+    pub replay_err: Option<String>,
+    /// WAL 写入失败的原因（磁盘满/权限），非 None 时要把"这次编辑没落盘"告诉用户
+    pub wal_err: Option<String>,
+    /// 这次编辑大到 WAL 不收（> 64KiB），**必须整篇落盘**才算有保护（ST-08）。
+    /// 以前 `append_wal` 把 `FullFlushRequired` 直接丢掉：这么大的一段粘贴在崩溃时一点痕迹都没有。
+    pub flush_required: bool,
+    /// 最近一次写 WAL 的时刻（用来做「打字停下来 250ms 补一次 fsync」）。
+    /// 以前只有下一次编辑/保存时才会 fsync，用户停手后的最后一条编辑可以无限期不落盘（DS-13）。
+    pub wal_dirty_since: Option<std::time::Instant>,
+}
+
+impl DocIo {
+    /// 无磁盘路径的新文档
+    pub fn scratch() -> Self {
+        Self {
+            encoding: TextEncoding::Utf8,
+            had_bom: false,
+            newline: newline::DEFAULT_NEWLINE,
+            had_errors: false,
+            wal: None,
+            doc_key: String::new(),
+            lock: None,
+            lock_err: None,
+            disk_stamp: None,
+            replayed: 0,
+            replay_err: None,
+            wal_err: None,
+            flush_required: false,
+            wal_dirty_since: None,
+        }
+    }
+
+    /// 打开磁盘文件：探测编码 → 解码 → 探测换行 → 抢占锁 → 重放 WAL
+    /// 测试用：只给路径，不建锁/WAL（避免测试里留一堆 .orditex 目录）
+    pub fn for_test(path: &Path) -> Self {
+        let _ = path;
+        Self {
+            encoding: TextEncoding::Utf8,
+            had_bom: false,
+            newline: NewlineStyle::Lf,
+            had_errors: false,
+            wal: None,
+            doc_key: "test".into(),
+            lock: None,
+            lock_err: None,
+            disk_stamp: if path.is_file() { stamp_of(path) } else { None },
+            replayed: 0,
+            replay_err: None,
+            wal_err: None,
+            flush_required: false,
+            wal_dirty_since: None,
+        }
+    }
+
+    pub fn open(path: &Path) -> Self {
+        Self::open_at(path, None)
+    }
+
+    /// `root = Some(工程根)`：WAL 与**锁**都锚在工程根的 `.orditex/` 下，文档键用工程相对路径。
+    ///
+    /// 以前一律拿"文件所在目录"当根，于是工程子目录里的文档会在 `第一卷/.orditex/` 下
+    /// 自己建一套 wal/locks —— CLI 和启动重放看的是工程根，崩溃恢复直接断掉（真机测出来过）。
+    pub fn open_at(path: &Path, root: Option<&Path>) -> Self {
+        // 大文件只取样探测（PF-04）：以前为了拿编码/换行把整篇 `fs::read` + decode 一遍，
+        // 200MB 文件光这一下就多 200MB 常驻，紧接着分片又把文件完整读第二遍（峰值 644MB）。
+        let big = std::fs::metadata(path)
+            .map(|m| m.len() > orditex_core::CHUNK_THRESHOLD)
+            .unwrap_or(false);
+        let (probed_enc, probed_bom, probed_err, probed_nl) = if big {
+            probe_large(path)
+        } else {
+            let bytes = std::fs::read(path).unwrap_or_default();
+            let decoded = encoding::decode(&bytes);
+            let nl = newline::detect(&decoded.text);
+            (decoded.encoding, decoded.had_bom, decoded.had_errors, nl.style)
+        };
+        let (doc_key, root) = match root.and_then(|r| path.strip_prefix(r).ok().map(|rel| (r, rel))) {
+            Some((r, rel)) => (
+                rel.to_string_lossy().replace('\\', "/"),
+                r.to_path_buf(),
+            ),
+            None => (
+                path.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "untitled".into()),
+                path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(".")),
+            ),
+        };
+        let wal = Wal::new(&root);
+        // 锁拿不到**不能静默**（e2e-c 实测：两个实例各写各的，互相覆盖）。
+        // 记下失败原因，由上层把文档降为只读并提示用户。
+        let (lock, lock_err) = match locks::LockManager::new(&root).try_lock(&doc_key) {
+            Ok(l) => (Some(l), None),
+            Err(e) => (None, Some(format!("文件正被另一个 orditex 打开：{e}"))),
+        };
+
+        Self {
+            encoding: probed_enc,
+            had_bom: probed_bom,
+            newline: probed_nl,
+            had_errors: probed_err,
+            wal: Some(wal),
+            doc_key,
+            lock,
+            // **别写死 None**：上面算出来的 `lock_err` 以前被这里覆盖掉，
+            // 于是"文件正被另一个 orditex 打开"这条保护从来没生效过——两个实例
+            // 各写各的、互相覆盖（静态审读 ST-01）。
+            lock_err,
+            replay_err: None,
+            wal_err: None,
+            disk_stamp: if path.is_file() { stamp_of(path) } else { None },
+            replayed: 0,
+            flush_required: false,
+            wal_dirty_since: None,
+        }
+    }
+
+    /// 打开时的原始文本（含 WAL 重放前的磁盘内容）
+    pub fn load_text(path: &Path) -> (String, Self) {
+        Self::load_text_anchored(path, None)
+    }
+
+    /// `root = Some(工程根)` 时：WAL 从工程根的 `.orditex/wal` 里按**工程相对路径**找
+    /// （必须**先**定根再加载，否则重放会去文件旁边找，取不到崩溃留下的记录）。
+    pub fn load_text_anchored(path: &Path, root: Option<&Path>) -> (String, Self) {
+        let mut io = Self::open_at(path, root);
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let mut text = encoding::decode(&bytes).text;
+        // 有未落盘的 WAL → 重放
+        if let Some(w) = &io.wal {
+            // **重放失败必须记账，不能吞**：吞掉的话界面显示的是旧内容，
+            // 用户以为好了、一保存 `save()` 又把 WAL 删干净 —— 崩溃前的编辑就此消失（ST-03）。
+            match w.replay(&io.doc_key, &text) {
+                Ok(rep) => {
+                    if !rep.text.is_empty() {
+                        io.replayed = rep.applied;
+                        text = rep.text;
+                    }
+                    // 整份 WAL 都是「已经落盘、只是没删掉」的记录：直接收摊，别再留着（DS-02）
+                    if rep.applied == 0 && rep.skipped.is_empty() && rep.already_applied > 0 {
+                        let _ = w.cleanup(&io.doc_key);
+                    }
+                    if !rep.skipped.is_empty() {
+                        io.replay_err = Some(format!(
+                            "有 {} 条崩溃前的编辑没能重放（偏移/字符边界不合法），WAL 已保留",
+                            rep.skipped.len()
+                        ));
+                    }
+                }
+                Err(e) => {
+                    io.replay_err = Some(format!("崩溃恢复失败（WAL 读不了）：{e}"));
+                }
+            }
+        }
+        (text, io)
+    }
+
+    /// 把 WAL 锚到**工程根**上（工程里的文档必须这么做）。
+    ///
+    /// 以前 `DocIo::open` 一律拿 `文件所在目录` 当根，于是工程子目录里的文档 WAL 落在
+    /// `第一卷/.orditex/wal/`，而 CLI（`orditex-cli`）和启动重放看的是 `工程根/.orditex/wal/`
+    /// —— 用户崩溃一次，agent 那边看到 `pending = 0`，恢复**根本取不到**。
+    /// 现在统一：根 = 工程根，文档键 = 工程相对路径（和 CLI 的 `Doc::rel` 同一套）。
+    pub fn anchor_to_project(&mut self, root: &Path, rel: &str) {
+        self.wal = Some(Wal::new(root));
+        self.doc_key = rel.to_string();
+        // 锁要**跟着一起换锚**：以前只换 WAL，锁还留在「文件旁边」，
+        // 而 CLI 按工程根 + 相对路径抢锁 → 两边互不排斥，GUI 开着还能被 agent 改写（DS-04）。
+        if self.lock.is_some() {
+            // 先放掉旧锁（Drop 会删锁文件），再按工程根抢同一把
+            self.lock = None;
+            match locks::LockManager::new(root).try_lock(rel) {
+                Ok(l) => {
+                    self.lock = Some(l);
+                    self.lock_err = None;
+                }
+                Err(e) => {
+                    // 换锚失败就降只读，别装作没事（写下去会和 agent 打架）
+                    self.lock_err = Some(format!("文件正被另一个 orditex 打开：{e}"));
+                }
+            }
+        }
+    }
+
+    /// 正文已落盘：清掉这篇文档的 WAL（除非崩溃恢复出过问题，那时 WAL 是唯一证据）。
+    ///
+    /// 分片保存（大文件）走的是 `buffer.save_to`，以前**不清 WAL**，于是崩过一次之后
+    /// 下次打开会把早就落盘的编辑再重放一遍、内容重复（静态审读 ST-04）。
+    pub fn mark_saved(&mut self, path: &Path) {
+        if self.replay_err.is_some() {
+            return;
+        }
+        let Some(w) = self.wal.clone() else { return };
+        // 分片保存只保证「已经写完」，没把正文交到手上：读回来按「打开时解码」的口径算 hash，
+        // 否则水印永远对不上，等于没写（DS-02）。
+        let hash = std::fs::read(path)
+            .ok()
+            .map(|b| orditex_store::fnv1a64(encoding::decode(&b).text.as_bytes()));
+        let seq = w.last_seq(&self.doc_key);
+        if let (Some(hash), true) = (hash, seq > 0) {
+            if let Err(e) = w.mark_applied(&self.doc_key, hash, seq) {
+                if self.wal_err.is_none() {
+                    self.wal_err = Some(format!("WAL 水印写入失败（{e}）：下次打开可能重复重放这一批编辑"));
+                }
+            }
+        }
+        let _ = w.cleanup(&self.doc_key);
+    }
+
+    /// 每次编辑追加一条 WAL（P3 负责 fsync 策略）
+    pub fn append_wal(&mut self, start: usize, removed_len: usize, text: &str) {
+        use orditex_store::wal::WalAppend;
+        if let Some(w) = &self.wal {
+            match w.append(&self.doc_key, start, start + removed_len, text) {
+                Ok(WalAppend::Recorded(_)) => {
+                    self.wal_dirty_since = Some(std::time::Instant::now());
+                }
+                // 单次编辑 > 64KiB：WAL 明确不收，**必须整篇落盘**（ST-08）。
+                // 以前这个分支被整个丢掉，大段粘贴在崩溃时没有任何保护。
+                Ok(WalAppend::FullFlushRequired { .. }) => {
+                    self.flush_required = true;
+                }
+                Err(e) => {
+                    // 写不进 WAL（磁盘满 / 权限）不能静默：那是"这次编辑没落盘"的直接证据
+                    let msg = format!("WAL 写入失败（{e}）——这次改动没能落盘");
+                    if self.wal_err.as_deref() != Some(msg.as_str()) {
+                        self.wal_err = Some(msg);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 保存：按原编码 + 原换行写回，原子替换，然后清 WAL
+    pub fn save(&mut self, path: &Path, text: &str) -> orditex_core::Result<()> {
+        // 外部改过就不写：让用户决定（覆盖 / 另存为 / 放弃）。
+        // 之前 GUI 完全没有这个概念，一保存就把别人的改动盖掉（e2e-c K-02/K-06）。
+        if let Some(prev) = self.disk_stamp {
+            if let Some(now) = stamp_of(path) {
+                if now != prev {
+                    return Err(orditex_core::OrditexError::conflict(format!(
+                        "磁盘上的 {} 已被外部修改，未保存",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        let normalized = newline::apply_if_needed(text, self.newline);
+        let bytes = encoding::encode(&normalized, self.encoding, self.had_bom)?;
+        // 数据保护：不许用"空内容"或"暴跌的内容"覆盖一个非空文件。
+        // 典型场景是云端占位符读失败（拿到 0 字节）后用户一按保存就把真内容盖掉。
+        guard_against_data_loss(path, bytes.len())?;
+        // 「写盘前落 WAL」（S9）：先把这条通道 fsync 到盘，再改正文文件。
+        // 这样即使正好在写正文途中崩溃，WAL 里仍有完整的编辑记录可重放。
+        //
+        // **fsync 失败就中止**（ST-06）：以前这里 `let _ = sync_data()`，WAL 没落盘也照样写正文，
+        // 崩在两者之间就是「正文改了、WAL 里没有」——那句承诺等于白写。
+        if let Some(w) = &self.wal {
+            if let Err(e) = w.sync(&self.doc_key) {
+                return Err(orditex_core::OrditexError::general(format!(
+                    "WAL 没有落盘（{e}），这次先不改正文；确认磁盘/杀毒软件后重试"
+                )));
+            }
+        }
+        write_atomic(path, &bytes)?;
+        self.disk_stamp = stamp_of(path);
+        // 正文已落盘 → 先写水印，再删 WAL。删 WAL 会失败（杀毒 / OneDrive / 别的进程占着句柄），
+        // 没有水印时下次打开会把已经落盘的编辑再放一遍（DS-02：XHEAD → XXHEAD）。
+        if let Some(w) = &self.wal {
+            let seq = w.last_seq(&self.doc_key);
+            if seq > 0 {
+                let hash = orditex_store::fnv1a64(normalized.as_bytes());
+                if let Err(e) = w.mark_applied(&self.doc_key, hash, seq) {
+                    if self.wal_err.is_none() {
+                        self.wal_err = Some(format!("WAL 水印写入失败（{e}）：下次打开可能重复重放这一批编辑"));
+                    }
+                }
+            }
+        }
+        // 重放有问题时**保留 WAL**：那是用户崩溃前唯一的一份记录，删了就真没了（ST-03）。
+        if self.replay_err.is_none() {
+            if let Some(w) = &self.wal {
+                let _ = w.cleanup(&self.doc_key);
+            }
+        }
+        Ok(())
+    }
+
+    /// 无视"外部改过"强行写（用户在冲突提示里选了「覆盖」）。
+    pub fn force_save(&mut self, path: &Path, text: &str) -> orditex_core::Result<()> {
+        self.disk_stamp = None;
+        self.save(path, text)
+    }
+
+    /// 记录当前磁盘状态（打开时 / 另存为后调用）
+    pub fn refresh_stamp(&mut self, path: &Path) {
+        self.disk_stamp = stamp_of(path);
+    }
+
+    /// 打字停下来 250ms 就补一次 WAL fsync。
+    ///
+    /// 以前 `sync_data` 只在「下一次编辑 / 保存 / 清理」时触发：用户敲完最后一个字就合上盖子，
+    /// 那条编辑可以**无限期**只躺在系统缓存里——「断电最多丢 200ms」这句承诺不成立（DS-13）。
+    /// 返回是否真的同步了一次。
+    pub fn idle_sync(&mut self) -> bool {
+        const IDLE: std::time::Duration = std::time::Duration::from_millis(250);
+        let Some(t) = self.wal_dirty_since else {
+            return false;
+        };
+        if t.elapsed() < IDLE {
+            return false;
+        }
+        if let Some(w) = &self.wal {
+            let _ = w.sync(&self.doc_key);
+        }
+        self.wal_dirty_since = None;
+        true
+    }
+
+    pub fn lock_path(&self) -> Option<PathBuf> {
+        self.lock.as_ref().map(|l| l.path().to_path_buf())
+    }
+}
+
+impl Drop for DocIo {
+    /// 关文档（关标签 / 换文件）时把 WAL 写通道也关掉。
+    ///
+    /// 以前只有「保存后 cleanup」会移除通道：每篇编辑过的文档在 `CHANNELS` 里常驻一个
+    /// `File` 句柄直到进程退出，Windows 上还会挡住删目录/改名（ST-23）。
+    /// 注意：这里**不删 WAL 文件**——那是保存成功后才做的事。
+    fn drop(&mut self) {
+        if let Some(w) = &self.wal {
+            w.close_channel(&self.doc_key);
+        }
+    }
+}
+

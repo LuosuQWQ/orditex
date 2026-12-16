@@ -6,7 +6,7 @@
 
 ## 做了什么
 
-新建 `crates/lumen-gui/src/ui/a11y.rs` 作为唯一入口：
+新建 `crates/orditex-gui/src/ui/a11y.rs` 作为唯一入口：
 
 ```rust
 a11y::interact(ui, rect, id, sense, Role::Button, "粗体（Ctrl+B）")        // 自绘可点控件
@@ -27,7 +27,7 @@ a11y::clickable                                                            // Ar
 
 - 树里 100 个节点、80 个有名字（修之前 26 个），`role Unknown` 从 57 降到 6。
 - a09 的两条判据：三条文字查找全命中；21 个自绘控件 vs 42 个有名字的可交互节点。
-- `cargo test -p lumen-gui --test ui_audit` 11/11，`cargo test --workspace` 全绿。
+- `cargo test -p orditex-gui --test ui_audit` 11/11，`cargo test --workspace` 全绿。
 
 ## 留给下一轮
 

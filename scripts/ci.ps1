@@ -15,9 +15,9 @@ try {
 
     if (-not $SkipRelease) {
         "== 3/4 release 构建 =="
-        Get-Process lumen -ErrorAction SilentlyContinue | Stop-Process -Force
+        Get-Process orditex -ErrorAction SilentlyContinue | Stop-Process -Force
         Start-Sleep -Milliseconds 500
-        & cargo build --release -p lumen-gui
+        & cargo build --release -p orditex-gui
         if ($LASTEXITCODE -ne 0) { throw "release 构建失败" }
     } else { "== 3/4 跳过 release ==" }
 

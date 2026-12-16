@@ -1,4 +1,4 @@
-# e2e-c-click.ps1 —— 私有桌面 lumen 窗口的批量点击注入（与 hd_click 同一机制：PostMessage，客户端坐标）
+# e2e-c-click.ps1 —— 私有桌面 orditex 窗口的批量点击注入（与 hd_click 同一机制：PostMessage，客户端坐标）
 # 用途：需要几十次连续点击（如 20 次保存）时，一次脚本跑完，省掉几十个工具往返。
 param(
   [Parameter(Mandatory=$true)][int]$Hwnd,

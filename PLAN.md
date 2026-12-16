@@ -1,4 +1,4 @@
-# PLAN · lumen
+# PLAN · orditex
 
 > 一句话：一个「打开就有感觉」的轻量写作编辑器（小说 / 文档）：纯文本 + 工程库 + agent 可驱动。
 > 接手入口：[docs/40-最终交接.md](docs/40-最终交接.md)；功能路线：[docs/41-功能蓝图.md](docs/41-功能蓝图.md)；唯一总账：[docs/25-总待办与分工.md](docs/25-总待办与分工.md)。
@@ -23,7 +23,7 @@
 
 - `cargo test --workspace` = **1486 通过 / 0 失败 / 27 忽略**（114 个测试二进制；`work/verify/testrun-20261215-round9.log`）。
 - `scripts/check-invariants.ps1` exit 0（`work/verify/invariants-round9.log`）。
-- release `lumen.exe` 13,688,320 B = **13.05 MB**、`lumen-lum.exe` 6,053,376 B = **5.77 MB**、`out/lumen-0.1.0-win64.zip` 8,201,052 B = **7.82 MB**；SHA256 前缀 lumen `95DC002CC907158F` / cli `B6C9CE47254EFDB4` / zip `FFF53355C45D3FD0`；冷启动 **110 ms**（debug）；打包日志 `work/verify/package-round9.log`。
+- release `orditex.exe` 13,688,320 B = **13.05 MB**、`orditex-cli.exe` 6,053,376 B = **5.77 MB**、`out/orditex-0.1.0-win64.zip` 8,201,052 B = **7.82 MB**；SHA256 前缀 orditex `95DC002CC907158F` / cli `B6C9CE47254EFDB4` / zip `FFF53355C45D3FD0`；冷启动 **110 ms**（debug）；打包日志 `work/verify/package-round9.log`。
 - 源码 HEAD `b5c7c90`（之后只有 NOTES 提交）；数字为发版门快照，中间轮次不逐轮改。
 - 证据：`work/verify/`（round5–9 测试/打包/不变式日志、phase1/phase2-real）；`work/results/`（i1-focus、f28-backend/gui、f30-backend/gui/cli、p2-kit/migrations/old-panels、p5-appearance、p3-statusbar/trash/views、f41-link-health 等）；`NOTES/`（第五轮、第六轮流水）；真机抽检 **`work/verify/p3-real.md` 在途待回填**（现有 `p3-real-evidence/scripts/work` 目录，报告未生成，不算通过）。
 

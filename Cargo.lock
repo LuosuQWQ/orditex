@@ -1799,96 +1799,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "lumen-cli"
-version = "0.1.0"
-dependencies = [
- "lumen-convert",
- "lumen-core",
- "lumen-index",
- "lumen-store",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "lumen-convert"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "image",
- "lumen-core",
- "serde",
- "serde_json",
- "zip",
-]
-
-[[package]]
-name = "lumen-core"
-version = "0.1.0"
-dependencies = [
- "ropey",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "lumen-gui"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "egui",
- "image",
- "lumen-convert",
- "lumen-core",
- "lumen-index",
- "lumen-spell",
- "lumen-store",
- "lumen-syntax",
- "raw-window-handle",
- "regex",
- "rfd",
- "serde",
- "serde_json",
- "winres",
-]
-
-[[package]]
-name = "lumen-index"
-version = "0.1.0"
-dependencies = [
- "lumen-core",
- "lumen-store",
- "lz4_flex",
- "memchr",
- "serde",
- "serde_json",
- "walkdir",
-]
-
-[[package]]
-name = "lumen-spell"
-version = "0.1.0"
-
-[[package]]
-name = "lumen-store"
-version = "0.1.0"
-dependencies = [
- "encoding_rs",
- "flate2",
- "lumen-core",
- "lz4_flex",
- "regex",
- "serde",
- "serde_json",
- "walkdir",
- "zip",
-]
-
-[[package]]
-name = "lumen-syntax"
-version = "0.1.0"
-
-[[package]]
 name = "lz4_flex"
 version = "0.11.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2428,6 +2338,96 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "orditex-cli"
+version = "0.1.0"
+dependencies = [
+ "orditex-convert",
+ "orditex-core",
+ "orditex-index",
+ "orditex-store",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "orditex-convert"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "image",
+ "orditex-core",
+ "serde",
+ "serde_json",
+ "zip",
+]
+
+[[package]]
+name = "orditex-core"
+version = "0.1.0"
+dependencies = [
+ "ropey",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "orditex-gui"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "image",
+ "orditex-convert",
+ "orditex-core",
+ "orditex-index",
+ "orditex-spell",
+ "orditex-store",
+ "orditex-syntax",
+ "raw-window-handle",
+ "regex",
+ "rfd",
+ "serde",
+ "serde_json",
+ "winres",
+]
+
+[[package]]
+name = "orditex-index"
+version = "0.1.0"
+dependencies = [
+ "lz4_flex",
+ "memchr",
+ "orditex-core",
+ "orditex-store",
+ "serde",
+ "serde_json",
+ "walkdir",
+]
+
+[[package]]
+name = "orditex-spell"
+version = "0.1.0"
+
+[[package]]
+name = "orditex-store"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "flate2",
+ "lz4_flex",
+ "orditex-core",
+ "regex",
+ "serde",
+ "serde_json",
+ "walkdir",
+ "zip",
+]
+
+[[package]]
+name = "orditex-syntax"
+version = "0.1.0"
 
 [[package]]
 name = "owned_ttf_parser"

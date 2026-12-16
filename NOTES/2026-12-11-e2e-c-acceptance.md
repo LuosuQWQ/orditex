@@ -21,5 +21,5 @@
 - 本机拒绝未签名 exe 写可移动盘：现编的 rust 程序对 F: 写就是 os error 5，PowerShell/cmd 同一路径正常。
 
 ## 残留
-- U 盘：`F:\lumen-portable\`、`F:\lumen-save-test\`、`F:\p2`、`F:\p2u`、`F:\rs-probe`（可直接删）。
+- U 盘：`F:\orditex-portable\`、`F:\orditex-save-test\`、`F:\p2`、`F:\p2u`、`F:\rs-probe`（可直接删）。
 - `work/e2e-c/t41…t57` 各目录 + 报告 + word-error.png。

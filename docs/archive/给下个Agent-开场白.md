@@ -9,7 +9,7 @@
 
 ## 你要接手的东西
 
-**lumen** —— Rust 写的本地文本编辑器，在 `D:\DeepSeekHarnessWork\projects\lumen`。
+**orditex** —— Rust 写的本地文本编辑器，在 `D:\DeepSeekHarnessWork\projects\orditex`。
 定位：极简外观 + Scrivener 式资料夹侧栏 + 大文件 + 可被 CLI 驱动 + Word 兼容（文本/格式分离）。
 
 **先读这一个文件，别急着改代码**：`docs/HANDOFF-接手必读.md`
@@ -18,7 +18,7 @@
 ## 现在的状态
 
 - 8 个 crate，约 3.5 万行 Rust，**666 个测试全绿**
-- 能打包分发：`scripts/package.ps1` → `out/lumen-0.1.0-win64.zip`（5.27MB，含图标/词表/文件关联脚本）
+- 能打包分发：`scripts/package.ps1` → `out/orditex-0.1.0-win64.zip`（5.27MB，含图标/词表/文件关联脚本）
 - 核心功能齐全：编辑、语法高亮、三档显示、查找替换（**支持正则 + 命中高亮**）、标签（含右键菜单）、
   侧栏（资料夹/文件/目录）、会话恢复、**最近打开的工程**、**明暗主题**、冲突检测、docx 互转、
   41 条 CLI 命令、倒排索引、**项目级搜索**、拼写检查、首选项、**单实例**
@@ -63,13 +63,13 @@
 6. **winit 的 IME 事件在这台机器上完全不通**：真机日志里 `Ime::Preedit/Commit` 一次都没到，
    组合串要自己用 `ImmGetCompositionStringW` 轮询（且默认**不要自己画**，让输入法画）。
 7. **hds 私有桌面做不到**：修饰键、真实 hover、输入法、桌面截图、DPI。别在那上面浪费时间。
-8. **构建前先关掉运行中的 lumen**，否则链接 `os error 5`。
+8. **构建前先关掉运行中的 orditex**，否则链接 `os error 5`。
 9. **命令面板的第一次回车会被输入法吃掉**（上屏），脚本里按两次或先 Shift 切英文。
 10. **`work/` 可以随便清**（中间产物），但 `out/` 是交付物，`docs/`、`NOTES/` 是记录，别删。
 11. **配置文件要能吃 BOM**：PowerShell 的 `Set-Content -Encoding UTF8` 会写 BOM，
     `serde_json` 见 BOM 直接报错——我们策略是"解析失败用默认值"，于是整份配置静默失效。
     已经有 `config::strip_bom`，别再退回裸 `from_slice`。
-12. **窗口标题跟着文档变**（`chapter-01.md — lumen`），凡是要"找自己窗口"的地方
+12. **窗口标题跟着文档变**（`chapter-01.md — orditex`），凡是要"找自己窗口"的地方
     不能用精确标题匹配，用 `win::find_window_suffix`。
 13. **不要用不可重入锁包住会重入的测试助手**：`theme_palette` 里 `with_mode` 套 `with_mode`
     直接把测试线程锁死（跑了两次 5 分钟被 kill 才发现）。

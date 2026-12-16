@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lumen-core", "crates/lumen-syntax", "crates/lumen-store", "crates/lumen-convert", "crates/lumen-index", "crates/lumen-cli", "crates/lumen-gui", "crates/lumen-spell"]
+members = ["crates/orditex-core", "crates/orditex-syntax", "crates/orditex-store", "crates/orditex-convert", "crates/orditex-index", "crates/orditex-cli", "crates/orditex-gui", "crates/orditex-spell"]
 
 [workspace.package]
 version = "0.1.0"

@@ -65,7 +65,7 @@ function Key-Up([IntPtr]$h,[int]$vk,[int]$scan) {
     [void][E2eWin]::PostMessageW($h,0x0101,[IntPtr]$vk,[IntPtr](0xC0000000 -bor ($scan -shl 16) -bor 1)); Start-Sleep -Milliseconds 60
 }
 
-# ---- WAL 重放：文件字节 + .lumen/wal/<key>.wal 的 start/end/text 拼接 ----
+# ---- WAL 重放：文件字节 + .orditex/wal/<key>.wal 的 start/end/text 拼接 ----
 function Get-Buf([string]$file, [string]$walPath) {
     $b = [IO.File]::ReadAllBytes($file)
     $sb = New-Object System.Collections.Generic.List[byte]

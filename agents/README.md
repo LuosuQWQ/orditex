@@ -5,7 +5,7 @@
 ## 1. 派发结构
 
 ```
-主脑（root，契约 owner，唯一能改 crates/lumen-core 与 docs/contracts）
+主脑（root，契约 owner，唯一能改 crates/orditex-core 与 docs/contracts）
 ├─ P1 缓冲区      （子代理，可自己再派 1–2 个二级子做并行子任务）
 ├─ P2 语法渲染
 ├─ P3 存储

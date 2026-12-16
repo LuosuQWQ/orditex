@@ -1,0 +1,10 @@
+[package]
+name = "orditex-core"
+version.workspace = true
+edition.workspace = true
+description = "orditex 契约层：缓冲区接口 / 文档模型 / 命令表 / 磁盘格式 / 错误码"
+
+[dependencies]
+ropey = "1.6.1"
+serde.workspace = true
+serde_json.workspace = true

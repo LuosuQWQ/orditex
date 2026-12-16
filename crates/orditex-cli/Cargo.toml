@@ -1,0 +1,18 @@
+[package]
+name = "orditex-cli"
+version.workspace = true
+edition.workspace = true
+description = "命令行：命令表全量 / 审计 / watch / 管道"
+
+# 可执行名故意不叫 orditex：避免和 GUI 的 orditex.exe 撞名
+[[bin]]
+name = "orditex-cli"
+path = "src/bin/orditex-cli.rs"
+
+[dependencies]
+orditex-core = { path = "../orditex-core" }
+orditex-store = { path = "../orditex-store" }
+orditex-convert = { path = "../orditex-convert" }
+orditex-index = { path = "../orditex-index" }
+serde.workspace = true
+serde_json.workspace = true

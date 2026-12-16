@@ -58,7 +58,7 @@ markdown 文本（String / Rope）
 保留 egui 做外壳（标题栏/标签/侧栏/对话框），**只把"正文编辑区"换成块级排版引擎**：
 
 ```
-文档 = Vec<Block>                     ← 复用/扩展 lumen-syntax::block（已有 BlockKind/parse）
+文档 = Vec<Block>                     ← 复用/扩展 orditex-syntax::block（已有 BlockKind/parse）
 Block { kind, spans: Vec<InlineSpan>, indent, list_marker }
 InlineSpan { range, style: {bold, italic, code, link, strike} }
       │
@@ -102,13 +102,13 @@ InlineSpan { range, style: {bold, italic, code, link, strike} }
    再把行内排版换成 cosmic-text（3~4 周），最后做块级渲染与 IME 收尾（2 周）。
    —— 这样任何一步停下来都是"可用的更好版本"，不会卡在半年的大重写里。
 2. **不要走 A**：与"全自绘、无系统控件"的产品决定直接冲突，而且包体和内存都要翻倍。
-3. 保留 `lumen-syntax::block`（已有块模型）作为地基，扩展出 `InlineSpan` 与"脏块增量解析"。
+3. 保留 `orditex-syntax::block`（已有块模型）作为地基，扩展出 `InlineSpan` 与"脏块增量解析"。
 4. 排版引擎选 **cosmic-text**（纯 Rust、成熟、已用于 iced/zed 的部分场景）而非 parley
    （parley 更重、和 Fluent 绑定深）；表格/公式按已定产品边界**不做**。
 
 ## 六、如果现在就动手，第一步是什么
 
-1. 给 `lumen-syntax` 加 `InlineSpan` 解析（把现在的"行内标记扫描"从 `editor.rs` 搬过来，纯逻辑、可测）
+1. 给 `orditex-syntax` 加 `InlineSpan` 解析（把现在的"行内标记扫描"从 `editor.rs` 搬过来，纯逻辑、可测）
 2. 在 `editor.rs` 里把"逐行 galley"换成"逐块 galley"，先只支持 段落/标题/引用/列表 四种块
 3. 光标坐标从 `usize（全文字节）` 改成 `(block, offset)`，所有命中测试跟着换
 4. 拿 `work/findings/perf.md` 里的单行 5MB 样本当回归：块级排版后应当不再爆内存

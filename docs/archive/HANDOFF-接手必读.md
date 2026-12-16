@@ -10,7 +10,7 @@
 ## 0. 一句话现状
 
 Windows 单机 Markdown 写作器，8 个 crate、约 4 万行 Rust、**835 个测试全绿**、
-`out\lumen-0.1.0-win64.zip` **4.88 MB**（GUI exe 8.01 MB + CLI 1.97 MB）。
+`out\orditex-0.1.0-win64.zip` **4.88 MB**（GUI exe 8.01 MB + CLI 1.97 MB）。
 
 > **产品边界（2026-12-14 用户拍板）**：只做**纯文本编辑器**。代码块 / 表格 / 公式这三样
 > 富渲染块已经**整体撤掉**（代码、依赖、用例一起删），细节见 `docs/25` 第九节。
@@ -19,12 +19,12 @@ Windows 单机 Markdown 写作器，8 个 crate、约 4 万行 Rust、**835 个�
 ## 1. 怎么跑
 
 ```powershell
-cd C:\Users\26811\lumen            # 本机当前路径（旧机器上是 D:\DeepSeekHarnessWork\projects\lumen）
-cargo build --release -p lumen-gui        # exe：target\release\lumen.exe
+cd C:\Users\26811\orditex            # 本机当前路径（旧机器上是 D:\DeepSeekHarnessWork\projects\orditex）
+cargo build --release -p orditex-gui        # exe：target\release\orditex.exe
 cargo test --workspace                    # 835 项 / 69 个测试二进制，约 60–90 秒
 powershell -ExecutionPolicy Bypass -File scripts\check-invariants.ps1
-.\scripts\package.ps1                     # → out\lumen-0.1.0-win64.zip
-.\out\lumen-0.1.0\lumen.exe --prefs       # 直接开首选项
+.\scripts\package.ps1                     # → out\orditex-0.1.0-win64.zip
+.\out\orditex-0.1.0\orditex.exe --prefs       # 直接开首选项
 ```
 
 **改一处不要立刻跑全套测试 + 打包**（用户明确要求）：攒一批再跑。
@@ -38,13 +38,13 @@ powershell -ExecutionPolicy Bypass -File scripts\check-invariants.ps1
    现状与实测数字见 `docs/25` 8.4（单窗 168 MB / 三窗 504 MB；改前是 252 / 751）。
 2. **C18 PDF 页面位图**：调研已完（`work/pdf-proto/REPORT.md`），实现未做。照报告搬
    `windows 0.58` + `Data_Pdf`，`LoadFromStreamAsync` + `SHCreateMemStream` 路线，BMP 编码、3 页 LRU、
-   单渲染线程；`lumen-convert` 里「没有文字层就报错」要改成「能看不能选」。
+   单渲染线程；`orditex-convert` 里「没有文字层就报错」要改成「能看不能选」。
 3. **表格打磨**：列宽自动重排（B14）、列宽拖拽。
 4. 其余见 `docs/25` 的待办表。
 
 ## 3. 上一轮做完的（都在 `docs/25` 标了 ✅；本轮见第八节）
 
-菜单重组（`lumen | 文件 | 编辑 | 视图`，删帮助、去中英徽章、语言进首选项）、
+菜单重组（`orditex | 文件 | 编辑 | 视图`，删帮助、去中英徽章、语言进首选项）、
 弹层统一风格（无框线 / surface 底 / 右上角 × / 动作是文字+莫兰迪下横条）、
 工具栏（单行，标签栏下方、不越过侧栏；视图可开关；按钮有 tooltip；`←/→` 撤销重做）、
 欢迎页（不显示标签栏与工具栏；可在首选项开关）、
@@ -54,7 +54,7 @@ powershell -ExecutionPolicy Bypass -File scripts\check-invariants.ps1
 docx（导入为 md 可编辑、保存/导出用原 docx 当 reference 模板）、
 标签拖出窗口（轻量方案：存盘/草稿 + 新进程 `--allow-multi`）、
 字体（首选项可选系统字体，CJK 优先微软雅黑）、
-panic 落盘（`%LOCALAPPDATA%\lumen\panic.log`）、
+panic 落盘（`%LOCALAPPDATA%\orditex\panic.log`）、
 换主题不再把窗口缩成 16×16（`set_theme` 只改 DWM 边框色，不重设窗口样式）。
 
 ## 4. 踩过的坑（照着躲）
@@ -71,9 +71,9 @@ panic 落盘（`%LOCALAPPDATA%\lumen\panic.log`）、
 
 ## 5. 工具与配方
 
-- laptop（真机验收）：`C:\Temp\lumen-test\`，配方在 `work/env/laptop/README.md`；
+- laptop（真机验收）：`C:\Temp\orditex-test\`，配方在 `work/env/laptop/README.md`；
   本机起 HTTP：`python -m http.server 8931 --bind 0.0.0.0 --directory <abs target\release>`，
-  laptop：`Invoke-WebRequest http://192.168.5.14:8931/lumen.exe -OutFile ...`。
+  laptop：`Invoke-WebRequest http://192.168.5.14:8931/orditex.exe -OutFile ...`。
 - **所有需要键鼠/抢焦点的验证都在 laptop 上做**，不要动用户的桌面。
 - laptop 上 egui 空闲不重绘，hover 截图不可靠；点击用 `mcp__laptop__hd_click`（会先激活窗口）。
 - DPI：窗口 1280×800 物理、DPI 144（150%）；截图里的坐标 ≈ 物理客户区坐标。

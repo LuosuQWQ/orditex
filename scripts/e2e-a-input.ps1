@@ -43,16 +43,16 @@ function Get-Geom([Parameter(Mandatory)][IntPtr]$Hwnd) {
     [pscustomobject]@{ Title=$sb.ToString(); WinX=$r.Left; WinY=$r.Top; WinW=($r.Right-$r.Left); WinH=($r.Bottom-$r.Top); ClientW=$c.Right; ClientH=$c.Bottom; ClientX=$p.X; ClientY=$p.Y }
 }
 
-# 找到 e2e-a 桌面上的 lumen 主窗口（取面积最大的那个）
-function Find-Lumen {
-    $rows = [E2eWin]::ListWindows("lumen")
-    if ($rows.Count -eq 0) { throw "no lumen window on this desktop" }
+# 找到 e2e-a 桌面上的 orditex 主窗口（取面积最大的那个）
+function Find-Orditex {
+    $rows = [E2eWin]::ListWindows("orditex")
+    if ($rows.Count -eq 0) { throw "no orditex window on this desktop" }
     $best = $null
     foreach ($r in $rows) { if ($null -eq $best -or ($r[4]*$r[5]) -gt ($best[4]*$best[5])) { $best = $r } }
     [IntPtr][int64]$best[0]
 }
-function List-Lumen {
-    foreach ($r in [E2eWin]::ListWindows("lumen")) {
+function List-Orditex {
+    foreach ($r in [E2eWin]::ListWindows("orditex")) {
         "{0} pid={1} rect=({2},{3},{4}x{5}) title='{6}'" -f $r[0],$r[1],$r[2],$r[3],$r[4],$r[5],$r[6]
     }
 }

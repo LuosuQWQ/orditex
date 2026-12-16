@@ -19,12 +19,12 @@
 
 | 命令 | 对应 GUI 动作 | 级 |
 |---|---|---|
-| `lumen doc read <path>` | 打开并查看 | L0 |
-| `lumen doc stat <path>` | 状态栏（字数/行数/编码/换行符） | L0 |
-| `lumen doc patch <path> --range <anchor> --text <s>` | 改一小段 | L1 |
-| `lumen doc insert / delete` | 插入 / 删除 | L1 |
-| `lumen doc write <path> --from <f\|->` | 整篇覆盖 | **L2** |
-| `lumen doc save / save-as / close` | Ctrl+S / 另存为 / 关标签 | L1 |
+| `orditex doc read <path>` | 打开并查看 | L0 |
+| `orditex doc stat <path>` | 状态栏（字数/行数/编码/换行符） | L0 |
+| `orditex doc patch <path> --range <anchor> --text <s>` | 改一小段 | L1 |
+| `orditex doc insert / delete` | 插入 / 删除 | L1 |
+| `orditex doc write <path> --from <f\|->` | 整篇覆盖 | **L2** |
+| `orditex doc save / save-as / close` | Ctrl+S / 另存为 / 关标签 | L1 |
 
 **anchor 三种写法**：
 ```
@@ -37,13 +37,13 @@ byte:1024        字节偏移
 
 | 命令 | 对应 GUI |
 |---|---|
-| `lumen fmt bold/italic/strike/code` | Ctrl+B / I / Shift+X / E |
-| `lumen fmt heading --level 1..6` | Ctrl+1..6 |
-| `lumen fmt list --ordered/--bullet` | Ctrl+Shift+7 / 8 |
-| `lumen fmt quote / codeblock / hr` | Ctrl+Shift+. / C |
-| `lumen fmt link --text --url` | Ctrl+K |
-| `lumen fmt table` | Ctrl+T 浮层（CLI 用 `--rows/--cols` 直接生成） |
-| `lumen fmt clear` | Ctrl+\ |
+| `orditex fmt bold/italic/strike/code` | Ctrl+B / I / Shift+X / E |
+| `orditex fmt heading --level 1..6` | Ctrl+1..6 |
+| `orditex fmt list --ordered/--bullet` | Ctrl+Shift+7 / 8 |
+| `orditex fmt quote / codeblock / hr` | Ctrl+Shift+. / C |
+| `orditex fmt link --text --url` | Ctrl+K |
+| `orditex fmt table` | Ctrl+T 浮层（CLI 用 `--rows/--cols` 直接生成） |
+| `orditex fmt clear` | Ctrl+\ |
 
 这些命令实现的就是"改文本"（插 `**`、加 `# `），和用户按快捷键**走同一条代码路径**。
 
@@ -51,45 +51,45 @@ byte:1024        字节偏移
 
 | 命令 | 对应 GUI 动作 | 级 |
 |---|---|---|
-| `lumen proj new <dir> --name` | 文件 → 新建项目 | L1 |
-| `lumen proj open <dir>` | 打开项目 | L0 |
-| `lumen proj info` | 工程树 + 元数据（`--json`） | L0 |
-| `lumen node create <parent> --title --type doc\|folder` | 侧栏右键 → 新建 | L1 |
-| `lumen node rename / move / reorder` | 内联重命名 / 拖拽 | L1 |
-| `lumen node delete <path>` | 删除（进回收站） | **L2** |
-| `lumen node meta get/set --label --status --synopsis` | 检查器面板 | L1 |
-| `lumen node favorite add/remove` | 收藏 | L1 |
+| `orditex proj new <dir> --name` | 文件 → 新建项目 | L1 |
+| `orditex proj open <dir>` | 打开项目 | L0 |
+| `orditex proj info` | 工程树 + 元数据（`--json`） | L0 |
+| `orditex node create <parent> --title --type doc\|folder` | 侧栏右键 → 新建 | L1 |
+| `orditex node rename / move / reorder` | 内联重命名 / 拖拽 | L1 |
+| `orditex node delete <path>` | 删除（进回收站） | **L2** |
+| `orditex node meta get/set --label --status --synopsis` | 检查器面板 | L1 |
+| `orditex node favorite add/remove` | 收藏 | L1 |
 
 ### 2.4 检索与替换
 
 | 命令 | 对应 GUI | 级 |
 |---|---|---|
-| `lumen search <q> [--root] [--regex] [--context N]` | Ctrl+Shift+F 全库搜索 | L0 |
-| `lumen replace <q> <s> [--dry-run] [--limit]` | Ctrl+H 替换 | **L2**（默认 dry-run） |
+| `orditex search <q> [--root] [--regex] [--context N]` | Ctrl+Shift+F 全库搜索 | L0 |
+| `orditex replace <q> <s> [--dry-run] [--limit]` | Ctrl+H 替换 | **L2**（默认 dry-run） |
 
 ### 2.5 快照
 
 | 命令 | 对应 GUI | 级 |
 |---|---|---|
-| `lumen snapshot create <path> [--label]` | 手动创建快照 | L1 |
-| `lumen snapshot list <path>` | 快照面板 | L0 |
-| `lumen snapshot diff <path> <id>` | 对比视图 | L0 |
-| `lumen snapshot restore <path> <id>` | 恢复 | **L2** |
+| `orditex snapshot create <path> [--label]` | 手动创建快照 | L1 |
+| `orditex snapshot list <path>` | 快照面板 | L0 |
+| `orditex snapshot diff <path> <id>` | 对比视图 | L0 |
+| `orditex snapshot restore <path> <id>` | 恢复 | **L2** |
 
 ### 2.6 导出
 
 | 命令 | 对应 GUI | 级 |
 |---|---|---|
-| `lumen export <path\|proj> --to md\|docx\|html\|plain --out <f>` | 文件 → 导出 | L1 |
-| `lumen export --preset <name>` | 编译预设 | L1 |
+| `orditex export <path\|proj> --to md\|docx\|html\|plain --out <f>` | 文件 → 导出 | L1 |
+| `orditex export --preset <name>` | 编译预设 | L1 |
 
 ### 2.7 与运行中的 GUI 联动
 
 | 命令 | 作用 |
 |---|---|
-| `lumen gui open <path> [--at <anchor>]` | 让已运行的窗口打开该篇并定位到锚点 |
-| `lumen gui status --json` | 当前打开了什么、光标在哪、有没有脏改动 |
-| `lumen watch [--root]` | JSON Lines 流：`{event:"changed", path, hash, ts}` |
+| `orditex gui open <path> [--at <anchor>]` | 让已运行的窗口打开该篇并定位到锚点 |
+| `orditex gui status --json` | 当前打开了什么、光标在哪、有没有脏改动 |
+| `orditex watch [--root]` | JSON Lines 流：`{event:"changed", path, hash, ts}` |
 
 `watch` 是 agent 做"等你改完再继续"的关键——不用轮询。
 
@@ -130,12 +130,12 @@ byte:1024        字节偏移
 | 项 | 原因 |
 |---|---|
 | 窗口/布局/主题/快捷键绑定 | 纯界面，agent 改了只会让用户困惑 |
-| 偏好设置的写 | 同上；只提供 `lumen config get --json` 只读 |
+| 偏好设置的写 | 同上；只提供 `orditex config get --json` 只读 |
 | 焦点、滚动位置、选区 | UI 状态，不是文档状态 |
 
 ## 7. 审计
 
-每次 L1/L2 写操作追加一行到 `.lumen/agent.log`：
+每次 L1/L2 写操作追加一行到 `.orditex/agent.log`：
 
 ```
 2026-12-10T19:30:12Z  patch  docs/第一卷/第一章.md  L12:3-L12:18  a3f2c1d8→9b7e2f01  snapshot=2026-12-10T19:30:12
@@ -145,4 +145,4 @@ byte:1024        字节偏移
 
 ## 8. 待定
 
-- `lumen gui open` 需要 GUI 监听本地端口还是命名管道？建议**命名管道**（Windows 原生，不占端口、不留防火墙提示）。
+- `orditex gui open` 需要 GUI 监听本地端口还是命名管道？建议**命名管道**（Windows 原生，不占端口、不留防火墙提示）。

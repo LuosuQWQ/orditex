@@ -1,10 +1,10 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    lumen 无头 UI 审计 · 一键跑 + 中文摘要。
+    orditex 无头 UI 审计 · 一键跑 + 中文摘要。
 
 .DESCRIPTION
-    跑 crates/lumen-gui/tests/ui_audit.rs（十项审计用例），把输出抓下来，
+    跑 crates/orditex-gui/tests/ui_audit.rs（十项审计用例），把输出抓下来，
     按 FINDING 行统计 P0/P1/P2，打印中文摘要，并把原始输出写到 work\ui-audit\test-output.txt。
 
     **测试红了不是回归**：这些用例是审计断言，红一条就是发现一个问题。
@@ -44,17 +44,17 @@ $outFile = Join-Path $outDir 'test-output.txt'
 if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
 
 # 测试会改主题 / 可能触发 config.save()：这个开关让它别动用户真实的 config.json
-$env:LUMEN_NO_CONFIG_WRITE = '1'
+$env:ORDITEX_NO_CONFIG_WRITE = '1'
 
 Push-Location $root
 try {
     Write-Host ''
-    Write-Host '=== lumen 无头 UI 审计 ===' -ForegroundColor Cyan
+    Write-Host '=== orditex 无头 UI 审计 ===' -ForegroundColor Cyan
     Write-Host ("项目：{0}" -f $root)
     Write-Host '注意：用例红了代表「发现了问题」，不是回归。' -ForegroundColor Yellow
     Write-Host ''
 
-    $cargoArgs = @('test', '-p', 'lumen-gui', '--test', 'ui_audit', '--', '--nocapture', '--test-threads=1')
+    $cargoArgs = @('test', '-p', 'orditex-gui', '--test', 'ui_audit', '--', '--nocapture', '--test-threads=1')
     if ($Only -ne '') { $cargoArgs += $Only }
 
     # cargo 会把警告写到 stderr；`2>&1` 在 PS 5.1 里会变成 ErrorRecord，配上

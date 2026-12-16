@@ -1,13 +1,13 @@
-.lumen/index/
-.lumen/session.json
-.lumen/locks/
-.lumen/wal/
-.lumen/chunks/
-.lumen/snapshots/
+.orditex/index/
+.orditex/session.json
+.orditex/locks/
+.orditex/wal/
+.orditex/chunks/
+.orditex/snapshots/
 work/logs/
 *.log
 out/*.zip
-out/lumen-*/
+out/orditex-*/
 target/
 
 # local evidence / caches (not source)

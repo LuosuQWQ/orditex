@@ -1,10 +1,10 @@
 # F1 / E1 / E3：watch 走原生事件、撤销回干净态复查、快照目录级清理
 
-日期：2026-12-12 · 范围：只动 `crates/lumen-cli`、`crates/lumen-store`
+日期：2026-12-12 · 范围：只动 `crates/orditex-cli`、`crates/orditex-store`
 
 ## F1 `watch` 从轮询换成 ReadDirectoryChangesW
 
-- 文件：`crates/lumen-cli/src/cmds/watch.rs`（整体重写，旧轮询逻辑保留成 `run_poll`）
+- 文件：`crates/orditex-cli/src/cmds/watch.rs`（整体重写，旧轮询逻辑保留成 `run_poll`）
 - 手写 FFI：`CreateFileW`(FILE_LIST_DIRECTORY + FILE_FLAG_BACKUP_SEMANTICS + OVERLAPPED)
   → `ReadDirectoryChangesW` → `WaitForSingleObject` → `GetOverlappedResult` → `CloseHandle`，
   另加 `CreateEventW` / `ResetEvent` / `CancelIo`。`#[link(name="kernel32")]`，没加任何 crate。
@@ -22,18 +22,18 @@
 
 ## E1 撤销回干净态要重新比磁盘
 
-- 新文件：`crates/lumen-store/src/external.rs`，`needs_recheck(...) -> bool`。
+- 新文件：`crates/orditex-store/src/external.rs`，`needs_recheck(...) -> bool`。
 - 语义：只在 `was_dirty && !now_dirty` 那一瞬返回 `saved_stamp != disk_stamp`。
   一直脏、刚变脏都不查（界面本来就写着"有改动"，不存在静默覆盖）。
   `Option` 缺失按保守方向走（宁可多读一次盘）。
 - 6 个单测：磁盘变了→true、没变→false、一直脏→false、刚变脏→false、
   时间戳缺失保守→true、文件消失→true。
 - 接线位置说明：CLI 每次调用都是新进程，没有会话内的 `dirty`，所以这里交付的是可被
-  GUI（`lumen-core::Doc`）直接调用的纯判据，没有硬塞进 `doc.save`。
+  GUI（`orditex-core::Doc`）直接调用的纯判据，没有硬塞进 `doc.save`。
 
 ## E3 快照目录级清理
 
-- `crates/lumen-store/src/snapshot.rs`：新增自由函数 `prune(dir, keep_days, keep_count) -> io::Result<usize>`。
+- `crates/orditex-store/src/snapshot.rs`：新增自由函数 `prune(dir, keep_days, keep_count) -> io::Result<usize>`。
 - 规则：新→旧保留 `keep_count` 个 ∪ 未过 `keep_days` 的；**永远至少留 1 个**；返回删掉的文件数。
 - 按快照 id 分组：`<id>.json` + `<id>.md.lz4` 同生共死，避免"元数据还在、正文没了"的坏快照。
 - 5 个单测（`File::set_modified` 造 mtime，不引 crate）：近期+数量、全过期按数量、
@@ -41,8 +41,8 @@
 
 ## 结果
 
-- `cargo test -p lumen-cli -p lumen-store`：cli **106 通过**（+7，另 +1 ignored 真实事件测试）、
+- `cargo test -p orditex-cli -p orditex-store`：cli **106 通过**（+7，另 +1 ignored 真实事件测试）、
   store **97 通过**（+11），合计 203 通过 / 8 ignored，0 失败。
 - 未跑 `cargo build --release`（会锁 exe）。
-- 顺带观察：本会话期间 `lumen-convert` / `lumen-gui` 有别的写入（另一个 agent 并行），
+- 顺带观察：本会话期间 `orditex-convert` / `orditex-gui` 有别的写入（另一个 agent 并行），
   本次任务没有碰它们。

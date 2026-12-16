@@ -1,0 +1,184 @@
+use std::path::{Path, PathBuf};
+use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+use orditex_core::TextBuffer;
+use orditex_gui::app::OrditexApp;
+use orditex_gui::sidebar::{Mode, RowKind};
+use orditex_gui::theme;
+
+const DT: f64 = 1.0 / 60.0;
+static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn tmpdir(tag: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let d = std::env::temp_dir().join(format!("orditex-filenav-{tag}-{stamp}-{n}"));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+fn rm(d: &Path) { let _ = std::fs::remove_dir_all(d); }
+
+struct H { ctx: egui::Context, app: OrditexApp, t: f64 }
+impl H {
+    fn base() -> Self {
+        let ctx = egui::Context::default();
+        orditex_gui::fonts::install(&ctx);
+        theme::apply(&ctx);
+        let mut app = OrditexApp::new_for_test();
+        app.doc_mut().show_welcome = false;
+        app.sidebar_open = true;
+        Self { ctx, app, t: 0.0 }
+    }
+    fn new_files(root: &Path, opened: &Path) -> Self {
+        let mut h = Self::base();
+        h.app.open_path(opened.to_path_buf());
+        h.app.doc_mut().show_welcome = false;
+        h.app.project = None;
+        h.app.sidebar.mode = Some(Mode::Files);
+        h.app.sidebar.browse = Some(root.to_path_buf());
+        h.app.sidebar.expanded.clear();
+        h.app.sidebar.forward.clear();
+        h.app.sidebar.invalidate();
+        h.settle(12);
+        h
+    }
+    fn new_binder(project: orditex_store::Project) -> Self {
+        let mut h = Self::base();
+        h.app.project = Some(project);
+        h.app.sidebar.mode = Some(Mode::Binder);
+        h.app.sidebar.expanded.clear();
+        h.app.sidebar.invalidate();
+        h.settle(12);
+        h
+    }
+    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))), time: Some(self.t), predicted_dt: DT as f32, modifiers: Modifiers::NONE, events, focused: true, ..Default::default() };
+        let Self { ctx, app, .. } = self;
+        let out = ctx.run(raw, |c| app.ui(c));
+        self.t += DT; out
+    }
+    fn idle(&mut self) -> FullOutput { self.frame(vec![]) }
+    fn settle(&mut self, n: usize) { for _ in 0..n { let _ = self.idle(); } }
+    fn click_at(&mut self, p: Pos2, settle: usize) -> FullOutput {
+        let _ = self.frame(vec![Event::PointerMoved(p)]);
+        let _ = self.frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        let out = self.frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        self.settle(settle);
+        out
+    }
+}
+fn row_center(h: &H, key: &str) -> Pos2 {
+    h.app.sidebar.row_hits.iter().find(|(k, _)| k == key).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("row {key} not painted; have {:?}", h.app.sidebar.row_hits.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()))
+}
+fn keys(h: &H) -> Vec<String> { h.app.sidebar.rows.iter().map(|r| r.key.clone()).collect() }
+
+#[test]
+fn files_single_click_selects_folder_double_click_enters_and_history_roundtrips() {
+    let dir = tmpdir("history");
+    let vol = dir.join("卷");
+    std::fs::create_dir_all(vol.join("子卷")).unwrap();
+    std::fs::write(dir.join("根.md"), "# 根\n").unwrap();
+    std::fs::write(vol.join("内文.md"), "# 内文\n").unwrap();
+    std::fs::write(vol.join("子卷").join("更深.md"), "# 更深\n").unwrap();
+    let root_doc = dir.join("根.md");
+    let mut h = H::new_files(&dir, &root_doc);
+    assert_eq!(keys(&h), vec!["卷", "根.md"], "文件模式只展示当前根一层：文件夹在前、文件在后");
+    let folder = h.app.sidebar.rows.iter().find(|r| r.key == "卷").cloned().unwrap();
+    assert_eq!(folder.kind, RowKind::Folder);
+    assert!(!folder.has_children && !folder.expanded, "文件模式文件夹行不提供内联展开 chevron");
+    let docs_before = h.app.docs.len();
+
+    // 1) 单击文件夹：只选中高亮，不进入、不展开、不重命名、不打开新标签。
+    let p = row_center(&h, "卷");
+    let _ = h.click_at(p, 3);
+    assert_eq!(h.app.sidebar.browse.as_deref(), Some(dir.as_path()), "单击后浏览根仍是原根");
+    assert_eq!(keys(&h), vec!["卷", "根.md"], "单击不内联展开子目录");
+    assert_eq!(h.app.sidebar.selected.as_deref(), Some("卷"), "单击只更新选中高亮");
+    assert!(h.app.sidebar.renaming.is_none(), "单击文件夹不触发重命名");
+    assert!(h.app.sidebar.forward.is_empty());
+    assert_eq!(h.app.docs.len(), docs_before);
+    // 短暂单击后等待超过双击窗口：仍不自动进入。
+    h.settle(38);
+    assert_eq!(h.app.sidebar.browse.as_deref(), Some(dir.as_path()), "一次普通单击永远不算进入目录");
+    assert_eq!(keys(&h), vec!["卷", "根.md"]);
+
+    // 2) 双击文件夹：进入为新的浏览根；旧根入 forward；只展示直接内容；标签/当前文档不受影响。
+    let _ = h.click_at(p, 2);
+    let _ = h.click_at(p, 18);
+    assert_eq!(h.app.sidebar.browse.as_deref(), Some(vol.as_path()), "双击才进入卷目录");
+    assert_eq!(h.app.sidebar.forward, vec![dir.clone()], "旧根压进 forward 供右侧 › 返回");
+    assert_eq!(keys(&h), vec!["子卷", "内文.md"], "进入后只展示卷的直接内容（不显示更深.md）");
+    assert!(h.app.sidebar.renaming.is_none(), "文件模式文件夹双击进入目录而非重命名");
+    assert!(h.app.sidebar.selected.is_none(), "进入新根后清旧根选中");
+    assert_eq!(h.app.docs.len(), docs_before, "进入文件夹不关闭/不新增标签");
+    assert_eq!(h.app.doc().path.as_deref(), Some(root_doc.as_path()), "当前打开文档仍是根.md");
+    assert_eq!(h.app.doc().buffer.slice(0..h.app.doc().buffer.len_bytes()).to_string(), "# 根\n");
+
+    // 3) 左侧 ‹ 返回上级：回原根；再把当前子目录压进 forward。
+    let pr = h.app.sidebar.panel_rect;
+    let hh = theme::TAB_BAR_H;
+    let up = Pos2::new(pr.left() + 6.0 + 9.0, pr.top() + 4.0 + (hh - 8.0) * 0.5);
+    let _ = h.click_at(up, 18);
+    assert_eq!(h.app.sidebar.browse.as_deref(), Some(dir.as_path()), "‹ 返回原根");
+    assert_eq!(keys(&h), vec!["卷", "根.md"]);
+    assert_eq!(h.app.sidebar.forward.last().map(|p| p.as_path()), Some(vol.as_path()), "返回上级把离开的子目录压入 forward");
+
+    // 4) 右侧 › 返回下级：再进卷目录。
+    let down = Pos2::new(pr.right() - 24.0 + 9.0, pr.top() + 4.0 + (hh - 8.0) * 0.5);
+    let _ = h.click_at(down, 18);
+    assert_eq!(h.app.sidebar.browse.as_deref(), Some(vol.as_path()), "› 返回下级重新进入卷");
+    assert_eq!(keys(&h), vec!["子卷", "内文.md"]);
+    assert_eq!(h.app.doc().path.as_deref(), Some(root_doc.as_path()), "目录历史来回切换不关已开标签");
+    rm(&dir);
+}
+
+#[test]
+fn files_triple_click_never_renames_or_reenters_and_single_click_file_still_opens() {
+    let dir = tmpdir("triple");
+    let vol = dir.join("卷");
+    std::fs::create_dir_all(vol.join("子卷")).unwrap();
+    std::fs::write(dir.join("根.md"), "# 根\n").unwrap();
+    std::fs::write(vol.join("内文.md"), "# 内文\n").unwrap();
+    let root_doc = dir.join("根.md");
+    let mut h = H::new_files(&dir, &root_doc);
+    let p = row_center(&h, "卷");
+    // 三击：第一击选中，第二击进入卷，第三击落在卷内第一行（子卷文件夹）——只是新一次单击选中，不再进入/重命名。
+    let _ = h.click_at(p, 2);
+    let _ = h.click_at(p, 10);
+    assert_eq!(h.app.sidebar.browse.as_deref(), Some(vol.as_path()), "第二击进入卷");
+    let _ = h.click_at(p, 10);
+    assert_eq!(h.app.sidebar.browse.as_deref(), Some(vol.as_path()), "第三击不被当成又一次双击/进入");
+    assert!(h.app.sidebar.renaming.is_none(), "三击不触发重命名");
+    assert_eq!(h.app.sidebar.forward, vec![dir.clone()], "三击只进入一次，不重复压历史");
+    assert_eq!(keys(&h), vec!["子卷", "内文.md"]);
+    assert_eq!(h.app.sidebar.selected.as_deref(), Some("子卷"), "第三击按新目录里的普通单击处理");
+    // 单击文件仍按原合理行为打开到标签。
+    let f = row_center(&h, "内文.md");
+    let _ = h.click_at(f, 8);
+    let inside = vol.join("内文.md");
+    assert_eq!(h.app.doc().path.as_deref(), Some(inside.as_path()), "文件模式单击文件仍打开");
+    assert_eq!(h.app.doc().buffer.slice(0..h.app.doc().buffer.len_bytes()).to_string(), "# 内文\n");
+    rm(&dir);
+}
+
+#[test]
+fn binder_single_click_folder_still_expands_and_archive_style_unchanged() {
+    let dir = tmpdir("binder");
+    std::fs::create_dir_all(dir.join("卷")).unwrap();
+    std::fs::write(dir.join("卷").join("章.md"), "# 章\n").unwrap();
+    std::fs::write(dir.join("首.md"), "# 首\n").unwrap();
+    let project = orditex_store::Project::create(&dir, "BinderNav").unwrap();
+    let mut h = H::new_binder(project);
+    assert_eq!(h.app.sidebar.mode(), Mode::Binder);
+    assert_eq!(h.app.sidebar.browse, None);
+    let keys0 = keys(&h);
+    assert!(keys0.iter().any(|k| k == "卷") && keys0.iter().any(|k| k == "首.md"), "{keys0:?}");
+    assert!(!keys0.iter().any(|k| k == "卷/章.md"), "工程 Binder 初始折叠子章");
+    let p = row_center(&h, "卷");
+    let _ = h.click_at(p, 5);
+    let keys1 = keys(&h);
+    assert!(h.app.sidebar.expanded.contains("卷"), "工程 Binder 文件夹仍单击展开");
+    assert!(keys1.iter().any(|k| k == "卷/章.md"), "Binder 单击后显示子章：{keys1:?}");
+    assert!(h.app.sidebar.renaming.is_none());
+    assert_eq!(h.app.sidebar.browse, None, "Binder 操作不改文件浏览器根");
+    rm(&dir);
+}
