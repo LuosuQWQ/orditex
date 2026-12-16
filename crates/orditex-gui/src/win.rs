@@ -145,9 +145,39 @@ pub fn begin_native_move(hwnd: isize) -> bool {
     });
     true
 }
+
 /// 系统双击时间（毫秒）与距离阈值：自绘标题栏用来识别第二击，双击时不重复启动原生移动循环。
 pub fn double_click_ms() -> u64 { let v = unsafe { GetDoubleClickTime() }; if v == 0 { 500 } else { v as u64 } }
 pub fn double_click_distance_px() -> f32 { let x = unsafe { GetSystemMetrics(36) }; if x <= 0 { 6.0 } else { x as f32 } }
+
+/// Move a window without activating it or changing its size (used by the titlebar drag worker).
+pub fn move_window_to(hwnd: isize, x: i32, y: i32) -> bool {
+    if hwnd == 0 { return false; }
+    // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+    unsafe { SetWindowPos(hwnd, 0, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010) != 0 }
+}
+
+/// Frame-independent titlebar dragging. Captures only scalar HWND/cursor coordinates; the worker never
+/// touches app state. Each poll moves the window to (current global cursor - press offset), so temporary
+/// scheduling delays catch up instead of losing motion. Exits when the left button is released.
+pub fn begin_cursor_drag(hwnd: isize) -> bool {
+    if hwnd == 0 { return false; }
+    let (Some((cx, cy, down)), Some((wx, wy, _, _))) = (cursor_screen_points(1.0), window_rect(hwnd)) else { return false; };
+    if !down { return false; }
+    let (sx, sy) = (cx.round() as i32, cy.round() as i32);
+    std::thread::Builder::new().name("orditex-titlebar-drag".into()).spawn(move || {
+        loop {
+            let (cx, cy, down) = match cursor_screen_points(1.0) { Some(v) => v, None => break };
+            if !down { break; }
+            let nx = wx + (cx.round() as i32 - sx);
+            let ny = wy + (cy.round() as i32 - sy);
+            if let Some((l, t, _, _)) = window_rect(hwnd) {
+                if l != nx || t != ny { let _ = move_window_to(hwnd, nx, ny); }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    }).is_ok()
+}
 
 pub fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
     if hwnd == 0 {

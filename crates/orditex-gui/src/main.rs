@@ -73,6 +73,17 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([min.0.min(w), min.1.min(h)])
             .with_icon(std::sync::Arc::new(app_window_icon()))
             .with_title("Orditex"),
+        // NVIDIA's desktop OpenGL path on Windows can stall frame presentation/input for ~1s (especially
+        // Optimus high-performance GPU and throttled processes). Use DirectX 12 through wgpu instead, with a
+        // single queued frame and uncapped present to keep clicks and titlebar dragging responsive.
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            supported_backends: eframe::wgpu::Backends::DX12,
+            present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
+            desired_maximum_frame_latency: Some(1),
+            power_preference: eframe::wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        },
         ..Default::default()
     };
 

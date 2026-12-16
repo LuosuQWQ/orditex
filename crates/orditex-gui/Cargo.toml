@@ -22,7 +22,9 @@ orditex-syntax = { path = "../orditex-syntax" }
 orditex-store = { path = "../orditex-store" }
 orditex-convert = { path = "../orditex-convert" }
 egui.workspace = true
-eframe.workspace = true
+eframe = { workspace = true, default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
+# egui-wgpu 0.29 enables only wgsl by default; Windows needs an explicit native backend.
+wgpu = { version = "22.1", default-features = false, features = ["wgsl", "dx12"] }
 rfd.workspace = true
 # 给 rfd::FileDialog 设 owner（UI-GAP-4）：只用来包一个 Win32 HWND
 raw-window-handle = "0.6"
