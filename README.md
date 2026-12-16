@@ -44,12 +44,9 @@ Binder、正文、原生标题栏与底栏统计在同一张纸上。行内标�
 
 > 截图来自实际运行的 Orditex，示例小说《山海邮局》为演示虚构内容。
 
-> [!CAUTION]
-> **审计整改中：当前 `v0.1.0` 构建仅作内部评估，请勿用于正式发布或不可替代的数据。** 独立审计发现了数据清空与恢复安全问题；修复、回归测试与重新签名构建完成前，下方下载不代表稳定版。详见 [审计发现](work/results/independent-audit-2026-12-16.md)。
-
 ## 下载
 
-**审计候选（请勿正式使用）：[v0.1.0 · orditex-0.1.0-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.1.0/orditex-0.1.0-win64.zip)**（约 4.53 MB）
+**最新正式版：[v0.1.0 · orditex-0.1.0-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.1.0/orditex-0.1.0-win64.zip)**（约 4.58 MB）
 
 | 平台 | 运行要求 | 包内容 |
 |---|---|---|
@@ -63,9 +60,9 @@ Binder、正文、原生标题栏与底栏统计在同一张纸上。行内标�
 
 校验（SHA-256）：
 
-- `orditex-0.1.0-win64.zip`：`D27190D9261CEDAAC5A27FFDD4A9C519A4B34055BAC3C5D3583215B2D1217FEC`
-- `orditex.exe`: `6B88D5BE9928AC0FD339E1049BA40D68C4A00200A89D2C9BA646776E95E974AB`
-- `orditex-cli.exe`: `C1BE52709AFB9B94ADB8255A7CC79FFCA25D85FF056A29ACEAC5244A631B4DCE`
+- `orditex-0.1.0-win64.zip`：`9FC687C931C36DBF53B2CA5CB43581437DE5E17CD385203E2E4C0C10490BEBDF`
+- `orditex.exe`: `BA818BC6FE10E53DDA472C3B8B193650E1B9CF58A3A840982090FC924AB54396`
+- `orditex-cli.exe`: `5E47306848A584C2444401D1BEB34432EA111B535ABD24673424984294BA6779`
 
 当前构建**没有代码签名**。从网络下载后 Windows SmartScreen 可能提示未知发布者；确认来源与哈希后选择「更多信息 - 仍要运行」。仓库 Release 附件是官方来源。
 
@@ -153,7 +150,7 @@ cargo build --release -p orditex-gui -p orditex-cli
 .\scripts\package.ps1       # 生成 out\orditex-0.1.0-win64.zip（只含两个 exe）
 ```
 
-当前构建配置为 release 小体积优化：`opt-level = "z"`、fat LTO、单 codegen unit、`panic = "abort"`、strip symbols。主程序约 6.3 MiB，已内嵌词典。
+当前构建配置为 release 小体积优化：`opt-level = "z"`、fat LTO、单 codegen unit、`panic = "abort"`、strip symbols。主程序约 6.38 MiB，已内嵌词典。
 
 ## 仓库结构
 
@@ -184,6 +181,7 @@ cargo build --release -p orditex-gui -p orditex-cli
 - 工程模式是 Orditex 自己的原生格式；其他写作软件（如 Scrivener）的工程需要先转换为 Orditex 工程。
 - 文件夹模式的卡片只支持进入浏览，不支持把文档拖到文件夹卡上移动；跨目录移动请用侧栏。
 - 「清空用户数据」是强操作，只清理当前程序已知的位置，不扫描全盘孤立工程；执行前请备份。
+- 审计整改版修复了清空数据的重解析点越界删除、失败状态保留、WAL 损坏/空恢复/编码保护、退出确认、拼接保存与部分窗口和输入边界。跨多个来源文件或归档删除中途断电/强杀仍不保证全局事务；可编辑的脏拼接预览不自动持久化，请及时 Ctrl+S，重要工程先备份。
 - 历史 `.lumen` 数据目录和旧格式工程不会自动迁移。
 
 ---
