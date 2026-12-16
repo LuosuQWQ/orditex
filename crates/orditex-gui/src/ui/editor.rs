@@ -497,6 +497,7 @@ fn build_wrap_cache(
     emph: &EmphChain,
     image_edit_line: usize,
     height_of: &dyn Fn(usize, &str) -> f32,
+    px_wrap: Option<(&dyn Fn(usize, char) -> f32, f32)>,
 ) -> WrapCacheData {
     let n = lines.len();
     let mut before: Vec<u32> = Vec::with_capacity(n + 1);
@@ -563,7 +564,12 @@ fn build_wrap_cache(
         let hide = mode.line_hidden(cursor_line == Some(i));
         let in_fence = fences.get(i).copied().unwrap_or(false);
         // 带跨行状态：不然隐藏档下「跨行粗体」那两行的列宽会和实际画出来的字对不上
-        let (rs, _map) = layout_line_link(lines[i], 0, hide, in_fence, cols, emph.link(i));
+        let (rs, _map) = if let Some((measure_line, max_w)) = px_wrap {
+            // Measured metrics of this logical line's actual font/size (headings larger; code/normal body otherwise).
+            orditex_syntax::layout_line_measured(lines[i], 0, hide, in_fence, emph.link(i), max_w, &|ch| measure_line(i, ch))
+        } else {
+            layout_line_link(lines[i], 0, hide, in_fence, cols, emph.link(i))
+        };
         let mut v: Vec<(u32, u32)> = Vec::with_capacity(rs.len());
         for r in &rs {
             v.push((r.col_start as u32, r.col_end as u32));
@@ -1008,6 +1014,19 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             ctx_h.fonts(|f| f.row_height(&fid)) * LINE_SPACING
         }
     };
+    // Actual rendered advances for this line's font size. Add 0.75px safety per glyph for shaping/rounding;
+    // the right gutter itself already clears the scrollbar.
+    let measure_line_char = |li: usize, ch: char| -> f32 {
+        let in_fence = fences.get(li).copied().unwrap_or(false);
+        let fid = font_for_size(size_for_line(lines[li], in_fence, zoom), ppp);
+        let regular = ui.ctx().fonts(|f| f.layout_no_wrap(ch.to_string(), fid.clone(), theme::ink()).size().x);
+        let strong = if has_bold_font {
+            let mut bf = fid; bf.family = egui::FontFamily::Name("bold".into());
+            ui.ctx().fonts(|f| f.layout_no_wrap(ch.to_string(), bf, theme::ink()).size().x)
+        } else { regular };
+        regular.max(strong) + 0.75
+    };
+    let px_wrap_on = wrap_on && cols > 0;
     let mut cache_guard = WRAP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let slot = match cache_guard.iter().position(|c| c.key == key) {
         Some(i) => i,
@@ -1022,6 +1041,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 &emph_chain,
                 image_edit_line,
                 &height_of,
+                if px_wrap_on { Some((&measure_line_char, avail_w - 0.5)) } else { None },
             );
             if cache_guard.len() >= WRAP_SLOTS {
                 cache_guard.remove(0); // 最老的那格

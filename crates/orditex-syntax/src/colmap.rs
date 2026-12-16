@@ -108,6 +108,27 @@ impl ColMap {
         Self { cells, len_bytes: line.len(), width: col }
     }
 
+    /// Pixel-measured greedy wrapping over visible rendered cells. Returns (col_start, col_end, byte_start, byte_end)
+    /// in original line coordinates, matching `Row` boundaries used by the editor paint/hit paths.
+    pub fn measured_rows(&self, line: &str, max_width: f32, measure: &dyn Fn(char) -> f32) -> Vec<(usize, usize, usize, usize)> {
+        if self.cells.is_empty() { return vec![(0, 0, 0, line.len())]; }
+        let mut out = Vec::new();
+        let mut start_idx = 0usize;
+        let mut width = 0.0f32;
+        for (i, cell) in self.cells.iter().enumerate() {
+            let ch = cell.subst.unwrap_or_else(|| line[cell.byte..].chars().next().unwrap_or(' '));
+            let cw = measure(ch).max(0.0);
+            if i > start_idx && width + cw > max_width {
+                out.push((self.cells[start_idx].col, cell.col, self.cells[start_idx].byte, cell.byte));
+                start_idx = i;
+                width = 0.0;
+            }
+            width += cw;
+        }
+        out.push((self.cells[start_idx].col, self.width, self.cells[start_idx].byte, line.len()));
+        out
+    }
+
     pub fn width(&self) -> usize {
         self.width
     }

@@ -780,6 +780,9 @@ fn dragging_editor_scrollbar_into_text_scrolls_without_changing_cursor_or_select
 #[test]
 fn wrapped_editor_text_keeps_clear_right_padding_before_border_and_scrollbar() {
     let mut h = H::new_editing();
+    // Reproduce the reported proportional pairing: Song-style CJK (STSong) + Times New Roman Latin.
+    let (song, times) = (std::path::Path::new(r"C:\Windows\Fonts\STSONG.TTF"), std::path::Path::new(r"C:\Windows\Fonts\times.ttf"));
+    if song.is_file() && times.is_file() { orditex_gui::fonts::install_tuned(&h.ctx, Some(song), Some(times), true); let _ = h.idle(); }
     let paragraph = "雨夜的灯下，她把信纸慢慢折好，又在封口处画了一只小船。海风从窗缝里钻进来，钟声走过长街，故事仍在一行一行继续。";
     let long = format!("# 长街来信\n\n{}\n\n{}", paragraph.repeat(7), paragraph.repeat(5));
     h.app.doc_mut().buffer = DocBuffer::from_text(long);

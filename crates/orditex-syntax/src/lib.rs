@@ -23,7 +23,7 @@ pub mod span;
 
 pub use colmap::ColMap;
 pub use emph::{EmphChain, EmphLink, Mark};
-pub use layout::{hit_test, layout, Row};
+pub use layout::{hit_test, layout, layout_line_measured, Row};
 pub use segments::{render_segments, render_segments_link, render_to_src_byte, src_to_render_byte, Role, Seg};
 pub use span::{heading_level, line_spans, line_spans_link, Span, SpanKind};
 

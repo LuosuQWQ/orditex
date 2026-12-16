@@ -65,6 +65,30 @@ pub fn layout_line_link(
     (rows, map)
 }
 
+/// Pixel-based soft wrapping for the editor: same syntax rendering/ColMap as `layout_line_link`, but break
+/// positions are chosen by measured rendered glyph advances rather than a fixed ASCII column width. This keeps
+/// proportional Latin + proportional CJK fonts inside the available width instead of accumulating overflow.
+pub fn layout_line_measured(
+    line: &str,
+    line_byte: usize,
+    hide_markers: bool,
+    in_fence: bool,
+    link: EmphLink,
+    max_width: f32,
+    measure: &dyn Fn(char) -> f32,
+) -> (Vec<Row>, ColMap) {
+    let (text, map) = render_line_link(line, hide_markers, in_fence, link);
+    if !(max_width.is_finite() && max_width > 1.0) {
+        return (vec![Row { line_byte, col_start: 0, col_end: map.width(), byte_start: 0, byte_end: line.len(), text }], map);
+    }
+    let ranges = map.measured_rows(line, max_width, measure);
+    let rows = ranges.into_iter().map(|(cs, ce, bs, be)| Row {
+        line_byte, col_start: cs, col_end: ce, byte_start: bs, byte_end: be,
+        text: line.get(bs..be).unwrap_or("").to_string(),
+    }).collect();
+    (rows, map)
+}
+
 /// 命中测试：给定软换行后的行索引与段内显示列，返回源码字节。
 ///
 /// 注意：`Row.text` 在隐藏档下可能被换过字符（列表排头 `- ` → `• `，两字符等宽），
