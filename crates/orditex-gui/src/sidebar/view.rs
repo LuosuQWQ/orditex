@@ -462,6 +462,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     // A：文件模式文件夹「单击只选中、双击才进入目录」。工程 Binder 不设置这两个变量，仍按原逻辑展开/双击重命名。
     let mut file_select_only: Option<String> = None;
     let mut enter_file_dir: Option<Row> = None;
+    let mut open_in_new_tab: Option<String> = None;
     let file_browser = app.sidebar.mode() == Mode::Files;
 
     for i in first..last {
@@ -895,8 +896,15 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             enter_file_dir = Some(row.clone());
             continue;
         }
-        if is_double && matches!(row.kind, RowKind::Doc | RowKind::Folder) {
-            // 工程 Binder 的文件夹/文档（以及文件模式的文档）双击：沿用原重命名行为，不顺手打开文档。
+        if is_double && matches!(row.kind, RowKind::Doc | RowKind::External) {
+            // 双击文档 = 在新标签中打开；单击只是导航（见下方 open_row_in_current_tab）。重命名走 F2/右键。
+            app.sidebar.last_click_at = -10.0;
+            app.sidebar.last_click_key.clear();
+            open_in_new_tab = Some(row.key.clone());
+            continue;
+        }
+        if is_double && row.kind == RowKind::Folder {
+            // 工程 Binder 的文件夹沿用原双击重命名；文件模式文件夹已在上面优先解释为进入目录/工程切换。
             let name = row.title.clone();
             app.sidebar.renaming = Some((row.key.clone(), name));
             app.sidebar.rename_blurred = false;
@@ -1051,6 +1059,10 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     if let Some(row) = enter_file_dir {
         enter_file_directory(app, &row);
     }
+    if let Some(k) = open_in_new_tab {
+        app.sidebar.selected = Some(k.clone());
+        open_row_in_new_tab(app, &k);
+    }
     if let Some(k) = toggled {
         // 折叠/展开视为离开预览上下文：脏则先问；取消时保持原展开态与预览。
         if app.stitch_try_leave(crate::stitch::StitchPending::ToggleFolder(k.clone())) {
@@ -1144,7 +1156,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             // 取消（返回 false）时既不打开目标，也不改当前活动标签/sidebar.selected。
             if app.stitch_try_leave(crate::stitch::StitchPending::OpenRow(k.clone())) {
                 app.sidebar.selected = Some(k.clone());
-                open_row(app, &k);
+                open_row_in_current_tab(app, &k);
             } else {
                 // 已弹离开提示：别让取消后紧接着的再次点击被误判成双击重命名。
                 app.sidebar.last_click_at = -10.0;
@@ -1395,6 +1407,15 @@ pub fn enter_file_directory(app: &mut OrditexApp, row: &Row) {
         app.last_error = Some(format!("文件夹不在了：{}", dest.display()));
         return;
     }
+    // 文件浏览器双击一个 Orditex 原生工程目录：直接在当前窗口切到工程模式（保留窗口尺寸/位置），
+    // 不把它当普通目录下钻，也不等点里面的 md 才另开一个工程窗口。
+    if dest.join(".orditex").join("project.json").is_file() {
+        app.sidebar.last_click_at = -10.0;
+        app.sidebar.last_click_key.clear();
+        app.sidebar.selected = None;
+        app.open_folder_path(&dest);
+        return;
+    }
     let old_root = app.sidebar.browse.clone().or_else(|| app.sidebar_root());
     if let Some(old) = old_root {
         if old != dest {
@@ -1412,8 +1433,21 @@ pub fn enter_file_directory(app: &mut OrditexApp, row: &Row) {
     app.sidebar.invalidate();
 }
 
-/// 打开一行：文档进标签，文件夹就展开
-pub fn open_row(app: &mut OrditexApp, key: &str) {
+/// Backup of the clean document displaced by a single-click navigation; restored if the second click makes a double-click.
+pub struct SidebarNavSwap {
+    pub key: String,
+    pub path: std::path::PathBuf,
+    pub old: crate::app::Document,
+}
+
+/// 打开一行：文档进标签，文件夹就展开。
+/// 兼容旧调用：默认在新标签打开（等价双击）。单击导航走 `open_row_in_current_tab`。
+pub fn open_row(app: &mut OrditexApp, key: &str) { open_row_in_new_tab(app, key); }
+/// 双击文档 / 右键「在新标签中打开」：不替换当前标签；已打开同路径则聚焦已有标签。
+pub fn open_row_in_new_tab(app: &mut OrditexApp, key: &str) { open_row_with_policy(app, key, true); }
+/// 单击侧栏文档：若已打开则切到那个标签；否则复用当前活动标签（当前有未保存改动/拼接预览时保护性新开标签）。
+pub fn open_row_in_current_tab(app: &mut OrditexApp, key: &str) { open_row_with_policy(app, key, false); }
+fn open_row_with_policy(app: &mut OrditexApp, key: &str, force_new_tab: bool) {
     let row = app.sidebar.rows.iter().find(|r| r.key == key).cloned();
     if std::env::var("ORDITEX_SIDEBAR_LOG").is_ok() {
         use std::io::Write;
@@ -1474,8 +1508,24 @@ pub fn open_row(app: &mut OrditexApp, key: &str) {
                     let _ = writeln!(f, "  abs={} exists={} loaded={}", abs.display(), abs.exists(), loaded.is_some());
                 }
             }
+            // First click of a double-click already navigated by reusing the current tab.
+            // On the second click restore the displaced clean document, then open the target as a new tab.
+            if force_new_tab {
+                if let Some(b) = app.sidebar_nav_swap.take() {
+                    let same_target = b.key == key && b.path == abs;
+                    let target_slot = if same_target { app.docs.iter().position(|d| d.path.as_deref() == Some(abs.as_path())) } else { None };
+                    if let Some(i) = target_slot {
+                        if app.docs.get(i).map(|d| d.serial != b.old.serial).unwrap_or(false) {
+                            app.docs[i] = b.old;
+                        } else {
+                            app.sidebar_nav_swap = Some(b);
+                        }
+                    }
+                }
+            }
             // 已经开着就切过去，别再压一个重复标签（e2e-b / hv2 都报过）
             if let Some(i) = app.docs.iter().position(|d| d.path.as_deref() == Some(abs.as_path())) {
+                app.sidebar_nav_swap = None;
                 app.active = i;
                 return;
             }
@@ -1494,8 +1544,21 @@ pub fn open_row(app: &mut OrditexApp, key: &str) {
                         }
                     }
                 }
-                app.docs.push(doc);
-                app.active = app.docs.len() - 1;
+                let active = app.active.min(app.docs.len().saturating_sub(1));
+                let can_reuse = !force_new_tab
+                    && app.docs.get(active).map(|d| !d.dirty && d.stitch.is_none()).unwrap_or(false);
+                if can_reuse {
+                    // Reuse current slot without increasing tab count; keep old doc for possible second click.
+                    let old = std::mem::replace(&mut app.docs[active], doc);
+                    app.sidebar_nav_swap = Some(SidebarNavSwap { key: key.to_string(), path: abs.clone(), old });
+                    app.active = active;
+                } else {
+                    // Dirty current document or forced new tab: never discard it; open another tab.
+                    app.sidebar_nav_swap = None;
+                    app.docs.push(doc);
+                    app.active = app.docs.len() - 1;
+                }
+                app.sidebar.selected = Some(key.to_string());
             }
         }
         _ => {}

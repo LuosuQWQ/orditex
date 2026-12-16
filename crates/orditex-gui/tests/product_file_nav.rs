@@ -182,3 +182,126 @@ fn binder_single_click_folder_still_expands_and_archive_style_unchanged() {
     assert_eq!(h.app.sidebar.browse, None, "Binder 操作不改文件浏览器根");
     rm(&dir);
 }
+
+// ============================================================ 侧栏导航语义：单击复用/切已有、标签；双击新标签；工程目录双击切模式
+static NAV_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn nav_tmp(tag: &str) -> PathBuf {
+    let n = NAV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("orditex-sidebar-nav-{tag}-{}", std::process::id())).join(n.to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+fn has_resize(out: &FullOutput) -> bool {
+    out.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))))
+}
+
+#[test]
+fn files_double_click_native_project_directory_switches_same_window_to_project_mode_without_resize() {
+    let parent = nav_tmp("project-switch");
+    let proj_root = parent.join("山海长篇.orditex");
+    let _p = orditex_store::Project::create(&proj_root, "山海长篇").unwrap();
+    let first = proj_root.join("首章.md");
+    std::fs::write(&first, "# 首章\n\n工程正文\n").unwrap();
+    let outside = parent.join("随笔.md");
+    std::fs::write(&outside, "# 随笔\n\n文件模式正文\n").unwrap();
+    let mut h = H::new_files(&parent, &outside);
+    assert!(h.app.project.is_none() && h.app.sidebar.mode() == Mode::Files);
+    let key = h.app.sidebar.rows.iter().find(|r| r.kind == RowKind::Folder && r.path.as_deref() == Some(proj_root.as_path())).map(|r| r.key.clone()).expect("files browser must list native project directory");
+    let p = row_center(&h, &key);
+    let first_click = h.click_at(p, 2);
+    assert!(h.app.project.is_none(), "one click only selects folder");
+    assert!(!has_resize(&first_click));
+    let second_click = h.click_at(p, 18);
+    assert!(h.app.project.is_some(), "double-click must enter project mode directly");
+    assert_eq!(h.app.project.as_ref().unwrap().root(), proj_root.as_path());
+    assert_eq!(h.app.sidebar.mode(), Mode::Binder);
+    assert!(h.app.spawned_mode_windows.is_empty(), "must not spawn another window");
+    assert_eq!(h.app.doc().path.as_deref(), Some(first.as_path()), "project first doc becomes active in the same window");
+    assert!(!has_resize(&second_click), "switching mode must keep the current window size");
+    rm(&parent);
+}
+#[test]
+fn binder_single_click_reuses_current_tab_double_click_new_tab_and_menu_action_opens_new_tab() {
+    use orditex_gui::sidebar::actions::{run_menu_action, MenuAction};
+    let dir = nav_tmp("binder-nav");
+    for (name, body) in [("甲.md", "# 甲\n\nAAAA\n"), ("乙.md", "# 乙\n\nBBBB\n"), ("丙.md", "# 丙\n\nCCCC\n"), ("丁.md", "# 丁\n\nDDDD\n"), ("戊.md", "# 戊\n\nEEEE\n")] { std::fs::write(dir.join(name), body).unwrap(); }
+    let project = orditex_store::Project::create(&dir, "侧栏导航").unwrap();
+    let mut h = H::new_binder(project);
+    orditex_gui::sidebar::view::open_row(&mut h.app, "甲.md"); h.settle(3);
+    let base = h.app.docs.len();
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("甲.md").as_path()));
+    // Single click on an unopened clean doc reuses the current tab (no new tab).
+    let _ = h.click_at(row_center(&h, "乙.md"), 8);
+    assert_eq!(h.app.docs.len(), base, "single click must not add a tab");
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("乙.md").as_path()));
+    assert!(h.app.doc().buffer.slice(0..h.app.doc().buffer.len_bytes()).to_string().contains("BBBB"));
+    assert!(h.app.sidebar_nav_swap.is_some());
+    // Another single click replaces the current tab again; still only the original number of tabs.
+    let _ = h.click_at(row_center(&h, "丙.md"), 8);
+    assert_eq!(h.app.docs.len(), base);
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("丙.md").as_path()));
+    // Double-click an unopened doc: old clean current tab is restored, target opens as an ADDITIONAL tab.
+    let p = row_center(&h, "丁.md");
+    let _ = h.click_at(p, 2);
+    let _ = h.click_at(p, 8);
+    assert_eq!(h.app.docs.len(), base + 1, "double click must open one new tab");
+    let paths: Vec<_> = h.app.docs.iter().filter_map(|d| d.path.clone()).collect();
+    assert!(paths.iter().any(|p| p == &dir.join("丙.md")), "old clean doc must survive double-click: {paths:?}");
+    assert!(paths.iter().any(|p| p == &dir.join("丁.md")), "double-click target open: {paths:?}");
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("丁.md").as_path()));
+    // Right-click action "Open in new tab" creates a new tab and leaves existing tabs untouched.
+    run_menu_action(&mut h.app, "戊.md", MenuAction::OpenInNewTab, h.t + 1.0); h.settle(3);
+    assert_eq!(h.app.docs.len(), base + 2);
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("戊.md").as_path()));
+    assert_eq!(MenuAction::OpenInNewTab.label(true), "在新标签中打开");
+    assert_eq!(MenuAction::OpenInNewTab.label(false), "Open in new tab");
+    rm(&dir);
+}
+
+#[test]
+fn single_click_on_already_open_doc_switches_existing_tab_and_dirty_current_is_never_lost() {
+    let dir = nav_tmp("open-tab");
+    for (name, body) in [("甲.md", "# 甲\n\nAAAA\n"), ("乙.md", "# 乙\n\nBBBB\n"), ("丙.md", "# 丙\n\nCCCC\n")] { std::fs::write(dir.join(name), body).unwrap(); }
+    let project = orditex_store::Project::create(&dir, "已有标签").unwrap();
+    let mut h = H::new_binder(project);
+    orditex_gui::sidebar::view::open_row(&mut h.app, "甲.md");
+    orditex_gui::sidebar::view::open_row(&mut h.app, "乙.md"); h.settle(3);
+    let n = h.app.docs.len();
+    let idx_b = h.app.docs.iter().position(|d| d.path.as_deref() == Some(dir.join("乙.md").as_path())).unwrap();
+    assert_eq!(h.app.active, idx_b, "second open is active");
+    // Single-click the already-open 甲 tab: simply focus it; no count change, no duplicate.
+    let _ = h.click_at(row_center(&h, "甲.md"), 8);
+    assert_eq!(h.app.docs.len(), n);
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("甲.md").as_path()));
+    assert_eq!(h.app.docs.iter().filter(|d| d.path.as_deref() == Some(dir.join("甲.md").as_path())).count(), 1);
+    // Dirty current doc: navigating keeps it intact and uses a new tab as a safety fallback.
+    h.app.doc_mut().dirty = true;
+    let _ = h.click_at(row_center(&h, "丙.md"), 8);
+    assert_eq!(h.app.docs.len(), n + 1, "dirty current must be preserved in its tab");
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("丙.md").as_path()));
+    let a = h.app.docs.iter().find(|d| d.path.as_deref() == Some(dir.join("甲.md").as_path())).unwrap();
+    assert!(a.dirty, "dirty old document remains recoverable");
+    assert!(a.buffer.slice(0..a.buffer.len_bytes()).to_string().contains("AAAA"));
+    rm(&dir);
+}
+
+#[test]
+fn files_mode_single_click_reuses_tab_and_double_click_adds_tab() {
+    let dir = nav_tmp("files-nav");
+    for (name, body) in [("甲.md", "# 甲\n\nAAAA\n"), ("乙.md", "# 乙\n\nBBBB\n"), ("丙.md", "# 丙\n\nCCCC\n")] { std::fs::write(dir.join(name), body).unwrap(); }
+    let opened = dir.join("甲.md");
+    let mut h = H::new_files(&dir, &opened);
+    let base = h.app.docs.len();
+    let _ = h.click_at(row_center(&h, "乙.md"), 8);
+    assert_eq!(h.app.docs.len(), base, "files-mode single click reuses current tab");
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("乙.md").as_path()));
+    let p = row_center(&h, "丙.md");
+    let _ = h.click_at(p, 2);
+    let _ = h.click_at(p, 8);
+    assert_eq!(h.app.docs.len(), base + 1, "files-mode double click opens new tab");
+    let paths: Vec<_> = h.app.docs.iter().filter_map(|d| d.path.clone()).collect();
+    assert!(paths.iter().any(|p| p == &dir.join("乙.md")), "previous clean doc survives: {paths:?}");
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("丙.md").as_path()));
+    rm(&dir);
+}

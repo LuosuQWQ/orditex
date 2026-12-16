@@ -400,7 +400,7 @@ fn inspector_entry_moves_to_sidebar_document_menu_and_shortcut_remains_hidden_di
         assert_eq!(Sm::OpenInspector.label(true), "检查器…");
         assert_eq!(Sm::OpenInspector.label(false), "Inspector…");
     }
-    assert_eq!(menu_for(&row, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![Sm::Open, Sm::Rename, Sm::OpenInspector, Sm::Archive, Sm::Lock]);
+    assert_eq!(menu_for(&row, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![Sm::Open, Sm::OpenInNewTab, Sm::Rename, Sm::OpenInspector, Sm::Archive, Sm::Lock]);
     // 真动作：右键入口 → 打开该文档并打开现有检查器浮层，表单真的画出。
     h.app.inspector_open = false;
     run_menu_action(&mut h.app, &row.key, Sm::OpenInspector, h.t);

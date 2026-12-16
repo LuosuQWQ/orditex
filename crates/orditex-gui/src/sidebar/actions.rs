@@ -1065,6 +1065,7 @@ pub fn delete_archive(app: &mut OrditexApp, now: f64) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     Open,
+    OpenInNewTab,
     Rename,
     NewFile,
     NewFolder,
@@ -1085,6 +1086,8 @@ impl MenuAction {
         match (self, zh) {
             (MenuAction::Open, true) => "打开",
             (MenuAction::Open, false) => "Open",
+            (MenuAction::OpenInNewTab, true) => "在新标签中打开",
+            (MenuAction::OpenInNewTab, false) => "Open in new tab",
             (MenuAction::Rename, true) => "重命名",
             (MenuAction::Rename, false) => "Rename",
             (MenuAction::NewFile, true) => "新建文件",
@@ -1134,17 +1137,21 @@ pub fn menu_for(row: &Row, project_mode: bool) -> Vec<MenuItem> {
             RowKind::Archive => vec![MenuItem { action: MenuAction::ClearArchive, enabled: true }],
             // 归档中的文档：可还原、可检查、可右键真正删除。
             RowKind::Doc if row.archived => vec![
+                MenuItem { action: MenuAction::Open, enabled: true },
+                MenuItem { action: MenuAction::OpenInNewTab, enabled: true },
                 MenuItem { action: MenuAction::RestoreArchive, enabled: true },
                 inspect,
                 MenuItem { action: MenuAction::Delete, enabled: true },
             ],
             RowKind::Doc if row.locked => vec![
                 MenuItem { action: MenuAction::Open, enabled: true },
+                MenuItem { action: MenuAction::OpenInNewTab, enabled: true },
                 inspect,
                 MenuItem { action: MenuAction::Unlock, enabled: true },
             ],
             RowKind::Doc => vec![
                 MenuItem { action: MenuAction::Open, enabled: true },
+                MenuItem { action: MenuAction::OpenInNewTab, enabled: true },
                 MenuItem { action: MenuAction::Rename, enabled: true },
                 inspect,
                 MenuItem { action: MenuAction::Archive, enabled: true },
@@ -1161,6 +1168,7 @@ pub fn menu_for(row: &Row, project_mode: bool) -> Vec<MenuItem> {
     } else if matches!(row.kind, RowKind::Doc | RowKind::External) {
         vec![
             MenuItem { action: MenuAction::Open, enabled: true },
+            MenuItem { action: MenuAction::OpenInNewTab, enabled: true },
             MenuItem { action: MenuAction::Rename, enabled: true },
             inspect,
             MenuItem { action: MenuAction::Delete, enabled: true },
@@ -1525,7 +1533,10 @@ pub fn draw_confirm(ctx: &egui::Context, app: &mut OrditexApp) {
 pub fn run_menu_action(app: &mut OrditexApp, key: &str, action: MenuAction, now: f64) {
     match action {
         MenuAction::Open => {
-            super::view::open_row(app, key);
+            super::view::open_row_in_current_tab(app, key);
+        }
+        MenuAction::OpenInNewTab => {
+            super::view::open_row_in_new_tab(app, key);
         }
         MenuAction::Rename => {
             let title = app.sidebar.rows.iter().find(|r| r.key == key).map(|r| r.title.clone()).unwrap_or_else(|| key.rsplit('/').next().unwrap_or(key).to_string());
@@ -1571,8 +1582,8 @@ pub fn run_menu_action(app: &mut OrditexApp, key: &str, action: MenuAction, now:
             app.restore_archived_row(key);
         }
         MenuAction::OpenInspector => {
-            // 先打开这份文档（标签路径同步），再打开现有检查器浮层；归档/锁定/文件模式文档同样可检查。
-            super::view::open_row(app, key);
+            // 先打开这份文档（有未保存改动时保护性新开标签），再打开现有检查器浮层。
+            super::view::open_row_in_current_tab(app, key);
             app.inspector_open_panel();
         }
     }

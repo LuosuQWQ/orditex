@@ -220,14 +220,14 @@ fn sidebar_and_editor_context_menus_expose_complete_actions_and_run_core_ones() 
     let mk = |key: &str, kind: orditex_gui::sidebar::RowKind, archived: bool, locked: bool| orditex_gui::sidebar::Row { key: key.into(), title: key.into(), depth: 0, kind, has_children: false, expanded: false, label: None, status: None, words: 0, favorite: false, path: None, prev_sibling: None, archived, locked };
     let acts = |r: &orditex_gui::sidebar::Row, p: bool| menu_for(r, p).into_iter().map(|i| i.action).collect::<Vec<_>>();
     let doc = mk("章.md", orditex_gui::sidebar::RowKind::Doc, false, false);
-    assert_eq!(acts(&doc, true), vec![MenuAction::Open, MenuAction::Rename, MenuAction::OpenInspector, MenuAction::Archive, MenuAction::Lock], "工程普通文档右键齐全");
+    assert_eq!(acts(&doc, true), vec![MenuAction::Open, MenuAction::OpenInNewTab, MenuAction::Rename, MenuAction::OpenInspector, MenuAction::Archive, MenuAction::Lock], "工程普通文档右键齐全");
     let locked = mk("锁.md", orditex_gui::sidebar::RowKind::Doc, false, true);
-    assert_eq!(acts(&locked, true), vec![MenuAction::Open, MenuAction::OpenInspector, MenuAction::Unlock]);
+    assert_eq!(acts(&locked, true), vec![MenuAction::Open, MenuAction::OpenInNewTab, MenuAction::OpenInspector, MenuAction::Unlock]);
     let arch = mk(".orditex/archive/章.md", orditex_gui::sidebar::RowKind::Doc, true, false);
-    assert_eq!(acts(&arch, true), vec![MenuAction::RestoreArchive, MenuAction::OpenInspector, MenuAction::Delete]);
+    assert_eq!(acts(&arch, true), vec![MenuAction::Open, MenuAction::OpenInNewTab, MenuAction::RestoreArchive, MenuAction::OpenInspector, MenuAction::Delete]);
     let folder = mk("卷", orditex_gui::sidebar::RowKind::Folder, false, false);
     assert_eq!(acts(&folder, true), vec![MenuAction::Open, MenuAction::Rename, MenuAction::NewFile, MenuAction::NewFolder]);
-    assert_eq!(acts(&doc, false), vec![MenuAction::Open, MenuAction::Rename, MenuAction::OpenInspector, MenuAction::Delete], "文件模式文档右键打开/重命名/检查/删除");
+    assert_eq!(acts(&doc, false), vec![MenuAction::Open, MenuAction::OpenInNewTab, MenuAction::Rename, MenuAction::OpenInspector, MenuAction::Delete], "文件模式文档右键打开/重命名/检查/删除");
     assert_eq!(acts(&folder, false), vec![MenuAction::Open, MenuAction::Rename, MenuAction::NewFile, MenuAction::NewFolder, MenuAction::Delete]);
     for a in [MenuAction::Open, MenuAction::Rename, MenuAction::NewFile, MenuAction::NewFolder, MenuAction::OpenInspector, MenuAction::Archive, MenuAction::Lock, MenuAction::Unlock, MenuAction::Delete] {
         assert!(!a.label(true).is_empty() && !a.label(false).is_empty() && a.label(true) != a.label(false).chars().next().unwrap().to_string() || a.label(false).is_ascii());

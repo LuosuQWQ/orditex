@@ -1560,6 +1560,7 @@ pub struct OrditexApp {
     pub clear_failed: Vec<std::path::PathBuf>,
     /// 清空用户数据的安全执行计划：首次确认冻结目标，失败后只重试 pending 原目标；成功/明确取消才释放。
     pub clear_plan: Option<crate::ui::clear_data::ClearPlan>,
+    pub sidebar_nav_swap: Option<crate::sidebar::view::SidebarNavSwap>,
     pub clear_partial: bool,
     pub clear_done_quit: bool,
     pub exit_on_clear: bool,
@@ -2450,6 +2451,7 @@ impl OrditexApp {
             clear_error: None,
             clear_failed: Vec::new(),
             clear_plan: None,
+            sidebar_nav_swap: None,
             clear_partial: false,
             clear_done_quit: false,
             exit_on_clear: true,
@@ -2931,6 +2933,7 @@ impl OrditexApp {
             clear_error: None,
             clear_failed: Vec::new(),
             clear_plan: None,
+            sidebar_nav_swap: None,
             clear_partial: false,
             clear_done_quit: false,
             exit_on_clear: false,

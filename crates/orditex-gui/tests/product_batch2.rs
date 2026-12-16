@@ -171,12 +171,12 @@ fn project_mode_shows_archive_folder_and_tail_not_trash() {
     let mk = |key: &str, kind: orditex_gui::sidebar::RowKind, archived: bool, locked: bool| orditex_gui::sidebar::Row { key: key.into(), title: key.into(), depth: 0, kind, has_children: false, expanded: false, label: None, status: None, words: 0, favorite: false, path: None, prev_sibling: None, archived, locked };
     use orditex_gui::sidebar::actions::{menu_for, MenuAction, TailIcon};
     let plain = mk("丙.md", orditex_gui::sidebar::RowKind::Doc, false, false);
-    assert_eq!(menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::Rename, MenuAction::OpenInspector, MenuAction::Archive, MenuAction::Lock]);
+    assert_eq!(menu_for(&plain, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::OpenInNewTab, MenuAction::Rename, MenuAction::OpenInspector, MenuAction::Archive, MenuAction::Lock]);
     assert_eq!(TailIcon::Archive, hit.icon);
     let locked = mk("乙.md", orditex_gui::sidebar::RowKind::Doc, false, true);
-    assert_eq!(menu_for(&locked, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::OpenInspector, MenuAction::Unlock]);
+    assert_eq!(menu_for(&locked, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::OpenInNewTab, MenuAction::OpenInspector, MenuAction::Unlock]);
     let arch_doc = mk(".orditex/archive/甲.md", orditex_gui::sidebar::RowKind::Doc, true, false);
-    assert_eq!(menu_for(&arch_doc, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::RestoreArchive, MenuAction::OpenInspector, MenuAction::Delete], "归档中的文档可还原、检查或右键删除");
+    assert_eq!(menu_for(&arch_doc, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::Open, MenuAction::OpenInNewTab, MenuAction::RestoreArchive, MenuAction::OpenInspector, MenuAction::Delete], "归档中的文档可还原、检查或右键删除");
     let arch_folder = mk(".orditex/archive", orditex_gui::sidebar::RowKind::Archive, false, false);
     assert_eq!(menu_for(&arch_folder, true).iter().map(|i| i.action).collect::<Vec<_>>(), vec![MenuAction::ClearArchive], "归档箱只能清空，不提供删除文件夹");
     let _ = std::fs::remove_dir_all(&dir);
@@ -208,9 +208,9 @@ fn file_mode_has_no_tail_and_right_click_delete_is_undoable_in_app() {
     h.right_click_at(row.center());
     let menu_rect = h.app.sidebar.menu_hits.expect("右键应弹菜单");
     let menu = h.app.sidebar.menu.clone().expect("菜单状态");
-    assert_eq!(menu.items.iter().map(|i| i.action).collect::<Vec<_>>(), vec![orditex_gui::sidebar::actions::MenuAction::Open, orditex_gui::sidebar::actions::MenuAction::Rename, orditex_gui::sidebar::actions::MenuAction::OpenInspector, orditex_gui::sidebar::actions::MenuAction::Delete]);
-    assert_eq!(menu.items[3].action.label(true), "删除");
-    let first = Rect::from_min_size(egui::pos2(menu_rect.left() + 4.0, menu_rect.top() + 4.0 + 3.0 * orditex_gui::sidebar::actions::MENU_ROW_H), Vec2::new(orditex_gui::sidebar::actions::MENU_W - 8.0, orditex_gui::sidebar::actions::MENU_ROW_H));
+    assert_eq!(menu.items.iter().map(|i| i.action).collect::<Vec<_>>(), vec![orditex_gui::sidebar::actions::MenuAction::Open, orditex_gui::sidebar::actions::MenuAction::OpenInNewTab, orditex_gui::sidebar::actions::MenuAction::Rename, orditex_gui::sidebar::actions::MenuAction::OpenInspector, orditex_gui::sidebar::actions::MenuAction::Delete]);
+    assert_eq!(menu.items[4].action.label(true), "删除");
+    let first = Rect::from_min_size(egui::pos2(menu_rect.left() + 4.0, menu_rect.top() + 4.0 + 4.0 * orditex_gui::sidebar::actions::MENU_ROW_H), Vec2::new(orditex_gui::sidebar::actions::MENU_W - 8.0, orditex_gui::sidebar::actions::MENU_ROW_H));
     let _ = h.click_at(first.center());
     let hits = h.app.sidebar.confirm_hits.expect("删除应先确认");
     let _ = h.click_at(hits.ok.center());

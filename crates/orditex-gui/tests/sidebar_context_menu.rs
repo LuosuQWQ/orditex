@@ -64,10 +64,10 @@ fn right_click_on_row_title_and_tail_icon_really_shows_menu() {
     assert!(app.sidebar.menu.is_some(), "右键行标题区后菜单状态应打开");
     let out = frame(&ctx, &mut app, &mut t, vec![]);
     let labels: Vec<String> = app.sidebar.menu.as_ref().unwrap().items.iter().map(|i| i.action.label(true).to_string()).collect();
-    assert_eq!(labels, vec!["打开", "重命名", "检查器…", "归档", "锁定"]);
+    assert_eq!(labels, vec!["打开", "在新标签中打开", "重命名", "检查器…", "归档", "锁定"]);
     assert!(app.sidebar.menu_hits.is_some());
     let drawn = texts(&out);
-    for want in ["打开", "重命名", "检查器…", "归档", "锁定"] {
+    for want in ["打开", "在新标签中打开", "重命名", "检查器…", "归档", "锁定"] {
         assert!(drawn.iter().any(|s| s == want), "菜单项 {want} 必须真的绘制，实际文字 {drawn:?}");
     }
     // Esc 关闭
