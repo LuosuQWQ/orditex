@@ -823,6 +823,13 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     }
     let _ = ui.interact(rect, egui::Id::new("editor_area"), Sense::click_and_drag());
     app.last_editor_rect = rect;
+    // Pointer ownership for the self-drawn scrollbar: a press that began in its 16px right-edge hit band
+    // remains a scrollbar gesture even after the pointer wanders over the text. It must never anchor,
+    // extend or restyle a text selection, nor show the I-beam while the button is held.
+    const SCROLLBAR_HIT_W: f32 = 16.0;
+    let scrollbar_gesture = ui.input(|i| {
+        i.pointer.any_down() && i.pointer.press_origin().map(|o| rect.contains(o) && o.x > rect.right() - SCROLLBAR_HIT_W).unwrap_or(false)
+    });
     // 鼠标停在正文上时给 I-beam（文本光标），而不是默认箭头。
     // 排除右侧滚动条那一条：那里应该是箭头（拖动条的语义不是"插入文字"）。
     {
@@ -832,7 +839,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             .unwrap_or(false);
         if ui.rect_contains_pointer(rect)
             && !on_scrollbar
+            && !scrollbar_gesture
             && !app.palette_open
+            && !app.prefs_open
             && app.close_confirm.is_none()
         {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
@@ -927,7 +936,10 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         .ctx()
         .fonts(|f| f.layout_no_wrap("a".into(), font.clone(), theme::ink()).size().x)
         .max(1.0);
-    let avail_w = (rect.width() - gutter_w - 14.0).max(char_w * 4.0);
+    // Keep the text column clear of the 16px scrollbar hit band, plus a breathing gutter on the right.
+    // Previously only 14px total was reserved: glyph edges reached underneath the thumb and looked clipped.
+    const EDITOR_RIGHT_PAD: f32 = 32.0;
+    let avail_w = (rect.width() - gutter_w - EDITOR_RIGHT_PAD).max(char_w * 4.0);
     // 关换行的两种情况：用户关掉；行数 > 5000（速度优先，不往状态栏写东西）
     let wrap_on = app.wrap && lines.len() <= WRAP_MAX_LINES && cache.text.len() <= WRAP_MAX_BYTES;
     let cols = if wrap_on { ((avail_w / char_w).floor() as usize).max(4) } else { 0 };
@@ -1034,7 +1046,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     // 帧间会是 None，滚轮就会被整个丢掉。退一步用"最后一次交互位置"。
     let pointer_here = ui.rect_contains_pointer(rect)
         || ui.input(|i| i.pointer.interact_pos().map(|p| rect.contains(p)).unwrap_or(false));
-    if pointer_here && !app.palette_open {
+    if pointer_here && !app.palette_open && !app.prefs_open {
         let dy = ui.input(|i| i.smooth_scroll_delta.y);
         if dy.abs() > 0.5 {
             scroll = (scroll - dy).clamp(0.0, max_scroll);
@@ -1826,8 +1838,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     if ctrl_down && app.doc().buffer.len_bytes() <= 2 << 20 {
         if let Some(hp) = pointer.hover_pos() {
-            let on_scrollbar = hp.x > rect.right() - 14.0;
-            if rect.contains(hp) && !on_scrollbar && on_editor_layer(ui.ctx(), hp) {
+            let on_scrollbar = hp.x > rect.right() - SCROLLBAR_HIT_W;
+            if rect.contains(hp) && !on_scrollbar && !scrollbar_gesture && on_editor_layer(ui.ctx(), hp) {
                 if let Some(byte) = hit_at(hp) {
                     if app.editor_link_at(byte).is_some() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1839,10 +1851,10 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
 
     // 只在"按下的那一帧"决定选区：之前用 press_origin().is_some() 会持续成立，
     // 双击选完词后下一帧又被打回单击，所以双击/三击看起来"无效"。
-    if pointer.primary_pressed() {
+    if pointer.primary_pressed() && !app.prefs_open {
         if let Some(pp) = pointer.interact_pos() {
-            // 右侧 14px 是滚动条带：那里的点击归滚动条，不能顺手把光标挪过去
-            let on_scrollbar = pp.x > rect.right() - 14.0;
+            // The whole 16px scrollbar hit band belongs to the scrollbar, not to text cursor placement.
+            let on_scrollbar = pp.x > rect.right() - SCROLLBAR_HIT_W;
             // 必须"点在编辑器这一层"：下拉/菜单/工具栏都在更上层，不该挪光标
             if rect.contains(pp) && !on_scrollbar && on_editor_layer(ui.ctx(), pp) {
                 // Zed #67975：点击必须结束 IME 组合，否则组合会在旧位置提交。
@@ -1901,9 +1913,16 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     // 这一帧的 `primary_down` 会把选区从当前光标一路拖到第一行
     // ——用户报的"点击工具栏会把从光标到工具栏的所有文字选中"就是这条；
     // 顺带也让"选中一段 → 点 B"变成"点了 B 但格式加在被打乱的选区上"。
-    if pointer.primary_down() && !pointer.primary_pressed() {
+    if pointer.primary_down() && !pointer.primary_pressed() && !app.prefs_open && !scrollbar_gesture {
+        // Selection drag is valid only if the press BOTH began on editable text (inside the editor layer,
+        // outside the scrollbar hit band) AND the pointer is currently over editable text. Without the
+        // origin check, scrolling by dragging the bar selected text as soon as the pointer crossed the page.
+        let press_began_on_text = pointer
+            .press_origin()
+            .map(|o| rect.contains(o) && o.x <= rect.right() - SCROLLBAR_HIT_W && on_editor_layer(ui.ctx(), o))
+            .unwrap_or(false);
         // F-41：按住的是 Ctrl+链接（打开/提示已在按下帧结算）或 Ctrl+链接文字上拖动：不扩选、不动选区。
-        let press_on_link = ctrl_down
+        let press_on_link = press_began_on_text && ctrl_down
             && pointer
                 .press_origin()
                 .and_then(|o| hit_at(o))
@@ -1918,7 +1937,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 .press_origin()
                 .map(|o| o.distance(cur) > 2.5)
                 .unwrap_or(false);
-            if moved && !press_on_link && rect.contains(cur) && on_editor_layer(ui.ctx(), cur) {
+            if moved && press_began_on_text && !press_on_link && rect.contains(cur) && on_editor_layer(ui.ctx(), cur) {
                 if let Some(byte) = hit_at(cur) {
                     if app.doc().anchor.is_some() {
                         app.doc_mut().cursor = byte;
@@ -2440,7 +2459,7 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let mut scroll = app.doc().scroll.clamp(0.0, max_scroll);
     let mut user_scrolled = false;
 
-    if ui.rect_contains_pointer(rect) && !app.palette_open {
+    if ui.rect_contains_pointer(rect) && !app.palette_open && !app.prefs_open {
         let dy = ui.input(|i| i.smooth_scroll_delta.y);
         if dy.abs() > 0.5 {
             scroll = (scroll - dy).clamp(0.0, max_scroll);

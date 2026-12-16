@@ -417,7 +417,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     }
     let pointer_here = ui.rect_contains_pointer(area)
         || ui.input(|i| i.pointer.interact_pos().map(|p| area.contains(p)).unwrap_or(false));
-    if pointer_here {
+    if pointer_here && !app.prefs_open {
         let dy = ui.input(|i| i.smooth_scroll_delta.y);
         if dy.abs() > 0.5 {
             app.sidebar.scroll = (app.sidebar.scroll - dy).clamp(0.0, max_scroll);

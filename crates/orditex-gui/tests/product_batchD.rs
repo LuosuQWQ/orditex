@@ -724,3 +724,88 @@ fn first_tab_has_rounded_top_left_corner_after_sidebar_toggle_reserve() {
     assert_eq!(r.nw, r.ne, "first tab left/right top radii match: {r:?}");
     assert_eq!((r.sw, r.se), (0.0, 0.0), "tab stays open toward the page below: {r:?}");
 }
+// ============================================================ UI isolation: overlay wheel + scrollbar pointer capture
+#[test]
+fn prefs_font_dropdown_wheel_never_scrolls_editor_underneath() {
+    use orditex_gui::ui::prefs::font_menu_is_open;
+    let mut h = H::new_editing();
+    let long: String = (0..260).map(|i| format!("第{i:03}行 正文内容用于滚动隔离测试。\n")).collect();
+    h.app.doc_mut().buffer = DocBuffer::from_text(long);
+    h.app.doc_mut().scroll = 0.0;
+    h.settle(3);
+    open_prefs_page(&mut h, 1);
+    let cjk_rect = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).expect("cjk anchor").rect;
+    let _ = h.click_at(cjk_rect.center());
+    assert!(font_menu_is_open(&h.ctx));
+    let _ = h.idle();
+    let pr = h.ctx.memory(|m| m.area_rect(egui::Id::new(("font_menu_popup", "font_cjk")))).expect("font popup");
+    let editor_before = h.app.doc().scroll;
+    let (cursor_before, anchor_before) = { let d = h.app.doc(); (d.cursor, d.anchor) };
+    let pt = pr.center();
+    let _ = h.frame(vec![Event::PointerMoved(pt)]);
+    let _ = h.frame(vec![Event::PointerMoved(pt), Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -6.0), modifiers: Modifiers::NONE }]);
+    let _ = h.idle(); let _ = h.idle();
+    assert!(font_menu_is_open(&h.ctx), "wheel keeps dropdown open");
+    let anchor_after = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).expect("cjk anchor after").rect;
+    assert_eq!(anchor_after, cjk_rect, "wheel over the open dropdown must not scroll the Preferences page behind it");
+    assert_eq!(h.app.doc().scroll, editor_before, "wheel over font dropdown must not scroll editor underneath");
+    let (cursor_after, anchor_after) = { let d = h.app.doc(); (d.cursor, d.anchor) };
+    assert_eq!((cursor_after, anchor_after), (cursor_before, anchor_before), "menu wheel must not alter editor selection");
+}
+
+#[test]
+fn dragging_editor_scrollbar_into_text_scrolls_without_changing_cursor_or_selection() {
+    let mut h = H::new_editing();
+    let long: String = (0..260).map(|i| format!("第{i:03}行 拖动滚动条时不应选中这一行。\n")).collect();
+    h.app.doc_mut().buffer = DocBuffer::from_text(long);
+    { let d = h.app.doc_mut(); d.scroll = 0.0; d.cursor = 0; d.anchor = Some(0); }
+    h.settle(3);
+    let rect = h.app.last_editor_rect;
+    assert!(rect.height() > 100.0);
+    let start = Pos2::new(rect.right() - 15.0, rect.top() + 12.0); // inside the full 16px bar hit band, not the right-14 band
+    let _ = h.frame(vec![Event::PointerMoved(start)]); let _ = h.idle();
+    let _ = h.frame(vec![h.button(start, true)]); let _ = h.idle();
+    let inside = Pos2::new(rect.center().x, rect.top() + 132.0);
+    let _ = h.frame(vec![Event::PointerMoved(start + Vec2::new(0.0, 6.0))]); let _ = h.idle();
+    let _ = h.frame(vec![Event::PointerMoved(inside)]); let _ = h.idle(); let _ = h.idle();
+    let d = h.app.doc();
+    assert!(d.scroll > 0.0, "dragging the scrollbar must still scroll with pointer moving into the page (scroll={})", d.scroll);
+    assert_eq!(d.cursor, 0, "scrollbar drag must not move the text cursor into the page");
+    assert_eq!(d.anchor, Some(0), "scrollbar drag must not create/extend a text selection");
+    let _ = h.frame(vec![h.button(inside, false)]); let _ = h.settle(2);
+    let d = h.app.doc();
+    assert_eq!((d.cursor, d.anchor), (0, Some(0)), "releasing over the page does not turn the scrollbar gesture into a text selection");
+}
+
+#[test]
+fn wrapped_editor_text_keeps_clear_right_padding_before_border_and_scrollbar() {
+    let mut h = H::new_editing();
+    let paragraph = "雨夜的灯下，她把信纸慢慢折好，又在封口处画了一只小船。海风从窗缝里钻进来，钟声走过长街，故事仍在一行一行继续。";
+    let long = format!("# 长街来信\n\n{}\n\n{}", paragraph.repeat(7), paragraph.repeat(5));
+    h.app.doc_mut().buffer = DocBuffer::from_text(long);
+    h.app.doc_mut().scroll = 0.0;
+    h.app.wrap = true;
+    let _ = h.settle(4);
+    let rect = h.app.last_editor_rect;
+    assert!(rect.width() > 300.0, "editor rect {rect:?}");
+    let out = h.idle();
+    fn walk(shape: &egui::Shape, rect: Rect, max_right: &mut f32, rows: &mut Vec<f32>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let r = Rect::from_min_size(t.pos, t.galley.size());
+                if r.intersects(rect) && t.galley.text().chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+                    *max_right = max_right.max(r.right());
+                    rows.push(r.top());
+                }
+            }
+            egui::Shape::Vec(v) => for x in v { walk(x, rect, max_right, rows); },
+            _ => {}
+        }
+    }
+    let mut max_right = f32::NEG_INFINITY; let mut rows = Vec::new();
+    for cs in &out.shapes { walk(&cs.shape, rect, &mut max_right, &mut rows); }
+    rows.sort_by(|a, b| a.partial_cmp(b).unwrap()); rows.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+    assert!(rows.len() >= 3, "long paragraph should wrap into several visual rows: {rows:?}");
+    let clearance = rect.right() - max_right;
+    assert!(clearance >= 24.0, "text right edge {max_right} leaves only {clearance}px to editor border {} (should keep >=24px, clear of the scrollbar)", rect.right());
+}
