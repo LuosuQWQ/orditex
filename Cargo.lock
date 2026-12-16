@@ -2376,6 +2376,7 @@ dependencies = [
 name = "orditex-gui"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "eframe",
  "egui",
  "image",

@@ -411,15 +411,19 @@ fn install_with_previews(
     fonts.families.insert(egui::FontFamily::Name("bold".into()), bold_list);
 
     // Preview faces: register only the rows currently visible in the open font dropdown.
+    // Owned bytes + content-addressed names: previews are swapped on scroll / dropdown switch,
+    // so never recycle a font name for different bytes or rely on a borrowed mapping lifetime.
+    // Validate with ab_glyph first; a broken / unsupported system entry is skipped, never allowed
+    // to panic epaint's lazy font parser while the user opens the dropdown.
     let mut registered: Vec<PathBuf> = Vec::new();
     for path in previews.iter().take(8) {
-        if let Some(bytes) = font_bytes(path) {
-            let slot = registered.len();
-            let key = format!("orditex-preview-data-{slot}");
-            fonts.font_data.insert(key.clone(), egui::FontData::from_static(bytes).into());
-            fonts.families.insert(egui::FontFamily::Name(format!("orditex-preview-{slot}").into()), vec![key]);
-            registered.push(path.clone());
-        }
+        let Ok(bytes) = std::fs::read(path) else { continue; };
+        if ab_glyph::FontRef::try_from_slice(&bytes).is_err() { continue; }
+        let id = preview_font_key(path);
+        let key = format!("orditex-preview-data-{id}");
+        fonts.font_data.insert(key.clone(), egui::FontData::from_owned(bytes).into());
+        fonts.families.insert(egui::FontFamily::Name(format!("orditex-preview-{id}").into()), vec![key]);
+        registered.push(path.clone());
     }
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("orditex_preview_paths"), registered));
 
@@ -429,8 +433,16 @@ fn install_with_previews(
 /// 当前 Context 中已注册的字体样例族（仅可见行）。未注册时返回 None，调用方回退到 UI 字体。
 pub fn preview_family_for(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::FontFamily> {
     let paths = ctx.data(|d| d.get_temp::<Vec<PathBuf>>(egui::Id::new("orditex_preview_paths")))?;
-    let slot = paths.iter().position(|p| p == path || p.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()))?;
-    Some(egui::FontFamily::Name(format!("orditex-preview-{slot}").into()))
+    if !paths.iter().any(|p| p == path || p.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy())) { return None; }
+    Some(egui::FontFamily::Name(format!("orditex-preview-{}", preview_font_key(path)).into()))
+}
+
+/// Cache identity for a preview font: normalized path hash. Different files never share a name.
+fn preview_font_key(path: &std::path::Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.to_string_lossy().replace('/', "\\").to_lowercase().hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 /// 是否有真正的粗体字体可用（决定用字体族还是描边模拟）
