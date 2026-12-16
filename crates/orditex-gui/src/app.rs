@@ -5038,10 +5038,11 @@ pub fn default_save_name(doc: &Document) -> String {
     pub fn perform_native_move_hwnd(&mut self, ctx: &egui::Context, hwnd: isize) -> bool {
         self.native_move_calls.push(hwnd);
         if self.native_move_runtime {
-            // Follow the real cursor on a lightweight worker thread. The old posted HTCAPTION modal loop was
-            // delayed (>1s) or only partially executed on NVIDIA/high-latency present paths; this keeps the
-            // titlebar attached to the pointer even when a frame takes long to present.
-            return crate::win::begin_cursor_drag(hwnd);
+            // With wgpu/DX12 frames presenting promptly, use Windows' native HTCAPTION move loop again.
+            // It provides smooth OS-driven tracking, Snap/drag-to-top, and dragging a maximized/fullscreen
+            // window restores it to a normal movable window instead of dragging the large window itself.
+            if hwnd != 0 { return crate::win::begin_native_move(hwnd); }
+            return false;
         }
         // new_for_test：不调用真实 SendMessage；仅请求一帧，模拟模态循环结束后恢复渲染。
         ctx.request_repaint();
