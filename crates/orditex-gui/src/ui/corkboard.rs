@@ -295,6 +295,8 @@ pub struct BoardDrag {
     pub rel: String,
     pub target: Option<(String, DropSide)>,
     pub cross_parent: bool,
+    /// Pointer offset from the card's top-left at grab time, so the floating card does not jump.
+    pub grab: Vec2,
 }
 
 /// 插入在目标卡片的前缘（左半）还是后缘（右半）。
@@ -2362,17 +2364,31 @@ fn draw_cards(
         let lo = (first_row * cols).min(total);
         let hi = (last_row * cols).min(total);
         frame.card_range = Some((lo, hi));
-        let mut painted: Vec<(String, String, Rect, bool)> = Vec::with_capacity(hi.saturating_sub(lo));
+        let mut painted: Vec<(String, String, Rect, bool, usize)> = Vec::with_capacity(hi.saturating_sub(lo));
         for i in lo..hi {
             let r = i / cols; let c = i % cols;
             let pos = Pos2::new(origin.x + c as f32 * (card_w + GRID_GAP), origin.y + r as f32 * pitch);
             if i < fcount { continue; }
             let d = &docs[idxs[i - fcount]];
-            painted.push((d.rel.clone(), d.parent.clone(), Rect::from_min_size(pos, Vec2::new(card_w, CARD_H)), d.exists));
+            painted.push((d.rel.clone(), d.parent.clone(), Rect::from_min_size(pos, Vec2::new(card_w, CARD_H)), d.exists, i));
         }
-        let card_list: Vec<(String, String, Rect)> = painted.iter().map(|(r, p, rc, _)| (r.clone(), p.clone(), *rc)).collect();
+        let card_list: Vec<(String, String, Rect)> = painted.iter().map(|(r, p, rc, _, _)| (r.clone(), p.clone(), *rc)).collect();
         let indicator: Option<(String, DropSide)> = dragging.as_ref().and_then(|d| d.target.clone());
+        // Compute the final slot of the dragged card; cards between source and destination shift one grid cell
+        // toward the opened hole. Only animate when the whole visible span belongs to the same parent folder.
+        let drag_plan: Option<(usize, usize)> = dragging.as_ref().and_then(|d| {
+            let (trel, side) = d.target.as_ref()?;
+            let spos = idxs.iter().position(|j| docs[*j].rel == d.rel)? + fcount;
+            let tpos = idxs.iter().position(|j| docs[*j].rel == *trel)? + fcount;
+            let parent = docs.iter().find(|x| x.rel == d.rel)?.parent.clone();
+            let (a, b) = if spos < tpos { (spos, tpos) } else { (tpos, spos) };
+            if (a..=b).any(|slot| docs[idxs[slot - fcount]].parent != parent) { return None; }
+            let t_after_remove = tpos - usize::from(spos < tpos);
+            let final_slot = t_after_remove + usize::from(*side == DropSide::After);
+            Some((spos, final_slot))
+        });
         let mut new_drag: Option<BoardDrag> = None;
+        let mut dragged_overlay: Option<(usize, Rect, bool, bool, bool, bool)> = None;
         // 文件夹卡先画（与文档同网格/同卡尺寸）：单击进入，右键不弹文档菜单。
         for vi in lo..hi {
             if vi >= fcount { break; }
@@ -2392,7 +2408,7 @@ fn draw_cards(
         }
         let tf = FontId::new(CARD_TITLE_PX, FontFamily::Name("bold".into()));
         let trh = ctx.fonts(|f| f.row_height(&tf));
-        for (_pi, (rel, parent, rect, exists)) in painted.iter().enumerate() {
+        for (_pi, (rel, parent, rect, exists, slot)) in painted.iter().enumerate() {
             let Some(doc_idx) = idxs.iter().copied().find(|j| docs[*j].rel == *rel) else { continue; };
             let d = &docs[doc_idx];
             let is_sel = selected.as_deref() == Some(rel.as_str());
@@ -2410,9 +2426,43 @@ fn draw_cards(
             let focused = resp.has_focus();
             let highlighted = is_sel || is_dragged || focused;
             let ins = indicator.as_ref().filter(|(r, _)| r == rel).map(|(_, s)| *s);
-            paint_card(ui.painter(), ctx, d, *rect, zh, PaintCard { hovered, pressed, highlighted, dragged: is_dragged, insert: ins, favorited: is_fav });
+            // Real-time card motion: the grabbed card follows the pointer 1:1; siblings interpolate toward
+            // their future grid slots. Interaction rects remain the stable layout slots.
+            let mut draw_rect = *rect;
+            if is_dragged {
+                if let Some(ptr) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let grab = dragging.as_ref().map(|x| x.grab).unwrap_or(Vec2::ZERO);
+                    draw_rect = Rect::from_min_size(ptr - grab, rect.size());
+                }
+            }
+            let reflow_id = egui::Id::new(("f23_card_reflow", rel.as_str()));
+            if !is_dragged {
+                if let Some((s, fin)) = drag_plan {
+                    if *slot != s {
+                        let new_slot = if s < fin && *slot > s && *slot <= fin { *slot - 1 } else if s > fin && *slot >= fin && *slot < s { *slot + 1 } else { *slot };
+                        let target_shift = Vec2::new(
+                            (new_slot % cols) as f32 * (card_w + GRID_GAP) - (*slot % cols) as f32 * (card_w + GRID_GAP),
+                            (new_slot / cols) as f32 * pitch - (*slot / cols) as f32 * pitch,
+                        );
+                        let old: Vec2 = ctx.data(|dt| dt.get_temp(reflow_id).unwrap_or(Vec2::ZERO));
+                        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
+                        let next = if crate::ui::motion::enabled(ctx) {
+                            let v = old + (target_shift - old) * (1.0 - (-dt / 0.055).exp());
+                            if (target_shift - v).length() < 0.35 { target_shift } else { v }
+                        } else { target_shift };
+                        ctx.data_mut(|dt| dt.insert_temp(reflow_id, next));
+                        if (target_shift - next).length() > 0.05 { ctx.request_repaint(); }
+                        draw_rect = rect.translate(next);
+                    } else { ctx.data_mut(|dt| dt.insert_temp(reflow_id, Vec2::ZERO)); }
+                } else { ctx.data_mut(|dt| dt.insert_temp(reflow_id, Vec2::ZERO)); }
+            }
+            if is_dragged {
+                dragged_overlay = Some((doc_idx, draw_rect, is_fav, hovered, pressed, focused));
+            } else {
+                paint_card(ui.painter(), ctx, d, draw_rect, zh, PaintCard { hovered, pressed, highlighted, dragged: is_dragged, insert: ins, favorited: is_fav });
+            }
             if is_fav {
-                let center = Pos2::new(rect.right() - CARD_PAD_X - 7.0, rect.top() + CARD_PAD_TOP + trh * 0.5);
+                let center = Pos2::new(draw_rect.right() - CARD_PAD_X - 7.0, draw_rect.top() + CARD_PAD_TOP + trh * 0.5);
                 hits.stars.push((rel.clone(), Rect::from_center_size(center, Vec2::splat(16.0))));
             }
             if *exists && (hovered || is_dragged || resp.dragged()) {
@@ -2434,7 +2484,8 @@ fn draw_cards(
             if *exists {
                 if resp.dragged() {
                     let pointer = resp.interact_pointer_pos().or_else(|| ctx.input(|inp| inp.pointer.interact_pos()));
-                    let mut st = BoardDrag { rel: rel.clone(), target: None, cross_parent: false };
+                    let grab = dragging.as_ref().filter(|x| x.rel == *rel).map(|x| x.grab).or_else(|| pointer.map(|p| p - rect.min)).unwrap_or(Vec2::ZERO);
+                    let mut st = BoardDrag { rel: rel.clone(), target: None, cross_parent: false, grab };
                     if let Some(pt) = pointer {
                         match resolve_drop(pt, rel, parent, &card_list) {
                             DropHit::None => {}
@@ -2454,6 +2505,12 @@ fn draw_cards(
                 }
             }
             hits.cards.push((rel.clone(), *rect));
+        }
+        // Paint the floated card last so it stays above its neighbours while following the pointer.
+        if let Some((doc_idx, dr, fav, hovered, pressed, focused)) = dragged_overlay {
+            let invalid_drop = dragging.as_ref().map(|x| x.cross_parent).unwrap_or(false);
+            paint_card(ui.painter(), ctx, &docs[doc_idx], dr, zh, PaintCard { hovered, pressed, highlighted: !invalid_drop, dragged: !invalid_drop, insert: None, favorited: fav });
+            let _ = focused;
         }
         frame.cards_painted = hits.cards.len();
         frame.drag = new_drag;

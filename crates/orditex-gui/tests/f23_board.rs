@@ -1222,11 +1222,15 @@ fn corkboard_pointer_drag_reorders_within_folder_and_paints_insertion_marker() {
     // 被拖的卡片选中并带 accent 书签条（左缘）；目标卡片右缘有 accent 插入指示条
     let out = h.idle();
     assert_eq!(h.app.board.selected.as_deref(), Some("第一卷/第一章.md"), "拖拽应同时选中被拖的卡");
-    let src_bars = accent_bar_rects_in(&out, card_rect(&h, "第一卷/第一章.md"));
-    assert!(src_bars.iter().any(|r| r.center().x < card_rect(&h, "第一卷/第一章.md").center().x), "被拖的卡应有左缘 accent 条：{src_bars:?}");
+    // The grabbed card now floats 1:1 under the pointer; siblings reflow toward the future slot.
+    let floating = Rect::from_min_size(to - drag.grab, c1.size());
+    let src_bars = accent_bar_rects_in(&out, floating);
+    assert!(src_bars.iter().any(|r| r.center().x < floating.center().x), "浮动被拖卡应有左缘 accent 条：{src_bars:?}");
     let tgt = card_rect(&h, "第一卷/第三章.md");
-    let tgt_bars = accent_bar_rects_in(&out, tgt);
-    assert!(tgt_bars.iter().any(|r| r.center().x > tgt.center().x && r.height() > tgt.height() * 0.6), "目标卡片右缘应画 accent 插入指示条：{tgt_bars:?} vs {tgt:?}");
+    // Dragging chapter 1 after chapter 3 opens the final slot where chapter 2 used to sit; the shifted target paints its right-edge marker there.
+    let arrival_slot = card_rect(&h, "第一卷/第二章.md");
+    let tgt_bars = accent_bar_rects_in(&out, arrival_slot);
+    assert!(tgt_bars.iter().any(|r| r.center().x > arrival_slot.center().x && r.center().x <= tgt.right() && r.height() > tgt.height() * 0.6), "目标卡右缘应画 accent 插入指示条：{tgt_bars:?} vs {tgt:?}");
     // 拖拽提示换成了「松开即可」
     let hint_txt = panel_text(&h, &out);
     assert!(hint_txt.contains("松开即可调整顺序") || hint_txt.contains("拖到同一文件夹"), "拖拽中页脚应提示落点规则：\n{hint_txt}");

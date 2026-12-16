@@ -465,10 +465,37 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let mut open_in_new_tab: Option<String> = None;
     let file_browser = app.sidebar.mode() == Mode::Files;
 
+    // Live reflow preview: while dragging one document over a sibling, the displaced rows animate one slot
+    // up/down to open a hole at the drop position. Hit boxes stay at the stable pre-drag slots to avoid oscillation.
+    let reorder_live: Option<(usize, usize)> = app.sidebar.drag.as_ref().filter(|d| d.active && !d.into).and_then(|d| {
+        let target = d.target.as_deref()?;
+        let sidx = app.sidebar.rows.iter().position(|r| r.key == d.key)?;
+        let tidx = app.sidebar.rows.iter().position(|r| r.key == target)?;
+        let sr = &app.sidebar.rows[sidx]; let tr = &app.sidebar.rows[tidx];
+        let sp = sr.key.rsplit_once('/').map(|(p, _)| p);
+        let tp = tr.key.rsplit_once('/').map(|(p, _)| p);
+        let valid = !sr.archived && !tr.archived && matches!(sr.kind, RowKind::Doc | RowKind::External) && matches!(tr.kind, RowKind::Doc | RowKind::External) && sp == tp;
+        valid.then_some((sidx, tidx))
+    });
     for i in first..last {
         let row = app.sidebar.rows[i].clone();
         let y = area.top() + i as f32 * ROW_H - scroll;
-        let row_rect = Rect::from_min_size(egui::pos2(area.left(), y), Vec2::new(area.width(), ROW_H));
+        let hit_rect = Rect::from_min_size(egui::pos2(area.left(), y), Vec2::new(area.width(), ROW_H));
+        let desired_shift = match reorder_live { Some((s, t)) if t > s && i > s && i <= t => -ROW_H, Some((s, t)) if t < s && i >= t && i < s => ROW_H, _ => 0.0 };
+        let shift_id = egui::Id::new(("sb_row_reflow", row.key.as_str()));
+        let shift = if reorder_live.is_some() {
+            let old: f32 = ui.ctx().data(|d| d.get_temp(shift_id).unwrap_or(0.0));
+            let dt = ui.input(|inp| inp.stable_dt).clamp(0.0, 0.05);
+            let next = if crate::ui::motion::enabled(ui.ctx()) {
+                let v = old + (desired_shift - old) * (1.0 - (-dt / 0.055).exp());
+                if (desired_shift - v).abs() < 0.35 { desired_shift } else { v }
+            } else { desired_shift };
+            ui.ctx().data_mut(|d| d.insert_temp(shift_id, next));
+            if (desired_shift - next).abs() > 0.05 { ui.ctx().request_repaint(); }
+            next
+        } else { ui.ctx().data_mut(|d| d.insert_temp(shift_id, 0.0_f32)); 0.0 };
+        let row_rect = hit_rect.translate(Vec2::new(0.0, shift));
+        if !row_rect.intersects(area.expand(ROW_H)) { continue; }
         if !row_rect.intersects(area) {
             continue;
         }
@@ -477,7 +504,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         let stitch_on = app.sidebar.stitch_selected.iter().any(|k| k == &row.key);
         // R3：当前有效拼接序列里的位置（1-based，含隐式基础；只读查询，不在这里改状态）。
         let stitch_order = app.stitch_badge_for(&row.key);
-        app.sidebar.row_hits.push((row.key.clone(), row_rect));
+        app.sidebar.row_hits.push((row.key.clone(), hit_rect));
         // 批 D：新建/新出现的侧栏文件行走 motion BASE 淡入（Off 首帧完整），仅绘制层 alpha，命中/布局不变。
         let row_enter = crate::ui::motion::enter(ui.ctx(), egui::Id::new(("sb_row_enter", row.key.as_str())), true, crate::ui::motion::BASE);
         let mut row_painter = painter.clone();
@@ -494,7 +521,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         }
         let resp = a11y::interact_with(
             ui,
-            row_rect,
+            hit_rect,
             egui::Id::new(("sbrow", &row.key)),
             Sense::click_and_drag(),
             Role::ListItem,
@@ -506,7 +533,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         // 于是图标在自己出现的下一帧就消失、点不到（表现为"悬停有图标，一点就没了"）。
         let pointer_in_row = ui
             .input(|i| i.pointer.hover_pos())
-            .map(|p| row_rect.contains(p))
+            .map(|p| hit_rect.contains(p))
             .unwrap_or(false);
         let row_hovered = resp.hovered() || pointer_in_row;
 
@@ -977,8 +1004,10 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 let mut fp = painter.clone();
                 fp.multiply_opacity(fb_alpha);
                 if !into {
+                    let dragging_down = app.sidebar.drag.as_ref().and_then(|d| d.target.as_deref().map(|t| (d.key.as_str(), t))).and_then(|(src, t)| Some(app.sidebar.rows.iter().position(|r| r.key == src)? < app.sidebar.rows.iter().position(|r| r.key == t)?)).unwrap_or(false);
+                    let ly = if dragging_down { row_rect.bottom() } else { row_rect.top() };
                     fp.line_segment(
-                        [egui::pos2(row_rect.left() + 8.0, row_rect.top()), egui::pos2(row_rect.right() - 8.0, row_rect.top())],
+                        [egui::pos2(row_rect.left() + 8.0, ly), egui::pos2(row_rect.right() - 8.0, ly)],
                         egui::Stroke::new(2.0_f32, theme::morandi(0)),
                     );
                 } else {
@@ -1661,8 +1690,12 @@ pub fn apply_drop(app: &mut OrditexApp, src: &str, target: &str, into: bool) {
         let target_parent = target.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         if src_parent == target_parent {
             let backup = project.clone();
+            let src_row_idx = app.sidebar.rows.iter().position(|r| r.key == src);
+            let target_row_idx = app.sidebar.rows.iter().position(|r| r.key == target);
+            let insert_after = matches!((src_row_idx, target_row_idx), (Some(s), Some(t)) if s < t);
             let Some(node) = remove_node(&mut project.manifest_mut().roots, src) else { app.sidebar.toast("排序失败：清单里找不到源文档", now); return; };
-            if !insert_near(&mut project.manifest_mut().roots, target, false, node) {
+            let inserted = if insert_after { insert_after_target(&mut project.manifest_mut().roots, target, node) } else { insert_near(&mut project.manifest_mut().roots, target, false, node) };
+            if !inserted {
                 *project = backup;
                 app.sidebar.toast("排序失败：目标不在同一文件夹", now);
                 return;
@@ -1872,6 +1905,16 @@ fn insert_near(
         false
     }
     walk(roots, target, into, node)
+}
+
+/// Insert a sibling immediately after target (downward drag reorder opening a hole below the target).
+fn insert_after_target(roots: &mut Vec<orditex_core::layout::ManifestNode>, target: &str, node: orditex_core::layout::ManifestNode) -> bool {
+    fn walk(nodes: &mut Vec<orditex_core::layout::ManifestNode>, target: &str, node: &orditex_core::layout::ManifestNode) -> bool {
+        if let Some(i) = nodes.iter().position(|n| n.path == target) { nodes.insert(i + 1, node.clone()); return true; }
+        for n in nodes.iter_mut() { if walk(&mut n.children, target, node) { return true; } }
+        false
+    }
+    walk(roots, target, &node)
 }
 
 fn ui_time(app: &OrditexApp) -> f64 {
