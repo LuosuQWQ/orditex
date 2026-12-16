@@ -942,9 +942,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         .ctx()
         .fonts(|f| f.layout_no_wrap("a".into(), font.clone(), theme::ink()).size().x)
         .max(1.0);
-    // Keep the text column clear of the 16px scrollbar hit band, plus a breathing gutter on the right.
-    // Previously only 14px total was reserved: glyph edges reached underneath the thumb and looked clipped.
-    const EDITOR_RIGHT_PAD: f32 = 32.0;
+    // Just enough breathing room to stay visually clear of the thin scrollbar thumb (which occupies about
+    // 5–11px from the right edge). 18px keeps the measured text column outside the 16px hit band by 2px and
+    // leaves a natural ~7px optical gap to the visible thumb; wrapping is pixel-measured, so no overflow padding
+    // is needed. Anything much larger looks like an accidental empty margin rather than an editor gutter.
+    const EDITOR_RIGHT_PAD: f32 = 18.0;
     let avail_w = (rect.width() - gutter_w - EDITOR_RIGHT_PAD).max(char_w * 4.0);
     // 关换行的两种情况：用户关掉；行数 > 5000（速度优先，不往状态栏写东西）
     let wrap_on = app.wrap && lines.len() <= WRAP_MAX_LINES && cache.text.len() <= WRAP_MAX_BYTES;
@@ -1014,8 +1016,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             ctx_h.fonts(|f| f.row_height(&fid)) * LINE_SPACING
         }
     };
-    // Actual rendered advances for this line's font size. Add 0.75px safety per glyph for shaping/rounding;
-    // the right gutter itself already clears the scrollbar.
+    // Actual rendered advances for this line's font size. Do not add a per-character fudge factor: across a
+    // full CJK row even 0.75px per glyph accumulates into a large empty tail. Advances already match the galley.
     let measure_line_char = |li: usize, ch: char| -> f32 {
         let in_fence = fences.get(li).copied().unwrap_or(false);
         let fid = font_for_size(size_for_line(lines[li], in_fence, zoom), ppp);
@@ -1024,7 +1026,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             let mut bf = fid; bf.family = egui::FontFamily::Name("bold".into());
             ui.ctx().fonts(|f| f.layout_no_wrap(ch.to_string(), bf, theme::ink()).size().x)
         } else { regular };
-        regular.max(strong) + 0.75
+        regular.max(strong)
     };
     let px_wrap_on = wrap_on && cols > 0;
     let mut cache_guard = WRAP_CACHE.lock().unwrap_or_else(|e| e.into_inner());

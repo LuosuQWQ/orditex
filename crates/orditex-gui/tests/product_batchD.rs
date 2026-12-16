@@ -810,5 +810,6 @@ fn wrapped_editor_text_keeps_clear_right_padding_before_border_and_scrollbar() {
     rows.sort_by(|a, b| a.partial_cmp(b).unwrap()); rows.dedup_by(|a, b| (*a - *b).abs() < 1.0);
     assert!(rows.len() >= 3, "long paragraph should wrap into several visual rows: {rows:?}");
     let clearance = rect.right() - max_right;
-    assert!(clearance >= 24.0, "text right edge {max_right} leaves only {clearance}px to editor border {} (should keep >=24px, clear of the scrollbar)", rect.right());
+    assert!(clearance >= 16.0, "text right edge {max_right} leaves only {clearance}px to editor border {} (must stay outside the 16px scrollbar hit band)", rect.right());
+    assert!(clearance <= 44.0, "text column leaves an excessive {clearance}px gap to editor border {} (target: only enough to clear the scrollbar, not a wide blank margin)", rect.right());
 }
