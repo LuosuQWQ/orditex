@@ -36,7 +36,7 @@ impl Default for WelcomeState {
     }
 }
 
-pub fn title_text(_zh: bool) -> &'static str { "orditex" }
+pub fn title_text(_zh: bool) -> &'static str { "Orditex" }
 pub fn new_text_label(zh: bool) -> &'static str { if zh { "新建文本" } else { "New text" } }
 pub fn new_project_label(zh: bool) -> &'static str { if zh { "新建工程…" } else { "New project…" } }
 pub fn recent_projects_heading(zh: bool) -> &'static str { if zh { "最近工程" } else { "Recent projects" } }

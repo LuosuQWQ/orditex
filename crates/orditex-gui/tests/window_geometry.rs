@@ -40,7 +40,7 @@ fn wait_main(pid: u32) -> (isize, String) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let wins = orditex_gui::win::windows_of_pid(pid);
-        if let Some((h, t)) = wins.into_iter().find(|(_, t)| t.contains("orditex")) {
+        if let Some((h, t)) = wins.into_iter().find(|(_, t)| t.to_lowercase().contains("orditex")) {
             return (h, t);
         }
         if Instant::now() >= deadline {

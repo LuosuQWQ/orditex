@@ -720,7 +720,7 @@ impl OrditexApp {
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let path = if want_zip {
-                crate::dialog::file_dialog().add_filter("orditex backup", &["zip"]).pick_file()
+                crate::dialog::file_dialog().add_filter("Orditex backup", &["zip"]).pick_file()
             } else {
                 crate::dialog::file_dialog().pick_folder()
             };

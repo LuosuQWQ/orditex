@@ -1733,6 +1733,14 @@ fn autosave_actually_writes_the_file() {
     assert!(!h.app.doc().dirty, "到点之后应当已经自动保存");
     let now = std::fs::read_to_string(&file).unwrap();
     assert!(now.contains("新"), "磁盘上应当有新内容，实际 {now:?}");
+    // 自动保存只是把当前内容写盘，不能清掉本次会话的撤销栈：保存后仍可 Ctrl+Z 回到保存前，
+    // 撤销结果重新标脏，等下一次保存才覆盖磁盘；撤销历史不跨重启持久化。
+    assert!(h.app.doc().undo.can_undo(), "autosave must keep undo history");
+    h.app.doc_mut().undo();
+    let undone = h.app.doc().buffer.slice(0..h.app.doc().buffer.len_bytes()).to_string();
+    assert!(!undone.contains("新") && undone.contains("原始"), "undo after autosave returns to pre-save text: {undone:?}");
+    assert!(h.app.doc().dirty, "undoing past an autosave makes buffer dirty again");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("新"), "undo alone does not rewrite disk until next save");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3238,7 +3246,7 @@ fn ui29_about_panel_uses_the_same_self_drawn_card_as_prefs() {
 
     // 内容保留
     let txt = painted_text(&out);
-    for want in ["orditex 0.1", "本地 Markdown 编辑器", "构建"] {
+    for want in ["Orditex 0.1", "本地 Markdown 编辑器", "构建"] {
         assert!(txt.contains(want), "关于浮层少了「{want}」：{txt}");
     }
     // 自绘按钮：不再有系统默认「好」按钮的灰底（那是 widgets 默认色）

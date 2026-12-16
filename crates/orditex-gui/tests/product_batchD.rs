@@ -351,13 +351,13 @@ fn menus_trimmed_brand_dot_removed_and_close_shortcuts_still_work() {
     let top_left = Rect::from_min_size(Pos2::ZERO, Vec2::new(80.0, theme::TITLE_BAR_H));
     let dot = rect_fills(&out).into_iter().find(|(r, c)| *c == old_dot && (r.width() - 6.0).abs() < 0.6 && (r.height() - 6.0).abs() < 0.6 && top_left.intersects(*r));
     assert!(dot.is_none(), "orditex 左侧装饰小方块应已移除：{dot:?}");
-    let orditex_pos = texts_in(&out, top_left).into_iter().any(|t| t == "orditex"); assert!(orditex_pos, "品牌文字 orditex 仍在");
+    let orditex_pos = texts_in(&out, top_left).into_iter().any(|t| t == "Orditex"); assert!(orditex_pos, "品牌文字 Orditex 仍在");
     let menu_rect = h.ctx.read_response(egui::Id::new(("menu", 0))).expect("orditex 菜单命中").rect;
     assert!(menu_rect.left() >= 12.0, "品牌左移后菜单命中不贴窗口角落：{menu_rect:?}");
     let _ = h.click_at(menu_rect.center());
     assert_eq!(h.app.menu_open, Some(0), "点击 orditex 应打开应用菜单");
     let out = h.settle(2); let txt = texts_in(&out, Rect::from_min_size(Pos2::new(menu_rect.left(), theme::TITLE_BAR_H), Vec2::new(260.0, 200.0))).join("|");
-    assert!(txt.contains("关于 orditex") && txt.contains("首选项") && txt.contains("崩溃日志"), "应用菜单项仍可读：{txt}");
+    assert!(txt.contains("关于 Orditex") && txt.contains("首选项") && txt.contains("崩溃日志"), "应用菜单项仍可读：{txt}");
     h.tap(Key::Escape); assert_eq!(h.app.menu_open, None);
     // Ctrl+W 仍关闭当前标签（不依赖被移除的菜单入口）。
     let before = h.doc_text(); assert!(!before.is_empty());
@@ -585,4 +585,107 @@ fn font_dropdown_mouse_selects_cjk_rows_instead_of_falling_back_to_auto() {
     let pr = h.ctx.memory(|m| m.area_rect(egui::Id::new(("font_menu_popup", "font_cjk")))).unwrap();
     let _ = h.click_at(Pos2::new(pr.left() + 70.0, pr.top() + 4.0 + 15.0));
     assert!(h.app.config.font_cjk.is_empty(), "clicking Auto clears override");
+}
+
+#[test]
+fn body_font_size_controls_zoom_from_the_fonts_page() {
+    fn find_text(out: &FullOutput, want: &str) -> Option<Rect> {
+        fn walk(s: &egui::Shape, want: &str) -> Option<Rect> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == want => Some(Rect::from_min_size(t.pos, t.galley.size())),
+                egui::Shape::Vec(v) => v.iter().find_map(|x| walk(x, want)),
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|c| walk(&c.shape, want))
+    }
+    let mut h = H::new_editing(); open_prefs_page(&mut h, 1);
+    let before = h.app.zoom;
+    let out = h.settle(3);
+    let plus = find_text(&out, "A+").expect("A+ button visible");
+    let _ = h.click_at(plus.center());
+    let out = h.settle(3);
+    assert!(h.app.zoom > before, "clicking A+ must immediately enlarge body zoom: before={before} after={}", h.app.zoom);
+    assert!((h.app.config.zoom - h.app.zoom).abs() < 1e-4);
+    assert!(painted(&out).contains(&format!("{:.0}%", h.app.zoom * 100.0)));
+    let minus = find_text(&out, "A-").expect("A- button visible");
+    let _ = h.click_at(minus.center()); let _ = h.settle(2);
+    assert!((h.app.zoom - before).abs() < 1e-4, "A- restores previous size");
+}
+fn text_entries(out: &FullOutput) -> Vec<(String, egui::FontFamily, f32)> {
+    fn walk(s: &egui::Shape, v: &mut Vec<(String, egui::FontFamily, f32)>) {
+        match s {
+            egui::Shape::Text(t) => {
+                let fam = t.galley.job.sections.first().map(|x| x.format.font_id.family.clone()).unwrap_or(egui::FontFamily::Proportional);
+                let size = t.galley.job.sections.first().map(|x| x.format.font_id.size).unwrap_or(0.0);
+                v.push((t.galley.text().to_string(), fam, size));
+            }
+            egui::Shape::Vec(v2) => for x in v2 { walk(x, v); },
+            _ => {}
+        }
+    }
+    let mut v = Vec::new(); for c in &out.shapes { walk(&c.shape, &mut v); } v
+}
+
+#[test]
+fn open_font_dropdown_renders_each_visible_row_in_its_own_loaded_font_with_samples() {
+    use orditex_gui::ui::prefs::font_menu_is_open;
+    let mut h = H::new_editing(); open_prefs_page(&mut h, 1);
+    let cjk_rect = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).unwrap().rect;
+    let _ = h.click_at(cjk_rect.center()); let _ = h.idle(); let out = h.idle();
+    let entries = text_entries(&out);
+    let cjk_samples: Vec<_> = entries.iter().filter(|(t, f, _)| t == "永字八法 Aa" && matches!(f, egui::FontFamily::Name(n) if n.starts_with("orditex-preview-"))).collect();
+    assert!(cjk_samples.len() >= 5, "visible CJK rows must each render a Chinese sample in their own preview font: {:?}", entries.iter().filter(|(t,_,_)| t.contains("永字")).collect::<Vec<_>>());
+    let mut names: Vec<_> = cjk_samples.iter().map(|(_, f, _)| format!("{f:?}")).collect(); names.sort(); names.dedup();
+    assert_eq!(names.len(), cjk_samples.len(), "each row uses a distinct preview family: {names:?}");
+    assert!(entries.iter().any(|(t, f, _)| t == &cjk_font_files_test_first() && matches!(f, egui::FontFamily::Name(n) if n.starts_with("orditex-preview-"))), "font name label itself is drawn with that row's font");
+    let latin_rect = h.ctx.read_response(egui::Id::new(("font_select", "font_latin"))).unwrap().rect;
+    let _ = h.click_at(latin_rect.center());
+    if !font_menu_is_open(&h.ctx) { let _ = h.click_at(latin_rect.center()); }
+    assert!(font_menu_is_open(&h.ctx), "Latin popup should be open");
+    let _ = h.idle(); let _ = h.idle(); let out = h.idle();
+    let entries = text_entries(&out);
+    let latin_samples: Vec<_> = entries.iter().filter(|(t, f, _)| t == "Aa Bb Mm 123" && matches!(f, egui::FontFamily::Name(n) if n.starts_with("orditex-preview-"))).collect();
+    assert!(latin_samples.len() >= 5, "visible Latin rows must each render an English sample in their own preview font");
+    let mut names: Vec<_> = latin_samples.iter().map(|(_, f, _)| format!("{f:?}")).collect(); names.sort(); names.dedup();
+    assert_eq!(names.len(), latin_samples.len());
+}
+fn cjk_font_files_test_first() -> String { orditex_gui::fonts::cjk_font_files()[0].0.clone() }
+#[test]
+fn choosing_latin_font_actually_changes_rendered_body_latin_and_zoom_changes_glyph_size() {
+    let mut h = H::new_editing();
+    let latin = orditex_gui::fonts::latin_font_files();
+    let lookup = |file: &str| latin.iter().find(|(_, p)| p.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(file))).map(|(_, p)| p.clone());
+    let arial = lookup("arial.ttf").expect("Windows Arial regular");
+    let courier = lookup("cour.ttf").expect("Windows Courier New regular");
+    let body = egui::FontFamily::Name("body".into());
+    let width = |ctx: &egui::Context, text: &str| ctx.fonts(|f| f.layout_no_wrap(text.to_string(), egui::FontId::new(24.0, body.clone()), theme::ink()).size().x);
+    orditex_gui::fonts::install_tuned(&h.ctx, None, Some(&arial), false); let _ = h.idle();
+    let w_arial = width(&h.ctx, "iiiiii WWWWWW mmmmmm 12345");
+    let zh_arial = width(&h.ctx, "永远的中文正文");
+    orditex_gui::fonts::install_tuned(&h.ctx, None, Some(&courier), false); let _ = h.idle();
+    let w_courier = width(&h.ctx, "iiiiii WWWWWW mmmmmm 12345");
+    assert!(zh_arial > 20.0, "Chinese glyphs must still fall back to CJK font when Latin is selected explicitly");
+    assert!((w_arial - w_courier).abs() > 1.0, "Latin body must really use the selected font: Arial={w_arial}, Courier={w_courier}");
+    // Rendered editor glyph size responds to the font-size control, not just the model field.
+    orditex_gui::fonts::install_tuned(&h.ctx, None, None, false); let _ = h.idle();
+    open_prefs_page(&mut h, 1);
+    let out = h.settle(2);
+    let rendered_size = |out: &FullOutput| -> f32 {
+        fn walk(s: &egui::Shape) -> Option<f32> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text().contains("body") => Some(t.galley.job.sections.first().map(|x| x.format.font_id.size).unwrap_or(0.0)),
+                egui::Shape::Vec(v) => v.iter().find_map(walk), _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|c| walk(&c.shape)).unwrap_or(0.0)
+    };
+    let small = rendered_size(&out); assert!(small > 0.0, "editor body galley visible while prefs open");
+    fn text_rect(out: &FullOutput, want: &str) -> Option<Rect> { fn walk(s: &egui::Shape, w: &str) -> Option<Rect> { match s { egui::Shape::Text(t) if t.galley.text() == w => Some(Rect::from_min_size(t.pos, t.galley.size())), egui::Shape::Vec(v) => v.iter().find_map(|x| walk(x, w)), _ => None } } out.shapes.iter().find_map(|c| walk(&c.shape, want)) }
+    let plus = text_rect(&out, "A+").unwrap(); let _ = h.click_at(plus.center()); let out = h.settle(3);
+    let big = rendered_size(&out);
+    assert!(big > small + 0.5, "A+ must visibly enlarge editor glyphs: {small} -> {big}");
+    let minus = text_rect(&out, "A-").unwrap(); let _ = h.click_at(minus.center()); let out = h.settle(3);
+    let back = rendered_size(&out);
+    assert!((back - small).abs() < 0.3, "A- restores glyph size: {small} -> {big} -> {back}");
 }

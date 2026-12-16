@@ -283,7 +283,7 @@ fn file_mode_hides_switch_project_menu_and_scoped_palette() {
     for w in ["正文", "卡片", "大纲", "工程"] {
         assert!(!top.contains(w), "文件模式标题栏不该画「{w}」：{top}");
     }
-    for w in ["orditex", "文件", "编辑", "视图"] {
+    for w in ["Orditex", "文件", "编辑", "视图"] {
         assert!(top.contains(w), "文件模式应保留通用菜单「{w}」：{top}");
     }
     assert!(menu_items(&h.app, PROJECT_MENU_SLOT).is_empty(), "无工程 menu_items(4) 应为空");
@@ -382,7 +382,7 @@ fn project_mode_menu_items_have_consistent_names_keys_and_two_state_view_switch(
     assert!(sw.tray.width() >= 100.0 && sw.tray.bottom() <= theme::TITLE_BAR_H, "两态托盘应紧凑但仍可点：{sw:?}");
     assert_eq!(sw.outline, Rect::NOTHING, "大纲已撤：不应有 outline 热区");
     let top = title_text(&out, 1280.0).join("|");
-    for w in ["orditex", "文件", "编辑", "视图", "工程", "正文", "卡片"] {
+    for w in ["Orditex", "文件", "编辑", "视图", "工程", "正文", "卡片"] {
         assert!(top.contains(w), "中文工程模式标题栏缺「{w}」：{top}");
     }
     for banned in ["大纲", "人物与设定", "收藏", "保存的搜索"] {
@@ -462,7 +462,7 @@ fn project_mode_menu_items_have_consistent_names_keys_and_two_state_view_switch(
     h.app.lang = Lang::En;
     let out = h.settle(3);
     let top = title_text(&out, 1280.0).join("|");
-    for w in ["orditex", "File", "Edit", "View", "Project"] {
+    for w in ["Orditex", "File", "Edit", "View", "Project"] {
         assert!(top.contains(w), "英文工程模式标题栏缺 {w}：{top}");
     }
     for w in ["Editor", "Corkboard"] {

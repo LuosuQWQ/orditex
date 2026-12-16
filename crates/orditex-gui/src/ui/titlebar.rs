@@ -102,7 +102,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp, detached: bool) {
             // 槽位编号固定（0..=3 老菜单，4=工程），增删可见菜单不会改变老菜单的命中 id / 用例定位。
             // 「帮助」整个去掉（用户要求）：「关于 / 快捷键」进了 orditex 下拉。
             let mut menus: Vec<(usize, &'static str)> = vec![
-                (0usize, "orditex"),
+                (0usize, "Orditex"),
                 (1usize, t(app.lang, Key::File)),
                 (2usize, t(app.lang, Key::Edit)),
                 (3usize, t(app.lang, Key::View)),
@@ -357,7 +357,7 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
     match which {
         // 0 = orditex（应用菜单）：关于 / 快捷键 / 首选项 / 崩溃日志 / 退出
         0 => vec![
-            (t("关于 orditex", "About orditex"), "", None, MenuAction::About),
+            (t("关于 Orditex", "About Orditex"), "", None, MenuAction::About),
             (t("快捷键一览…", "Keyboard shortcuts…"), "", None, MenuAction::Shortcuts),
             (t("首选项…", "Preferences…"), crate::shortcuts::hint("view.prefs"), None, MenuAction::ShowPrefs),
             (t("崩溃日志…", "Crash log…"), "", None, MenuAction::ShowCrashLog),

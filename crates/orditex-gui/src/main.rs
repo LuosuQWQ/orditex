@@ -72,12 +72,12 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([w, h])
             .with_min_inner_size([min.0.min(w), min.1.min(h)])
             .with_icon(std::sync::Arc::new(app_window_icon()))
-            .with_title("orditex"),
+            .with_title("Orditex"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "orditex",
+        "Orditex",
         options,
         Box::new(|cc| Ok(Box::new(OrditexApp::new(cc)))),
     )

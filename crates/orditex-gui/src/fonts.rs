@@ -308,6 +308,22 @@ pub fn install_with(
     cjk: Option<&std::path::Path>,
     latin: Option<&std::path::Path>,
     want_bold: bool,
+) { install_with_previews(ctx, cjk, latin, want_bold, &[]); }
+
+/// 安装正文/UI 字体，并仅为当前字体下拉可见行注册至多 8 个样例字体族（mmap 文件页，滚动时替换）。
+pub fn install_tuned_with_previews(
+    ctx: &egui::Context,
+    cjk: Option<&std::path::Path>,
+    latin: Option<&std::path::Path>,
+    previews: &[PathBuf],
+) { install_with_previews(ctx, cjk, latin, true, previews); }
+
+fn install_with_previews(
+    ctx: &egui::Context,
+    cjk: Option<&std::path::Path>,
+    latin: Option<&std::path::Path>,
+    want_bold: bool,
+    previews: &[PathBuf],
 ) {
     let mut fonts = egui::FontDefinitions::default();
     let sys = system_fonts();
@@ -365,36 +381,56 @@ pub fn install_with(
     // `FontFamily::Name("bold")`，族没注册的话 epaint 直接 panic
     // （"FontFamily::... is not bound to any fonts"，真机上启动即退）。
     // 小窗为了省内存不装粗体字体：那就把正文族挂上去，视觉不加粗（编辑区用描边模拟）。
-    let body_list = fonts
-        .families
-        .get(&egui::FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
+    let explicit_latin = latin.is_some();
+    let mut body: Vec<String> = Vec::new();
+    if explicit_latin && fonts.font_data.contains_key("orditex-mono") {
+        body.push("orditex-mono".to_owned());
+    }
+    if fonts.font_data.contains_key("orditex-cjk") {
+        body.push("orditex-cjk".to_owned());
+    }
+    body.push("Hack".to_owned());
+    if explicit_latin || fonts.font_data.contains_key("orditex-cjk") {
+        fonts.families.insert(egui::FontFamily::Name("body".into()), body.clone());
+    }
+
     let mut bold_list: Vec<String> = Vec::new();
+    if explicit_latin && fonts.font_data.contains_key("orditex-mono") {
+        bold_list.push("orditex-mono".to_owned());
+    }
     if let Some(bytes) = bold_bytes {
         fonts
             .font_data
             .insert("orditex-bold".to_owned(), egui::FontData::from_static(bytes).into());
         bold_list.push("orditex-bold".to_owned());
     }
-    bold_list.extend(body_list);
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("bold".into()), bold_list);
-
-    // 正文族：**CJK 字体在前**。正文里中英混排时，若等宽英文字体在前，
-    // 拉丁字母用 Consolas 的度量、汉字回退到雅黑，两条基线差一点点，
-    // 视觉上就是"英文飘在上面"（用户反馈）。让雅黑（自带拉丁字形）做主导，
-    // 中英就同族同基线；等宽仍留给代码块这类场景。
-    if fonts.font_data.contains_key("orditex-cjk") {
-        let mut body = vec!["orditex-cjk".to_owned()];
-        body.push("Hack".to_owned()); // egui 自带等宽，做拉丁补充
-        fonts
-            .families
-            .insert(egui::FontFamily::Name("body".into()), body);
+    for name in body {
+        if !bold_list.contains(&name) { bold_list.push(name); }
     }
+    if bold_list.is_empty() { bold_list.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default()); }
+    fonts.families.insert(egui::FontFamily::Name("bold".into()), bold_list);
+
+    // Preview faces: register only the rows currently visible in the open font dropdown.
+    let mut registered: Vec<PathBuf> = Vec::new();
+    for path in previews.iter().take(8) {
+        if let Some(bytes) = font_bytes(path) {
+            let slot = registered.len();
+            let key = format!("orditex-preview-data-{slot}");
+            fonts.font_data.insert(key.clone(), egui::FontData::from_static(bytes).into());
+            fonts.families.insert(egui::FontFamily::Name(format!("orditex-preview-{slot}").into()), vec![key]);
+            registered.push(path.clone());
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("orditex_preview_paths"), registered));
 
     ctx.set_fonts(fonts);
+}
+
+/// 当前 Context 中已注册的字体样例族（仅可见行）。未注册时返回 None，调用方回退到 UI 字体。
+pub fn preview_family_for(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::FontFamily> {
+    let paths = ctx.data(|d| d.get_temp::<Vec<PathBuf>>(egui::Id::new("orditex_preview_paths")))?;
+    let slot = paths.iter().position(|p| p == path || p.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()))?;
+    Some(egui::FontFamily::Name(format!("orditex-preview-{slot}").into()))
 }
 
 /// 是否有真正的粗体字体可用（决定用字体族还是描边模拟）

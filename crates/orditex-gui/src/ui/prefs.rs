@@ -201,18 +201,24 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut OrditexApp) {
     if changed {
         // 改完立刻落盘：用户不会记得再点保存（写不进去要弹提示，ST-11）
         app.persist_config();
-        // 字体选择立刻生效（egui 允许随时 set_fonts）
-        let cjk = if app.config.font_cjk.is_empty() { None } else { Some(std::path::Path::new(&app.config.font_cjk)) };
-        let latin = if app.config.font_latin.is_empty() { None } else { Some(std::path::Path::new(&app.config.font_latin)) };
-        // 「系统字体」下拉切字体时不装粗体：粗体只在启动时按窗口形态决定
-        crate::fonts::install_tuned(ctx, cjk, latin, false);
+        // 字体选择/字号立刻生效（egui 允许随时 set_fonts）。预览样例只取当前打开的可见行。
+        let cjk = if app.config.font_cjk.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_cjk)) };
+        let latin = if app.config.font_latin.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_latin)) };
+        let previews = visible_font_preview_paths(ctx);
+        crate::fonts::install_tuned_with_previews(ctx, cjk.as_deref(), latin.as_deref(), &previews);
+        let key = format!("{:?}|{:?}|{:?}", cjk, latin, previews);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(FONT_INSTALL_KEY), key));
     }
+    // Preview fonts are submitted at end-of-frame so egui applies the new definitions and the registered path slots together on the next frame.
+    if open { ensure_prefs_fonts(ctx, app); }
     if !open {
         app.prefs_open = false;
         clear_font_menu(ctx);
         // 每次关闭设置清掉页签选择与外观草稿/拾色态：下次打开回到「外观」页、从当前生效四色重建。
         ctx.data_mut(|d| d.remove::<u8>(page_id));
         crate::ui::appearance::clear_state(ctx);
+        // Drop preview-only font faces once settings are closed; keep only the real UI/body fonts.
+        ensure_prefs_fonts(ctx, app);
     }
 }
 // ============================================================ 批 D：kit 风格受控字体下拉（纸面/细边/阴影/动画/键盘/滚动/a11y）
@@ -235,6 +241,38 @@ fn set_font_menu_state(ctx: &egui::Context, st: FontMenuState) { ctx.data_mut(|d
 fn font_menu_enter_id(id: &'static str) -> egui::Id { egui::Id::new(("font_menu_enter", id)) }
 pub fn font_menu_is_open(ctx: &egui::Context) -> bool { font_menu_state(ctx).open.is_some() }
 fn close_font_menu(ctx: &egui::Context, st: &mut FontMenuState) { if let Some(id) = st.open.take() { crate::ui::motion::reset_enter(ctx, font_menu_enter_id(id)); } st.active = 0; st.scroll = 0.0; st.popup = egui::Rect::NOTHING; }
+const FONT_INSTALL_KEY: &str = "orditex_fonts_install_key_v2";
+
+/// 当前字体下拉里真正可见的行（不含 Auto）：只为这些行加载样例字体，随滚动替换。
+fn visible_font_preview_paths(ctx: &egui::Context) -> Vec<std::path::PathBuf> {
+    let st = font_menu_state(ctx);
+    let Some(id) = st.open else { return Vec::new(); };
+    let options = match id {
+        "font_cjk" => crate::fonts::cjk_font_files(),
+        "font_latin" => crate::fonts::latin_font_files(),
+        _ => return Vec::new(),
+    };
+    let rows = options.len() + 1;
+    let visible = rows.min(FONT_MAX_ROWS).max(1);
+    let first = (st.scroll / FONT_ROW_H).floor().max(0.0) as usize;
+    let mut out = Vec::new();
+    for idx in first..(first + visible).min(rows) {
+        if idx > 0 { if let Some((_, path)) = options.get(idx - 1) { out.push(path.clone()); } }
+    }
+    out
+}
+
+fn ensure_prefs_fonts(ctx: &egui::Context, app: &OrditexApp) {
+    let cjk = if app.config.font_cjk.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_cjk)) };
+    let latin = if app.config.font_latin.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_latin)) };
+    let previews = visible_font_preview_paths(ctx);
+    let key = format!("{:?}|{:?}|{:?}", cjk, latin, previews);
+    let id = egui::Id::new(FONT_INSTALL_KEY);
+    if ctx.data(|d| d.get_temp::<String>(id).as_deref() == Some(key.as_str())) { return; }
+    crate::fonts::install_tuned_with_previews(ctx, cjk.as_deref(), latin.as_deref(), &previews);
+    ctx.data_mut(|d| d.insert_temp(id, key));
+}
+
 fn clear_font_menu(ctx: &egui::Context) { let mut st = font_menu_state(ctx); close_font_menu(ctx, &mut st); st.anchor = egui::Rect::NOTHING; set_font_menu_state(ctx, st); }
 
 fn font_scroll_to_active(st: &mut FontMenuState, rows: usize) {
@@ -386,10 +424,20 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
                         clip.rect_filled(row_rect.shrink2(egui::vec2(0.0, 1.0)), egui::Rounding::same(theme::RADIUS_SMALL), theme::mix(theme::surface(), theme::ink(), 0.07));
                     }
                     let lc = if idx == st.active || idx == selected_idx { theme::ink() } else { theme::ink_dim() };
-                    let mut j = egui::text::LayoutJob::simple_singleline(label_at(idx), egui::FontId::new(12.5, egui::FontFamily::Proportional), lc);
-                    j.wrap = egui::text::TextWrapping::truncate_at_width((row_rect.width() - 24.0).max(30.0));
+                    let preview_family = if idx > 0 { options.get(idx - 1).and_then(|(_, path)| crate::fonts::preview_family_for(ctx, path)) } else { None };
+                    let sample = if id == "font_cjk" { "永字八法 Aa" } else { "Aa Bb Mm 123" };
+                    let sample_g = preview_family.as_ref().map(|family| pp.layout_no_wrap(sample.to_string(), egui::FontId::new(12.0, family.clone()), theme::ink_dim()));
+                    let reserve = sample_g.as_ref().map(|g| g.size().x + 16.0).unwrap_or(0.0);
+                    let family = preview_family.unwrap_or(egui::FontFamily::Proportional);
+                    let mut j = egui::text::LayoutJob::simple_singleline(label_at(idx), egui::FontId::new(12.5, family), lc);
+                    j.wrap = egui::text::TextWrapping::truncate_at_width((row_rect.width() - 24.0 - reserve).max(30.0));
                     let g = pp.layout_job(j);
                     clip.galley(egui::pos2(row_rect.left() + 12.0, row_rect.center().y - g.size().y * 0.5), g, lc);
+                    if let Some(sg) = sample_g {
+                        // 样例右对齐：名称本身也以该字体绘制，右侧再给出中/英文字形实样。
+                        let sx = row_rect.right() - 12.0 - sg.size().x;
+                        clip.galley(egui::pos2(sx, row_rect.center().y - sg.size().y * 0.5), sg, theme::ink_dim());
+                    }
                 }
                 st.popup = pr;
                 let _ = base;

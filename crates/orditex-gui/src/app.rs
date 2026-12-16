@@ -2291,7 +2291,7 @@ impl OrditexApp {
         let font_missing = crate::fonts::system_fonts().ui_path.is_none();
         // 窗口一出世就把 DWM 圆角/边框样式定好（首帧再改容易被 DWM 缓存）
         // `polish` 顺手把**主窗口的 hwnd** 交回来：拆窗补圆角要靠它排除主窗口
-        let main_hwnd = crate::win::polish("orditex");
+        let main_hwnd = crate::win::polish("Orditex");
         // 原生文件对话框以主窗为 owner（UI-GAP-4）：没有 owner 会被激活的主窗盖住
         crate::dialog::set_owner_hwnd(main_hwnd);
         let polished_at_create = main_hwnd != 0;
@@ -7276,7 +7276,7 @@ impl OrditexApp {
             if k >= self.detached.len() {
                 break;
             }
-            let title = format!("{} — orditex", self.detached[k].doc.title);
+            let title = format!("{} — Orditex", self.detached[k].doc.title);
             let (want_w, want_h) = match self.detached_geom {
                 Some([_, _, w, h]) => (w.max(420.0), h.max(300.0)),
                 None => (820.0, 560.0),
@@ -8241,8 +8241,8 @@ impl OrditexApp {
             let want = {
                 let d = self.doc();
                 match d.path.as_ref().and_then(|p| p.file_name()) {
-                    Some(n) => format!("{} — orditex", n.to_string_lossy()),
-                    None => "orditex".to_string(),
+                    Some(n) => format!("{} — Orditex", n.to_string_lossy()),
+                    None => "Orditex".to_string(),
                 }
             };
             if want != self.title_cache {

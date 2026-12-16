@@ -155,7 +155,7 @@ fn welcome_is_minimal_two_actions_without_templates_or_furniture_and_buttons_wor
         assert!(r.width() >= 150.0 && r.height() >= 40.0 && w.view.contains_rect(r), "主操作「{name}」应是清楚的大按钮：{r:?}");
     }
     let txt = painted(&out);
-    for want in ["orditex", "新建文本", "新建工程…"] {
+    for want in ["Orditex", "新建文本", "新建工程…"] {
         assert!(txt.contains(want), "欢迎页缺「{want}」：\n{txt}");
     }
     for old in ["先铺一张稿纸", "挑一个样子", "空白文档", "小说章节", "人物卡", "会议纪要", "周报", "打开文件…", "命令面板", "纯文本"] {
@@ -175,7 +175,7 @@ fn welcome_is_minimal_two_actions_without_templates_or_furniture_and_buttons_wor
     en.app.lang = Lang::En;
     let out = en.settle(3);
     let txt = painted(&out);
-    for want in ["orditex", "New text", "New project…"] { assert!(txt.contains(want), "English welcome missing {want}: \n{txt}"); }
+    for want in ["Orditex", "New text", "New project…"] { assert!(txt.contains(want), "English welcome missing {want}: \n{txt}"); }
     for old in ["Start with a fresh sheet", "Pick a starting point", "Blank document", "Novel chapter", "Character card", "Meeting notes", "Weekly report", "Open file…", "Command palette"] {
         assert!(!txt.contains(old), "English minimal welcome still paints old「{old}」:\n{txt}");
     }

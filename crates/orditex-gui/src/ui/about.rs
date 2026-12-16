@@ -1,4 +1,4 @@
-//! 「关于 orditex」浮层。
+//! 「关于 Orditex」浮层。
 //!
 //! 用户截图（UI-29）：它原来是个 `egui::Window` —— 系统风灰底 + 系统标题栏 + 灰色「好」
 //! 按钮，和全自绘的其余面板完全是两个画风。现在改成和 `ui/prefs.rs` /
@@ -46,7 +46,7 @@ pub fn draw_about(ctx: &egui::Context, app: &mut OrditexApp) {
                     // 标题行 + 右上角 ×（自绘，不用 ui.button：默认按钮自带系统底框）
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(if zh { "关于 orditex" } else { "About orditex" })
+                            egui::RichText::new(if zh { "关于 Orditex" } else { "About Orditex" })
                                 .size(14.0)
                                 .color(theme::ink()),
                         );
@@ -58,7 +58,7 @@ pub fn draw_about(ctx: &egui::Context, app: &mut OrditexApp) {
                     });
                     ui.add_space(12.0);
 
-                    ui.label(egui::RichText::new("orditex 0.1").size(20.0).color(theme::ink()));
+                    ui.label(egui::RichText::new("Orditex 0.1").size(20.0).color(theme::ink()));
                     ui.add_space(5.0);
                     ui.label(
                         egui::RichText::new(if zh {

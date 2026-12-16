@@ -25,7 +25,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 /// 互斥量名。带 `Local\` 见文件头说明；改了就等于放开两个实例同时跑。
 pub const MUTEX_NAME: &str = "Local\\orditex-single-instance";
 /// 窗口标题必须与 main.rs 里 `ViewportBuilder::with_title` 一致，否则找不到老窗口。
-pub const WINDOW_TITLE: &str = "orditex";
+pub const WINDOW_TITLE: &str = "Orditex";
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const SW_RESTORE: i32 = 9;

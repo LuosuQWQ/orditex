@@ -274,10 +274,10 @@ pub fn error_reason(e: &orditex_core::OrditexError, zh: bool) -> String {
             } else if m.contains("损坏") || m.contains("缺少") {
                 "its record is damaged or incomplete".to_string()
             } else {
-                "orditex couldn't complete the operation".to_string()
+                "Orditex couldn't complete the operation".to_string()
             }
         }
-        _ => "orditex couldn't complete the operation".to_string(),
+        _ => "Orditex couldn't complete the operation".to_string(),
     }
 }
 

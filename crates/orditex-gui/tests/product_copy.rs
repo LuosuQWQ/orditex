@@ -228,7 +228,7 @@ fn palette_toolbar_about_board_and_new_project_drop_explanatory_copy_but_keep_la
     let mut sk = H::new_editing(); sk.app.shortcuts_open = true; let txt = painted(&sk.settle(4));
     for want in ["快捷键", "新建文本文件", "打开文件", "撤销", "重做", "粗体", "折叠/展开侧栏", "命令面板", "切换界面语言"] { assert!(txt.contains(want), "快捷键面板缺标准动作名「{want}」：\n{txt}"); }
     let mut a = H::new_editing(); a.app.lang = orditex_gui::i18n::Lang::Zh; a.app.about_open = true; let txt = painted(&a.settle(4));
-    assert!(txt.contains("关于 orditex") && txt.contains("本地 Markdown 编辑器") && txt.contains("构建"));
+    assert!(txt.contains("关于 Orditex") && txt.contains("本地 Markdown 编辑器") && txt.contains("构建"));
     for gone in ["一个写东西用的编辑器", "Rust + egui", "纯本地"] { assert!(!txt.contains(gone), "关于浮层仍有旧文案「{gone}」：\n{txt}"); }
     use orditex_gui::ui::corkboard::{MainView, all_archived_copy, all_missing_copy, empty_project_copy, hint_text, no_project_copy};
     assert_eq!(MainView::Editor.tip(true), "正文视图"); assert_eq!(MainView::Editor.tip(false), "Editor view"); assert_eq!(MainView::Corkboard.tip(true), "卡片视图"); assert_eq!(MainView::Corkboard.tip(false), "Corkboard view");
