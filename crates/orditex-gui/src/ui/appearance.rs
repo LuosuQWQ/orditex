@@ -98,12 +98,12 @@ pub struct DraftEval {
     /// 第一支解析失败的字段（0 paper / 1 ink / 2 accent / 3 alert）。
     pub bad_field: Option<usize>,
     pub check: Option<ThemeCheck>,
-    /// 实际应生效/预览的四色：可解析时为 `check.applied(raw)`（自动修正后），否则是 fallback。
+    /// 实际应生效/预览的四色：语法全部合法时就是用户输入的 raw 原值，否则是 fallback。
     pub effective: ThemeSpec,
     pub valid: bool,
 }
 
-/// 评估草稿：`theme::parse_hex` → `ThemeSpec` → `theme::validate` → `check.applied(raw)`。
+/// 评估草稿：只校验十六进制语法并原样采用。颜色是用户的创作选择，不做对比度/色相限制，不自动改色。
 /// 任何一支解析失败都整组不生效（`effective = fallback`，`bad_field = Some(第一个非法字段)`）。
 pub fn evaluate_draft(hex: &[String; 4], mode: Mode, fallback: ThemeSpec) -> DraftEval {
     let mut cols = [Color32::TRANSPARENT; 4];
@@ -121,10 +121,11 @@ pub fn evaluate_draft(hex: &[String; 4], mode: Mode, fallback: ThemeSpec) -> Dra
     if let Some(bad) = bad_field {
         return DraftEval { parsed: None, bad_field: Some(bad), check: None, effective: fallback, valid: false };
     }
+    let _ = mode;
     let raw = ThemeSpec::from_colors(cols[0], cols[1], cols[2], cols[3]);
-    let check = theme::validate(raw, mode);
-    let effective = check.applied(raw);
-    DraftEval { parsed: Some(raw), bad_field: None, check: Some(check), effective, valid: true }
+    // Compatibility envelope only: no advisory issues and no adjustment. User colors pass through verbatim.
+    let check = ThemeCheck { warnings: Vec::new(), adjusted: None, issues: Vec::new() };
+    DraftEval { parsed: Some(raw), bad_field: None, check: Some(check), effective: raw, valid: true }
 }
 
 pub fn role_name(i: usize, zh: bool) -> &'static str {

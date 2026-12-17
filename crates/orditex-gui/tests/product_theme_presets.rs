@@ -164,10 +164,8 @@ fn save_named_user_preset_appears_in_same_tray_applies_effective_colors_and_surv
     let hits = h.hits(); assert_eq!(hits.user_presets.len(), 0);
     for i in 0..6 { assert!(hits.presets[i].width() > 0.0 && hits.tray.contains_rect(hits.presets[i]), "默认六张内置卡都在托盘同一容器内"); }
     assert_eq!(hits.restore_builtins, Rect::NOTHING, "无隐藏内置时不显示恢复按钮");
-    h.set_hex(2, "#F4E98C"); // 浅柠檬黄强调 → 自动加深后的 effective 才允许保存
+    h.set_hex(2, "#F4E98C"); // 任意合法强调色都原样保存为预设，不自动加深
     let raw = theme::ThemeSpec::from_hex4("#FBF8F3", "#2A241E", "#F4E98C", "#8E443D").unwrap();
-    let expected = theme::validate(raw, orditex_gui::theme::Mode::Light).adjusted.expect("应有自动修正值");
-    assert_ne!(expected.accent, raw.accent);
     h.save_preset_open();
     assert!(orditex_gui::ui::appearance::preset_form_open(&h.ctx), "点保存为预设展开内联命名行");
     assert!(h.ctx.memory(|m| m.has_focus(egui::Id::new("f43_appearance_preset_name"))), "名称输入自动聚焦");
@@ -178,10 +176,10 @@ fn save_named_user_preset_appears_in_same_tray_applies_effective_colors_and_surv
     assert_eq!(h.app.config.theme_user_presets.len(), 1, "Enter 保存一个用户预设");
     let u = h.app.config.theme_user_presets[0].clone();
     assert_eq!((u.id.as_str(), u.name.as_str()), ("user-1", "夕照手记"));
-    assert_eq!(u.colors, ThemeCustom::from_spec(expected), "保存的是自动修正后的有效四色，不是原始浅黄");
+    assert_eq!(u.colors, ThemeCustom::from_spec(raw), "保存的是用户原始浅黄强调色，不改色");
     assert_eq!(theme::preset_id(), "user-1", "保存后用户卡立即使用中"); assert_eq!(theme::active_user_id(), Some("user-1"));
-    assert_eq!(theme::current_spec(), expected); assert_eq!(theme::accent(), expected.accent, "全局真实应用该配色");
-    assert_eq!(h.app.config.theme_active_user.as_deref(), Some("user-1")); assert_eq!(h.app.config.theme_custom, Some(ThemeCustom::from_spec(expected)));
+    assert_eq!(theme::current_spec(), raw); assert_eq!(theme::accent(), raw.accent, "全局真实应用该配色");
+    assert_eq!(h.app.config.theme_active_user.as_deref(), Some("user-1")); assert_eq!(h.app.config.theme_custom, Some(ThemeCustom::from_spec(raw)));
     assert!(!orditex_gui::ui::appearance::preset_form_open(&h.ctx), "保存后收起输入");
     let out = h.settle(2); let txt = painted(&out); let hits = h.hits();
     assert_eq!(hits.user_presets.len(), 1); let (uid, card) = &hits.user_presets[0]; assert_eq!(uid, "user-1");
@@ -194,10 +192,10 @@ fn save_named_user_preset_appears_in_same_tray_applies_effective_colors_and_surv
     let raw_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
     assert_eq!(raw_json["theme_user_presets"][0]["name"], "夕照手记"); assert_eq!(raw_json["theme_user_presets"][0]["id"], "user-1");
     let disk = Config::load(); assert_eq!(disk.theme_user_presets, h.app.config.theme_user_presets); assert_eq!(disk.theme_active_user.as_deref(), Some("user-1")); assert_eq!(disk.theme_preset, "user-1");
-    assert_eq!(disk.theme_custom.as_ref().and_then(|c| c.to_spec()), Some(expected));
+    assert_eq!(disk.theme_custom.as_ref().and_then(|c| c.to_spec()), Some(raw));
     // 模拟重启：清运行时回默认，再 apply_config(disk) → 找到用户预设并应用保存的四色、active 仍对应用户卡。
     reset_theme(); assert_eq!(theme::preset_id(), theme::DEFAULT_PRESET); theme::apply_config(&disk);
-    assert_eq!(theme::preset_id(), "user-1"); assert_eq!(theme::active_user_id(), Some("user-1")); assert_eq!(theme::current_spec(), expected);
+    assert_eq!(theme::preset_id(), "user-1"); assert_eq!(theme::active_user_id(), Some("user-1")); assert_eq!(theme::current_spec(), raw);
     // 重启后真实 UI：新 H 沿用临时配置环境，用户卡仍标使用中。
     let mut h2 = H::new_editing(); h2.app.config = Config::load(); h2.app.persist_to_disk = true; open_prefs_page(&mut h2, 0);
     let out = h2.settle(2); let txt = painted(&out); let hits2 = h2.hits();

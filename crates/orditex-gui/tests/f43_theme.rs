@@ -299,26 +299,24 @@ fn custom_is_validated_auto_adjusted_and_applied() {
         assert!(theme::contrast(fixed.accent, bg) >= 4.5, "adjusted 的 accent 必须过线");
     }
 
-    // set_custom 返回相对输入的同一份报告，并把修正后的值设为当前主题
+    // 自动修正只存在于纯函数 validate（advisory）；真正应用时用户颜色原样生效。
     let applied_report = theme::set_custom(low);
-    assert_eq!(applied_report.adjusted, Some(fixed));
-    assert!(!applied_report.warnings.is_empty());
+    assert!(applied_report.ok(), "set_custom must not emit adjustment/warning");
     assert_eq!(theme::preset_id(), "custom");
-    assert_eq!(theme::current_spec(), fixed, "生效的是修正后的四原色");
-    assert_eq!(theme::accent(), fixed.accent);
+    assert_eq!(theme::current_spec(), low, "生效的是用户原始四原色");
+    assert_eq!(theme::accent(), low.accent);
     assert_eq!(theme::paper(), low.paper);
-    assert!(theme::validate(theme::current_spec(), theme::mode()).ok(), "生效后的自定义主题必须干净");
 
     // 自定义下切深浅：仍是 custom，四原色不变（同一组色在两个模式下派生）
     theme::set_mode(Mode::Dark);
     assert_eq!(theme::preset_id(), "custom");
-    assert_eq!(theme::current_spec(), fixed);
-    assert_eq!(theme::paper(), fixed.paper);
-    assert_eq!(theme::accent(), fixed.accent);
+    assert_eq!(theme::current_spec(), low);
+    assert_eq!(theme::paper(), low.paper);
+    assert_eq!(theme::accent(), low.accent);
     // 未知 id 不能把自定义顶掉
     assert!(!theme::set_preset("nope"));
     assert_eq!(theme::preset_id(), "custom");
-    assert_eq!(theme::current_spec(), fixed);
+    assert_eq!(theme::current_spec(), low);
     theme::set_mode(Mode::Light);
 
     // ---- 合法的自定义（深色四原色，即使在 Light 档下）：零警告原样生效 ----
@@ -511,13 +509,8 @@ fn startup_custom_four_colors_override_preset_and_get_adjusted() {
     let low = spec("#FBF8F3", "#2A241E", "#B8C8E8", "#8E443D");
     let _c2 = boot_with(low_json);
     assert_eq!(theme::preset_id(), "custom");
-    let expect = theme::validate(low, Mode::Light).adjusted.expect("应被修正");
-    assert_eq!(theme::current_spec(), expect);
-    assert_ne!(theme::accent(), low.accent, "低对比 accent 不能原样生效");
-    let pal = theme::pal();
-    for bg in [low.paper, pal.surface, pal.sidebar] {
-        assert!(theme::contrast(theme::accent(), bg) >= 4.5);
-    }
+    assert_eq!(theme::current_spec(), low, "startup must keep the user's saved low-contrast custom colors verbatim");
+    assert_eq!(theme::accent(), low.accent, "low-contrast accent is allowed; no auto adjustment");
 
     // 自定义里有非法 hex：整组忽略，回退到 theme_preset（qingci）
     let bad_json = r##"{"theme":"light","theme_preset":"qingci","theme_custom":{"paper":"#FBF8F3","ink":"#2A241E","accent":"oops","alert":"#8E443D"}}"##;
@@ -607,10 +600,11 @@ fn low_contrast_accent_reports_structured_issue_with_worst_ratio_and_adjusted_co
         "应有一条 AccentContrast 指出 accent 从哪到哪、最差对比度多少：{:?}",
         r.issues
     );
-    // set_custom 返回同一份带 issues 的报告（旧断言不受影响），生效值即 adjusted
+    // Pure validate still reports advisory contrast; applying is unrestricted and keeps raw colors.
     let applied = theme::set_custom(low);
-    assert_eq!(applied.issues, r.issues);
-    assert_eq!(applied.adjusted, r.adjusted);
+    assert!(applied.ok());
+    assert_eq!(theme::current_spec(), low);
+    assert_eq!(theme::accent(), low.accent);
     reset_theme();
 }
 

@@ -444,7 +444,7 @@ impl Pal {
 struct Active {
     /// 当前预设下标（仅当 custom 为 None 时生效）。
     preset: usize,
-    /// 自定义四原色（已校验/修正后的值）；Some 时优先于预设，二者不混用。
+    /// 用户自定义四原色（原样保存/生效）；Some 时优先于预设，二者不混用。
     custom: Option<ThemeSpec>,
     /// 当前 custom 来自用户保存预设时的稳定 id；None = 未保存自定义色。
     user: Option<&'static str>,
@@ -542,24 +542,21 @@ pub fn current_spec() -> ThemeSpec {
     spec_of(&st, mode())
 }
 
-/// 当前若为自定义主题，返回它的（修正后的）四原色。
+/// 当前若为自定义主题，返回用户选择并原样生效的四原色。
 pub fn custom_spec() -> Option<ThemeSpec> {
     lock_state().custom
 }
 
-/// 应用自定义四原色：先 `validate`，不达标就自动采用修正后的候选（返回的报告里
-/// `warnings` 写明调了什么、`adjusted` 是修正值）。返回的是**相对输入**的报告；
-/// 生效值可用 `current_spec()` 读回，或 `check.applied(spec)`。
+/// 应用用户自定义四原色：**完全按输入生效，不校验、不修正、不警告**。对比度/色相 advisory 只保留在纯函数
+/// `validate` 里供内部审计或测试使用，绝不改写用户的颜色。返回空报告以兼容既有调用签名。
 pub fn set_custom(spec: ThemeSpec) -> ThemeCheck {
-    let check = validate(spec, mode());
-    let applied = check.adjusted.unwrap_or(spec);
     {
         let mut st = lock_state();
-        st.custom = Some(applied);
+        st.custom = Some(spec);
         st.user = None;
     }
     refresh();
-    check
+    ThemeCheck { warnings: Vec::new(), adjusted: None, issues: Vec::new() }
 }
 
 /// docs/43 §5 里提到的名字：`theme::set_spec` 重算 Pal。与 `set_custom` 同义。

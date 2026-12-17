@@ -249,14 +249,14 @@ fn evaluate_draft_reports_bad_field_correction_and_fallback() {
     assert!(e.valid && e.bad_field.is_none());
     assert_eq!(e.effective, fallback);
     assert!(e.check.as_ref().unwrap().ok());
-    // 低对比 accent：有效但 effective 已被修正，parsed 仍是原文
+    // 任意合法颜色（即使对比度低）都原样成为 effective，不调整、不报警。
     let low = ["#FBF8F3".to_string(), "#2A241E".to_string(), "#F4E98C".to_string(), "#8E443D".to_string()];
     let e = appearance::evaluate_draft(&low, Mode::Light, fallback);
     assert!(e.valid);
     let raw = e.parsed.unwrap();
     assert_eq!(raw.accent, theme::parse_hex("#F4E98C").unwrap());
-    assert!(e.effective.accent != raw.accent, "低对比 accent 应被自动修正");
-    assert_eq!(e.effective, e.check.as_ref().unwrap().applied(raw));
+    assert_eq!(e.effective, raw, "user accent must pass through verbatim");
+    assert!(e.check.as_ref().unwrap().ok(), "no contrast warnings or adjustments");
     // 任何一支语法非法：整组不生效，回退 fallback，指出第一支坏字段
     let bad = ["#FBF8F3".to_string(), "ZZZ".to_string(), "#F4E98C".to_string(), "#8E443D".to_string()];
     let e = appearance::evaluate_draft(&bad, Mode::Light, fallback);
@@ -469,69 +469,45 @@ fn clicking_preset_and_dark_mode_changes_roles_persists_and_reloads() {
     reset_theme();
     let _ = std::fs::remove_dir_all(&root);
 }
-// ============================================================ 自定义四色：自动修正、人话说明、保存生效值
-
+// ============================================================ 自定义四色：任意合法颜色原样应用、保存、重启保持
 #[test]
-fn custom_low_contrast_accent_is_corrected_explained_and_persisted_as_effective() {
+fn custom_low_contrast_accent_is_applied_verbatim_without_warning_or_adjustment() {
     let _g = lock();
-    let root = fresh_appdata("custom_fix");
+    let root = fresh_appdata("custom_raw");
     reset_theme();
     let mut h = H::new(1280.0, 1200.0, Lang::Zh);
     let baseline = theme::current_spec();
-    h.set_hex(2, "#F4E98C"); // 很浅的柠檬黄强调色 → 对比度不足，必须自动加深
-    // 还没提交：全局仍是原预设；草稿里已能看到修正说明（实时校验）
-    assert_eq!(theme::preset_id(), theme::DEFAULT_PRESET, "只在编辑、未提交时不应改全局主题");
+    h.set_hex(2, "#F4E98C"); // arbitrary light yellow accent must be accepted verbatim
+    assert_eq!(theme::preset_id(), theme::DEFAULT_PRESET, "editing draft must not change global theme yet");
     assert_eq!(theme::current_spec(), baseline);
     let out = h.settle(2);
     let txt = painted_text(&out);
-    assert!(txt.contains("已加深") && txt.contains("强调色对比度不足"), "低对比强调色应显示简短修正说明：{txt}");
-    assert!(txt.contains("#F4E98C"), "说明里应写出用户输入的原始色值");
+    assert!(txt.contains("#F4E98C"), "input hex remains visible");
+    assert!(!txt.contains("对比度不足") && !txt.contains("已加深") && !txt.contains("已调整"), "no contrast warning or auto-darkening message: {txt}");
     let raw = spec("#FBF8F3", "#2A241E", "#F4E98C", "#8E443D");
-    let expected = theme::validate(raw, Mode::Light).adjusted.expect("应给出修正候选");
-    let expected_hex = theme::color_to_hex(expected.accent);
-    assert!(txt.contains(&expected_hex), "说明里应写出修正后的色值 {expected_hex}");
-    assert_ne!(expected.accent, raw.accent);
-    // 修正说明是中性 Info（surface_2 底），不是报错红底 alert_wash
-    let hits = h.hits();
-    let apply = hits.apply_custom;
-    assert!(!has_fill(&out, apply, theme::mix(theme::ink(), theme::paper(), 0.55)), "有效草稿时应用按钮应可用（墨印），不是禁用灰块");
-
-    // 点「应用这四色」：一次提交 → 全局即时生效 + 写盘存生效值
+    let hits = h.hits(); let apply = hits.apply_custom;
+    assert!(!has_fill(&out, apply, theme::mix(theme::ink(), theme::paper(), 0.55)), "valid syntax keeps Apply enabled");
     let _ = h.click_at(apply.center());
     let out = h.settle(4);
-    assert_eq!(theme::preset_id(), "custom", "应用后应切到自定义");
-    assert_eq!(theme::current_spec(), expected, "运行时生效的是修正后的四色");
-    assert_eq!(theme::accent(), expected.accent);
-    assert_eq!(theme::paper(), baseline.paper, "没问题的纸/墨/警示不被改");
-    assert_eq!(h.app.config.theme_custom, Some(ThemeCustom::from_spec(expected)), "config 存的是生效值而不是原始浅黄");
-    let disk = Config::load();
-    assert_eq!(disk.theme_custom.as_ref().and_then(|c| c.to_spec()), Some(expected), "磁盘上应能重读出修正后的四色");
-    let txt = painted_text(&out);
-    assert!(txt.contains("已应用") && !txt.contains("已应用并记住"), "提交成功只留短回执「已应用」：{txt}");
-    assert!(txt.contains("已加深"), "修正说明继续保留到用户再改动：{txt}");
-    assert!(painted_rects(&out).iter().any(|r| r.fill == theme::surface_2() && r.rect.width() > 200.0), "修正说明应是中性 surface_2 提示块");
-
-    // 模拟重启：清运行时 → apply_config(Config::load) → 仍是自定义 + 生效四色
-    reset_theme();
-    let c = Config::load();
-    theme::set_mode(c.theme_mode());
-    theme::apply_config(&c);
     assert_eq!(theme::preset_id(), "custom");
-    assert_eq!(theme::current_spec(), expected);
-
-    // 重开设置：清掉上次草稿 → 字段从当前生效（修正后）四色初始化，不再显示原始浅黄
-    appearance::clear_state(&h.ctx);
-    h.app.prefs_open = false;
-    let _ = h.settle(2);
+    assert_eq!(theme::current_spec(), raw, "runtime uses exact user colors");
+    assert_eq!(theme::accent(), raw.accent, "accent is not darkened or mixed");
+    assert_eq!(theme::paper(), baseline.paper);
+    assert_eq!(h.app.config.theme_custom, Some(ThemeCustom::from_spec(raw)), "config stores raw input");
+    let disk = Config::load();
+    assert_eq!(disk.theme_custom.as_ref().and_then(|c| c.to_spec()), Some(raw));
+    let txt = painted_text(&out);
+    assert!(txt.contains("已应用") && !txt.contains("对比度不足") && !txt.contains("已加深"), "applied without any colour warning: {txt}");
+    // Restart path: runtime reset -> config applied -> raw colors survive unchanged.
     reset_theme();
-    theme::apply_config(&Config::load());
-    theme::apply(&h.ctx);
-    h.app.prefs_open = true;
+    let c = Config::load(); theme::set_mode(c.theme_mode()); theme::apply_config(&c);
+    assert_eq!(theme::preset_id(), "custom"); assert_eq!(theme::current_spec(), raw);
+    // Reopen: draft fields initialize from original raw values.
+    appearance::clear_state(&h.ctx); h.app.prefs_open = false; let _ = h.settle(2);
+    reset_theme(); theme::apply_config(&Config::load()); theme::apply(&h.ctx); h.app.prefs_open = true;
     let txt2 = painted_text(&h.settle(5));
-    assert!(txt2.contains(&expected_hex), "重新打开外观页，hex 字段应显示修正后的 {expected_hex}");
-    assert!(!txt2.contains("#F4E98C"), "重新打开后不应再显示已被修正掉的原始浅黄：{txt2}");
-    reset_theme();
-    let _ = std::fs::remove_dir_all(&root);
+    assert!(txt2.contains("#F4E98C"), "reopened appearance shows raw chosen accent: {txt2}");
+    reset_theme(); let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -578,37 +554,23 @@ fn invalid_hex_does_not_apply_says_why_and_a_fixed_value_can_then_apply() {
 }
 
 #[test]
-fn accent_too_close_to_alert_shows_a_warning_but_still_applies_and_saves() {
+fn similar_accent_and_alert_are_allowed_without_warning_and_saved_verbatim() {
     let _g = lock();
-    let root = fresh_appdata("warn");
+    let root = fresh_appdata("similar_colors");
     reset_theme();
     let mut h = H::new(1280.0, 1200.0, Lang::Zh);
-    // 两支都能过对比度，但色相太近：不可自动修 → 警示，仍可保存生效
-    h.set_hex(2, "#8E443D");
-    h.set_hex(3, "#8A4039");
+    h.set_hex(2, "#8E443D"); h.set_hex(3, "#8A4039");
     let out = h.settle(2);
-    // 在两个字段间切换不应提前提交中间状态
-    assert_eq!(theme::preset_id(), theme::DEFAULT_PRESET, "只编辑未点应用时不应改全局主题");
+    assert_eq!(theme::preset_id(), theme::DEFAULT_PRESET, "draft does not commit early");
     let txt = painted_text(&out);
-    assert!(txt.contains("强调色和警示色太像"), "应显示不可自动修的色相提醒：{txt}");
-    assert!(txt.contains("仍可使用"), "提醒必须明说仍可使用：{txt}");
-    let hits = h.hits();
-    let _ = h.click_at(hits.apply_custom.center());
-    let out = h.settle(4);
+    assert!(!txt.contains("强调色和警示色太像") && !txt.contains("仍可使用"), "no hue-proximity restriction or warning: {txt}");
+    let _ = h.click_at(h.hits().apply_custom.center()); let out = h.settle(4);
     let raw = spec("#FBF8F3", "#2A241E", "#8E443D", "#8A4039");
-    let check = theme::validate(raw, Mode::Light);
-    assert!(check.adjusted.is_none(), "该输入不该被自动改色");
-    assert_eq!(theme::preset_id(), "custom", "有提醒但仍应成功应用");
-    assert_eq!(theme::current_spec(), raw);
-    assert_eq!(Config::load().theme_custom.and_then(|c| c.to_spec()), Some(raw), "仍可正常保存");
+    assert_eq!(theme::preset_id(), "custom"); assert_eq!(theme::current_spec(), raw);
+    assert_eq!(Config::load().theme_custom.and_then(|c| c.to_spec()), Some(raw));
     let txt = painted_text(&out);
-    assert!(txt.contains("已应用") && !txt.contains("已应用并记住"));
-    assert!(txt.contains("强调色和警示色太像"), "警示说明在应用后继续保留（因为配色仍如此）");
-    // 这是需要人看一眼的提醒 → alert_wash 底；文案已说「仍可使用」
-    let pr = h.hits().preview;
-    let _ = pr;
-    reset_theme();
-    let _ = std::fs::remove_dir_all(&root);
+    assert!(txt.contains("已应用") && !txt.contains("太像") && !txt.contains("仍可使用"));
+    reset_theme(); let _ = std::fs::remove_dir_all(&root);
 }
 // ============================================================ 英文路径：整页不夹生中文；错误也本地化
 
