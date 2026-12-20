@@ -598,6 +598,17 @@ impl Project {
         format!("{ARCHIVE_DIR}/{candidate}")
     }
 
+    /// Persist the cached word count of a managed document after its body was saved. Only updates metadata
+    /// (no file scan, no body rewrite); marks the manifest dirty when the cached value changed.
+    pub fn set_word_count(&mut self, rel: &str, words: u32) -> bool {
+        let rel = normalize_rel(rel);
+        let Some(node) = find_node_mut(&mut self.manifest.roots, &rel) else { return false; };
+        if node.kind != NodeKind::Doc || node.meta.words == words { return false; }
+        node.meta.words = words;
+        self.dirty = true;
+        true
+    }
+
     /// 锁 / 解锁一份文档（写进 manifest，重开工程仍然有效）。
     pub fn set_locked(&mut self, rel: &str, locked: bool) -> Result<()> {
         let rel = normalize_rel(rel);

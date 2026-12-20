@@ -5416,6 +5416,29 @@ pub fn default_save_name(doc: &Document) -> String {
         true
     }
 
+    /// After a managed document body is written, refresh its Binder word-count metadata and persist the manifest.
+    /// Saving the .md alone used to leave `meta.words` at the value from the last project scan (often 0 for a new
+    /// file), so the sidebar showed no count until restart/rescan.
+    pub fn sync_saved_doc_word_count(&mut self) {
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else { return };
+        let Some(path) = self.doc().path.clone() else { return };
+        let Some(rel) = Self::rel_in_project(&root, &path) else { return };
+        let words = {
+            use orditex_core::TextBuffer;
+            let d = self.doc();
+            orditex_store::count_words(&d.buffer.slice(0..d.buffer.len_bytes()))
+        };
+        let changed = self.project.as_mut().map(|p| p.set_word_count(&rel, words)).unwrap_or(false);
+        if changed {
+            if let Err(e) = self.project.as_mut().expect("project").save_if_dirty() {
+                self.last_error = Some(if self.lang == Lang::Zh {
+                    format!("正文已保存，但字数索引写入工程清单失败：{e}")
+                } else { format!("Document saved, but the word-count index could not be written to the project manifest: {e}") });
+            }
+            self.sidebar.invalidate();
+        }
+    }
+
     pub fn run_command(&mut self, id: CommandId) {
         match id {
             CommandId::DocSave => {
@@ -5447,8 +5470,12 @@ pub fn default_save_name(doc: &Document) -> String {
                             self.last_error = Some(format!("{e}{hint}"));
                         }
                     }
-                } else if self.project.is_none() {
-                    if let Some(path) = self.doc().path.clone() { self.touch_recent_file(&path); }
+                } else {
+                    // Body saved successfully: keep Binder metadata in lock-step even before any rescan/restart.
+                    self.sync_saved_doc_word_count();
+                    if self.project.is_none() {
+                        if let Some(path) = self.doc().path.clone() { self.touch_recent_file(&path); }
+                    }
                 }
             }
             CommandId::DocSaveAs => {
@@ -8092,7 +8119,7 @@ impl OrditexApp {
                         if let Some(e) = self.doc().save_error.clone() {
                             self.last_error = Some(format!("自动保存失败：{e}"));
                         }
-                    }
+                    } else { self.sync_saved_doc_word_count(); }
                 }
             }
         }
@@ -8106,7 +8133,7 @@ impl OrditexApp {
                 if let Some(e) = self.doc().save_error.clone() {
                     self.last_error = Some(format!("大段编辑落盘失败：{e}"));
                 }
-            }
+            } else { self.sync_saved_doc_word_count(); }
         }
         // 打字停下来 250ms：把 WAL 补一次 fsync（DS-13）。
         // 否则「断电最多丢 200ms」只在**持续打字**时成立，停手后的最后一条可能无限期不落盘。

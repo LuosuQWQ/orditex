@@ -810,3 +810,28 @@ fn folders_archive_with_children_via_action_and_drag_path_without_tail_archive_i
     assert!(dir.join("保留.md").is_file(), "unrelated siblings untouched");
     rm(&dir);
 }
+
+#[test]
+fn ctrl_s_refreshes_binder_word_count_metadata_and_sidebar_row() {
+    let dir = nav_tmp("save-wordcount");
+    std::fs::write(dir.join("一楼.md"), "").unwrap();
+    let _p = orditex_store::Project::create(&dir, "保存字数").unwrap();
+    let mut h = H::base(); assert!(h.app.open_existing_project_at(&dir)); h.settle(8);
+    assert_eq!(h.app.project.as_ref().unwrap().node("一楼.md").unwrap().meta.words, 0, "new empty file starts at 0");
+    let body = "# 一楼\n\n为了把帖子读起来更有条理，我进行了分段总结。\n\n下面让我们进入正题，字数应该立即出现在左侧。\n";
+    { let d = h.app.doc_mut(); d.buffer = orditex_core::DocBuffer::from_text(body.to_string()); d.dirty = true; }
+    h.settle(2);
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let _ = h.frame(vec![Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: ctrl }]);
+    let _ = h.frame(vec![Event::Key { key: egui::Key::S, physical_key: None, pressed: false, repeat: false, modifiers: ctrl }]); h.settle(4);
+    let expected = orditex_store::count_words(body);
+    assert!(expected > 0);
+    assert!(!h.app.doc().dirty, "Ctrl+S saved document");
+    assert!(dir.join("一楼.md").is_file());
+    assert_eq!(h.app.project.as_ref().unwrap().node("一楼.md").unwrap().meta.words, expected, "in-memory manifest word count refreshed on save");
+    let row = h.app.sidebar.rows.iter().find(|r| r.key == "一楼.md").expect("sidebar row after save");
+    assert_eq!(row.words, expected, "Binder row receives the refreshed count immediately");
+    let reopened = orditex_store::Project::open(&dir).unwrap();
+    assert_eq!(reopened.node("一楼.md").unwrap().meta.words, expected, "project.json persisted the refreshed count");
+    rm(&dir);
+}
