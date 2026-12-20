@@ -833,3 +833,29 @@ fn arrow_up_on_first_line_goes_to_document_start_and_down_on_last_line_to_end() 
     let _ = h.idle();
     assert_eq!(h.app.doc().cursor, text.len(), "stays at end on following frames");
 }
+
+#[test]
+fn arrow_up_down_move_between_wrapped_visual_rows_of_one_logical_line() {
+    let mut h = H::new_editing();
+    let text = "春夏秋冬风花雪月山海邮局灯塔来信潮汐回音".repeat(28); // one logical line, several visual rows
+    h.app.doc_mut().buffer = DocBuffer::from_text(text.clone());
+    let original = text.char_indices().nth(4).map(|(b, _)| b).unwrap();
+    h.app.doc_mut().cursor = original; h.app.doc_mut().anchor = None;
+    h.app.doc_mut().scroll = 0.0;
+    h.settle(4);
+    let caret0 = h.app.ime_caret.expect("caret rect before vertical move");
+    h.tap(Key::ArrowDown); let _ = h.idle();
+    let below = h.app.doc().cursor;
+    let caret1 = h.app.ime_caret.expect("caret rect after first Down");
+    assert!(below > original && below < text.len(), "Down moves into a later wrapped segment of the same logical line, not doc end / next logical line: {original} -> {below}");
+    assert_eq!(h.app.doc().buffer.byte_to_line_col(below).unwrap().0, 1, "still logical line 1");
+    assert!(caret1.top() > caret0.top() + 5.0, "caret moved down a real visual row: {caret0:?} -> {caret1:?}");
+    assert!((caret1.left() - caret0.left()).abs() < 2.0, "vertical move preserves the preferred x column: {caret0:?} -> {caret1:?}");
+    h.tap(Key::ArrowUp); let _ = h.idle();
+    assert_eq!(h.app.doc().cursor, original, "Up returns to the original wrapped row at the remembered x column");
+    let mut downs = 0;
+    while h.app.doc().cursor < text.len() && downs < 20 { h.tap(Key::ArrowDown); let _ = h.idle(); downs += 1; }
+    assert!(downs >= 2, "fixture must wrap into multiple visual rows");
+    assert_eq!(h.app.doc().cursor, text.len(), "Down on the final visual row lands at document end");
+    assert_eq!(h.app.doc().buffer.byte_to_line_col(h.app.doc().cursor).unwrap().0, 1);
+}

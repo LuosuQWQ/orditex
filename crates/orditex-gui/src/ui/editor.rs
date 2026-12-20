@@ -1168,7 +1168,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     // F-11：本帧画出来的图片块 (行号, 矩形, src, 显示宽度)
     let mut img_hits: Vec<(usize, Rect, String, f32)> = Vec::new();
 
-    for row in first_row..last_row {
+    // Paint one extra visual row above the viewport so Up from the top visible row always has real
+    // glyph metrics for its target; `last_row` already includes two rows below.
+    for row in first_row.saturating_sub(1)..last_row {
         let li = cache.line_of(row);
         let nrows = cache.nrows(li);
         let ri = row.saturating_sub(cache.before[li] as usize);
@@ -1980,6 +1982,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     // 那些按键 winit 会还原成普通 Key 事件送进来，但语义上已经归输入法，绝不能当编辑命令。
     let mut ime_consumed = app.ime_consumed_frame.clone();
     let events = ui.input(|i| i.events.clone());
+    let vgoal_id = egui::Id::new("editor_vertical_goal_x");
     // 翻页步长：可视行数 - 2（留一点上下文）
     let page_step = line_h * ((rect.height() / line_h) - 2.0).max(1.0);
     for ev in events {
@@ -2018,6 +2021,15 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             }
             continue;
         }
+        // Keep the preferred caret x only across consecutive vertical-arrow navigation; any edit, other
+        // key, IME action or pointer press clears it so the next Up/Down starts from the real caret again.
+        let keeps_vgoal = matches!(&ev, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown, .. });
+        let clears_vgoal = match &ev {
+            egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut => !keeps_vgoal,
+            egui::Event::PointerButton { pressed: true, .. } => true,
+            _ => false,
+        };
+        if clears_vgoal { ui.ctx().data_mut(|d| d.remove::<f32>(vgoal_id)); }
         match ev {
             // **按事件顺序立即插入**。以前是 `edit_text = Some(s)`，两个毛病：
             // 1. 同一帧来多个 Text（快速输入、帧卡顿后的补发、输入法连发）只留最后一个
@@ -2188,28 +2200,48 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                     }
                 }
                 egui::Key::ArrowUp | egui::Key::ArrowDown => {
+                    // Real visual-row navigation: auto-wrapped/hard-wrapped segments count as separate rows.
+                    // Keep a sticky x goal across successive moves; a short row clamps at its end but the next
+                    // longer row can return to the original column. At document edges Up->start, Down->end.
                     let up = key == egui::Key::ArrowUp;
-                    let cur_line = cursor_line.unwrap_or(0);
-                    if up && cur_line == 0 {
-                        // Already on the first visual line: Up goes to the very beginning of the document.
-                        app.doc_mut().cursor = 0;
-                        app.doc_mut().anchor = None;
-                    } else if !up && cur_line + 1 >= lines.len() {
-                        // Already on the last logical line: Down goes to its end instead of staying at the old column.
-                        let last = lines.len().saturating_sub(1);
-                        app.doc_mut().cursor = starts.get(last).copied().unwrap_or(0) + lines.get(last).map(|l| l.len()).unwrap_or(0);
-                        app.doc_mut().anchor = None;
-                    } else {
-                        let target = if up { cur_line.saturating_sub(1) } else { cur_line + 1 };
-                        if target < lines.len() {
-                            let col = app.doc().line_col().1 - 1;
-                            let n = lines[target].chars().count();
-                            let take = col.min(n);
-                            let byte: usize = lines[target].chars().take(take).map(|c| c.len_utf8()).sum();
-                            app.doc_mut().cursor = starts[target] + byte;
-                            app.doc_mut().anchor = None;
-                        }
+                    let live = app.doc().cursor;
+                    let live_cl = app.doc().buffer.byte_to_line_col(live).map(|(n, _)| n.saturating_sub(1)).unwrap_or(0);
+                    let local_b = live.saturating_sub(starts.get(live_cl).copied().unwrap_or(0));
+                    let logical_len = lines.get(live_cl).map(|l| l.len()).unwrap_or(0);
+                    let cur_idx = painted.iter().position(|rp| rp.line == live_cl && (local_b <= rp.row_end || rp.row_end >= logical_len));
+                    let Some(cur_idx) = cur_idx else { continue; };
+                    let cur = &painted[cur_idx];
+                    let cur_n = cur.src.partition_point(|&s| (s as usize) < local_b).min(cur.text.chars().count());
+                    let current_x = cur.pos.x + x_of_char_index(ui, &cur.text, cur_n, &cur.font);
+                    let goal_x: f32 = ui.ctx().data(|d| d.get_temp(vgoal_id)).unwrap_or(current_x);
+                    let target_idx = if up { cur_idx.checked_sub(1) } else { Some(cur_idx + 1).filter(|&i| i < painted.len()) };
+                    let Some(target_idx) = target_idx else {
+                        // Document boundary: first visual row + Up -> byte 0; last visual row + Down -> byte len.
+                        let boundary = if up { 0 } else { app.doc().buffer.len_bytes() };
+                        
+                        if modifiers.shift {
+                            if app.doc().anchor.is_none() { let c = app.doc().cursor; app.doc_mut().anchor = Some(c); }
+                        } else { app.doc_mut().anchor = None; }
+                        app.doc_mut().cursor = boundary;
+                        ui.ctx().data_mut(|d| d.remove::<f32>(vgoal_id));
+                        continue;
+                    };
+                    ui.ctx().data_mut(|d| d.insert_temp(vgoal_id, goal_x));
+                    let target = &painted[target_idx];
+                    // Pick the insertion boundary whose rendered caret x is nearest the sticky goal x.
+                    let nchars = target.text.chars().count();
+                    let mut best_n = 0usize; let mut best_d = f32::INFINITY;
+                    for n in 0..=nchars {
+                        let x = target.pos.x + x_of_char_index(ui, &target.text, n, &target.font);
+                        let d = (x - goal_x).abs();
+                        if d + 0.001 < best_d { best_d = d; best_n = n; }
                     }
+                    let local_byte = if best_n < target.src.len() { target.src[best_n] as usize } else { target.row_end };
+                    let abs_byte = starts.get(target.line).copied().unwrap_or(0) + local_byte;
+                    if modifiers.shift {
+                        if app.doc().anchor.is_none() { let c = app.doc().cursor; app.doc_mut().anchor = Some(c); }
+                    } else { app.doc_mut().anchor = None; }
+                    app.doc_mut().cursor = abs_byte.min(app.doc().buffer.len_bytes());
                 }
                 egui::Key::A if modifiers.command => {
                     let len = app.doc().buffer.len_bytes();

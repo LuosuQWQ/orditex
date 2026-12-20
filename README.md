@@ -39,7 +39,7 @@ Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 ## 下载
 
-**最新正式版：[v0.1.0 · orditex-0.1.0-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.1.0/orditex-0.1.0-win64.zip)**（约 5.62 MB）
+**最新正式版：[v0.1.0 · orditex-0.1.0-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.1.0/orditex-0.1.0-win64.zip)**（约 5.46 MB）
 
 | 平台 | 运行要求 | 包内容 |
 |---|---|---|
@@ -53,8 +53,8 @@ Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 校验（SHA-256）：
 
-- `orditex-0.1.0-win64.zip`：`1EC675366B548B21EA2AE73DA016F044ECD9EE13131E1336B62F9804ABABC26C`
-- `orditex.exe`: `B51A2EA1524E21067F3D823D29251D905340CFB688E12E80831A40F28982F94B`
+- `orditex-0.1.0-win64.zip`：`966972F159FB9C7D9B2EE6B00D551D1B76540ADF4C1934B3BB33791E3194EF42`
+- `orditex.exe`: `3D320921C1BCA579DCD687079D5C9A67FAD8DC9423FD42D237A8255B35110911`
 - `orditex-cli.exe`: `DB3334153FB3455B73F9D540DEB48B2539E37C298FDCD2700A0C9FD13AE1C07E`
 
 当前构建**没有代码签名**。从网络下载后 Windows SmartScreen 可能提示未知发布者；确认来源与哈希后选择「更多信息 - 仍要运行」。仓库 Release 附件是官方来源。
@@ -144,7 +144,7 @@ cargo build --release -p orditex-gui -p orditex-cli
 .\scripts\package.ps1       # 生成 out\orditex-0.1.0-win64.zip（只含两个 exe）
 ```
 
-当前构建配置为 release 小体积优化：`opt-level = "z"`、fat LTO、单 codegen unit、`panic = "abort"`、strip symbols。主程序约 8.81 MiB（含 wgpu/DirectX 12 图形栈），已内嵌词典。
+当前构建配置为 release 小体积优化：`opt-level = "z"`、fat LTO、单 codegen unit、`panic = "abort"`、strip symbols。主程序约 7.80 MiB（含 wgpu/DirectX 12 图形栈），已内嵌词典。
 
 ## 仓库结构
 
