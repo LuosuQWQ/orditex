@@ -2188,16 +2188,27 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                     }
                 }
                 egui::Key::ArrowUp | egui::Key::ArrowDown => {
-                    let step = if key == egui::Key::ArrowUp { -1isize } else { 1 };
-                    let cur_line = cursor_line.unwrap_or(0) as isize;
-                    let target = (cur_line + step).max(0) as usize;
-                    if target < lines.len() {
-                        let col = app.doc().line_col().1 - 1;
-                        let n = lines[target].chars().count();
-                        let take = col.min(n);
-                        let byte: usize = lines[target].chars().take(take).map(|c| c.len_utf8()).sum();
-                        app.doc_mut().cursor = starts[target] + byte;
+                    let up = key == egui::Key::ArrowUp;
+                    let cur_line = cursor_line.unwrap_or(0);
+                    if up && cur_line == 0 {
+                        // Already on the first visual line: Up goes to the very beginning of the document.
+                        app.doc_mut().cursor = 0;
                         app.doc_mut().anchor = None;
+                    } else if !up && cur_line + 1 >= lines.len() {
+                        // Already on the last logical line: Down goes to its end instead of staying at the old column.
+                        let last = lines.len().saturating_sub(1);
+                        app.doc_mut().cursor = starts.get(last).copied().unwrap_or(0) + lines.get(last).map(|l| l.len()).unwrap_or(0);
+                        app.doc_mut().anchor = None;
+                    } else {
+                        let target = if up { cur_line.saturating_sub(1) } else { cur_line + 1 };
+                        if target < lines.len() {
+                            let col = app.doc().line_col().1 - 1;
+                            let n = lines[target].chars().count();
+                            let take = col.min(n);
+                            let byte: usize = lines[target].chars().take(take).map(|c| c.len_utf8()).sum();
+                            app.doc_mut().cursor = starts[target] + byte;
+                            app.doc_mut().anchor = None;
+                        }
                     }
                 }
                 egui::Key::A if modifiers.command => {

@@ -52,6 +52,13 @@ pub fn row_archive_icon_slot(row_rect: Rect, depth: u16) -> Rect {
     let x0 = row_rect.left() + ROW_CONTENT_X + depth as f32 * INDENT;
     Rect::from_center_size(egui::pos2(x0 - 1.0, row_rect.center().y), Vec2::new(ICON_W + 4.0, ICON_H + 2.0))
 }
+/// Ordinary folders use the same wide pictogram cell as the Archive box (14×14 instead of the narrow
+/// 10×12 document outline). Extra left offset keeps the disclosure triangle clear between selected bar and icon.
+pub const FOLDER_ICON_EXTRA: f32 = 6.0;
+pub fn row_folder_icon_slot(row_rect: Rect, depth: u16) -> Rect {
+    let cell = row_archive_icon_slot(row_rect, depth);
+    cell.translate(Vec2::new(FOLDER_ICON_EXTRA, 0.0))
+}
 pub fn row_bar_icon_gap(row_rect: Rect, depth: u16, archive_icon: bool) -> f32 {
     let bar = row_bar_rect(row_rect, false, 1.0);
     let icon = if archive_icon { row_archive_icon_slot(row_rect, depth) } else { row_doc_icon_slot(row_rect, depth) };
@@ -119,18 +126,20 @@ fn icon_color(icon: Icon) -> egui::Color32 {
 fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: egui::Color32) {
     let stroke = egui::Stroke::new(ICON_STROKE, color);
     if icon == Icon::Folder {
-        // Vector folder outline: tab on the upper-left, wider body below. Same 1.2px stroke / warm morandi
-        // family as document icons, no font glyph dependency. Slight insets keep it inside the 10x12 slot.
-        let l = rect.left() + 0.65; let r = rect.right() - 0.65;
-        let t = rect.top() + 0.8; let b = rect.bottom() - 0.75;
-        let tab_base = t + 2.4;
+        // Wider 15px optical box shared with the Archive glyph. Tab on the upper-left, broad body below;
+        // same 1.3px stroke weight as the Archive icon so folders don't look thinner/narrower than it.
+        let r = Rect::from_center_size(rect.center(), Vec2::new(15.0, 15.0));
+        let folder_stroke = egui::Stroke::new(1.3_f32, color);
+        let l = r.left() + 0.75; let rr = r.right() - 0.75;
+        let t = r.top() + 1.1; let b = r.bottom() - 0.9;
+        let tab_base = t + 3.6;
         let pts = vec![
-            egui::pos2(l, b - 1.0), egui::pos2(l, t + 0.9), egui::pos2(l + 0.9, t),
-            egui::pos2(l + 3.25, t), egui::pos2(l + 4.45, tab_base), egui::pos2(r - 0.9, tab_base),
-            egui::pos2(r, tab_base + 0.9), egui::pos2(r, b - 1.0), egui::pos2(r - 0.9, b),
-            egui::pos2(l + 0.9, b),
+            egui::pos2(l, b - 1.2), egui::pos2(l, t + 1.0), egui::pos2(l + 1.0, t),
+            egui::pos2(l + 4.45, t), egui::pos2(l + 6.0, tab_base), egui::pos2(rr - 1.0, tab_base),
+            egui::pos2(rr, tab_base + 1.0), egui::pos2(rr, b - 1.2), egui::pos2(rr - 1.2, b),
+            egui::pos2(l + 1.2, b),
         ];
-        p.add(egui::Shape::closed_line(pts, stroke));
+        p.add(egui::Shape::closed_line(pts, folder_stroke));
         return;
     }
     p.rect_stroke(rect, egui::Rounding::same(1.5), stroke);
@@ -544,14 +553,15 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         }
 
         let indent = row.depth as f32 * INDENT;
-        let x0 = row_rect.left() + ROW_CONTENT_X + indent;
+        let base_x0 = row_rect.left() + ROW_CONTENT_X + indent;
+        // Ordinary folders reserve extra room for the wide fold pictogram; documents/archive retain their column.
+        let x0 = base_x0 + if row.kind == RowKind::Folder { FOLDER_ICON_EXTRA } else { 0.0 };
 
         // 展开箭头
         let mut chevron_hit = false;
         if row.has_children && !file_browser {
-            // Leave the document/folder icon slot at x0-1 free: chevron sits just to its left, clear of the
-            // selected-row bar (ends at left+12). Folder icon and title keep the same x as other rows.
-            let chev = Rect::from_center_size(egui::pos2(x0 - 8.25, row_rect.center().y), Vec2::new(14.0, 14.0));
+            // Chevron stays immediately right of the selected-row bar; the widened folder pictogram begins after it.
+            let chev = Rect::from_center_size(egui::pos2(base_x0 - 8.25, row_rect.center().y), Vec2::new(14.0, 14.0));
             // 展开三角：名字带文件名（一排三角分不清展的是哪一行），展开态也交给树
             let ch = a11y::interact_with(
                 ui,
@@ -586,7 +596,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         } else if let Some(icon) = icon_for(row.path.as_ref().and_then(|p| p.to_str()), row.kind) {
             // Documents, imported books and ordinary folders all share one icon column. Folder rows keep
             // their expand chevron on the left and the pictogram here; empty folders get the icon too.
-            let slot = row_doc_icon_slot(row_rect, row.depth);
+            let slot = if row.kind == RowKind::Folder { row_folder_icon_slot(row_rect, row.depth) } else { row_doc_icon_slot(row_rect, row.depth) };
             app.sidebar.row_icon_hit = Some((row.key.clone(), slot));
             // 选中行把图标提到正文色，其余时候它是配角
             let color = if selected { theme::ink() } else { icon_color(icon) };
@@ -960,10 +970,11 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         }
         // 可拖：普通未锁文档/外部文件（原有）；R3 归档里的普通文档也可拖出还原（归档无锁定概念）。
         let drag_archived_doc = row.kind == RowKind::Doc && row.archived;
+        let drag_folder_to_archive = row.kind == RowKind::Folder && !row.archived && !row.locked;
         if resp.drag_started()
             && row.kind != RowKind::Archive
             && row.key != crate::ui::trash::TRASH_KEY
-            && (drag_archived_doc || (matches!(row.kind, RowKind::Doc | RowKind::External) && !row.archived && !row.locked))
+            && (drag_archived_doc || drag_folder_to_archive || (matches!(row.kind, RowKind::Doc | RowKind::External) && !row.archived && !row.locked))
         {
             drag_started = Some((row.key.clone(), row_rect.center()));
         }
@@ -973,7 +984,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             // hovered/captured, so target stayed stuck on the dragged row and the indicator never followed.
             if drag.active && drag.key != row.key && pointer_in_row {
                 // 拖拽源分类：普通可归档文档 / 归档里待还原文档。
-                let (src_archived_doc, src_normal, src_can_archive) = app
+                let (src_archived_doc, src_normal, src_can_archive, src_folder) = app
                     .sidebar
                     .rows
                     .iter()
@@ -983,9 +994,10 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                             r.kind == RowKind::Doc && r.archived,
                             matches!(r.kind, RowKind::Doc | RowKind::External) && !r.archived && !r.locked,
                             r.kind == RowKind::Doc && !r.archived && !r.locked,
+                            r.kind == RowKind::Folder && !r.archived && !r.locked,
                         )
                     })
-                    .unwrap_or((false, false, false));
+                    .unwrap_or((false, false, false, false));
                 // 普通非归档文件夹可作落点（空文件夹也可以）；回收站不作落点。
                 let target_plain_folder = row.kind == RowKind::Folder && !row.archived && row.key != crate::ui::trash::TRASH_KEY;
                 let target_archive = row.kind == RowKind::Archive && row.key == orditex_store::Project::archive_root();
@@ -999,11 +1011,11 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                     target_plain_folder
                 } else {
                     (target_plain_folder && src_normal)
-                        || (target_archive && src_can_archive)
+                        || (target_archive && (src_can_archive || src_folder))
                         || (target_orderable && src_normal)
                 };
                 // 进文件夹/归档箱都是「放入」描边；文档前排序才画插入线。归档内部其它节点不接受还原，不给提示。
-                let into = target_plain_folder || (target_archive && src_can_archive);
+                let into = target_plain_folder || (target_archive && (src_can_archive || src_folder));
                 if valid_drop { drop_into = Some((row.key.clone(), into)); }
                 // 落点提示线
                 let dragging_down = app.sidebar.drag.as_ref().and_then(|d| d.target.as_deref().map(|t| (d.key.as_str(), t))).and_then(|(src, t)| Some(app.sidebar.rows.iter().position(|r| r.key == src)? < app.sidebar.rows.iter().position(|r| r.key == t)?)).unwrap_or(false);
@@ -1680,7 +1692,7 @@ pub fn apply_drop(app: &mut OrditexApp, src: &str, target: &str, into: bool) {
         let Some(trow) = app.sidebar.rows.iter().find(|r| r.key == target).cloned() else { app.sidebar.toast("找不到落点", now); return; };
         if trow.kind == RowKind::Archive && trow.key == orditex_store::Project::archive_root() {
             // 普通未锁文档拖入归档箱 → 复用真实归档动作（移入 .orditex/archive、manifest archived/origins、rescan、标签跟随）。
-            if src_row.kind == RowKind::Doc && !src_row.locked && !src_row.archived {
+            if matches!(src_row.kind, RowKind::Doc | RowKind::Folder) && !src_row.locked && !src_row.archived {
                 super::actions::archive_row(app, src, now);
             }
             return;

@@ -7,7 +7,7 @@
 //! 几何也钉一下：图标槽位是硬编码坐标（行左 18 / 三角槽 x0-2 / 标题 x0+8），
 //! 将来谁把 ICON_W 调大，文字被挤走之前先让这条测试红。
 
-use orditex_gui::sidebar::view::{empty_copy, icon_for, Icon, ICON_H, ICON_STROKE, ICON_W};
+use orditex_gui::sidebar::view::{empty_copy, icon_for, row_archive_icon_slot, row_folder_icon_slot, Icon, ICON_H, ICON_STROKE, ICON_W};
 use orditex_gui::sidebar::{Mode, RowKind, INDENT, ROW_H, WIDTH};
 
 // ---------------------------------------------------------------- B3 图标映射
@@ -106,6 +106,21 @@ fn b3_icon_geometry_fits_the_row() {
     assert!((1.0..=1.5).contains(&ICON_STROKE), "线宽超出可读范围（1x 屏会断 / 会糊）");
     // 缩进是按行算的，图标槽位不能跟着深度变宽
     assert!(INDENT > 0.0);
+}
+
+#[test]
+fn folder_icon_uses_same_wide_cell_as_archive_not_narrow_document_cell() {
+    let row = egui::Rect::from_min_size(egui::pos2(0.0, 100.0), egui::vec2(220.0, ROW_H));
+    for depth in [0u16, 1, 2] {
+        let folder = row_folder_icon_slot(row, depth);
+        let archive = row_archive_icon_slot(row, depth);
+        assert_eq!(folder.size(), archive.size(), "folder and archive pictograms share the same wide cell");
+        assert_eq!(folder.size(), egui::vec2(ICON_W + 4.0, ICON_H + 2.0));
+        assert_eq!(folder.center().y, row.center().y);
+        assert!(folder.left() > archive.left(), "folder cell shifts right to leave the disclosure triangle room");
+        assert!(folder.left() > row.left() + 12.0, "folder cell stays clear of the selected-row bar");
+        assert!(folder.right() + 2.0 <= row.left() + 30.0 + depth as f32 * INDENT + 8.0, "widened icon still leaves title gap");
+    }
 }
 
 // ---------------------------------------------------------------- 文案宽度粗估

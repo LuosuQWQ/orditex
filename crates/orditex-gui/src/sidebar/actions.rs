@@ -551,9 +551,9 @@ pub fn archive_row(app: &mut OrditexApp, key: &str, now: f64) -> bool {
                     "Locked: unlock before archiving".to_string()
                 },
             ),
-            Some(n) if n.kind != orditex_core::layout::NodeKind::Doc => (
+            Some(n) if !matches!(n.kind, orditex_core::layout::NodeKind::Doc | orditex_core::layout::NodeKind::Folder) => (
                 false,
-                if zh { "只有文档能归档".to_string() } else { "Only documents can be archived".to_string() },
+                if zh { "只有文档或普通文件夹能归档".to_string() } else { "Only documents and ordinary folders can be archived".to_string() },
             ),
             Some(_) => (true, String::new()),
         }
@@ -1198,12 +1198,18 @@ pub fn menu_for(row: &Row, project_mode: bool) -> Vec<MenuItem> {
                 MenuItem { action: MenuAction::Archive, enabled: true },
                 MenuItem { action: MenuAction::Lock, enabled: true },
             ],
+            RowKind::Folder if row.archived => vec![
+                MenuItem { action: MenuAction::Open, enabled: true },
+                MenuItem { action: MenuAction::RestoreArchive, enabled: true },
+                MenuItem { action: MenuAction::Delete, enabled: true },
+            ],
             RowKind::Folder => vec![
                 MenuItem { action: MenuAction::Open, enabled: true },
                 MenuItem { action: MenuAction::Rename, enabled: true },
                 MenuItem { action: MenuAction::NewFile, enabled: true },
                 MenuItem { action: MenuAction::NewFolder, enabled: true },
                 MenuItem { action: MenuAction::Sort, enabled: true },
+                MenuItem { action: MenuAction::Archive, enabled: true },
             ],
             _ => Vec::new(),
         }

@@ -177,3 +177,29 @@ mod tests {
     }
 }
 
+
+#[test]
+fn measured_wrap_word_aware_and_hanging_punctuation() {
+    use super::*;
+    let one = |c: char| if c.is_ascii() && c != ' ' { 1.0 } else if c == ' ' { 1.0 } else { 2.0 };
+    // Chinese letters are 2 units each. Width 6 fits three letters; the full stop hangs on that row.
+    let (rows, _) = layout_line_measured("\u{7532}\u{4e59}\u{4e19}\u{3002}\u{4e01}", 0, false, false, EmphLink::default(), 6.0, &one);
+    let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(texts, vec!["\u{7532}\u{4e59}\u{4e19}\u{3002}", "\u{4e01}"], "closing full stop hangs at previous row end");
+    let (rows, _) = layout_line_measured("\u{7532}\u{4e59}\u{4e19}\u{2026}\u{201d}\u{4e01}", 0, false, false, EmphLink::default(), 6.0, &one);
+    let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+    assert!(texts[0].ends_with("\u{2026}\u{201d}"), "consecutive closing marks follow the previous row: {texts:?}");
+    assert_eq!(texts[1], "\u{4e01}");
+    // English words are indivisible units at row boundaries; spaces stay after previous text.
+    let measure = |_c: char| 8.0;
+    let (rows, _) = layout_line_measured("aa ok", 0, false, false, EmphLink::default(), 20.0, &measure);
+    let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(texts, vec!["aa ", "ok"], "ok moves to next row whole, never o / k");
+    assert!(texts.iter().all(|s| !s.starts_with(' ')));
+    let (rows, _) = layout_line_measured("don't-stop ok", 0, false, false, EmphLink::default(), 88.0, &measure);
+    let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(texts, vec!["don't-stop ", "ok"], "apostrophe and hyphen inside word do not split it");
+    // Only a word wider than a whole empty row falls back to character chunks.
+    let (rows, _) = layout_line_measured("abcdefghij", 0, false, false, EmphLink::default(), 3.0, &|_| 1.0);
+    assert!(rows.len() > 1 && rows.iter().all(|r| r.text.chars().count() <= 3));
+}

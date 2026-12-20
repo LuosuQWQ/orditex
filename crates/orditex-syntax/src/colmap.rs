@@ -108,24 +108,67 @@ impl ColMap {
         Self { cells, len_bytes: line.len(), width: col }
     }
 
-    /// Pixel-measured greedy wrapping over visible rendered cells. Returns (col_start, col_end, byte_start, byte_end)
+    /// Pixel-measured wrapping over visible rendered cells. Returns (col_start, col_end, byte_start, byte_end)
     /// in original line coordinates, matching `Row` boundaries used by the editor paint/hit paths.
+    ///
+    /// Two typographic constraints are enforced:
+    /// - English/ASCII words stay together: letters, digits and internal apostrophe/hyphen/underscore are one
+    ///   measured unit. Only a word wider than a whole empty row is split by character as a last resort.
+    /// - Hanging closing punctuation: marks like comma/full stop/quotes/ellipsis may never begin a line; they
+    ///   remain at the end of the previous row (hanging into the right gutter), including consecutive marks.
     pub fn measured_rows(&self, line: &str, max_width: f32, measure: &dyn Fn(char) -> f32) -> Vec<(usize, usize, usize, usize)> {
         if self.cells.is_empty() { return vec![(0, 0, 0, line.len())]; }
-        let mut out = Vec::new();
-        let mut start_idx = 0usize;
-        let mut width = 0.0f32;
-        for (i, cell) in self.cells.iter().enumerate() {
-            let ch = cell.subst.unwrap_or_else(|| line[cell.byte..].chars().next().unwrap_or(' '));
-            let cw = measure(ch).max(0.0);
-            if i > start_idx && width + cw > max_width {
-                out.push((self.cells[start_idx].col, cell.col, self.cells[start_idx].byte, cell.byte));
-                start_idx = i;
-                width = 0.0;
-            }
-            width += cw;
+        fn cannot_start_line(c: char) -> bool {
+            matches!(c,
+                '\u{ff0c}'|'\u{3002}'|'\u{3001}'|'\u{ff1b}'|'\u{ff1a}'|'\u{ff1f}'|'\u{ff01}'|'\u{2026}'|'\u{2014}'|'\u{ff5e}'|'\u{00b7}'|'\u{30fb}'
+                |'\u{201d}'|'\u{2019}'|'\u{ff09}'|'\u{300b}'|'\u{3009}'|'\u{3011}'|'\u{3015}'|'\u{3017}'|'\u{300d}'|'\u{300f}'|'\u{ff3d}'|'\u{ff5d}'|'\u{ff60}'|'\u{ff63}'|'\u{ff64}'|'\u{ff61}'
+                |','|'.'|'!'|'?'|';'|':'|')'|']'|'}'|'%'|'"'|'\u{27}'
+            )
         }
-        out.push((self.cells[start_idx].col, self.width, self.cells[start_idx].byte, line.len()));
+        fn word_char(c: char) -> bool { c.is_ascii_alphanumeric() || (c.is_alphabetic() && !is_wide(c)) }
+        fn connector(c: char) -> bool { matches!(c, '\u{27}' | '\u{2019}' | '-' | '_') }
+        let n = self.cells.len();
+        let rendered: Vec<char> = self.cells.iter().map(|cell| cell.subst.unwrap_or_else(|| line[cell.byte..].chars().next().unwrap_or(' '))).collect();
+        // Units are ranges into `cells`; normal words are indivisible unless wider than an entire row.
+        let mut units: Vec<(usize, usize, f32)> = Vec::new();
+        let mut i = 0usize;
+        while i < n {
+            let ch = rendered[i];
+            let cw = measure(ch).max(0.0);
+            if word_char(ch) {
+                let mut j = i + 1;
+                while j < n {
+                    if word_char(rendered[j]) { j += 1; }
+                    else if connector(rendered[j]) && j + 1 < n && word_char(rendered[j + 1]) { j += 2; }
+                    else { break; }
+                }
+                let w: f32 = (i..j).map(|k| measure(rendered[k]).max(0.0)).sum();
+                if j - i > 1 && w > max_width {
+                    for k in i..j { units.push((k, k + 1, measure(rendered[k]).max(0.0))); }
+                } else {
+                    units.push((i, j, w));
+                }
+                i = j;
+            } else {
+                units.push((i, i + 1, cw));
+                i += 1;
+            }
+        }
+        let mut out = Vec::new();
+        let mut row_start = units[0].0;
+        let mut row_end = units[0].1;
+        let mut width = units[0].2;
+        for &(us, ue, uw) in units.iter().skip(1) {
+            let hang = ue == us + 1 && (cannot_start_line(rendered[us]) || rendered[us].is_whitespace());
+            if width + uw > max_width && !hang {
+                out.push((self.cells[row_start].col, self.cells[us].col, self.cells[row_start].byte, self.cells[us].byte));
+                row_start = us; width = 0.0;
+            }
+            row_end = ue;
+            width += uw;
+        }
+        let _ = row_end;
+        out.push((self.cells[row_start].col, self.width, self.cells[row_start].byte, line.len()));
         out
     }
 

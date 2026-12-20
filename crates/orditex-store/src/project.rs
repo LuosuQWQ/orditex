@@ -508,17 +508,19 @@ impl Project {
             .node(&rel)
             .ok_or_else(|| OrditexError::not_found(format!("manifest 里没有这一项: {rel}")))?
             .clone();
-        if node.kind != NodeKind::Doc {
-            return Err(OrditexError::general(format!("只有文档能归档：{rel}")));
+        let is_folder = node.kind == NodeKind::Folder;
+        if !matches!(node.kind, NodeKind::Doc | NodeKind::Folder) {
+            return Err(OrditexError::general(format!("只有文档或普通文件夹能归档：{rel}")));
         }
-        if node.meta.locked {
-            return Err(OrditexError::general(format!("这份文档已锁定，先解锁才能归档：{rel}")));
+        fn subtree_locked(nodes: &[ManifestNode]) -> bool { nodes.iter().any(|n| n.meta.locked || subtree_locked(&n.children)) }
+        if node.meta.locked || (is_folder && subtree_locked(&node.children)) {
+            return Err(OrditexError::general(format!("已锁定的文档或包含锁定文档的文件夹，先解锁才能归档：{rel}")));
         }
         let src = self.doc_path(&rel)?;
         if !src.exists() {
             return Err(OrditexError::not_found(format!("文件不在了：{}", src.display())));
         }
-        let dest_rel = self.unique_archive_rel(&rel);
+        let dest_rel = self.unique_archive_rel(&rel, is_folder);
         let dest = self.doc_path(&dest_rel)?;
         // 记下原路径与原顺序：撞名时归档名带 -2 后缀，光靠归档路径推不回原名。
         // 先写 origins 再挪文件：写失败时磁盘和 manifest 都还没动。
@@ -551,6 +553,20 @@ impl Project {
         moved.meta.archived = true;
         // 归档没有锁定概念：归档动作明确清掉 locked，绝不让归档稿带着锁进归档区。
         moved.meta.locked = false;
+        if is_folder {
+            // Rebase the whole manifest subtree to the archive path; otherwise rescan would treat archived
+            // children as missing original paths and restore would detach them from their folder.
+            fn rebase(ns: &mut [ManifestNode], old_prefix: &str, dest_rel: &str) {
+                for n in ns.iter_mut() {
+                    if let Some(rest) = n.path.strip_prefix(old_prefix) { n.path = format!("{dest_rel}/{rest}"); }
+                    n.meta.archived = true;
+                    n.meta.locked = false;
+                    rebase(&mut n.children, old_prefix, dest_rel);
+                }
+            }
+            let old_prefix = format!("{rel}/");
+            rebase(&mut moved.children, &old_prefix, &dest_rel);
+        }
         self.ensure_archive_node();
         if let Some(root) = self.manifest.roots.iter_mut().find(|r| is_archive_path(&r.path)) {
             root.children.push(moved);
@@ -561,15 +577,19 @@ impl Project {
     }
 
     /// 归档区里不重名的落点（`章节/第一章.md` → 已有就 `第一章-2.md`）。
-    fn unique_archive_rel(&self, rel: &str) -> String {
+    fn unique_archive_rel(&self, rel: &str, is_folder: bool) -> String {
         let dir = self.archive_dir();
         let mut candidate = rel.to_string();
         let mut n = 1u32;
         while dir.join(candidate.replace('/', std::path::MAIN_SEPARATOR_STR)).exists() {
             n += 1;
-            candidate = match rel.rsplit_once('.') {
-                Some((stem, ext)) if !stem.is_empty() => format!("{stem}-{n}.{ext}"),
-                _ => format!("{rel}-{n}"),
+            candidate = if is_folder {
+                format!("{rel}-{n}")
+            } else {
+                match rel.rsplit_once('.') {
+                    Some((stem, ext)) if !stem.is_empty() => format!("{stem}-{n}.{ext}"),
+                    _ => format!("{rel}-{n}"),
+                }
             };
             if n > 999 {
                 break;
@@ -686,8 +706,8 @@ impl Project {
             .node(&rel)
             .cloned()
             .ok_or_else(|| OrditexError::not_found(format!("manifest 里没有这一项: {rel}")))?;
-        if node.kind != NodeKind::Doc {
-            return Err(OrditexError::general(format!("只有文档能还原：{rel}")));
+        if !matches!(node.kind, NodeKind::Doc | NodeKind::Folder) {
+            return Err(OrditexError::general(format!("只有文档或普通文件夹能还原：{rel}")));
         }
         let dest_dir: Option<String> = match dest_dir_rel {
             None => None,
@@ -747,8 +767,16 @@ impl Project {
             return Err(OrditexError::general(format!("manifest 里没有这一项: {rel}")));
         };
         moved.path = new_rel.clone();
-        moved.meta.archived = false;
-        moved.meta.locked = false;
+        moved.meta.archived = false; moved.meta.locked = false;
+        fn clear_flags(ns: &mut [ManifestNode], old_prefix: &str, new_prefix: &str) {
+            for n in ns.iter_mut() {
+                if let Some(rest) = n.path.strip_prefix(old_prefix) { n.path = format!("{new_prefix}/{rest}"); }
+                n.meta.archived = false; n.meta.locked = false;
+                clear_flags(&mut n.children, old_prefix, new_prefix);
+            }
+        }
+        let old_prefix = format!("{rel}/");
+        clear_flags(&mut moved.children, &old_prefix, &new_rel);
         if moved.title.is_empty() {
             moved.title = Path::new(&new_rel).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| new_rel.clone());
         }
@@ -805,8 +833,8 @@ impl Project {
             .node(&rel)
             .cloned()
             .ok_or_else(|| OrditexError::not_found(format!("manifest 里没有这一项: {rel}")))?;
-        if node.kind != NodeKind::Doc {
-            return Err(OrditexError::general(format!("只有文档能还原：{rel}")));
+        if !matches!(node.kind, NodeKind::Doc | NodeKind::Folder) {
+            return Err(OrditexError::general(format!("只有文档或普通文件夹能还原：{rel}")));
         }
         let origins = load_origins(&self.root);
         let recorded = origins.entries.get(&rel).cloned();
@@ -851,8 +879,16 @@ impl Project {
             .ok_or_else(|| OrditexError::general(format!("manifest 里没有这一项: {rel}")))?;
         let title = moved.title.clone();
         moved.path = original.clone();
-        moved.meta.archived = false;
-        moved.meta.locked = false;
+moved.meta.archived = false; moved.meta.locked = false;
+        fn clear_restored(ns: &mut [ManifestNode], old_prefix: &str, new_prefix: &str) {
+            for n in ns.iter_mut() {
+                if let Some(rest) = n.path.strip_prefix(old_prefix) { n.path = format!("{new_prefix}/{rest}"); }
+                n.meta.archived = false; n.meta.locked = false;
+                clear_restored(&mut n.children, old_prefix, new_prefix);
+            }
+        }
+        let old_prefix = format!("{rel}/");
+        clear_restored(&mut moved.children, &old_prefix, &original);
         self.reinstate_node(moved, recorded.as_ref().and_then(|o| o.order));
         if recorded.is_some() {
             let mut rest = load_origins(&self.root);

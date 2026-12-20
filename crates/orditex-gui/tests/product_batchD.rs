@@ -813,3 +813,23 @@ fn wrapped_editor_text_keeps_clear_right_padding_before_border_and_scrollbar() {
     assert!(clearance >= 16.0, "text right edge {max_right} leaves only {clearance}px to editor border {} (must stay outside the 16px scrollbar hit band)", rect.right());
     assert!(clearance <= 44.0, "text column leaves an excessive {clearance}px gap to editor border {} (target: only enough to clear the scrollbar, not a wide blank margin)", rect.right());
 }
+
+
+#[test]
+fn arrow_up_on_first_line_goes_to_document_start_and_down_on_last_line_to_end() {
+    let mut h = H::new_editing();
+    let text = "第一行内容abc\n中间一行\n最后一行结尾xyz";
+    h.app.doc_mut().buffer = DocBuffer::from_text(text.to_string());
+    h.app.doc_mut().cursor = "第一行".len(); h.app.doc_mut().anchor = Some(2);
+    h.settle(2);
+    h.tap(Key::ArrowUp); let _ = h.idle();
+    assert_eq!(h.app.doc().cursor, 0, "Up on the first line goes to the very beginning");
+    assert_eq!(h.app.doc().anchor, None);
+    let last_start = text.rfind("最后").unwrap();
+    h.app.doc_mut().cursor = last_start + 3; h.app.doc_mut().anchor = None; h.settle(2);
+    h.tap(Key::ArrowDown); let _ = h.idle();
+    assert_eq!(h.app.doc().cursor, text.len(), "Down on the last line goes to the end of that line/document");
+    assert_eq!(h.app.doc().anchor, None);
+    let _ = h.idle();
+    assert_eq!(h.app.doc().cursor, text.len(), "stays at end on following frames");
+}

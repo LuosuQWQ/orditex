@@ -226,7 +226,7 @@ fn sidebar_and_editor_context_menus_expose_complete_actions_and_run_core_ones() 
     let arch = mk(".orditex/archive/章.md", orditex_gui::sidebar::RowKind::Doc, true, false);
     assert_eq!(acts(&arch, true), vec![MenuAction::Open, MenuAction::OpenInNewTab, MenuAction::RestoreArchive, MenuAction::OpenInspector, MenuAction::Delete]);
     let folder = mk("卷", orditex_gui::sidebar::RowKind::Folder, false, false);
-    assert_eq!(acts(&folder, true), vec![MenuAction::Open, MenuAction::Rename, MenuAction::NewFile, MenuAction::NewFolder, MenuAction::Sort]);
+    assert_eq!(acts(&folder, true), vec![MenuAction::Open, MenuAction::Rename, MenuAction::NewFile, MenuAction::NewFolder, MenuAction::Sort, MenuAction::Archive]);
     assert_eq!(acts(&doc, false), vec![MenuAction::Open, MenuAction::OpenInNewTab, MenuAction::Rename, MenuAction::OpenInspector, MenuAction::Delete], "文件模式文档右键打开/重命名/检查/删除");
     assert_eq!(acts(&folder, false), vec![MenuAction::Open, MenuAction::Rename, MenuAction::NewFile, MenuAction::NewFolder, MenuAction::Delete]);
     for a in [MenuAction::Open, MenuAction::Rename, MenuAction::NewFile, MenuAction::NewFolder, MenuAction::OpenInspector, MenuAction::Archive, MenuAction::Lock, MenuAction::Unlock, MenuAction::Delete] {

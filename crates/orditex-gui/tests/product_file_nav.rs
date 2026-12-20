@@ -776,3 +776,37 @@ fn double_click_sidebar_title_text_enters_inline_rename_for_documents_and_folder
     assert_eq!(h.app.sidebar.renaming.as_ref().map(|(k, _)| k.as_str()), Some("卷"), "double-click on folder title enters inline rename");
     rm(&dir);
 }
+
+
+#[test]
+fn folders_archive_with_children_via_action_and_drag_path_without_tail_archive_icon() {
+    use orditex_store::Project;
+    let dir = nav_tmp("folder-archive");
+    std::fs::create_dir_all(dir.join("设定集").join("人物")).unwrap();
+    std::fs::write(dir.join("设定集/人物/主角.md"), "# 主角\n\n随文件夹一起归档").unwrap();
+    std::fs::write(dir.join("保留.md"), "# 保留\n").unwrap();
+    let _p = Project::create(&dir, "文件夹归档").unwrap();
+    let mut h = H::base(); assert!(h.app.open_existing_project_at(&dir)); h.settle(8);
+    let folder_row = h.app.sidebar.rows.iter().find(|r| r.key == "设定集").unwrap().clone();
+    assert!(matches!(folder_row.kind, RowKind::Folder));
+    assert!(orditex_gui::sidebar::view::tail_icon_for(&folder_row, true, true).is_none(), "ordinary folders never show the tail archive icon");
+    assert!(orditex_gui::sidebar::actions::menu_for(&folder_row, true).iter().any(|m| m.action == orditex_gui::sidebar::actions::MenuAction::Archive));
+    assert!(orditex_gui::sidebar::actions::archive_row(&mut h.app, "设定集", h.t + 1.0)); h.settle(5);
+    assert!(!dir.join("设定集").exists(), "original folder moved away");
+    assert_eq!(std::fs::read_to_string(dir.join(".orditex/archive/设定集/人物/主角.md")).unwrap(), "# 主角\n\n随文件夹一起归档");
+    let archived_folder = h.app.project.as_ref().unwrap().node(".orditex/archive/设定集").unwrap().clone();
+    assert!(archived_folder.meta.archived && archived_folder.children.iter().any(|c| c.path == ".orditex/archive/设定集/人物"));
+    h.app.sidebar.expanded.insert(Project::archive_root().into()); h.app.sidebar.invalidate(); h.settle(4);
+    let archived_row = h.app.sidebar.rows.iter().find(|r| r.key == ".orditex/archive/设定集").cloned().expect("archived folder row");
+    assert!(orditex_gui::sidebar::view::tail_icon_for(&archived_row, true, true).is_none());
+    // Right-click restore puts the whole folder back with nested files and normal archived flags.
+    assert!(h.app.restore_archived_row(".orditex/archive/设定集")); h.settle(6);
+    assert!(dir.join("设定集/人物/主角.md").is_file() && !dir.join(".orditex/archive/设定集").exists());
+    let restored = h.app.project.as_ref().unwrap().node("设定集").unwrap();
+    assert!(!restored.meta.archived && restored.children.iter().all(|c| !c.meta.archived), "root={} children={:?}", restored.meta.archived, restored.children.iter().map(|c| (&c.path, c.kind, c.meta.archived, &c.children)).collect::<Vec<_>>());
+    // The drag-to-archive path accepts the same folder source and moves the whole subtree.
+    orditex_gui::sidebar::view::apply_drop(&mut h.app, "设定集", Project::archive_root(), true); h.settle(5);
+    assert!(!dir.join("设定集").exists() && dir.join(".orditex/archive/设定集/人物/主角.md").is_file(), "drag into Archive works for folders");
+    assert!(dir.join("保留.md").is_file(), "unrelated siblings untouched");
+    rm(&dir);
+}
