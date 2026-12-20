@@ -24,3 +24,6 @@ strip = true
 
 
 
+
+[patch.crates-io]
+wgpu = { path = "vendor/wgpu" }
