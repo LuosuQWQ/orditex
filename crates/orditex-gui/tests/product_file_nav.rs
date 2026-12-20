@@ -210,7 +210,10 @@ fn files_double_click_native_project_directory_switches_same_window_to_project_m
     let mut h = H::new_files(&parent, &outside);
     assert!(h.app.project.is_none() && h.app.sidebar.mode() == Mode::Files);
     let key = h.app.sidebar.rows.iter().find(|r| r.kind == RowKind::Folder && r.path.as_deref() == Some(proj_root.as_path())).map(|r| r.key.clone()).expect("files browser must list native project directory");
-    let p = row_center(&h, &key);
+    // The folder's icon/blank area keeps the Windows Explorer-style "enter directory" gesture; double-clicking
+    // its title text is reserved for inline rename.
+    let rr = h.app.sidebar.row_hits.iter().find(|(k, _)| k == &key).unwrap().1;
+    let p = Pos2::new(rr.left() + 23.0, rr.center().y);
     let first_click = h.click_at(p, 2);
     assert!(h.app.project.is_none(), "one click only selects folder");
     assert!(!has_resize(&first_click));
@@ -662,5 +665,114 @@ fn project_with_headings_never_shows_removed_contents_mode_and_resets_stale_toc(
     // Simulate stale persisted/CLI toc mode: next header draw falls back to Binder, never a third Contents tab.
     h.app.sidebar.mode = Some(Mode::Toc); h.app.sidebar.invalidate(); h.settle(4);
     assert_eq!(h.app.sidebar.mode(), Mode::Binder);
+    rm(&dir);
+}
+#[test]
+fn enter_committing_sidebar_rename_must_not_insert_newline_into_editor() {
+    let dir = tmpdir("rename-enter-isolation");
+    let body = "# 原名\n\n正文第一行。\n第二行。\n";
+    std::fs::write(dir.join("甲.md"), body).unwrap();
+    let _p = orditex_store::Project::create(&dir, "重命名回车隔离").unwrap();
+    let mut h = H::base(); assert!(h.app.open_existing_project_at(&dir)); h.settle(8);
+    assert_eq!(h.app.doc().path.as_deref().and_then(|p| p.file_name()).and_then(|s| s.to_str()), Some("甲.md"));
+    h.app.doc_mut().cursor = 6;
+    let before: String = { let d = h.app.doc(); d.buffer.slice(0..d.buffer.len_bytes()).to_string() };
+    // Enter inline rename (F2) and provide the edited name, then commit with a real Enter key event.
+    h.app.sidebar.selected = Some("甲.md".into());
+    let f2 = |pressed| Event::Key { key: egui::Key::F2, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![f2(true)]); let _ = h.frame(vec![f2(false)]); h.settle(2);
+    assert_eq!(h.app.sidebar.renaming.as_ref().map(|(k, _)| k.as_str()), Some("甲.md"), "F2 enters inline rename");
+    h.app.sidebar.renaming = Some(("甲.md".into(), "乙文.md".into()));
+    let _ = h.idle();
+    let enter = |pressed| Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![enter(true)]);
+    let after: String = { let d = h.app.doc(); d.buffer.slice(0..d.buffer.len_bytes()).to_string() };
+    assert!(dir.join("乙文.md").is_file() && !dir.join("甲.md").exists(), "Enter commits rename on disk");
+    assert_eq!(after, before, "the same Enter belongs only to rename commit; it must not insert a newline into the editor");
+    assert_eq!(h.app.doc().cursor, 6, "editor caret stays where it was before the rename");
+    let _ = h.frame(vec![enter(false)]); h.settle(2);
+    let later: String = { let d = h.app.doc(); d.buffer.slice(0..d.buffer.len_bytes()).to_string() };
+    assert_eq!(later, before, "release event changes nothing either");
+    rm(&dir);
+}
+#[test]
+fn new_folder_rename_move_document_save_roundtrip_has_no_duplicate_folder_or_blank_editor() {
+    let dir = tmpdir("folder-rename-move-save");
+    std::fs::write(dir.join("草稿.md"), "# 草稿\n\n旧内容\n").unwrap();
+    let _p = orditex_store::Project::create(&dir, "文件夹改名回归").unwrap();
+    let mut h = H::base(); assert!(h.app.open_existing_project_at(&dir)); h.settle(8);
+    // 1) 新建文件夹，2) 重命名为「定稿」
+    let made = orditex_gui::sidebar::actions::new_entry_at(&mut h.app, true, Some(&dir)).expect("create folder"); h.settle(3);
+    assert!(made.is_dir());
+    h.app.sidebar.renaming = Some(("新建文件夹".into(), "定稿".into())); h.app.sidebar.rename_focused = false; let _ = h.idle();
+    let enter = |pressed| Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![enter(true)]); let _ = h.frame(vec![enter(false)]); h.settle(4);
+    assert!(dir.join("定稿").is_dir() && !dir.join("新建文件夹").exists(), "rename moves the real directory: {:?}", std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>());
+    // Edit the open document, then drag it into the renamed folder.
+    { let d = h.app.doc_mut(); d.buffer = orditex_core::DocBuffer::from_text("# 定稿说明\n\n这是用户输入并保存的正文。\n".into()); d.dirty = true; }
+    let opened = h.app.doc().path.clone().unwrap();
+    assert_eq!(opened.file_name().and_then(|s| s.to_str()), Some("草稿.md"));
+    orditex_gui::sidebar::view::apply_drop(&mut h.app, "草稿.md", "定稿", true); h.settle(4);
+    let active_path = h.app.doc().path.clone().unwrap();
+    assert_eq!(active_path, dir.join("定稿").join("草稿.md"), "open tab follows the moved document");
+    assert!(active_path.is_file());
+    // Ctrl+S saves back to the retargeted path; current editor still has its text and no duplicate folder is recreated.
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let _ = h.frame(vec![Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: ctrl }]);
+    let _ = h.frame(vec![Event::Key { key: egui::Key::S, physical_key: None, pressed: false, repeat: false, modifiers: ctrl }]); h.settle(3);
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("定稿").join("草稿.md").as_path()));
+    let shown: String = { let d = h.app.doc(); d.buffer.slice(0..d.buffer.len_bytes()).to_string() };
+    assert!(shown.contains("这是用户输入并保存的正文"), "current window editor keeps showing saved input, got: {shown:?}");
+    assert!(!dir.join("新建文件夹").exists(), "save must not resurrect original folder");
+    assert_eq!(std::fs::read_to_string(dir.join("定稿").join("草稿.md")).unwrap(), "# 定稿说明\n\n这是用户输入并保存的正文。\n");
+    rm(&dir);
+}
+#[test]
+fn folder_rename_with_open_document_inside_retargets_descendants_and_saves_once() {
+    let dir = tmpdir("folder-rename-inside");
+    std::fs::write(dir.join("草稿.md"), "# 草稿\n\n旧内容\n").unwrap();
+    let _p = orditex_store::Project::create(&dir, "文件夹带稿改名").unwrap();
+    let mut h = H::base(); assert!(h.app.open_existing_project_at(&dir)); h.settle(8);
+    let _ = orditex_gui::sidebar::actions::new_entry_at(&mut h.app, true, Some(&dir)).expect("create folder"); h.settle(3);
+    // Put the open document into the new folder first, then rename that folder while the doc is open/dirty.
+    { let d = h.app.doc_mut(); d.buffer = orditex_core::DocBuffer::from_text("# 新正文\n\n这是只应存在于新文件夹的输入。\n".into()); d.dirty = true; }
+    orditex_gui::sidebar::view::apply_drop(&mut h.app, "草稿.md", "新建文件夹", true); h.settle(4);
+    let inside_before = h.app.doc().path.clone().unwrap();
+    assert_eq!(inside_before, dir.join("新建文件夹").join("草稿.md"));
+    h.app.sidebar.renaming = Some(("新建文件夹".into(), "成稿".into())); h.app.sidebar.rename_focused = false; let _ = h.idle();
+    let enter = |pressed| Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let _ = h.frame(vec![enter(true)]); let _ = h.frame(vec![enter(false)]); h.settle(4);
+    assert_eq!(h.app.doc().path.as_deref(), Some(dir.join("成稿").join("草稿.md").as_path()), "open tab inside a renamed folder must follow the directory");
+    assert_eq!(h.app.doc().title, "草稿.md", "child document keeps its own filename/title");
+    assert!(dir.join("成稿").is_dir() && !dir.join("新建文件夹").exists(), "only renamed directory exists after rename");
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let _ = h.frame(vec![Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: ctrl }]);
+    let _ = h.frame(vec![Event::Key { key: egui::Key::S, physical_key: None, pressed: false, repeat: false, modifiers: ctrl }]); h.settle(4);
+    assert!(!dir.join("新建文件夹").exists(), "Ctrl+S must not recreate the old directory from a stale open-tab path");
+    assert_eq!(std::fs::read_to_string(dir.join("成稿").join("草稿.md")).unwrap(), "# 新正文\n\n这是只应存在于新文件夹的输入。\n");
+    let active = h.app.docs.iter().filter(|d| d.path.as_ref().map(|p| p.starts_with(&dir)).unwrap_or(false)).count();
+    assert_eq!(active, 1, "exactly one live Open Document for the saved file");
+    rm(&dir);
+}
+
+#[test]
+fn double_click_sidebar_title_text_enters_inline_rename_for_documents_and_folders() {
+    let dir = nav_tmp("label-double-rename");
+    std::fs::write(dir.join("甲.md"), "# 甲\n\n正文\n").unwrap();
+    std::fs::create_dir_all(dir.join("卷")).unwrap();
+    let project = orditex_store::Project::create(&dir, "双击文字重命名").unwrap();
+    let mut h = H::new_binder(project); h.settle(4);
+    // 1) Document title text (not just the row center/blank tail).
+    let rr = h.app.sidebar.row_hits.iter().find(|(k, _)| k == "甲.md").unwrap().1;
+    let title_pos = Pos2::new(rr.left() + 38.0, rr.center().y);
+    let _ = h.click_at(title_pos, 1); let _ = h.click_at(title_pos, 3);
+    assert_eq!(h.app.sidebar.renaming.as_ref().map(|(k, _)| k.as_str()), Some("甲.md"), "double-click on document title enters inline rename");
+    assert_ne!(h.app.sidebar.mode(), Mode::Toc);
+    h.app.sidebar.renaming = None; h.settle(2);
+    // 2) Folder title text as well.
+    let fr = h.app.sidebar.row_hits.iter().find(|(k, _)| k == "卷").unwrap().1;
+    let fp = Pos2::new(fr.left() + 38.0, fr.center().y);
+    let _ = h.click_at(fp, 1); let _ = h.click_at(fp, 3);
+    assert_eq!(h.app.sidebar.renaming.as_ref().map(|(k, _)| k.as_str()), Some("卷"), "double-click on folder title enters inline rename");
     rm(&dir);
 }

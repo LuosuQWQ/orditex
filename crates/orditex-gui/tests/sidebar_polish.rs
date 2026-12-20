@@ -55,11 +55,13 @@ fn b3_imported_books_are_book_icon() {
 }
 
 #[test]
-fn b3_folders_have_no_icon() {
-    // 目录用展开三角，再叠一个图标就是两个符号打架
+fn b3_folders_have_folder_icon() {
+    // Folders now always show a vector folder pictogram; a non-empty folder keeps its chevron to the left.
     for p in ["notes", "notes/", "a.md"] {
-        assert_eq!(icon_for(Some(p), RowKind::Folder), None, "{p} 是目录，不该有图标");
+        assert_eq!(icon_for(Some(p), RowKind::Folder), Some(Icon::Folder), "{p} as a folder row should use the folder icon");
     }
+    assert_ne!(icon_for(Some("notes"), RowKind::Folder), icon_for(Some("a.md"), RowKind::Doc));
+    assert_ne!(icon_for(Some("a.pdf"), RowKind::External), Some(Icon::Folder));
 }
 
 #[test]

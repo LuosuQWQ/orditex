@@ -7251,6 +7251,11 @@ impl OrditexApp {
                     // 侧栏内联重命名持有键盘时（SidebarRename 层），事件只在这里交还给输入框。
                     self.replay_keys_for(ModalLayer::SidebarRename, ctx);
                     crate::sidebar::draw(ui, self);
+                    // This layer draws BEFORE the editor. Re-stash whatever the inline editor/controls did not
+                    // consume, so the same Enter that commits a rename can never reach the editor's key handler.
+                    if self.last_key_owner == crate::app::KeyOwner::Layer(ModalLayer::SidebarRename) {
+                        self.restash_keys_for(ModalLayer::SidebarRename, ctx);
+                    }
                 });
             // 拖拽条做成**跨在边界线上**的独立层：放在面板里会被裁到面板内侧，
             // 从正文那一侧（x > sidebar_w）根本够不到。

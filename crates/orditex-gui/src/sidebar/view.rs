@@ -22,6 +22,8 @@ pub enum Icon {
     Plain,
     /// .pdf / .epub / .mobi：导入的只读文档（矩形 + 书脊竖线）
     Book,
+    /// 文件夹：带页签的暖色线框文件夹（展开三角仍保留在它左侧）
+    Folder,
 }
 
 // 尺寸按行内实测定：
@@ -64,17 +66,14 @@ pub const ICON_STROKE: f32 = 1.2;
 /// 无扩展名、隐藏文件）全是边界条件，只有脱离 egui / OrditexApp 才测得动。
 ///
 /// `kind` 也参与判断：
-/// - 目录有自己的展开三角，不要图标；
+/// - 普通目录固定使用文件夹线框图标（有子项时左侧另有展开三角）；
 /// - 章节标题行（Toc）是 `Doc` 但 `path` 为 None，自然画不出来；
 /// - `Missing`（manifest 有、磁盘没了）已经有 danger 色，再叠图标只会更花。
 pub fn icon_for(path: Option<&str>, kind: RowKind) -> Option<Icon> {
     match kind {
-        // 归档区有自己的箱子图标（`list()` 里直接画），目录/章节/冲突/缺失行也都不画
-        RowKind::Folder
-        | RowKind::Section
-        | RowKind::Conflict
-        | RowKind::Missing
-        | RowKind::Archive => return None,
+        // 归档区有自己的箱子图标（`list()` 里直接画）；普通文件夹统一用文件夹图标。
+        RowKind::Folder => return Some(Icon::Folder),
+        RowKind::Section | RowKind::Conflict | RowKind::Missing | RowKind::Archive => return None,
         // Doc 与 External 都按扩展名再分一层（pdf/epub/mobi 在 build.rs 里是 External）
         RowKind::Doc | RowKind::External => {}
     }
@@ -112,15 +111,31 @@ fn icon_color(icon: Icon) -> egui::Color32 {
         Icon::Plain => theme::ink_faint(),
         // 书脊给莫兰迪第 5 号（偏暖的褐）：和"导入的只读文档"这个语义对得上，
         // 纸白 / 深色两套色板下都不会抢过标题。
-        Icon::Book => theme::morandi(4),
+        Icon::Book | Icon::Folder => theme::morandi(4),
     }
 }
 
 /// 画图标本身。全部用描边，不填任何色块——侧栏已经很满，实心块会显得吵。
 fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: egui::Color32) {
     let stroke = egui::Stroke::new(ICON_STROKE, color);
+    if icon == Icon::Folder {
+        // Vector folder outline: tab on the upper-left, wider body below. Same 1.2px stroke / warm morandi
+        // family as document icons, no font glyph dependency. Slight insets keep it inside the 10x12 slot.
+        let l = rect.left() + 0.65; let r = rect.right() - 0.65;
+        let t = rect.top() + 0.8; let b = rect.bottom() - 0.75;
+        let tab_base = t + 2.4;
+        let pts = vec![
+            egui::pos2(l, b - 1.0), egui::pos2(l, t + 0.9), egui::pos2(l + 0.9, t),
+            egui::pos2(l + 3.25, t), egui::pos2(l + 4.45, tab_base), egui::pos2(r - 0.9, tab_base),
+            egui::pos2(r, tab_base + 0.9), egui::pos2(r, b - 1.0), egui::pos2(r - 0.9, b),
+            egui::pos2(l + 0.9, b),
+        ];
+        p.add(egui::Shape::closed_line(pts, stroke));
+        return;
+    }
     p.rect_stroke(rect, egui::Rounding::same(1.5), stroke);
     match icon {
+        Icon::Folder => {}
         Icon::Doc => {
             // 两条横线 = "有段落"，和 txt 的一条区分开
             for dy in [-2.2_f32, 2.2] {
@@ -534,7 +549,9 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         // 展开箭头
         let mut chevron_hit = false;
         if row.has_children && !file_browser {
-            let chev = Rect::from_center_size(egui::pos2(x0 - 2.0, row_rect.center().y), Vec2::new(14.0, 14.0));
+            // Leave the document/folder icon slot at x0-1 free: chevron sits just to its left, clear of the
+            // selected-row bar (ends at left+12). Folder icon and title keep the same x as other rows.
+            let chev = Rect::from_center_size(egui::pos2(x0 - 8.25, row_rect.center().y), Vec2::new(14.0, 14.0));
             // 展开三角：名字带文件名（一排三角分不清展的是哪一行），展开态也交给树
             let ch = a11y::interact_with(
                 ui,
@@ -566,14 +583,14 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 super::actions::FooterBtn::Archive,
                 if selected { theme::ink() } else { theme::morandi(4) },
             );
-        } else if !row.has_children {
-            if let Some(icon) = icon_for(row.path.as_ref().and_then(|p| p.to_str()), row.kind) {
-                let slot = row_doc_icon_slot(row_rect, row.depth);
-                app.sidebar.row_icon_hit = Some((row.key.clone(), slot));
-                // 选中行把图标提到正文色，其余时候它是配角
-                let color = if selected { theme::ink() } else { icon_color(icon) };
-                paint_icon(&painter, slot, icon, color);
-            }
+        } else if let Some(icon) = icon_for(row.path.as_ref().and_then(|p| p.to_str()), row.kind) {
+            // Documents, imported books and ordinary folders all share one icon column. Folder rows keep
+            // their expand chevron on the left and the pictogram here; empty folders get the icon too.
+            let slot = row_doc_icon_slot(row_rect, row.depth);
+            app.sidebar.row_icon_hit = Some((row.key.clone(), slot));
+            // 选中行把图标提到正文色，其余时候它是配角
+            let color = if selected { theme::ink() } else { icon_color(icon) };
+            paint_icon(&painter, slot, icon, color);
         }
 
         // label：旧的颜色标记（红 / 绿 / 紫 / 青 / 米 或英文名）仍画成标题前的莫兰迪色点；
@@ -892,14 +909,29 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 app.sidebar.last_click_at = now;
             }
         }
-        // A：文件浏览器里文件夹的双击优先解释为「进入目录」，绝不能进重命名；单击只选中高亮。
+        // Double-click the visible title text of a document/folder -> inline rename. Double-click an icon or
+        // blank part of a document row still opens a new tab; a file-browser folder icon still enters it.
+        let click_on_label = ui.input(|i| i.pointer.interact_pos()).map(|p| {
+            let label_right = (text_x + title_w).min(clip_right);
+            row_rect.contains(p) && p.x >= text_x - 1.0 && p.x <= label_right + 2.0
+        }).unwrap_or(false);
+        let renameable_row = matches!(row.kind, RowKind::Doc | RowKind::External | RowKind::Folder) && !row.archived && !row.locked;
+        if is_double && click_on_label && renameable_row {
+            app.sidebar.last_click_at = -10.0;
+            app.sidebar.last_click_key.clear();
+            app.sidebar.renaming = Some((row.key.clone(), row.title.clone()));
+            app.sidebar.rename_blurred = false;
+            app.sidebar.rename_focused = false;
+            continue;
+        }
+        // A：文件浏览器里文件夹图标/空白处双击 = 「进入目录」；文字部分已在上方优先进入重命名。
         if is_double && file_browser && row.kind == RowKind::Folder {
             app.sidebar.last_click_key.clear();
             enter_file_dir = Some(row.clone());
             continue;
         }
         if is_double && matches!(row.kind, RowKind::Doc | RowKind::External) {
-            // 双击文档 = 在新标签中打开；单击只是导航（见下方 open_row_in_current_tab）。重命名走 F2/右键。
+            // 双击文档图标/行空白 = 在新标签中打开；单击只是导航。重命名走文字双击 / F2 / 右键。
             app.sidebar.last_click_at = -10.0;
             app.sidebar.last_click_key.clear();
             open_in_new_tab = Some(row.key.clone());
@@ -1314,10 +1346,12 @@ pub(crate) fn commit_rename(app: &mut OrditexApp, key: &str, new_name: &str) {
         return;
     }
     let old_rel = row.key.clone();
+    let is_folder = row.kind == RowKind::Folder;
     let parent = old_rel.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
-    let ext = old_rel.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
+    let ext = if is_folder { String::new() } else { old_rel.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default() };
     let has_ext = new_name.contains('.');
-    let file_name = if has_ext || ext.is_empty() { new_name.to_string() } else { format!("{new_name}.{ext}") };
+    // Folders are never given a file extension or stripped at a dot in their name (e.g. "Vol.1" stays intact).
+    let file_name = if is_folder || has_ext || ext.is_empty() { new_name.to_string() } else { format!("{new_name}.{ext}") };
     let new_rel = if parent.is_empty() { file_name.clone() } else { format!("{parent}/{file_name}") };
     let src = root.join(&old_rel);
     let dst = root.join(&new_rel);
@@ -1361,7 +1395,7 @@ pub(crate) fn commit_rename(app: &mut OrditexApp, key: &str, new_name: &str) {
             // 文件/文件夹改名后同步收藏相对路径（保留 id/别名），并更新已打开标签路径。
             app.board_favorite_retarget(&src, &dst);
             super::actions::retarget_open_docs(app, &src, &dst);
-            let stem = new_name.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| new_name.to_string());
+            let stem = if is_folder { new_name.to_string() } else { new_name.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| new_name.to_string()) };
             // 有工程才更新 manifest；没有工程就只改磁盘文件名
             //
             // 落盘失败**不能吞**（ST-17）：以前 `let _ = project.save()`，磁盘上的 project.json 还是旧的，

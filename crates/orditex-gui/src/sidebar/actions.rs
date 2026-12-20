@@ -497,24 +497,33 @@ fn toast(app: &mut OrditexApp, msg: impl Into<String>, now: f64) {
     app.sidebar.toast(msg, now);
 }
 
-/// 把打开着的文档从旧路径挪到新路径（归档会让文件搬家，标签页不能指向不存在的老路径）。
+/// 把打开着的文档从旧路径挪到新路径（归档/文件夹改名会让文件或其父目录搬家，标签页不能指向不存在的老路径）。
+/// 路径按组件做前缀映射：改名普通文件命中它本身，改名文件夹同时重定位其中所有已打开的文档与后台会话。
 pub(crate) fn retarget_open_docs(app: &mut OrditexApp, old: &std::path::Path, new: &std::path::Path) {
     app.board_favorite_retarget(old, new);
+    let mapped = |path: &std::path::Path| -> Option<std::path::PathBuf> {
+        if path == old { return Some(new.to_path_buf()); }
+        let rest = path.strip_prefix(old).ok()?;
+        if rest.as_os_str().is_empty() { Some(new.to_path_buf()) } else { Some(new.join(rest)) }
+    };
     for d in app.docs.iter_mut() {
-        if d.path.as_deref() == Some(old) {
-            d.path = Some(new.to_path_buf());
-            d.title = new
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| d.title.clone());
-            d.io.refresh_stamp(new);
+        if let Some(np) = d.path.as_deref().and_then(mapped) {
+            d.path = Some(np.clone());
+            // File name is the stable tab title for renamed folder descendants too; only a real rename of this
+            // document changes its last path component. Directory renames don't flatten title to folder name.
+            if let Some(name) = np.file_name() { d.title = name.to_string_lossy().into_owned(); }
+            d.io.refresh_stamp(&np);
         }
     }
     for w in app.detached.iter_mut() {
-        if w.doc.path.as_deref() == Some(old) {
-            w.doc.path = Some(new.to_path_buf());
-            w.doc.io.refresh_stamp(new);
+        if let Some(np) = w.doc.path.as_deref().and_then(mapped) {
+            w.doc.path = Some(np.clone());
+            if let Some(name) = np.file_name() { w.doc.title = name.to_string_lossy().into_owned(); }
+            w.doc.io.refresh_stamp(&np);
         }
+    }
+    if let Some(swap) = app.sidebar_nav_swap.as_mut() {
+        if let Some(np) = mapped(&swap.path) { swap.path = np; }
     }
 }
 
