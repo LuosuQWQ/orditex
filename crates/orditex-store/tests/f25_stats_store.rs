@@ -67,28 +67,30 @@ fn first_sighting_is_only_a_baseline_and_growth_counts_positive_deltas() {
 }
 
 #[test]
-fn deleting_never_subtracts_but_lowers_the_baseline() {
+fn deleting_subtracts_net_daily_and_session_but_lowers_baseline() {
     let dir = tmpdir("delete");
     let mut s = StatsStore::new(&dir);
     assert_eq!(s.record_words("a.md", 100, D1), 0);
     assert_eq!(s.record_words("a.md", 150, D1), 50);
-    // 删掉 30 个词：返回负增量，但今日已写不扣，基线降到 120
+    // 删掉 30 个词：今日净增与本次会话都扣回 30。
     assert_eq!(s.record_words("a.md", 120, D1), -30);
-    assert_eq!(s.today_words(D1), 50, "删字不扣今日已写");
-    assert_eq!(s.session_words(), 50);
+    assert_eq!(s.today_words(D1), 20, "删字从今日字数扣除");
+    assert_eq!(s.session_words(), 20);
     assert_eq!(s.doc_words("a.md"), Some(120));
     assert_eq!(s.summary(D1).current_chapter_words, 120);
-    // 从新基线再写 20：再计 20（删掉重写会再算一次：记的是写作量）
+    // 再从新基线写 20：重新加到今日净增。
     assert_eq!(s.record_words("a.md", 140, D1), 20);
-    assert_eq!(s.today_words(D1), 70);
-    // 再删到 0：仍不扣
+    assert_eq!(s.today_words(D1), 40);
+    assert_eq!(s.session_words(), 40);
+    // 再删到 0：今日与会话最多扣到 0，不出现负数。
     assert_eq!(s.record_words("a.md", 0, D1), -140);
-    assert_eq!(s.today_words(D1), 70);
+    assert_eq!(s.today_words(D1), 0);
+    assert_eq!(s.session_words(), 0);
     assert_eq!(s.doc_words("a.md"), Some(0));
-    // 落盘再读：日累计只增不减
+    // 删字后的净额写盘，重读保持。
     s.save().unwrap();
     let back = StatsStore::load(&dir);
-    assert_eq!(back.today_words(D1), 70);
+    assert_eq!(back.today_words(D1), 0);
     assert_eq!(back.doc_words("a.md"), Some(0));
     assert_eq!(back.summary(D1).session_words, 0, "会话不落盘：重开从 0 起算");
 }
@@ -111,9 +113,10 @@ fn cross_day_buckets_are_separate_and_session_restarts_on_the_new_day() {
     assert_eq!((s2.today_words, s2.session_words), (70, 70));
     let s1 = s.summary(D1);
     assert_eq!((s1.today_words, s1.session_words), (50, 0), "会话已属于新的一天");
-    // 第二天删除：不扣第二天的
+    // 第二天删除：只扣第二天的净增与会话，昨天的桶不动。
     assert_eq!(s.record_words("a.md", 200, D2), -20);
-    assert_eq!(s.today_words(D2), 70);
+    assert_eq!(s.today_words(D2), 50);
+    assert_eq!(s.summary(D2).session_words, 50);
     assert_eq!(s.today_words(D1), 50);
     // 第三天又回到旧文档：没有新写入 → 0
     assert_eq!(s.today_words("2026-12-17"), 0);

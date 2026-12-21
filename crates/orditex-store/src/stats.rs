@@ -16,11 +16,11 @@
 //! | 第一次见到这篇文档 | `0` | 不变 | 记为本次字数（只立基线，不算今天写的） |
 //! | 比上次多 | `> 0` | `days[day].words += delta`，本次会话 `+= delta` | 抬到新字数 |
 //! | 与上次一样 | `0` | 不变 | 不变 |
-//! | 比上次少（删字 / 撤销） | `< 0` | **不扣** | 降到新字数 |
+//! | 比上次少（删字 / 撤销） | `< 0` | `days[day].words -= |delta|`，本次会话同样扣除 | 降到新字数 |
 //!
-//! 也就是说「今日已写」（`days[day].words`）是**当天所有正向增量的累加**：
-//! 删掉再重写的那一段会再算一次（记的是写作量，不是净余额）；删字不会把已经写下的
-//! 数字吃掉，只把这篇文档下次计数的起点降到当前字数。日累计在一天之内只增不减。
+//! 也就是说「今日已写」（`days[day].words`）记的是**当天净增字数**：加字增加，删字/撤销扣除，
+//! 扣到 0 为止（不会出现负数）；删掉再重写会按新的净增量重新计入。这样输入后马上删除会
+//! 回到输入前的今日字数。
 //!
 //! 「本次会话」（`session_words`）不落盘：`StatsStore` 新建 / 载入时从 0 起算，
 //! 跨日（`day` 变了）也重新起算；`summary(day)` 只在会话属于 `day` 时返回它。
@@ -79,7 +79,7 @@ impl StatsGoals {
     }
 }
 
-/// 某一天写了多少（正向增量的累加，只增不减）。
+/// 某一天净增了多少字（加字累加，删字扣除，最低为 0）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DayStat {
@@ -299,7 +299,7 @@ impl StatsStore {
     /// - 第一次见到这篇文档：只记基线（`docs[rel] = new_words`），返回 `0`，不计入任何累计；
     /// - 之后：`delta = new_words - 上次字数`；
     ///   - `delta > 0`：计入 `days[day].words` 与本次会话；
-    ///   - `delta < 0`：**不扣**日累计 / 会话，只把基线降到 `new_words`（删掉重写会再计一次）；
+    ///   - `delta < 0`：从日累计与本次会话扣除 `|delta|`（各自 saturating 到 0），基线降到 `new_words`；
     ///   - `delta == 0`：什么都不记。
     ///
     /// `rel` 会规范成 `/` 分隔；空路径直接返回 0（不记）。`day` 约定 `YYYY-MM-DD`，
@@ -329,15 +329,21 @@ impl StatsStore {
             doc.words = new_words;
             doc.updated = clock::rfc3339(clock::now());
         }
+        if self.session_day.as_deref() != Some(day) {
+            self.session_day = Some(day.to_string());
+            self.session_words = 0;
+        }
+        let amount = delta.unsigned_abs().min(u32::MAX as u64) as u32;
         if delta > 0 {
-            let add = delta as u32;
             let entry = self.data.days.entry(day.to_string()).or_default();
-            entry.words = entry.words.saturating_add(add);
-            if self.session_day.as_deref() != Some(day) {
-                self.session_day = Some(day.to_string());
-                self.session_words = 0;
-            }
-            self.session_words = self.session_words.saturating_add(add);
+            entry.words = entry.words.saturating_add(amount);
+            self.session_words = self.session_words.saturating_add(amount);
+        } else if let Some(entry) = self.data.days.get_mut(day) {
+            // Net daily progress: deleting text typed today takes it back out, floored at zero.
+            entry.words = entry.words.saturating_sub(amount);
+            self.session_words = self.session_words.saturating_sub(amount);
+        } else {
+            self.session_words = self.session_words.saturating_sub(amount);
         }
         self.dirty = true;
         delta

@@ -354,7 +354,7 @@ fn typing_feeds_stats_and_statusbar_shows_today_goal_and_accent_bar() {
 }
 
 #[test]
-fn saved_document_flushes_immediately_and_deleting_does_not_reduce_today() {
+fn saved_document_flushes_immediately_and_deleting_reduces_today() {
     let (dir, project) = fixture("flush");
     let mut h = H::new();
     h.app.stats_override_day(Some(DAY1));
@@ -370,16 +370,14 @@ fn saved_document_flushes_immediately_and_deleting_does_not_reduce_today() {
     h.idle();
     assert!(!h.app.doc().dirty, "文档应已保存");
     assert_eq!(disk(&dir)["days"][DAY1]["words"], 6, "保存后统计立即落盘");
-    // 删掉 10 个字（退回标题区之后）：负增量不扣今日
-    let before = h.app.stats_rt.store.as_ref().unwrap().doc_words("第一章.md").unwrap();
-    let _ = before;
+    // 输入后删掉 2 个字：今日净增必须同步从 6 扣到 4，状态栏立即显示 4。
     h.tap(Key::Backspace);
     h.tap(Key::Backspace);
     let st = h.app.stats_rt.store.as_ref().unwrap();
-    assert_eq!(st.today_words(DAY1), 6, "删字不扣今日已写");
+    assert_eq!(st.today_words(DAY1), 4, "删字从今日字数扣除");
     assert_eq!(st.doc_words("第一章.md"), Some(133 + 6 - 2));
     let out = h.idle();
-    assert!(painted_text(&out).contains("今日 6 字"), "状态栏仍是今日 6 字");
+    assert!(painted_text(&out).contains("今日 4 字"), "状态栏显示删除后的今日 4 字");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -757,18 +755,18 @@ fn editing_goals_typing_does_not_leak_into_doc_and_save_persists_and_refreshes_s
     let st = h2.app.stats_rt.store.as_ref().expect("重开后应载入 stats.json");
     assert_eq!(st.goals(), StatsGoals::new(120, 50, 200), "重开保留目标");
     let sum = st.summary(DAY1);
-    // 重开时按真实正文重数：143 → 133 是「回落」，只降基线、不扣今日已写（今日仍是 10）
-    assert_eq!((sum.today_words, sum.session_words, sum.current_chapter_words), (10, 0, 133));
+    // 重开时磁盘基线 143 回落到真实 133：今日净增同样扣 10，会话已在新进程从 0 起算，夹到 0。
+    assert_eq!((sum.today_words, sum.session_words, sum.current_chapter_words), (0, 0, 133));
     let out = h2.idle();
     let stxt = painted_text(&out);
-    assert!(stxt.contains("今日 10 / 120 字"), "重开后状态栏仍显示今日进度：{stxt}");
+    assert!(stxt.contains("今日 0 / 120 字"), "重开后状态栏显示扣除后的今日进度：{stxt}");
     h2.app.stats_open_panel();
     let out = h2.settle(2);
     assert_eq!(h2.app.stats_ui.daily, "120");
     assert_eq!(h2.app.stats_ui.session, "50");
     assert_eq!(h2.app.stats_ui.chapter, "200");
     let ptxt = panel_text(&h2, &out);
-    assert!(ptxt.contains("10 / 120 字") && ptxt.contains("0 / 50 字") && ptxt.contains("133 / 200 字"), "重开后读数：{ptxt}");
+    assert!(ptxt.contains("0 / 120 字") && ptxt.contains("0 / 50 字") && ptxt.contains("133 / 200 字"), "重开后净额扣除后的读数：{ptxt}");
     assert!(ptxt.contains("133 字"), "逐章表字数来自 docs 缓存（重开后不必扫正文）：{ptxt}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1006,7 +1004,8 @@ fn narrow_window_omits_status_stats_gracefully_and_never_overlaps() {
     h.app.stats_override_day(Some(DAY1));
     with_project(&mut h, project);
     open_doc(&mut h, &dir, "第一章.md");
-    assert_eq!(h.app.stats_record_for_test(DAY1, 163), 30);
+    // Create 30 real CJK words so the live recount is +30 (synthetic jumps would now be corrected downward).
+    h.type_text(&"字".repeat(30)); h.settle(2);
     h.idle();
     set_goals(&mut h, StatsGoals::new(1000, 0, 0), DAY1);
     let out = h.idle();

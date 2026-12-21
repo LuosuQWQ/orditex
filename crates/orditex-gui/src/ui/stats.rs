@@ -579,7 +579,7 @@ impl OrditexApp {
     }
 
     /// 工具 / 用例：直接把当前活动文档的字数按 `new_words` 喂给 store（不经过真实正文）。
-    /// 之后正文真的变了，`stats_tick` 会按真实字数重算（负增量不扣今日已写）。
+    /// 之后正文真的变了，`stats_tick` 会按真实字数重算（加字/删字都反映到今日净增）。
     pub fn stats_record_for_test(&mut self, day: &str, new_words: u32) -> i64 {
         self.stats_ensure_loaded();
         let Some((serial, rel, len, depth)) = self.stats_active_doc() else { return 0 };
