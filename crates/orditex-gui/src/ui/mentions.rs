@@ -855,6 +855,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
+                .shadow(theme::floating_shadow())
                 .inner_margin(egui::Margin::same(PAD))
                 .show(ui, |ui| {
                     ui.set_style(crate::ui::prefs::themed_style(ctx));

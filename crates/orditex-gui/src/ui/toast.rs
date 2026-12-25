@@ -116,8 +116,8 @@ pub fn draw(ctx: &egui::Context, toasts: &mut Vec<Toast>, now: f64, lang: crate:
             ui.set_opacity(alpha);
             let rect = final_rect.translate(egui::vec2(0.0, dy));
             let p = ui.painter();
-            // 轻阴影由 theme::shadow（ink 18%透明）推出；暖纸底 + 克制的 fine border。
-            p.rect_filled(rect.translate(egui::vec2(0.0, 1.5)), egui::Rounding::same(theme::RADIUS_CARD), theme::shadow());
+            // 轻投影由 theme::popover_shadow 推出（深色下是黑影，不再是亮墨）；暖纸底 + 克制的 fine border 是项目钉住的规格（错误态 alert 细边）。
+            crate::ui::kit::paint_shadow(&p, rect, theme::RADIUS_CARD, true);
             p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_CARD), colors.bg);
             p.rect_stroke(rect, egui::Rounding::same(theme::RADIUS_CARD), egui::Stroke::new(1.0_f32, colors.border));
             if let Some(bar) = colors.bar {

@@ -2778,6 +2778,7 @@ fn draw_editor_menu(ctx: &egui::Context, app: &mut OrditexApp) {
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
+                .shadow(theme::popover_shadow())
                 .inner_margin(egui::Margin::same(4.0))
                 .show(ui, |ui| {
                     ui.set_width(w);

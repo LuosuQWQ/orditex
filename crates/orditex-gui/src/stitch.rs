@@ -1571,6 +1571,7 @@ pub fn draw_confirm(ctx: &egui::Context, app: &mut OrditexApp) {
             }
             crate::ui::a11y::region(ui, rect, egui::Id::new("stitch_leave_confirm_dialog"), egui::accesskit::Role::Dialog, heading);
             let p = ui.painter();
+            crate::ui::kit::paint_shadow(&p, rect, 12.0, false);
             p.rect_filled(rect, egui::Rounding::same(12.0), theme::surface());
             p.text(egui::pos2(rect.left() + pad, rect.top() + 30.0), Align2::LEFT_CENTER, heading, egui::FontId::new(15.5, egui::FontFamily::Proportional), theme::ink());
             // × 等同于取消

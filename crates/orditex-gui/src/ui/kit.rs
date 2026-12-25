@@ -831,3 +831,30 @@ pub fn paint_close_x(painter: &egui::Painter, center: egui::Pos2, half: f32, str
         painter.circle_filled(b, r, stroke.color);
     }
 }
+
+// ============================================================ 浮层：投影 / 遮罩（docs/43 A1）
+
+/// 给**自绘**浮层垫一层柔和投影（Frame::shadow 只管 Frame；自绘面板 / toast / 拖拽纸片走这里）。
+/// popover = true 用小浮层那档更近更轻的投影。
+pub fn paint_shadow(p: &Painter, rect: Rect, rounding: f32, popover: bool) {
+    let s = if popover { theme::popover_shadow() } else { theme::floating_shadow() };
+    p.add(egui::Shape::Rect(s.as_shape(rect, Rounding::same(rounding))));
+}
+
+/// 模态遮罩：Foreground 层一整块可点区域，挡住下面正文的指针事件。返回「点了面板外面」。
+/// alpha 跟面板的入场透明度走，面板淡入时遮罩一起淡入。
+pub fn modal_scrim(ctx: &egui::Context, id: impl Into<Id>, alpha: f32) -> bool {
+    let screen = ctx.screen_rect();
+    let mut clicked = false;
+    egui::Area::new(id.into())
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.set_opacity(alpha);
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(rect, Rounding::ZERO, theme::scrim());
+            clicked = resp.clicked();
+        });
+    clicked
+}

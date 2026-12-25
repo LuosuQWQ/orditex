@@ -51,6 +51,8 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut OrditexApp) {
     let mut page: u8 = ctx.data(|d| d.get_temp::<u8>(page_id).unwrap_or(0)).min(3);
     // L4 设置：与新建工程同族，220ms settle 纯透明度淡入，不缩放/不位移，控件首帧即可命中。
     let dlg_alpha = crate::ui::motion::enter(ctx, mid, true, crate::ui::motion::CALM);
+    // 模态遮罩：设置开着时，下面正文的指针事件不该穿透（点外面不关——四色草稿可能还没提交）
+    let _ = crate::ui::kit::modal_scrim(ctx, "prefs_scrim", dlg_alpha);
     egui::Area::new(egui::Id::new("prefs"))
         .order(egui::Order::Tooltip)
         .fixed_pos(egui::pos2(screen.center().x - w * 0.5, screen.top() + top))
@@ -59,6 +61,7 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut OrditexApp) {
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
+                .shadow(theme::floating_shadow())
                 .inner_margin(egui::Margin::same(16.0))
                 .show(ui, |ui| {
                     // 面板里所有 egui 自带控件（ComboBox / Slider / selectable_label / radio）都按 8 令牌那套画。
@@ -389,9 +392,8 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
                 let _ = ui.allocate_rect(pr, egui::Sense::hover());
                 crate::ui::a11y::region(ui, pr, egui::Id::new(("font_menu_list", id)), eframe::egui::accesskit::Role::ListBox, field_label);
                 let pp = ui.painter();
-                pp.rect_filled(pr.translate(egui::vec2(0.0, 2.0)), egui::Rounding::same(theme::RADIUS_CARD), theme::shadow());
+                crate::ui::kit::paint_shadow(&pp, pr, theme::RADIUS_CARD, true);
                 pp.rect_filled(pr, egui::Rounding::same(theme::RADIUS_CARD), theme::surface());
-                pp.rect_stroke(pr, egui::Rounding::same(theme::RADIUS_CARD), egui::Stroke::new(1.0_f32, theme::line()));
                 let content = pr.shrink2(egui::vec2(4.0, pad));
                 let clip = pp.with_clip_rect(content);
                 let first = (st.scroll / FONT_ROW_H).floor().max(0.0) as usize;
@@ -630,6 +632,7 @@ pub fn draw_import_report(ctx: &egui::Context, app: &mut OrditexApp) {
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
+                .shadow(theme::floating_shadow())
                 .inner_margin(egui::Margin::same(14.0))
                 .show(ui, |ui| {
                     ui.set_style(themed_style(ctx));
@@ -702,6 +705,7 @@ pub fn draw_shortcuts(ctx: &egui::Context, app: &mut OrditexApp) {
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
+                .shadow(theme::floating_shadow())
                 .inner_margin(egui::Margin {
                     left: MARGIN_L,
                     right: MARGIN_R,
@@ -806,6 +810,7 @@ pub fn draw_crash(ctx: &egui::Context, app: &mut OrditexApp) {
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
+                .shadow(theme::floating_shadow())
                 .inner_margin(egui::Margin::same(14.0))
                 .show(ui, |ui| {
                     ui.set_width(w - 28.0);

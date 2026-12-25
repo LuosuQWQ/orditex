@@ -8,7 +8,7 @@
 Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 <p>
-<a href="https://github.com/LuosuQWQ/orditex/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/下载-v0.1.0-2b2a28?style=for-the-badge&logo=windows&logoColor=white" alt="下载 Orditex v0.1.0"></a>
+<a href="https://github.com/LuosuQWQ/orditex/releases/tag/v0.1.1"><img src="https://img.shields.io/badge/下载-v0.1.1-2b2a28?style=for-the-badge&logo=windows&logoColor=white" alt="下载 Orditex v0.1.0"></a>
 <a href="docs/SCREENSHOTS.md"><img src="https://img.shields.io/badge/界面画廊-实拍截图-cb815f?style=for-the-badge&logo=googlephotos&logoColor=white" alt="查看实际界面截图"></a>
 <a href="docs/USER_GUIDE.md"><img src="https://img.shields.io/badge/文档-使用指南-6f8f72?style=for-the-badge&logo=readthedocs&logoColor=white" alt="阅读使用指南"></a>
 <a href="docs/AGENT_GUIDE.md"><img src="https://img.shields.io/badge/CLI-Agent%20指南-b05a3c?style=for-the-badge&logo=gnometerminal&logoColor=white" alt="阅读 Agent 与 CLI 文档"></a>
@@ -39,7 +39,7 @@ Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 ## 下载
 
-**最新正式版：[v0.1.0 · orditex-0.1.0-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.1.0/orditex-0.1.0-win64.zip)**（约 5.46 MB）
+**最新正式版：[v0.1.1 · orditex-0.1.1-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.1.1/orditex-0.1.1-win64.zip)**（约 5.21 MB）
 
 | 平台 | 运行要求 | 包内容 |
 |---|---|---|
@@ -53,9 +53,9 @@ Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 校验（SHA-256）：
 
-- `orditex-0.1.0-win64.zip`：`3B78ABF690E02B22ACC30BC109FAFE6203E4C498FE2B26D4F1ACEB508FEE3EDF`
-- `orditex.exe`: `98878E9685A4303E85F251449E80839C961130E74B07A80FF2322CE863149A8E`
-- `orditex-cli.exe`: `B9359CFF76F3FCC8BD0C928BFD1229990085BDE9F9AA2528631D0863445F0AB7`
+- `orditex-0.1.1-win64.zip`：`28C67CE58399B6B83677119F9F01E311F9100F8F67D281B7DBA4856BD74DF8C4`
+- `orditex.exe`: `8E09D236429C0A4D35515AFE81B501030B6F5D4543FAC34D6CE9B9571A1940CC`
+- `orditex-cli.exe`: `766C0509AC7AFF8740DC16B60B434F374B5F98AC6BDC8E91D53C429DE28DD735`
 
 当前构建**没有代码签名**。从网络下载后 Windows SmartScreen 可能提示未知发布者；确认来源与哈希后选择「更多信息 - 仍要运行」。仓库 Release 附件是官方来源。
 
@@ -141,7 +141,7 @@ git clone https://github.com/LuosuQWQ/orditex.git
 cd orditex
 cargo test --workspace
 cargo build --release -p orditex-gui -p orditex-cli
-.\scripts\package.ps1       # 生成 out\orditex-0.1.0-win64.zip（只含两个 exe）
+.\scripts\package.ps1       # 生成 out\orditex-0.1.1-win64.zip（只含两个 exe）
 ```
 
 当前构建配置为 release 小体积优化：`opt-level = "z"`、fat LTO、单 codegen unit、`panic = "abort"`、strip symbols。主程序约 7.80 MiB（含 wgpu/DirectX 12 图形栈），已内嵌词典。
@@ -171,7 +171,7 @@ cargo build --release -p orditex-gui -p orditex-cli
 
 ## 当前边界
 
-- 仅支持 Windows 10/11 x64。项目处于 `0.1.0`，接口与工程格式仍可能演进。
+- 仅支持 Windows 10/11 x64。项目处于 `0.1.1`，接口与工程格式仍可能演进。
 - 未提供代码签名；SmartScreen 可能提示。没有自动更新器。
 - 工程模式是 Orditex 自己的原生格式；其他写作软件（如 Scrivener）的工程需要先转换为 Orditex 工程。
 - 文档卡可拖到另一张同文件夹文档卡调整顺序，也可拖到文件夹卡或侧栏文件夹移入该文件夹；跨工程移动仍请使用资源管理器。

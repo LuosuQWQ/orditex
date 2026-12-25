@@ -655,18 +655,14 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             _ => theme::ink(),
         };
         let clip_right = (margin_left - 6.0).min(row_rect.right() - 40.0).max(text_x + 12.0);
-        let clip = Rect::from_min_max(
-            egui::pos2(text_x, row_rect.top()),
-            egui::pos2(clip_right, row_rect.bottom()),
-        );
-        let title_w = painter.layout_no_wrap(row.title.clone(), title_font.clone(), title_color).size().x;
-        painter.with_clip_rect(clip).text(
-            egui::pos2(text_x, cy),
-            Align2::LEFT_CENTER,
-            &row.title,
-            title_font,
-            title_color,
-        );
+        // 标题放不下时**收成省略号**，不再硬裁：硬裁会把最后一个字劈成半个（「灰尘」只剩「灰」），
+        // 读者看不出是名字长还是被字数压住。truncate_at_width 自带「…」收尾（卷线小签用的就是这一招）。
+        let title_room = (clip_right - text_x).max(12.0);
+        let mut title_job = egui::text::LayoutJob::simple_singleline(row.title.clone(), title_font.clone(), title_color);
+        title_job.wrap = egui::text::TextWrapping::truncate_at_width(title_room);
+        let title_galley = painter.layout_job(title_job);
+        let title_w = title_galley.size().x;
+        painter.galley(egui::pos2(text_x, cy - title_galley.size().y * 0.5), title_galley, title_color);
 
         // F-22 卷 / 线小签：跟在标题后面，像稿纸上的行间小注（比标题小一号、浅一档，不是徽章 / 胶囊）。
         // 右缘不能越过页边（字数 / 记号 / 行尾图标的地盘）；标题太长没地方时整枚不画，
@@ -1072,7 +1068,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 let gr = Rect::from_min_size(egui::pos2(gx, gy), Vec2::new(gw, gh));
                 app.sidebar.drag_ghost_rect = Some(gr);
                 // 略抬层级：一层很淡的纸边落影 + paper 纸片；不是玻璃/没有渐变。
-                gp.rect_filled(gr.translate(Vec2::new(0.0, 2.0)).expand(1.0), egui::Rounding::same(theme::RADIUS_CARD), theme::scrim());
+                crate::ui::kit::paint_shadow(&gp, gr, theme::RADIUS_SMALL, true);
                 gp.rect_filled(gr, egui::Rounding::same(theme::RADIUS_SMALL), theme::paper());
                 gp.circle_filled(egui::pos2(gr.left() + 14.0, gr.center().y), 3.0, theme::morandi(0));
                 let tp = gp.with_clip_rect(Rect::from_min_max(egui::pos2(gr.left() + 24.0, gr.top()), egui::pos2(gr.right() - 6.0, gr.bottom())));

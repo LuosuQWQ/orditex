@@ -350,9 +350,8 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("orditex_clear_data_painter")));
     egui::Area::new(Id::new("orditex_clear_data_dialog")).order(egui::Order::Tooltip).fixed_pos(panel.min).show(ctx, |ui| {
         ui.set_opacity(alpha); ui.set_min_size(panel.size()); let _ = ui.allocate_rect(panel, Sense::click());
-        p.rect_filled(panel.translate(Vec2::new(0.0, 2.0)).expand(1.0), egui::Rounding::same(t::RADIUS_CARD + 1.0), t::shadow());
+        crate::ui::kit::paint_shadow(&p, panel, t::RADIUS_CARD, false);
         p.rect_filled(panel, egui::Rounding::same(t::RADIUS_CARD), t::paper());
-        p.rect_stroke(panel, egui::Rounding::same(t::RADIUS_CARD), egui::Stroke::new(1.0_f32, t::line()));
         a11y::region(ui, panel, Id::new("orditex_clear_data_region"), Role::Dialog, title);
         let left = panel.left() + 24.0; let right = panel.right() - 24.0; let wrap = right - left;
         p.text(Pos2::new(left, panel.top() + 24.0), Align2::LEFT_TOP, title, FontId::new(18.0, egui::FontFamily::Proportional), t::ink());

@@ -110,11 +110,7 @@ pub fn draw_in(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     {
             let ctx = ui.ctx().clone();
             let p = ui.painter_at(rect);
-            // 底部分隔线（比标题栏那条弱一点）
-            p.line_segment(
-                [egui::pos2(rect.left(), rect.bottom() - 0.5), egui::pos2(rect.right(), rect.bottom() - 0.5)],
-                egui::Stroke::new(1.0_f32, theme::line_soft()),
-            );
+            // 工具栏和顶栏 / 标签条是同一块 chrome，底下就是纸面：色块自己分得开，不画分隔线（docs/43 A2/A3）。
 
             let mut x = rect.left() + 10.0;
             let cy = rect.center().y;
@@ -333,14 +329,9 @@ pub fn draw_in(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                     group_drawn += 1;
                     app.toolbar_shown.push(b.id);
                 }
-                // 组间分隔（这一组一个都没画出来就不画，免得留下孤零零一条竖线）
+                // 组间只留白（docs/43 A3：不画装饰线）；这一组一个都没画出来就不留，免得空一段
                 if gi + 1 < rows.len() && group_drawn > 0 {
-                    x += 6.0;
-                    p.line_segment(
-                        [egui::pos2(x, cy - 9.0), egui::pos2(x, cy + 9.0)],
-                        egui::Stroke::new(1.0_f32, theme::line_soft()),
-                    );
-                    x += 8.0;
+                    x += 14.0;
                 }
             }
 
@@ -456,6 +447,7 @@ fn draw_style_menu(ctx: &egui::Context, app: &mut OrditexApp, at: egui::Pos2) {
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
+                .shadow(theme::popover_shadow())
                 .inner_margin(egui::Margin::same(4.0))
                 .show(ui, |ui| {
                     ui.set_width(200.0);

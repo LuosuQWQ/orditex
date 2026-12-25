@@ -274,6 +274,7 @@ pub fn draw_close_confirm(ctx: &egui::Context, app: &mut OrditexApp) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
             }
             let p = ui.painter();
+            crate::ui::kit::paint_shadow(&p, rect, 12.0, false);
             p.rect_filled(rect, egui::Rounding::same(12.0), theme::surface());
 
             // 标题

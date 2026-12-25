@@ -1110,7 +1110,7 @@ fn draw_picker(
         below
     };
     let out = egui::Area::new(Id::new(("f43_appearance_picker", idx)))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Tooltip)
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
             egui::Frame::popup(&ctx.style())

@@ -24,26 +24,12 @@ pub fn vertical(
         return scroll;
     }
     let p = ui.painter_at(track);
-    // 轨道（很淡，只在有滚动时出现）
-    p.rect_filled(
-        egui::Rect::from_min_size(
-            egui::pos2(track.left() + track.width() * 0.5 - 2.0, track.top()),
-            egui::vec2(4.0, track.height()),
-        ),
-        egui::Rounding::same(2.0),
-        theme::scroll_track(),
-    );
-
+    // 轨道不画：docs/43 A3 只允许「实心色条」的滑块，不允许轨道线。
     let ratio = (view_h / content_h).clamp(0.06, 1.0);
     let thumb_h = (track.height() * ratio).max(24.0);
     let travel = track.height() - thumb_h;
     let t = (scroll / max_scroll).clamp(0.0, 1.0);
     let thumb_y = track.top() + travel * t;
-
-    let thumb = egui::Rect::from_min_size(
-        egui::pos2(track.left() + track.width() * 0.5 - 3.0, thumb_y),
-        egui::vec2(6.0, thumb_h),
-    );
 
     let hit = egui::Rect::from_min_size(
         egui::pos2(track.left(), track.top()),
@@ -70,11 +56,18 @@ pub fn vertical(
         },
     );
     let hot = resp.hovered() || resp.dragged();
-    p.rect_filled(
-        thumb,
-        egui::Rounding::same(3.0),
-        if hot { theme::scroll_thumb_hot() } else { theme::scroll_thumb() },
+    // 静置：3pt 的淡墨细条（marker 一档，和行号同刻度），不跟正文抢注意力；
+    // 指针靠近或拖动：长到 6pt、变深。命中区始终是整条 hit，宽度不随外观变。
+    let (thumb_w, thumb_color) = if hot {
+        (6.0, theme::scroll_thumb_hot())
+    } else {
+        (3.0, theme::marker())
+    };
+    let thumb = egui::Rect::from_min_size(
+        egui::pos2(track.center().x - thumb_w * 0.5, thumb_y),
+        egui::vec2(thumb_w, thumb_h),
     );
+    p.rect_filled(thumb, egui::Rounding::same(thumb_w * 0.5), thumb_color);
 
     if resp.dragged() {
         let dy = ui.input(|i| i.pointer.delta().y);

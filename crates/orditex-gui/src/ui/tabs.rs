@@ -785,11 +785,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             // 「抬起来」：先抹平条底（压住底下的邻位标签），再垫 2px 阴影，最后铺面
             fill_tab(&painter, draw_rect.expand(2.0), *round_left, R_TOP, theme::tab_strip());
             let lift = Rect::from_center_size(draw_rect.center(), draw_rect.size() + Vec2::splat(2.0));
-            painter.rect_filled(
-                lift.translate(Vec2::new(0.0, 2.0)),
-                tab_rounding(*round_left, R_TOP),
-                theme::scrim(),
-            );
+            crate::ui::kit::paint_shadow(&painter, lift, R_TOP, true);
             tab_with_bar(&painter, lift, *round_left, theme::surface(), theme::morandi(i));
         } else if active {
             // 120ms quicksettle：新活动标签的墨条在自身顶部从中心生长；Off/Reduced 直接原形状。（不移动文字/宽度）

@@ -28,6 +28,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
+                .shadow(theme::floating_shadow())
                 .inner_margin(egui::Margin::same(12.0))
                 .show(ui, |ui| {
                     ui.set_width(w - 24.0);

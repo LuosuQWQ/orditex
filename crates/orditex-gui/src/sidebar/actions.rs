@@ -1372,6 +1372,7 @@ pub fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp) -> Option<(String, M
             ui.set_opacity(alpha);
             let p = ui.painter();
             // 无框线（和标题栏菜单/关闭确认一个画风）：靠 surface 底色区分层；视觉层可滑入，命中层不动。
+            crate::ui::kit::paint_shadow(&p, paint_rect, 8.0, true);
             p.rect_filled(paint_rect, egui::Rounding::same(8.0), theme::surface());
             // 吃掉菜单上的点击，别让它穿到下面的行
             let _ = ui.interact(rect, egui::Id::new("sb_ctx_menu_panel"), Sense::click());
@@ -1588,6 +1589,7 @@ pub fn draw_confirm(ctx: &egui::Context, app: &mut OrditexApp) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
             }
             let p = ui.painter();
+            crate::ui::kit::paint_shadow(&p, rect, 12.0, false);
             p.rect_filled(rect, egui::Rounding::same(12.0), theme::surface());
             p.text(
                 egui::pos2(rect.left() + pad, rect.top() + 30.0),

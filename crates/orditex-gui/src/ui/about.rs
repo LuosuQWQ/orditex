@@ -33,6 +33,8 @@ pub fn draw_about(ctx: &egui::Context, app: &mut OrditexApp) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
         open = false;
     }
+    // 模态遮罩：挡住下面正文的指针事件（点外面不关，L4 只走 Esc / ×）
+    let _ = crate::ui::kit::modal_scrim(ctx, "about_scrim", 1.0);
     egui::Area::new(egui::Id::new("about"))
         .order(egui::Order::Tooltip)
         .fixed_pos(egui::pos2(screen.center().x - W * 0.5, screen.top() + 90.0))
@@ -40,6 +42,7 @@ pub fn draw_about(ctx: &egui::Context, app: &mut OrditexApp) {
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
+                .shadow(theme::floating_shadow())
                 .inner_margin(egui::Margin::same(PAD))
                 .show(ui, |ui| {
                     ui.set_width(W - PAD * 2.0);

@@ -896,7 +896,14 @@ pub fn dimmed(c: Color32) -> Color32 {
     mix(c, paper(), 0.62)
 }
 
-pub fn scrim() -> Color32 { pal().scrim }
+/// 模态遮罩。浅色下是墨的 35% 淡膜（Pal::scrim）；深色下墨是亮的，遮罩要的是「压暗」而不是「提亮」，
+/// 所以深色用纯黑的淡膜。
+pub fn scrim() -> Color32 {
+    match mode() {
+        Mode::Light => pal().scrim,
+        Mode::Dark => Color32::from_black_alpha(110),
+    }
+}
 pub fn spell_underline() -> Color32 { pal().spell_underline }
 pub fn scroll_thumb() -> Color32 { pal().scroll_thumb }
 pub fn scroll_thumb_hot() -> Color32 { pal().scroll_thumb_hot }
@@ -951,8 +958,34 @@ pub fn tokens() -> [(&'static str, Color32); 8] {
 ///
 /// **不许**在这里起新的字面色值：阴影是"正文色的淡版"，换主题时要跟着走。
 pub fn shadow() -> Color32 {
-    let c = ink();
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 46)
+    match mode() {
+        Mode::Light => {
+            let c = ink();
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 46)
+        }
+        // 深色下墨是亮的：拿它当影子，会在浮层四周画出一圈光晕。深色的影子只能是黑。
+        Mode::Dark => Color32::from_black_alpha(96),
+    }
+}
+
+/// 面板 / 对话框的投影（docs/43 A1：四周留空 → 圆角 + 一层很轻的投影；§10：模糊 24–32、y 偏移 6–10）。
+pub fn floating_shadow() -> egui::epaint::Shadow {
+    egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 8.0),
+        blur: 28.0,
+        spread: 0.0,
+        color: shadow(),
+    }
+}
+
+/// 菜单 / toast / 拖拽纸片等小浮层：投影更近、更轻。
+pub fn popover_shadow() -> egui::epaint::Shadow {
+    egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 4.0),
+        blur: 14.0,
+        spread: 0.0,
+        color: shadow(),
+    }
 }
 
 pub fn morandi(i: usize) -> Color32 {

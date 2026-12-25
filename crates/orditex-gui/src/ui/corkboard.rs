@@ -2869,9 +2869,8 @@ fn draw_board_menu(ctx: &egui::Context, app: &mut OrditexApp, zh: bool, hits: &m
     egui::Area::new(egui::Id::new("f23_board_context_menu")).order(egui::Order::Tooltip).fixed_pos(final_rect.min).show(ctx, |ui| {
         ui.set_opacity(alpha); ui.set_min_size(final_rect.size()); let _ = ui.allocate_rect(final_rect, Sense::click());
         let p = ui.painter().clone();
-        p.rect_filled(final_rect.translate(Vec2::new(0.0, 2.0)).expand(1.0), egui::Rounding::same(theme::RADIUS_CARD + 1.0), theme::shadow());
+        kit::paint_shadow(&p, final_rect, theme::RADIUS_CARD, true);
         p.rect_filled(final_rect, egui::Rounding::same(theme::RADIUS_CARD), theme::surface());
-        p.rect_stroke(final_rect, egui::Rounding::same(theme::RADIUS_CARD), egui::Stroke::new(1.0_f32, theme::line()));
         for (i, (act, label)) in items.iter().enumerate() {
             let rr = Rect::from_min_size(Pos2::new(final_rect.left() + pad, final_rect.top() + pad + i as f32 * row_h), Vec2::new(w - pad * 2.0, row_h));
             let resp = a11y::interact_with(ui, rr, egui::Id::new(("f23_board_menu_item", i)), Sense::click(), Role::MenuItem, *label, |_| {});

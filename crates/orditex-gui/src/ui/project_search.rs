@@ -182,12 +182,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
             egui::Frame::none()
                 .fill(theme::paper())
                 .rounding(egui::Rounding::same(10.0))
-                .shadow(egui::epaint::Shadow {
-                    offset: Vec2::new(0.0, 6.0),
-                    blur: 32.0,
-                    spread: 0.0,
-                    color: egui::Color32::from_black_alpha(40),
-                })
+                .shadow(theme::floating_shadow())
                 .inner_margin(egui::Margin::same(12.0))
                 .show(ui, |ui| {
                     ui.set_width(width - 24.0);

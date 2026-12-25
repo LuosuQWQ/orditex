@@ -52,3 +52,11 @@
 - 分层验证：单点跑受影响包/相关 `--test`；合并批跑 L1 全量；发版门（交付/真机前）才跑 L2 全量 + `check-invariants.ps1` + `package.ps1` 并更新数字（中间轮不重打包）。
 - 纯逻辑进 `tests/`，UI 交互进 `tests/headless.rs` 或自带 Harness 的新测试文件；真机只留无头测不了的，真机报告在途不算通过。
 - 每轮：写 `NOTES/YYYY-MM-DD-<主题>.md`、更新本文件与 `docs/25`；控件项更新 `work/findings/controls.md`。已有 git 历史（基线 `0ba3738`），每批可验证改动单独提交，不 reset/revert 别人改动。
+
+---
+
+## 2026-12-25 · v0.1.1（前端：浮层层级）
+
+- 合入 `projects/orditex-ui-refresh`：浮层统一投影、设置/关于/版本历史补模态遮罩、深色下遮罩/影子改黑、标题栏菜单换 surface 底 + 投影、侧栏标题省略号、滚动条静置变细、工具栏去装饰线。明细：`NOTES/2026-12-25-浮层层级与v0.1.1.md`、`docs/ui-refresh/REPORT.md`。
+- 版本 0.1.0 → 0.1.1；`cargo test -p orditex-gui` 846 passed / 0 failed / 21 ignored；`scripts/package.ps1` → `out/orditex-0.1.1-win64.zip`（5.21 MB）。
+- 已知既有问题（非本轮引入）：`orditex-cli` 的 `f25_stats_cli::empty_project_then_records_then_show_json_and_human` 失败。

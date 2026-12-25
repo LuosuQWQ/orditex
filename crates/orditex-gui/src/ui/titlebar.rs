@@ -530,8 +530,9 @@ fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp, which: usize, at: egui::
         .show(ctx, |ui| {
             ui.set_opacity(alpha);
             egui::Frame::none()
-                .fill(theme::paper())
+                .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
+                .shadow(theme::popover_shadow())
                 .inner_margin(egui::Margin::same(4.0))
                 .show(ui, |ui| {
                     ui.set_width(w);

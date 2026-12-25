@@ -352,7 +352,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
     let title = if zh { "新建 Orditex 工程" } else { "New Orditex project" };
     let area = egui::Area::new(egui::Id::new("new_project_dialog_area")).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
         ui.set_opacity(alpha);
-        egui::Frame::none().fill(theme::paper()).rounding(Rounding::same(theme::RADIUS_CARD)).inner_margin(Margin::same(20.0)).show(ui, |ui| {
+        egui::Frame::none().fill(theme::paper()).rounding(Rounding::same(theme::RADIUS_CARD)).shadow(theme::floating_shadow()).inner_margin(Margin::same(20.0)).show(ui, |ui| {
             ui.set_width(inner_w);
             a11y::region(ui, ui.max_rect(), egui::Id::new("new_project_dialog"), Role::Dialog, title);
             let st = &mut app.new_project_dlg;
@@ -585,6 +585,7 @@ pub fn draw_parent_confirm(ctx: &egui::Context, app: &mut OrditexApp) {
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(Rounding::same(theme::RADIUS_CARD))
+                .shadow(theme::floating_shadow())
                 .inner_margin(Margin::same(24.0))
                 .show(ui, |ui| {
                     let w = (screen.width() - 80.0).clamp(360.0, 580.0);

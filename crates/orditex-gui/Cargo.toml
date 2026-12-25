@@ -32,8 +32,8 @@ raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde_json.workspace = true
 serde = { workspace = true, features = ["derive"] }
-orditex-spell = { version = "0.1.0", path = "../orditex-spell" }
-orditex-index = { version = "0.1.0", path = "../orditex-index" }
+orditex-spell = { version = "0.1.1", path = "../orditex-spell" }
+orditex-index = { version = "0.1.1", path = "../orditex-index" }
 regex = "1"
 # Font preview samples: validate font bytes before handing them to egui (same parser epaint uses).
 ab_glyph = "0.2.32"

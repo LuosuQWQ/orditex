@@ -1513,6 +1513,10 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
 
     let mut hits = PanelHits::default();
     let mut acts = PanelActions::default();
+    // 遮罩：挡住下面正文的指针事件；点面板外 = 关（和检查器 / 统计 / 体检同一套）
+    if open && crate::ui::kit::modal_scrim(ctx, "history_scrim", 1.0) {
+        open = false;
+    }
     if open {
         egui::Area::new(egui::Id::new(PANEL_ID))
             .order(egui::Order::Tooltip)
@@ -1521,6 +1525,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                 egui::Frame::none()
                     .fill(theme::surface())
                     .rounding(egui::Rounding::same(theme::RADIUS_CARD))
+                    .shadow(theme::floating_shadow())
                     .inner_margin(egui::Margin::same(PAD))
                     .show(ui, |ui| {
                         panel_ui(ui, ctx, app, &gate, zh, w, inner_max_h, &mut hits, &mut acts);
