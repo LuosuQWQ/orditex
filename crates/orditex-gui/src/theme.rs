@@ -466,6 +466,29 @@ fn spec_of(active: &Active, mode: Mode) -> ThemeSpec {
     PRESETS[active.preset.min(PRESETS.len() - 1)].spec(mode)
 }
 
+/// 自定义 / 用户保存的四原色只有一组（浅深共用），不像内置预设那样各有浅/深两份色卡。
+/// 朝向与目标模式一致时原样使用；相反时交换纸/墨角色（暗稿的纸 = 浅稿的墨，暗稿的墨 = 浅稿的纸），
+/// 再把强调 / 警示朝新墨方向逐步靠拢，直到在新纸面上达到正文级的 4.5:1——和内置深色版把强调、警示提亮的取法一致。
+/// 只影响派生出的色板，不改用户存下来的四个值（current_spec() / 外观页草稿仍拿原样四色）。
+pub fn custom_for_mode(spec: ThemeSpec, mode: Mode) -> ThemeSpec {
+    let light_oriented = luminance(spec.paper) >= luminance(spec.ink);
+    if light_oriented == (mode == Mode::Light) {
+        return spec;
+    }
+    let paper = spec.ink;
+    let ink = spec.paper;
+    let readable = |c: Color32| -> Color32 {
+        for step in 0..=23 {
+            let x = mix(c, ink, step as f32 * 0.04);
+            if contrast(x, paper) >= 4.5 {
+                return x;
+            }
+        }
+        ink
+    };
+    ThemeSpec { paper, ink, accent: readable(spec.accent), alert: readable(spec.alert) }
+}
+
 /// 当前主题算好的两套色板（浅 / 深各一份，任何切换都同时重算）。
 /// 读端无锁；写入时 leak 旧值（每次切换 ~2×sizeof(Pal)，有界且极小）。
 static PTR_LIGHT: AtomicPtr<Pal> = AtomicPtr::new(std::ptr::null_mut());
@@ -476,7 +499,11 @@ fn refresh() {
     let _g = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (light_spec, dark_spec) = {
         let st = lock_state();
-        (spec_of(&st, Mode::Light), spec_of(&st, Mode::Dark))
+        // 「自定义四色」和用户保存的预设只存了一组 spec（spec_of 对两者返回同一个值），不像内置预设那样有浅/深两份色卡。
+        // 浅稿切到深色、深稿切到浅色时按朝向派生；否则深色模式拿到的还是同一组浅色四色，界面纹丝不动（用户报的「深色模式无效」）。
+        // current_spec() 仍返回用户原样存的四色（外观页草稿 / 写回配置都用它）。
+        let adapt = |s: ThemeSpec, m: Mode| if st.custom.is_some() { custom_for_mode(s, m) } else { s };
+        (adapt(spec_of(&st, Mode::Light), Mode::Light), adapt(spec_of(&st, Mode::Dark), Mode::Dark))
     };
     let lp = Box::into_raw(Box::new(Pal::derive(light_spec, Mode::Light)));
     let dp = Box::into_raw(Box::new(Pal::derive(dark_spec, Mode::Dark)));
@@ -1242,5 +1269,28 @@ mod tests {
             }
         }
         assert_eq!(presets().len(), 6);
+    }
+
+    #[test]
+    fn custom_light_preset_gets_a_dark_variant_and_reverses() {
+        // 用户保存的浅色稿（晴空苏打）：白纸、藏蓝墨、天蓝强调、陶土警示
+        let sunny = ThemeSpec::from_hex4("#FFFFFF", "#16324D", "#66CCFF", "#B04B3A").unwrap();
+        assert_eq!(custom_for_mode(sunny, Mode::Light), sunny, "浅稿在浅色模式原样用");
+        let dark = custom_for_mode(sunny, Mode::Dark);
+        assert_eq!(dark.paper, Color32::from_rgb(0x16, 0x32, 0x4D), "暗稿的纸 = 浅稿的墨");
+        assert_eq!(dark.ink, Color32::from_rgb(0xFF, 0xFF, 0xFF), "暗稿的墨 = 浅稿的纸");
+        assert!(luminance(dark.paper) < 0.08, "派生出的纸面确实是深色");
+        assert!(contrast(dark.accent, dark.paper) >= 4.5, "强调色在暗纸上能当小字用");
+        assert!(contrast(dark.alert, dark.paper) >= 4.5, "警示色在暗纸上能当小字用");
+        let p = Pal::derive(dark, Mode::Dark);
+        assert!(luminance(p.paper) < 0.08);
+        assert!(contrast(p.ink, p.paper) >= 7.0);
+        // 深色稿反过来：深色模式原样，浅色模式互换并压深强调 / 警示
+        let night = ThemeSpec::from_hex4("#1E1B18", "#E8E1D5", "#D9A441", "#E08A7A").unwrap();
+        assert_eq!(custom_for_mode(night, Mode::Dark), night);
+        let light = custom_for_mode(night, Mode::Light);
+        assert!(luminance(light.paper) > 0.6);
+        assert!(contrast(light.accent, light.paper) >= 4.5);
+        assert!(contrast(light.alert, light.paper) >= 4.5);
     }
 }

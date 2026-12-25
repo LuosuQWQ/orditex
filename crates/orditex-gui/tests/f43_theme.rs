@@ -307,10 +307,19 @@ fn custom_is_validated_auto_adjusted_and_applied() {
     assert_eq!(theme::accent(), low.accent);
     assert_eq!(theme::paper(), low.paper);
 
-    // 自定义下切深浅：仍是 custom，四原色不变（同一组色在两个模式下派生）
+    // 自定义下切深浅（v0.1.2 规格变更）：仍是 custom，存下来的四原色不变；
+    // 但浅色稿切到深色时必须按朝向派生暗稿（纸墨互换，强调/警示提到在暗纸上可读），
+    // 不能沿用浅色纸——否则深色模式对自定义/用户预设完全无效。
     theme::set_mode(Mode::Dark);
     assert_eq!(theme::preset_id(), "custom");
-    assert_eq!(theme::current_spec(), low);
+    assert_eq!(theme::current_spec(), low, "存下来的四原色不变");
+    assert_eq!(theme::paper(), low.ink, "深色模式的纸 = 浅色稿的墨");
+    assert_ne!(theme::paper(), low.paper, "深色模式必须真的变深");
+    assert!(theme::contrast(theme::accent(), theme::paper()) >= 4.5, "强调色在新纸上可读");
+    assert!(theme::contrast(theme::alert(), theme::paper()) >= 4.5, "警示色在新纸上可读");
+    assert_ne!(theme::alert(), low.alert, "暗底上不够读的警示色会被提到 4.5:1");
+    // 切回浅色：用户原样四色（过淡的 accent 仍原样生效，verbatim 承诺只在原朝向成立）
+    theme::set_mode(Mode::Light);
     assert_eq!(theme::paper(), low.paper);
     assert_eq!(theme::accent(), low.accent);
     // 未知 id 不能把自定义顶掉
@@ -319,16 +328,25 @@ fn custom_is_validated_auto_adjusted_and_applied() {
     assert_eq!(theme::current_spec(), low);
     theme::set_mode(Mode::Light);
 
-    // ---- 合法的自定义（深色四原色，即使在 Light 档下）：零警告原样生效 ----
+    // ---- 合法的深色四原色：深色档原样零警告生效；浅色档按朝向派生出浅稿（v0.1.2 规格变更）----
     let dark_spec = spec("#1E1B18", "#E8E1D5", "#8FB4D0", "#E08A7A");
     let r2 = theme::set_custom(dark_spec);
     assert!(r2.ok(), "合格的深色四原色不该被改：{:?}", r2.warnings);
     assert_eq!(r2.adjusted, None);
     assert_eq!(theme::preset_id(), "custom");
-    assert_eq!(theme::current_spec(), dark_spec);
+    assert_eq!(theme::current_spec(), dark_spec, "存下来的仍是用户那组深色四原色");
+    // 此刻仍是 Light 档：派生浅稿（纸 = 原来的墨），正文对比度仍 ≥ 7:1
+    assert_eq!(theme::paper(), dark_spec.ink, "浅色模式的纸 = 深色稿的墨");
+    assert_eq!(theme::ink(), dark_spec.paper, "浅色模式的墨 = 深色稿的纸");
+    assert!(theme::contrast(theme::ink(), theme::paper()) >= 7.0);
+    assert!(theme::contrast(theme::accent(), theme::paper()) >= 4.5);
+    assert!(theme::contrast(theme::alert(), theme::paper()) >= 4.5);
+    // 切到深色档：原样用用户的深色四色
+    theme::set_mode(Mode::Dark);
     assert_eq!(theme::paper(), dark_spec.paper);
     assert_eq!(theme::ink(), dark_spec.ink);
-    assert!(theme::contrast(theme::ink(), theme::paper()) >= 7.0);
+    assert_eq!(theme::accent(), dark_spec.accent);
+    theme::set_mode(Mode::Light);
 
     // ---- 选回预设：自定义被清掉 ----
     assert!(theme::set_preset("qingci"));

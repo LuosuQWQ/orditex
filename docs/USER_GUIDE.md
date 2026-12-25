@@ -1,10 +1,10 @@
 # Orditex 用户使用指南
 
-适用版本：`0.1.1`。项目主页与下载见 [README](../README.md)。
+适用版本：`0.1.2`。项目主页与下载见 [README](../README.md)。
 
 ## 1. 下载、运行与更新
 
-1. 打开 [Releases](https://github.com/LuosuQWQ/orditex/releases)，下载 `orditex-0.1.1-win64.zip`。
+1. 打开 [Releases](https://github.com/LuosuQWQ/orditex/releases)，下载 `orditex-0.1.2-win64.zip`。
 2. 解压到普通可写目录，例如 `D:\Apps\Orditex`。包里只有 `orditex.exe` 和 `orditex-cli.exe`，不会自动安装任何东西。
 3. 双击 `orditex.exe`。想方便一点可右键 exe 创建桌面快捷方式。
 4. 更新时关闭旧程序，用新包里的两个 exe 覆盖即可；设置和自己保存的工程、文稿不会被覆盖。

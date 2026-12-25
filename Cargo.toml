@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/orditex-core", "crates/orditex-syntax", "crates/orditex-store", "crates/orditex-convert", "crates/orditex-index", "crates/orditex-cli", "crates/orditex-gui", "crates/orditex-spell"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 
 [workspace.dependencies]

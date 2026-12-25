@@ -4,7 +4,7 @@
 
 <p>不是概念稿，也不是设计模型——下面每一张都是实际运行的 Orditex 窗口。</p>
 
-[← 返回项目主页](../README.md) · [下载最新版](https://github.com/LuosuQWQ/orditex/releases/tag/v0.1.1) · [阅读使用指南](USER_GUIDE.md)
+[← 返回项目主页](../README.md) · [下载最新版](https://github.com/LuosuQWQ/orditex/releases/tag/v0.1.2) · [阅读使用指南](USER_GUIDE.md)
 
 </div>
 

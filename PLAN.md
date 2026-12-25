@@ -60,3 +60,11 @@
 - 合入 `projects/orditex-ui-refresh`：浮层统一投影、设置/关于/版本历史补模态遮罩、深色下遮罩/影子改黑、标题栏菜单换 surface 底 + 投影、侧栏标题省略号、滚动条静置变细、工具栏去装饰线。明细：`NOTES/2026-12-25-浮层层级与v0.1.1.md`、`docs/ui-refresh/REPORT.md`。
 - 版本 0.1.0 → 0.1.1；`cargo test -p orditex-gui` 846 passed / 0 failed / 21 ignored；`scripts/package.ps1` → `out/orditex-0.1.1-win64.zip`（5.21 MB）。
 - 已知既有问题（非本轮引入）：`orditex-cli` 的 `f25_stats_cli::empty_project_then_records_then_show_json_and_human` 失败。
+
+---
+
+## 2026-12-25 · v0.1.2（修复：自定义 / 用户预设的深色模式无效）
+
+- 根因：自定义四色只存一组 spec、`Pal::derive` 不读 mode → 深浅两套色板相同。修复：`theme::custom_for_mode` 按四色朝向在反向模式下派生（纸墨互换、强调/警示提到 ≥4.5:1）；`refresh()` 对 custom 使用；`current_spec()` 仍原样。
+- 规格变更：自定义四色不再浅深共用一组原色；`tests/f43_theme.rs` 两处断言同步改写。记录：`NOTES/2026-12-25-v0.1.2-自定义预设深色模式修复.md`。
+- `cargo test -p orditex-gui`：847 passed / 0 failed / 21 ignored。
