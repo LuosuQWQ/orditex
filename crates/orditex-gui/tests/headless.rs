@@ -2861,7 +2861,7 @@ fn painted_runs(out: &FullOutput) -> Vec<(String, String, f32)> {
 }
 
 fn is_boldish(fam: &str, spacing: f32) -> bool {
-    // Editor weight now comes from real outline-emboldened atlas families (`body` / `body-bold`);
+    // Editor bold uses the real font face family (`body-bold`);
     // `bold` and spacing remain accepted for other UI/synthetic paths.
     fam == "bold" || fam == "body-bold" || spacing > 0.0
 }
@@ -2896,7 +2896,7 @@ fn cross_line_bold_paints_a_bold_run_on_both_lines() {
         let hit = find(needle);
         assert!(!hit.is_empty(), "没画到 {needle:?}：{runs:?}");
         // 2026-12 update: strong runs switch to the separately registered `body-bold` family,
-        // whose glyphs are rasterised from a single clean emboldened coverage mask (never stacked copies).
+        // which points to the family's real Bold face (never stacked copies or bitmap dilation).
         assert!(
             hit.len() == 1 && hit.iter().all(|(_, fam, sp)| is_boldish(fam, *sp)),
             "{needle:?} 没变粗或不是单次绘制（族={:?} 字距={:?} 描画次数={}）",

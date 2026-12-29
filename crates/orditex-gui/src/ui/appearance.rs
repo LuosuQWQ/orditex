@@ -1110,7 +1110,8 @@ fn draw_picker(
         below
     };
     let out = egui::Area::new(Id::new(("f43_appearance_picker", idx)))
-        .order(egui::Order::Tooltip)
+        // 拾色盘是设置面板（Tooltip 层）里的嵌套浮层，必须再高一层才不会被面板盖住。
+        .order(egui::Order::Debug)
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
             egui::Frame::popup(&ctx.style())

@@ -99,7 +99,7 @@ impl Typography {
         let finite = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { 0.0 };
         Self {
             zoom,
-            weight: c.font_weight.clamp(400, 900),
+            weight: c.font_weight.clamp(100, 900),
             line_spacing: if c.line_spacing.is_finite() { c.line_spacing.clamp(0.8, 3.5) } else { DEFAULT_LINE_SPACING },
             cjk_letter_spacing: finite(c.cjk_letter_spacing, -2.0, 16.0),
             latin_letter_spacing: finite(c.latin_letter_spacing, -2.0, 16.0),
@@ -114,8 +114,8 @@ impl Typography {
     pub fn latin_word_pt(&self) -> f32 { self.latin_word_spacing * self.zoom }
 }
 
-/// 正文绘制入口（保留统一调用点）。字重不再靠叠画多遍，而是由字体安装阶段登记带轮廓膨胀的
-/// `body` / `body-bold` 字族在栅格化时一次生成干净的字形位图；这里只画一遍真实 galley。
+/// 正文绘制入口（保留统一调用点）。`body` / `body-bold` 指向当前字族里真实存在的字体面（无膨胀、无描边），
+/// 这里只画一遍真实 galley。
 pub(crate) fn paint_weighted(painter: &egui::Painter, pos: egui::Pos2, galley: std::sync::Arc<egui::Galley>) {
     painter.galley(pos, galley, theme::ink());
 }

@@ -295,30 +295,172 @@ pub fn font_display_name(path: &std::path::Path, options: &[(String, PathBuf)]) 
     if stem.is_empty() { path.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default() } else { stem }
 }
 
-/// 数值字重（400–900）→ 字形轮廓整体加粗量（占字号比例）。每 +100 在锚点间线性插值，
-/// 与字号一样连续可量化；400 为 0（原始轮廓）。由 vendored epaint 的覆盖位图膨胀在栅格化时一次完成。
-pub fn weight_embolden(weight: u16) -> f32 {
-    const EM: [f32; 6] = [0.0, 0.014, 0.027, 0.040, 0.054, 0.068];
-    let t = (weight.clamp(400, 900) - 400) as f32 / 100.0;
-    let i = (t.floor() as usize).min(EM.len() - 1);
-    let f = t - i as f32;
-    if i + 1 < EM.len() { EM[i] + (EM[i + 1] - EM[i]) * f } else { EM[i] }
+/// 一个真实存在的字重面：字体文件 + 集合（.ttc/.otc）内的 face 下标 + OS/2 `usWeightClass`。
+///
+/// 字重只来自字体本身：不合成中间值，不对位图做膨胀，也不假装支持字体没有的档位。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeightFace {
+    pub weight: u16,
+    pub path: PathBuf,
+    pub index: u32,
 }
-/// Markdown `**粗体**` 在基础字重之上叠加的轮廓加粗量（相对字号），与基础档位相加后封顶。
-pub const STRONG_EXTRA_EMBOLDEN: f32 = 0.034;
 
+fn face_name(face: &ttf_parser::Face<'_>, ids: &[u16]) -> Option<String> {
+    for &id in ids {
+        let mut fallback: Option<String> = None;
+        for n in face.names() {
+            if n.name_id != id { continue; }
+            let Some(raw) = n.to_string() else { continue };
+            let text = raw.trim().to_string();
+            if text.is_empty() { continue; }
+            if n.platform_id == ttf_parser::PlatformId::Windows && (n.language_id == 0x0409 || n.language_id == 0) {
+                return Some(text);
+            }
+            if fallback.is_none() { fallback = Some(text); }
+        }
+        if fallback.is_some() { return fallback; }
+    }
+    None
+}
+
+/// 字体的排版家族名（name ID 16），没有则退回传统家族名（ID 1）。
+fn face_family_name(face: &ttf_parser::Face<'_>) -> Option<String> { face_name(face, &[16, 1]) }
+fn family_key(name: &str) -> String { name.trim().to_lowercase() }
+fn face_is_upright(face: &ttf_parser::Face<'_>) -> bool { !face.is_italic() && !face.is_oblique() }
+
+/// 一个字体文件中所有直立的 face：(字重, face 下标, 规范化家族名)。
+fn upright_faces_in_file(path: &std::path::Path) -> Vec<(u16, u32, String)> {
+    let Some(bytes) = font_bytes(path) else { return Vec::new(); };
+    let count = ttf_parser::fonts_in_collection(bytes).unwrap_or(1);
+    let mut out = Vec::new();
+    for index in 0..count {
+        let Ok(face) = ttf_parser::Face::parse(bytes, index) else { continue; };
+        if !face_is_upright(&face) { continue; }
+        let Some(family) = face_family_name(&face) else { continue; };
+        let weight = face.weight().to_number().clamp(100, 900);
+        out.push((weight, index, family_key(&family)));
+    }
+    out
+}
+
+type FaceCache = std::sync::Mutex<std::collections::HashMap<String, Vec<WeightFace>>>;
+type DirFace = (String, u16, u32, PathBuf);
+type DirFaceCache = std::sync::Mutex<std::collections::HashMap<String, Vec<DirFace>>>;
+
+fn weight_face_cache() -> &'static FaceCache {
+    static CACHE: OnceLock<FaceCache> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+fn dir_face_cache() -> &'static DirFaceCache {
+    static CACHE: OnceLock<DirFaceCache> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 同一目录下的字体目录扫描（只在按文件名找不到同族其它字重时做一次，之后走缓存）。
+fn installed_faces_in_dir(dir: &std::path::Path) -> Vec<DirFace> {
+    let key = dir.to_string_lossy().to_lowercase();
+    if let Some(hit) = weight_face_cache_dir_get(&key) { return hit; }
+    let mut faces: Vec<DirFace> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !matches!(ext.as_str(), "ttf" | "ttc" | "otf" | "otc") { continue; }
+            for (weight, index, family) in upright_faces_in_file(&p) {
+                faces.push((family, weight, index, p.clone()));
+            }
+        }
+    }
+    if let Ok(mut c) = dir_face_cache().lock() { c.insert(key, faces.clone()); }
+    faces
+}
+fn weight_face_cache_dir_get(key: &str) -> Option<Vec<DirFace>> {
+    dir_face_cache().lock().ok().and_then(|c| c.get(key).cloned())
+}
+
+/// 从该文件字体表读出家族名与自身字重，再在同目录中收集所有同家族、直立的真实字重面
+/// （目录扫描结果按目录缓存，只在第一次用到时解析一次；每个字重取一个 face，按字重升序）。
+/// 不用文件名前缀猜测——文件名既不可靠（`seguisb` vs `segoeui`），也不能区分同前缀不同族。
+fn weight_faces(base: &std::path::Path) -> Vec<WeightFace> {
+    let key = base.to_string_lossy().replace('/', "\\").to_lowercase();
+    if let Some(hit) = weight_face_cache().lock().ok().and_then(|c| c.get(&key).cloned()) { return hit; }
+
+    let dir = base.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let base_face = font_bytes(base).and_then(|bytes| ttf_parser::Face::parse(bytes, 0).ok());
+    let base_weight = base_face.as_ref().map(|f| f.weight().to_number().clamp(100, 900)).unwrap_or(400);
+    let root_family = base_face.as_ref().and_then(face_family_name).map(|s| family_key(&s));
+
+    let mut by_weight: std::collections::BTreeMap<u16, WeightFace> = std::collections::BTreeMap::new();
+    by_weight.insert(base_weight, WeightFace { weight: base_weight, path: base.to_path_buf(), index: 0 });
+
+    if let Some(root_family) = root_family.as_deref() {
+        for (family, weight, index, path) in installed_faces_in_dir(&dir) {
+            if family != root_family { continue; }
+            by_weight.entry(weight).or_insert(WeightFace { weight, path, index });
+        }
+    }
+
+    let mut out: Vec<WeightFace> = by_weight.into_values().collect();
+    if out.is_empty() { out.push(WeightFace { weight: 400, path: base.to_path_buf(), index: 0 }); }
+    if let Ok(mut c) = weight_face_cache().lock() { c.insert(key, out.clone()); }
+    out
+}
+
+/// 当前字体族可用的真实字重档位（升序去重）。默认字体找不到时至少返回 `[400]`。
+pub fn available_weights(cjk: Option<&std::path::Path>) -> Vec<u16> {
+    let base: Option<PathBuf> = match cjk { Some(p) => Some(p.to_path_buf()), None => system_fonts().ui_path.clone() };
+    let Some(base) = base else { return vec![400]; };
+    let faces = weight_faces(&base);
+    let mut weights: Vec<u16> = faces.iter().map(|f| f.weight).collect();
+    weights.sort_unstable();
+    weights.dedup();
+    if weights.is_empty() { vec![400] } else { weights }
+}
+
+/// 请求字重吸附到最近的真实档位；等距时取较重的一档。
+pub fn nearest_weight(weights: &[u16], requested: u16) -> u16 {
+    weights.iter().copied().min_by(|&a, &b| {
+        a.abs_diff(requested).cmp(&b.abs_diff(requested)).then_with(|| b.cmp(&a))
+    }).unwrap_or_else(|| requested.clamp(100, 900))
+}
+
+/// Markdown 粗体在同一字体族里选真实档位：优先标准粗体档（≥700）中第一个比基础档重的；
+/// 没有 700+ 时取已有的最重档；基础档已是全族最重时保持同档（不再合成）。
+pub fn strong_weight_for(weights: &[u16], base: u16) -> u16 {
+    weights.iter().copied().filter(|&w| w > base).find(|&w| w >= 700)
+        .or_else(|| weights.iter().copied().rev().find(|&w| w > base))
+        .unwrap_or(base)
+}
+
+/// 把选中的真实 face 登记进 `FontDefinitions`；同一个 (路径, 下标) 复用已有的数据名，避免重复 atlas。
+fn load_face_into(
+    fonts: &mut egui::FontDefinitions,
+    loaded: &mut Vec<(String, WeightFace)>,
+    preferred: &str,
+    face: &WeightFace,
+    owned: bool,
+) -> Option<String> {
+    if let Some((name, _)) = loaded.iter().find(|(_, f)| f == face) { return Some(name.clone()); }
+    let bytes: Option<&'static [u8]> = if owned {
+        std::fs::read(&face.path).ok().map(|v| Box::leak(v.into_boxed_slice()) as &'static [u8])
+    } else {
+        font_bytes(&face.path)
+    };
+    let bytes = bytes?;
+    let mut data = egui::FontData::from_static(bytes);
+    data.index = face.index;
+    fonts.font_data.insert(preferred.to_owned(), data.into());
+    loaded.push((preferred.to_owned(), face.clone()));
+    Some(preferred.to_owned())
+}
 /// 装进 egui：CJK 字体插到 Proportional 首位，等宽族把 CJK 追加为回退
 pub fn install(ctx: &egui::Context) {
     install_with(ctx, None, None, true);
 }
 
-/// 装字体的三种口味：`cjk`/`latin` 是用户指定路径（`None` = 自动挑），
-/// `want_bold` = 要不要装粗体字体。
+/// 装字体的口味：`cjk`/`latin` 是用户指定路径（`None` = 自动挑）。
 ///
-/// **`want_bold` 现在是摆设，粗体一律装**（2026-12-14）：以前小窗（单开的 md/txt）不装粗体，
-/// 想靠 editor 里那条「描边模拟」兜底 —— 但那条兜底其实只加了 0.35pt 字距，
-/// 粗体看起来和正文一模一样（用户当场反馈「粗体不渲染」）。
-/// 粗体是**文件页**（mmap），不是私有内存，省下来的那点不值得让粗体失效。
+/// 字重只使用字体族里真实存在的 face（`body` 用请求吸附后的真实字重，`body-bold` 用同族真实粗体），不做描边或位图膨胀。
 pub fn install_tuned(
     ctx: &egui::Context,
     cjk: Option<&std::path::Path>,
@@ -375,107 +517,95 @@ fn install_with_previews(
     previews: &[PathBuf],
     weight: u16,
 ) {
+    let _ = want_bold;
     let mut fonts = egui::FontDefinitions::default();
     let sys = system_fonts();
-    // 每条路径只读一次，读到的 Vec 直接交给 egui（`from_owned` 拿走所有权，不再 clone）
-    // 对比测量用：`ORDITEX_FONT_OWNED=1` 退回"读成 Vec 再交给 egui"的老路子，
-    // 好让同一个 exe 上量出 mmap + from_static 到底省了多少。
     let owned = std::env::var("ORDITEX_FONT_OWNED").is_ok();
-    let ui_owned = match cjk {
-        Some(p) => std::fs::read(p).ok(),
-        None => sys.ui_path.as_deref().and_then(|p| std::fs::read(p).ok()),
-    };
-    let ui_bytes = match (owned, ui_owned) {
-        (true, v) => v.map(|b| Box::leak(b.into_boxed_slice()) as &'static [u8]),
-        (false, _) => match cjk {
-            Some(p) => font_bytes(p),
-            None => sys.ui_path.as_deref().and_then(font_bytes),
-        },
-    };
-    let bold_bytes = if want_bold {
-        match cjk {
-            Some(p) => font_bytes(p),
-            None => sys.bold_path.as_deref().and_then(font_bytes),
-        }
-    } else {
-        None
-    };
-    let mono_bytes = match latin {
-        Some(p) => font_bytes(p),
-        None => sys.mono_path.as_deref().and_then(font_bytes),
-    };
-    BOLD_LOADED.store(bold_bytes.is_some(), std::sync::atomic::Ordering::Relaxed);
 
-    if let Some(bytes) = ui_bytes {
-        fonts
-            .font_data
-            .insert("orditex-cjk".to_owned(), egui::FontData::from_static(bytes).into());
-        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            list.insert(0, "orditex-cjk".to_owned());
-        }
-        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-            list.push("orditex-cjk".to_owned());
-        }
+    // 字重只从字体真实存在的数据里选：主字体族（CJK；Auto 时是系统正文字体）提供可用档位，
+    // 基础字重与 Markdown 粗体都只是在该字族已有 face 之间切换，不做任何位图膨胀/描边合成。
+    let primary_base: Option<PathBuf> = match cjk { Some(p) => Some(p.to_path_buf()), None => sys.ui_path.clone() };
+    let faces: Vec<WeightFace> = primary_base.as_deref().map(weight_faces).unwrap_or_default();
+    let mut weights: Vec<u16> = faces.iter().map(|f| f.weight).collect();
+    weights.sort_unstable();
+    weights.dedup();
+    if weights.is_empty() { weights.push(400); }
+    let ui_weight = nearest_weight(&weights, 400);
+    let body_weight = nearest_weight(&weights, weight);
+    let strong_weight = strong_weight_for(&weights, body_weight);
+    let face_for = |w: u16| -> Option<WeightFace> { faces.iter().find(|f| f.weight == w).cloned() };
+    let ui_face = face_for(ui_weight);
+    let body_face = face_for(body_weight).or_else(|| ui_face.clone());
+    let strong_face = face_for(strong_weight).or_else(|| body_face.clone()).or_else(|| ui_face.clone());
+    let mut loaded: Vec<(String, WeightFace)> = Vec::new();
+
+    // UI chrome/回退用常规面（族里最接近 400 的真实档位）。
+    let ui_name = ui_face.as_ref().and_then(|f| load_face_into(&mut fonts, &mut loaded, "orditex-cjk", f, owned));
+    if let Some(name) = &ui_name {
+        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) { list.insert(0, name.clone()); }
+        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) { list.push(name.clone()); }
     }
 
+    // 英文字体如果单独指定，保持它作为拉丁字形来源；其真实字重面同样由同一档位吸附（见下）。
+    let mono_bytes = match latin { Some(p) => font_bytes(p), None => sys.mono_path.as_deref().and_then(font_bytes) };
+    let latin_faces: Vec<WeightFace> = latin.map(weight_faces).unwrap_or_default();
+    let latin_weights: Vec<u16> = {
+        let mut w: Vec<u16> = latin_faces.iter().map(|f| f.weight).collect();
+        w.sort_unstable(); w.dedup(); w
+    };
+    let latin_body_name = if let Some(_) = latin {
+        if latin_weights.is_empty() {
+            if let Some(bytes) = mono_bytes {
+                fonts.font_data.insert("orditex-latin-body".to_owned(), egui::FontData::from_static(bytes).into());
+                Some("orditex-latin-body".to_owned())
+            } else { None }
+        } else {
+            let lw = nearest_weight(&latin_weights, body_weight);
+            let lface = latin_faces.iter().find(|f| f.weight == lw).cloned();
+            lface.as_ref().and_then(|f| load_face_into(&mut fonts, &mut loaded, "orditex-latin-body", f, owned))
+        }
+    } else { None };
+    let latin_strong_name = if let Some(_) = latin {
+        if latin_weights.is_empty() {
+            latin_body_name.clone()
+        } else {
+            let sw = strong_weight_for(&latin_weights, nearest_weight(&latin_weights, body_weight));
+            let sface = latin_faces.iter().find(|f| f.weight == sw).cloned();
+            sface.as_ref().and_then(|f| load_face_into(&mut fonts, &mut loaded, "orditex-latin-bold", f, owned))
+        }
+    } else { None };
     if let Some(bytes) = mono_bytes {
-        fonts
-            .font_data
-            .insert("orditex-mono".to_owned(), egui::FontData::from_static(bytes).into());
-        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-            list.insert(0, "orditex-mono".to_owned());
-        }
+        fonts.font_data.insert("orditex-mono".to_owned(), egui::FontData::from_static(bytes).into());
+        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) { list.insert(0, "orditex-mono".to_owned()); }
     }
 
-    // 粗体族：**这个族必须永远存在**——工具栏的 B 按钮、标签栏都会无条件用
-    // `FontFamily::Name("bold")`，族没注册的话 epaint 直接 panic
-    // （"FontFamily::... is not bound to any fonts"，真机上启动即退）。
-    // 小窗为了省内存不装粗体字体：那就把正文族挂上去，视觉不加粗（编辑区用描边模拟）。
+    // 正文字重面与 Markdown 粗体面：都是字族里真实存在的 face；若字族只有一档，两者就是同一档。
+    let body_name = body_face.as_ref().and_then(|f| load_face_into(&mut fonts, &mut loaded, "orditex-body", f, owned));
+    let strong_name = strong_face.as_ref().and_then(|f| load_face_into(&mut fonts, &mut loaded, "orditex-bold", f, owned));
+    BOLD_LOADED.store(strong_name.is_some(), std::sync::atomic::Ordering::Relaxed);
+
     let explicit_latin = latin.is_some();
+    let mut plain: Vec<String> = Vec::new();
+    if let Some(n) = &ui_name { plain.push(n.clone()); }
+    plain.push("Hack".to_owned());
+
     let mut body: Vec<String> = Vec::new();
-    if explicit_latin && fonts.font_data.contains_key("orditex-mono") {
-        body.push("orditex-mono".to_owned());
-    }
-    if fonts.font_data.contains_key("orditex-cjk") {
-        body.push("orditex-cjk".to_owned());
-    }
-    body.push("Hack".to_owned());
-    // ---- 正文数值字重：同一份字体字节按轮廓加粗量生成独立字体数据。epaint 在栅格化时把
-    // 轮廓覆盖位图做一次平滑膨胀后写入 atlas，绘制仍是单个 galley/单次采样 —— 不是叠画多遍，
-    // 所以不会糊边。`body` = 基础字重；`body-bold` = 基础字重 + Markdown 粗体叠加（封顶）。
-    let base_em = weight_embolden(weight);
-    let strong_em = (base_em + STRONG_EXTRA_EMBOLDEN).min(0.105);
-    let mut weighted_body: Vec<String> = Vec::new();
-    let mut weighted_bold: Vec<String> = Vec::new();
-    for source in &body {
-        let Some(fd) = fonts.font_data.get(source).cloned() else { continue };
-        let bname = format!("orditex-wb-{source}");
-        fonts.font_data.insert(bname.clone(), fd.clone().embolden(base_em));
-        weighted_body.push(bname);
-        let sname = format!("orditex-ws-{source}");
-        fonts.font_data.insert(sname.clone(), fd.embolden(strong_em));
-        weighted_bold.push(sname);
-    }
-    if weighted_body.is_empty() {
-        weighted_body = body.clone();
-        weighted_bold = body.clone();
-    }
-    fonts.families.insert(egui::FontFamily::Name("body".into()), weighted_body);
-    fonts.families.insert(egui::FontFamily::Name("body-bold".into()), weighted_bold);
+    if explicit_latin { if let Some(n) = &latin_body_name { body.push(n.clone()); } }
+    if let Some(n) = &body_name { body.push(n.clone()); }
+    for n in &plain { if !body.contains(n) { body.push(n.clone()); } }
+
+    let mut body_bold: Vec<String> = Vec::new();
+    if explicit_latin { if let Some(n) = &latin_strong_name { body_bold.push(n.clone()); } }
+    if let Some(n) = &strong_name { body_bold.push(n.clone()); }
+    for n in &body { if !body_bold.contains(n) { body_bold.push(n.clone()); } }
+
+    fonts.families.insert(egui::FontFamily::Name("body".into()), body.clone());
+    fonts.families.insert(egui::FontFamily::Name("body-bold".into()), body_bold);
 
     let mut bold_list: Vec<String> = Vec::new();
-    if explicit_latin && fonts.font_data.contains_key("orditex-mono") {
-        bold_list.push("orditex-mono".to_owned());
-    }
-    if let Some(bytes) = bold_bytes {
-        fonts
-            .font_data
-            .insert("orditex-bold".to_owned(), egui::FontData::from_static(bytes).into());
-        bold_list.push("orditex-bold".to_owned());
-    }
-    for name in body {
-        if !bold_list.contains(&name) { bold_list.push(name); }
-    }
+    if explicit_latin { if let Some(n) = &latin_strong_name { bold_list.push(n.clone()); } }
+    if let Some(n) = &strong_name { bold_list.push(n.clone()); }
+    for n in &body { if !bold_list.contains(n) { bold_list.push(n.clone()); } }
     if bold_list.is_empty() { bold_list.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default()); }
     fonts.families.insert(egui::FontFamily::Name("bold".into()), bold_list);
 
@@ -498,7 +628,6 @@ fn install_with_previews(
 
     ctx.set_fonts(fonts);
 }
-
 /// 当前 Context 中已注册的字体样例族（仅可见行）。未注册时返回 None，调用方回退到 UI 字体。
 pub fn preview_family_for(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::FontFamily> {
     let paths = ctx.data(|d| d.get_temp::<Vec<PathBuf>>(egui::Id::new("orditex_preview_paths")))?;
@@ -531,6 +660,19 @@ mod font_discovery_tests {
         assert!(is_cjk_font("HYQiHei-60S", std::path::Path::new("x.ttf")));
         assert!(is_cjk_font("微软雅黑", std::path::Path::new("msyh.ttc")));
         assert!(!is_cjk_font("Segoe UI", std::path::Path::new("segoeui.ttf")));
+        assert_eq!(nearest_weight(&[290, 400, 700], 345), 400, "tie between 290 and 400 prefers heavier");
+        assert_eq!(nearest_weight(&[290, 400, 700], 345 - 1), 290);
+        let yahei = std::path::Path::new(r"C:\Windows\Fonts\msyh.ttc");
+        if yahei.is_file() {
+            let w = available_weights(None);
+            assert_eq!(w, vec![290, 400, 700], "Microsoft YaHei real weights are Light(290)/Regular(400)/Bold(700): {w:?}");
+        }
+        let segui_sb = std::path::Path::new(r"C:\Windows\Fonts\seguisb.ttf");
+        if segui_sb.is_file() {
+            let w = available_weights(Some(segui_sb));
+            assert!(w.contains(&400) && w.contains(&600) && w.contains(&900), "Segoe UI siblings discovered via name table despite file prefix mismatch: {w:?}");
+            assert!(!w.contains(&500) && !w.contains(&800), "Segoe UI static family has no fake 500/800 stops");
+        }
     }
 }
 

@@ -3118,7 +3118,13 @@ pub fn default_save_name(doc: &Document) -> String {
         self.ime_commit_until > 0.0 && now <= self.ime_commit_until
     }
 
-    /// 组合刚结束后，是否还在「吞掉首个 Backspace」的极短窗口内（一次性、过期自动为假）。
+    /// 界面层（非编辑器）：这次回车属于输入法（组合中、提交帧/极短窗口、上一帧在组合、或 VK_PROCESSKEY 接管）。
+    pub fn ime_enter_blocked(&self, now: f64) -> bool {
+        self.ime_is_composing()
+            || self.ime_commit_enter_pending(now)
+            || self.ime_was_composing
+            || self.ime_consumed_frame.iter().any(|&vk| vk == 0x0D)
+    }    /// 组合刚结束后，是否还在「吞掉首个 Backspace」的极短窗口内（一次性、过期自动为假）。
     pub fn ime_backspace_pending(&self, now: f64) -> bool {
         self.ime_backspace_until > 0.0 && now <= self.ime_backspace_until
     }
@@ -8094,6 +8100,30 @@ impl OrditexApp {
                         pos, rect, screen, ctx.pixels_per_point(), phys
                     );
                 }
+            }
+        }
+
+        // Non-editor layers: an Enter that commits an IME composition belongs to the IME,
+        // not to TextEdit lost_focus/submit or custom widget Enter-confirm handlers.
+        let ime_enter_blocked = self.ime_enter_blocked(self.ui_now);
+                // Esc only belongs to IME while composition is still active, on the frame IME reports Disabled, or VK_PROCESSKEY Escape.
+        let ime_esc_blocked = self.ime_is_composing()
+            || self.ime_consumed_frame.iter().any(|&vk| vk == 0x1B)
+            || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(egui::ImeEvent::Disabled))));
+        if !self.key_owner().is_editor() && (ime_enter_blocked || ime_esc_blocked) {
+            let mut saw_blocked_enter = false;
+            ctx.input_mut(|i| {
+                i.events.retain(|ev| match ev {
+                    egui::Event::Key { key: egui::Key::Enter, .. } if ime_enter_blocked => {
+                        saw_blocked_enter = true;
+                        false
+                    }
+                    egui::Event::Key { key: egui::Key::Escape, .. } if ime_esc_blocked => false,
+                    _ => true,
+                });
+            });
+            if saw_blocked_enter && !self.ime_is_composing() {
+                self.ime_commit_until = 0.0;
             }
         }
 

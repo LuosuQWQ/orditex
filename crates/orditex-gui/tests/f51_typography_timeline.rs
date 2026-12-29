@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+use egui::{Event, FullOutput, ImeEvent, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 use orditex_core::{DocBuffer, TextBuffer};
 use orditex_gui::app::OrditexApp;
 use orditex_gui::theme;
@@ -405,10 +405,24 @@ fn glyph_coverage(ctx: &egui::Context, family: &str, ch: char, px: f32) -> (f32,
 }
 
 #[test]
-fn weight_is_continuous_and_bold_is_one_clean_emboldened_atlas_mask() {
+fn weight_uses_only_real_font_faces_and_bold_switches_real_face() {
     use orditex_syntax::RenderMode;
-    // 1) Actual painted runs: regular uses `body`, Markdown bold uses the separate `body-bold` face.
-    // Each is exactly ONE galley draw — no shifted copies / alpha overdraw (the old blurry workaround is gone).
+    // 0) The default family exposes only weights that really exist in its font files.
+    // Microsoft YaHei ships Light/Regular/Bold (OS/2 weights 290/400/700); invented in-betweens must not appear.
+    let stops = orditex_gui::fonts::available_weights(None);
+    assert!(stops.contains(&400) && stops.contains(&700), "default family lists its real Regular/Bold faces: {stops:?}");
+    for fake in [437u16, 451, 500, 600, 800] {
+        assert!(!stops.contains(&fake), "available stops never invent a weight the font does not have: {stops:?}");
+    }
+    assert!(stops.windows(2).all(|w| w[0] < w[1]), "stops are unique and ascending: {stops:?}");
+    assert_eq!(orditex_gui::fonts::nearest_weight(&stops, 400), 400);
+    assert_eq!(orditex_gui::fonts::nearest_weight(&stops, 700), 700);
+    assert_eq!(orditex_gui::fonts::nearest_weight(&stops, 437), 400, "missing 437 snaps down to the real Regular face");
+    assert_eq!(orditex_gui::fonts::nearest_weight(&stops, 600), 700, "600 snaps to the real Bold face");
+    assert_eq!(orditex_gui::fonts::strong_weight_for(&stops, 400), 700, "Markdown bold uses the family's real bold weight");
+    assert_eq!(orditex_gui::fonts::strong_weight_for(&stops, 700), 700, "at the heaviest existing face bold stays there — no synthetic extra");
+
+    // 1) Actual painted runs: regular uses `body`, Markdown bold uses `body-bold`, each exactly ONE galley draw.
     let mut h = H::new(1000.0, WIN_H, "普通文字\n**强调文字**\n");
     h.app.render_mode = RenderMode::Hidden;
     h.app.config.font_weight = 400;
@@ -420,34 +434,43 @@ fn weight_is_continuous_and_bold_is_one_clean_emboldened_atlas_mask() {
     let plain = copies(&out, "普通文字");
     let strong = copies(&out, "强调文字");
     assert_eq!(plain.len(), 1, "regular text is painted exactly once");
-    assert_eq!(strong.len(), 1, "bold text is painted exactly once as a real emboldened glyph mask, not stacked copies");
+    assert_eq!(strong.len(), 1, "bold text is painted exactly once as a real font face, not stacked/emboldened copies");
     assert_eq!(plain[0].family, "body");
     assert_eq!(strong[0].family, "body-bold");
 
-    // 2) Numeric weight drives real outline dilation in the glyph atlas, continuously between hundreds.
-    // Use a fresh Context per weight so each measurement runs against exactly one installed font set.
-    let measure_weight = |w: u16, family: &str| -> f32 {
+    // 2) Ink depends only on the real face chosen: unsupported requested values snap to the same face and
+    // produce byte-identical glyph coverage (no dilation means no gradual ink between faces).
+    let measure = |w: u16, family: &str| -> f32 {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         orditex_gui::fonts::install_tuned_weighted_with_previews(&ctx, None, None, &[], w);
         glyph_coverage(&ctx, family, '重', 48.0).0
     };
-    let mut prev = 0.0f32;
-    for (w, expect_heavier) in [(400u16, false), (437, true), (451, true), (600, true), (700, true), (900, true)] {
-        let cov = measure_weight(w, "body");
-        assert!(cov > 50.0, "glyph rasterised at weight {w}: coverage {cov}");
-        if expect_heavier { assert!(cov > prev + 0.01, "weight {w} must be heavier than previous: {prev} -> {cov}"); }
-        prev = cov;
-    }
+    let regular = measure(400, "body");
+    let bold = measure(700, "body");
+    assert!(regular > 50.0 && bold > 50.0, "both real faces rasterise: regular={regular} bold={bold}");
+    assert!(bold > regular * 1.10, "real Bold face carries clearly more ink than Regular: {regular} -> {bold}");
+    assert!((measure(437, "body") - regular).abs() < 1e-4, "437 must render the untouched Regular face: {regular} vs {}", measure(437, "body"));
+    assert!((measure(600, "body") - bold).abs() < 1e-4, "600 snaps to the untouched real Bold face: {bold} vs {}", measure(600, "body"));
+    assert!((measure(900, "body") - bold).abs() < 1e-4, "900 must not add synthetic thickness to Bold: {bold} vs {}", measure(900, "body"));
+
+    // 3) Markdown bold at base 400 is the real Bold face (same coverage as base 700), visibly heavier than Regular.
     let ctx = egui::Context::default();
     theme::apply(&ctx);
     orditex_gui::fonts::install_tuned_weighted_with_previews(&ctx, None, None, &[], 400);
-    // 3) Markdown bold stacks above the regular face; at base 400 it is visibly heavier, still one bitmap.
-    let (regular, _) = glyph_coverage(&ctx, "body", '重', 48.0);
-    let (bold, _) = glyph_coverage(&ctx, "body-bold", '重', 48.0);
-    assert!(bold > regular * 1.10, "body-bold carries more ink than regular at the same base weight: {regular} -> {bold}");
-    // The dilation is a clean coverage mask: every texel is a valid alpha value, and no repeated overdraw
-    // can push values past 1.0 (the old four-pass alpha accumulation saturated interior edges).
+    let (body400, _) = glyph_coverage(&ctx, "body", '重', 48.0);
+    let (strong400, _) = glyph_coverage(&ctx, "body-bold", '重', 48.0);
+    assert!((body400 - regular).abs() < 1e-4);
+    assert!((strong400 - bold).abs() < 1e-4, "base-400 Markdown bold is exactly the real Bold face: {strong400} vs {bold}");
+    assert!(strong400 > body400 * 1.10);
+    // At base 700 the family has no heavier real face, so strong stays on the same untouched Bold glyphs.
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    orditex_gui::fonts::install_tuned_weighted_with_previews(&ctx, None, None, &[], 700);
+    let (body700, _) = glyph_coverage(&ctx, "body", '重', 48.0);
+    let (strong700, _) = glyph_coverage(&ctx, "body-bold", '重', 48.0);
+    assert!((body700 - bold).abs() < 1e-4 && (strong700 - bold).abs() < 1e-4, "at 700 both body and strong use real Bold without extra emboldening");
+    // Real font glyphs keep normal anti-aliased coverage in [0,1].
     let _ = ctx.run(egui::RawInput::default(), |_| {});
     let font = egui::FontId::new(48.0, egui::FontFamily::Name("body-bold".into()));
     let galley = ctx.fonts(|f| f.layout_no_wrap("重".into(), font, theme::ink()));
@@ -463,16 +486,19 @@ fn weight_is_continuous_and_bold_is_one_clean_emboldened_atlas_mask() {
         }
     }
     assert!(max <= 1.0 + 1e-6, "coverage never exceeds full opacity: {max}");
-    assert!(soft_edges > 10, "edges keep an anti-aliased coverage ramp rather than binary/overdrawn fringes");
-    // 4) Numeric value is stored exactly as chosen, and the endpoint mapping is monotonic.
-    h.app.config.font_weight = 437;
-    assert_eq!(h.app.config.font_weight, 437);
-    assert!(orditex_gui::fonts::weight_embolden(437) < orditex_gui::fonts::weight_embolden(451));
-    assert!(orditex_gui::fonts::weight_embolden(451) < orditex_gui::fonts::weight_embolden(600));
-    assert!(orditex_gui::fonts::weight_embolden(900) > orditex_gui::fonts::weight_embolden(800));
-    assert_eq!(orditex_gui::fonts::weight_embolden(400), 0.0, "400 keeps the untouched regular outline");
-}
+    assert!(soft_edges > 10, "real glyph edges keep an anti-aliased coverage ramp");
 
+    // 4) If a real Source Han Sans SC family is installed, its multiple static weights are discovered
+    // (not just the chosen file). This exercises the sibling-face lookup rather than the default family table.
+    let shs = std::path::Path::new(r"C:\Windows\Fonts\SourceHanSansSC-Regular.otf");
+    if shs.is_file() {
+        let w = orditex_gui::fonts::available_weights(Some(shs));
+        assert!(w.len() >= 4 && w.contains(&400) && w.contains(&700), "Source Han Sans SC exposes real multiple weight faces: {w:?}");
+        assert!(w.windows(2).all(|p| p[0] < p[1]), "discovered faces are sorted: {w:?}");
+        assert_eq!(orditex_gui::fonts::strong_weight_for(&w, 400), 700, "Markdown bold picks real Bold");
+        assert!(orditex_gui::fonts::strong_weight_for(&w, 700) > 700, "when a heavier real face exists above Bold, strong steps up to it");
+    }
+}
 #[test]
 fn typography_config_sanitizes_hostile_values() {
     let mut c = orditex_gui::config::Config::default();
@@ -493,7 +519,7 @@ fn typography_config_sanitizes_hostile_values() {
     assert_eq!(c.timeline_keep_recent, 1);
     c.font_weight = 50;
     c.sanitize();
-    assert_eq!(c.font_weight, 400);
+    assert_eq!(c.font_weight, 100);
     c.font_weight = 999;
     c.sanitize();
     assert_eq!(c.font_weight, 900);
@@ -1114,22 +1140,22 @@ fn help_bubbles_open_at_feature_tail_and_close_on_outside_click_or_escape() {
     h.click(r.center());
     let out = h.settle(4);
     let txt = all_text(&out);
-    assert!(txt.contains("合成描边模拟连续字重") && txt.contains("与 Markdown 粗体叠加"), "weight help bubble should explain only the non-obvious mechanism:\n{txt}");
+    assert!(txt.contains("滑条的每一档都是当前字体真实存在的字重") && txt.contains("不合成字体没有的中间值") && txt.contains("不再描边或膨胀"), "weight help bubble should explain the real-bold-first / outline fallback mechanism:\n{txt}");
     let bubble = h.ctx.memory(|m| m.area_rect(egui::Id::new(("orditex_help_bubble", "prefs_weight_help")))).expect("help bubble Area");
     assert!(bubble.width() >= 250.0 && bubble.height() > 24.0, "bubble has wrapped readable size: {bubble:?}");
     // Click outside closes the bubble without closing Preferences or changing any setting.
     h.click(Pos2::new(8.0, 8.0));
     let out = h.settle(3);
     let txt = all_text(&out);
-    assert!(!txt.contains("合成描边模拟连续字重"), "outside click closes bubble:\n{txt}");
+    assert!(!txt.contains("滑条的每一档都是当前字体真实存在的字重"), "outside click closes bubble:\n{txt}");
     assert!(h.app.prefs_open, "Preferences stays open");
     // Esc closes bubble first, second Esc closes Preferences.
     h.click(r.center());
     let out = h.settle(3);
-    assert!(all_text(&out).contains("合成描边模拟连续字重"));
+    assert!(all_text(&out).contains("滑条的每一档都是当前字体真实存在的字重"));
     h.tap(Key::Escape);
     let out = h.settle(3);
-    assert!(!all_text(&out).contains("合成描边模拟连续字重") && h.app.prefs_open, "first Esc closes only the help bubble");
+    assert!(!all_text(&out).contains("滑条的每一档都是当前字体真实存在的字重") && h.app.prefs_open, "first Esc closes only the help bubble");
     h.tap(Key::Escape);
     let _ = h.settle(2);
     assert!(!h.app.prefs_open, "second Esc closes Preferences");
@@ -1152,4 +1178,182 @@ fn help_bubbles_open_at_feature_tail_and_close_on_outside_click_or_escape() {
     let bubble_start = txt.find("Projects only").unwrap_or(0);
     let segment = &txt[bubble_start..(bubble_start + 260).min(txt.len())];
     assert!(!segment.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "English help bubble leaked Chinese: {segment}");
+}
+
+#[test]
+fn font_dropdown_popup_is_topmost_and_filters_live_in_the_real_layer_order() {
+    // Regression: the dropdown used to share the settings panel's Tooltip layer, so egui painted it
+    // underneath the panel. all_text() saw it, but on screen it was completely hidden. Nested popovers
+    // now use a higher layer; assert the top-most layer at the popup rows is the popup itself.
+    let mut h = H::new(1280.0, 900.0, "正文预览\n");
+    h.app.prefs_open = true;
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("f43_prefs_page"), 1u8));
+    let _ = h.settle(8);
+    let anchor = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).expect("CJK font control").rect;
+    h.click(anchor.center());
+    h.click(anchor.center());
+    let out = h.settle(3);
+    let popup_id = egui::Id::new(("font_menu_popup", "font_cjk"));
+    let prefs_id = egui::Id::new("prefs");
+    let txt = all_text(&out);
+    assert!(txt.contains("输入字体名或拼音"), "double-click enters filter mode:\n{txt}");
+    let row = text_rect(&out, "Arial").expect("unfiltered list shows Arial");
+    let top = h.ctx.layer_id_at(row.center()).expect("a layer under the Arial row");
+    assert_eq!(top.id, popup_id, "the dropdown must sit above the settings panel (top layer at row: {top:?})");
+    assert_ne!(top.id, prefs_id);
+
+    // Typing filters both the painted rows and what is actually visible at that position.
+    h.frame(vec![Event::Text("huawen".into())]);
+    let out = h.settle(3);
+    let txt = all_text(&out);
+    assert!(txt.contains("huawen"), "typed query appears in the field:\n{txt}");
+    assert!(txt.contains("华文中宋") && txt.contains("华文楷体"), "matching fonts are listed live:\n{txt}");
+    assert!(!txt.contains("Arial") && !txt.contains("Bookshelf"), "non-matching rows disappear live:\n{txt}");
+    let row = text_rect(&out, "华文中宋").expect("filtered row painted");
+    let top = h.ctx.layer_id_at(row.center()).expect("a layer under the filtered row");
+    assert_eq!(top.id, popup_id, "filtered dropdown remains top-most above Preferences: {top:?}");
+}
+
+#[test]
+fn square_sliders_paint_with_the_switch_palette() {
+    let mut h = H::new(1280.0, 950.0, "正文预览\n");
+    let out = open_prefs_at(&mut h, 1);
+    let paper = theme::paper();
+    let paper_knobs: Vec<Rect> = rect_fills(&out)
+        .into_iter()
+        .filter(|(r, c)| *c == paper && (r.width() - 12.0).abs() < 0.01 && (r.height() - 12.0).abs() < 0.01)
+        .map(|(r, _)| r)
+        .collect();
+    assert!(paper_knobs.len() >= 6, "six typography sliders carry 12x12 paper square knobs, found {}", paper_knobs.len());
+    // No default egui slider (round handle / blue accent) survives on the page.
+    for (r, c) in rect_fills(&out) {
+        if r.intersects(h.ctx.screen_rect()) && c == theme::accent() && r.height() <= 8.0 {
+            assert!(r.width() <= 148.01, "accent rail segments are bounded by the slider width: {r:?}");
+        }
+    }
+}
+
+#[test]
+fn ime_enter_commit_in_prefs_filter_does_not_select_font_and_keeps_focus() {
+    // Sogou/TSF Chinese mode: the first Enter only commits the composed string into the real filter TextEdit.
+    // The same physical Enter must not select the active font row, close the list, or drop keyboard focus.
+    let mut h = H::new(1280.0, 900.0, "正文预览\n");
+    h.app.prefs_open = true;
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("f43_prefs_page"), 1u8));
+    let _ = h.settle(8);
+    let anchor = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).expect("CJK font control").rect;
+    h.click(anchor.center());
+    h.click(anchor.center());
+    let out = h.settle(3);
+    assert!(all_text(&out).contains("输入字体名或拼音"), "double-click enters filter mode");
+    assert!(h.app.config.font_cjk.is_empty());
+    let key_ev = |pressed: bool| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    // Composition is active while the app cannot read a preedit string (the Sogou TSF case): only Enabled/Commit exist.
+    h.frame(vec![Event::Ime(ImeEvent::Enabled)]);
+    h.frame(vec![Event::Ime(ImeEvent::Preedit("huawen".into()))]);
+    let _ = h.settle(2);
+    assert!(h.app.ime_is_composing(), "fixture is in IME composition");
+    // Physical Enter: Commit + Disabled + Key::Enter (press/release) all arrive in the same frame.
+    h.frame(vec![
+        Event::Ime(ImeEvent::Preedit(String::new())),
+        Event::Ime(ImeEvent::Commit("华文".into())),
+        Event::Ime(ImeEvent::Disabled),
+        key_ev(true),
+        key_ev(false),
+    ]);
+    let out = h.settle(3);
+    let txt = all_text(&out);
+    assert!(txt.contains("华文"), "committed Chinese text lands in the filter TextEdit:\n{txt}");
+    assert!(txt.contains("华文中宋") || txt.contains("华文楷体") || txt.contains("华文仿宋"), "live filtered list remains visible:\n{txt}");
+    assert!(h.app.config.font_cjk.is_empty(), "the IME commit Enter must NOT adopt the active font");
+    assert!(h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).is_none(), "field stays in filter mode");
+    assert!(h.ctx.wants_keyboard_input(), "filter TextEdit keeps keyboard focus after the IME commit");
+    // After the short commit guard expires, a separate real Enter still confirms/adopts the match.
+    let _ = h.settle(8);
+    h.tap(Key::Enter);
+    let _ = h.settle(3);
+    assert!(!h.app.config.font_cjk.is_empty(), "a later real Enter adopts the filtered font");
+    assert!(h.app.prefs_open, "Preferences remains open");
+}
+
+#[test]
+fn sogou_tsf_text_commit_without_ime_commit_event_does_not_trigger_enter() {
+    // Sogou TSF sometimes delivers committed text as Event::Text (not ImeEvent::Commit) alongside Key::Enter.
+    // When composition was active last frame, that Enter still belongs to the IME.
+    let mut h = H::new(1280.0, 900.0, "正文预览\n");
+    h.app.prefs_open = true;
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("f43_prefs_page"), 1u8));
+    let _ = h.settle(8);
+    let anchor = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).expect("CJK font control").rect;
+    h.click(anchor.center());
+    h.click(anchor.center());
+    let _ = h.settle(3);
+    h.frame(vec![Event::Ime(ImeEvent::Enabled)]);
+    h.idle();
+    assert!(h.app.ime_is_composing());
+    // Frame where composition ends via Text delivery + physical Enter key, no ImeEvent::Commit.
+    h.frame(vec![
+        Event::Text("yahei".into()),
+        Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+        Event::Key { key: Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+        Event::Ime(ImeEvent::Disabled),
+    ]);
+    let out = h.settle(3);
+    let txt = all_text(&out);
+    assert!(txt.contains("yahei"), "committed text enters the filter box:\n{txt}");
+    assert!(h.app.config.font_cjk.is_empty(), "Enter bundled with IME text commit must not select a font");
+    assert!(h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).is_none(), "still in filter mode");
+    assert!(h.ctx.wants_keyboard_input(), "filter keeps focus");
+}
+
+#[test]
+fn esc_during_ime_composition_closes_neither_font_dropdown_nor_prefs() {
+    let mut h = H::new(1280.0, 900.0, "正文预览\n");
+    h.app.prefs_open = true;
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("f43_prefs_page"), 1u8));
+    let _ = h.settle(8);
+    let anchor = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).expect("CJK font control").rect;
+    h.click(anchor.center());
+    h.click(anchor.center());
+    let _ = h.settle(3);
+    h.frame(vec![Event::Ime(ImeEvent::Enabled), Event::Ime(ImeEvent::Preedit("nih".into()))]);
+    h.idle();
+    assert!(h.app.ime_is_composing());
+    // Esc cancels the IME candidate window: it must not close the dropdown or Preferences.
+    h.tap(Key::Escape);
+    assert!(h.app.prefs_open, "Esc owned by IME must not close Preferences");
+    let out = h.settle(2);
+    let popup_rect = h.ctx.memory(|m| m.area_rect(egui::Id::new(("font_menu_popup", "font_cjk"))));
+    assert!(popup_rect.map(|r| r.width() > 100.0).unwrap_or(false), "font filter dropdown Area stays open after IME Esc: {popup_rect:?}");
+}
+
+#[test]
+fn appearance_preset_name_ime_enter_does_not_submit_or_close_form() {
+    let mut h = H::new(1280.0, 950.0, "正文预览\n");
+    let _ = open_prefs_at(&mut h, 0);
+    let save_btn = h.ctx.read_response(egui::Id::new("f43_appearance_save_preset")).expect("save preset button").rect;
+    h.click(save_btn.center());
+    let _ = h.settle(4);
+    assert!(h.ctx.read_response(egui::Id::new("f43_appearance_preset_name")).is_some(), "preset name input is visible");
+    assert!(h.ctx.wants_keyboard_input(), "preset name input has focus");
+
+    h.frame(vec![Event::Ime(ImeEvent::Enabled), Event::Ime(ImeEvent::Preedit("lan".into()))]);
+    h.idle();
+    let key_ev = |pressed: bool| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    h.frame(vec![
+        Event::Ime(ImeEvent::Preedit(String::new())),
+        Event::Ime(ImeEvent::Commit("lan".into())),
+        Event::Ime(ImeEvent::Disabled),
+        key_ev(true),
+        key_ev(false),
+    ]);
+    let _ = h.settle(3);
+    assert!(h.ctx.read_response(egui::Id::new("f43_appearance_preset_name")).is_some(), "preset form stays open after IME commit Enter");
+    assert!(h.ctx.wants_keyboard_input(), "preset name input still owns keyboard focus");
+    assert_eq!(h.app.config.theme_user_presets.len(), 0, "IME commit Enter must not save a preset");
+    // Escape also cancels cleanly (form is open, no IME composition anymore).
+    h.tap(Key::Escape);
+    let _ = h.settle(3);
+    assert!(h.ctx.read_response(egui::Id::new("f43_appearance_preset_name")).is_none(), "later real Esc cancels the form");
+    assert!(h.app.prefs_open, "first Esc only cancelled the preset form, not Preferences");
 }

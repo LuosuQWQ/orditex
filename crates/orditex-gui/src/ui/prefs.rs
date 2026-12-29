@@ -514,7 +514,8 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
             let alpha = crate::ui::motion::enter(ctx, enter_id, true, crate::ui::motion::QUICK);
             let dy = crate::ui::motion::slide_in(ctx, enter_id, true, crate::ui::motion::QUICK, crate::ui::motion::SLIDE_POPOVER);
             let draws = base.translate(egui::vec2(0.0, dy));
-            egui::Area::new(egui::Id::new(("font_menu_popup", id))).order(egui::Order::Tooltip).fixed_pos(draws.min).show(ctx, |ui| {
+            // 必须高于设置面板本身（面板是 Tooltip 层，同层子浮层会被父面板盖住、真实窗口里看不见）。
+            egui::Area::new(egui::Id::new(("font_menu_popup", id))).order(egui::Order::Debug).fixed_pos(draws.min).show(ctx, |ui| {
                 ui.set_opacity(alpha);
                 ui.set_min_size(base.size());
                 let pr = egui::Rect::from_min_size(draws.min, base.size());
@@ -673,7 +674,7 @@ fn help_button(ui: &mut egui::Ui, ctx: &egui::Context, key: &'static str, subjec
         let alpha = crate::ui::motion::enter(ctx, enter_id, true, crate::ui::motion::QUICK);
         let dy = crate::ui::motion::slide_in(ctx, enter_id, true, crate::ui::motion::QUICK, crate::ui::motion::SLIDE_POPOVER);
         let draws = egui::pos2(x, y + dy);
-        egui::Area::new(egui::Id::new(("orditex_help_bubble", key))).order(egui::Order::Tooltip).fixed_pos(draws).show(ctx, |ui| {
+        egui::Area::new(egui::Id::new(("orditex_help_bubble", key))).order(egui::Order::Debug).fixed_pos(draws).show(ctx, |ui| {
             ui.set_opacity(alpha);
             let bubble = egui::Rect::from_min_size(draws, egui::vec2(bw, bh));
             let _ = ui.allocate_rect(bubble, egui::Sense::hover());
@@ -736,14 +737,27 @@ fn prefs_block<R>(ui: &mut egui::Ui, zh: bool, key: &'static str, title: &str, h
 fn prefs_small_label(ui: &mut egui::Ui, zh: bool, cn: &'static str, en: &'static str) {
     ui.label(egui::RichText::new(if zh { cn } else { en }).size(12.0).color(theme::ink_dim()));
 }
-fn prefs_slider_row(ui: &mut egui::Ui, zh: bool, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f64, suffix: &str, fmt: impl Fn(f32) -> String) -> bool {
+/// 首选项统一滑条：方形手柄、accent/paper 主题色、无描边（颜色与开关同一套角色）。`key` 决定稳定 Id 与动效缓存；
+/// `reserve` 是同一行里滑条后面还要放的值/按钮/问号的总宽，用来把滑条宽度自适应到剩余空间。
+fn prefs_kit_slider(ui: &mut egui::Ui, key: &'static str, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32, reserve: f32, a11y: &str) -> bool {
+    let width = (ui.available_width() - reserve).clamp(72.0, 148.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
+    crate::ui::kit::slider(ui, rect, egui::Id::new(("prefs_slider", key)), value, range, step, true, a11y)
+}
+/// 多档字重滑条：只在当前字体真实存在的字重档位之间切换（不产生中间值）。
+fn prefs_stepped_slider(ui: &mut egui::Ui, key: &'static str, value: &mut u16, stops: &[u16], reserve: f32, a11y: &str) -> bool {
+    let width = (ui.available_width() - reserve).clamp(72.0, 148.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
+    crate::ui::kit::stepped_slider(ui, rect, egui::Id::new(("prefs_slider", key)), value, stops, true, a11y)
+}
+fn prefs_slider_row(ui: &mut egui::Ui, zh: bool, key: &'static str, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32, suffix: &str, fmt: impl Fn(f32) -> String) -> bool {
     let before = *value;
+    let a11y = if zh { format!("{label}{}", suffix.trim()) } else { format!("{label}{suffix}") };
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
-        ui.add(egui::Slider::new(value, range).step_by(step).show_value(false));
+        prefs_kit_slider(ui, key, value, range, step, 80.0, &a11y);
         ui.label(egui::RichText::new(fmt(*value)).size(11.5).color(theme::ink_faint()));
     });
-    let _ = suffix;
     (*value - before).abs() > 1e-6
 }
 
@@ -808,6 +822,14 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
         match pick { Some(p) => app.config.font_latin = p.to_string_lossy().into_owned(), None => app.config.font_latin.clear() }
         *changed = true;
     }
+    // 字重档位来自刚选定的中文字体族（Auto 时是默认字族）。换字体后旧字重若不存在，吸附到最近的真实档位。
+    let weight_base: Option<std::path::PathBuf> = if app.config.font_cjk.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_cjk)) };
+    let weight_stops = crate::fonts::available_weights(weight_base.as_deref());
+    let snapped_weight = crate::fonts::nearest_weight(&weight_stops, app.config.font_weight);
+    if snapped_weight != app.config.font_weight {
+        app.config.font_weight = snapped_weight;
+        *changed = true;
+    }
     ui.add_space(16.0);
 
     // ---- 设置卡：正文排版（唯一需要成块的排版区域）----
@@ -816,35 +838,41 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
         let mut zoom = app.config.zoom;
         ui.horizontal(|ui| {
             if ui.button("A-").clicked() { zoom = (zoom - 0.1).max(0.7); *changed = true; }
-            ui.add(egui::Slider::new(&mut zoom, 0.7..=2.0).step_by(0.05).show_value(false));
+            let mut zoom_v = zoom;
+            if prefs_kit_slider(ui, "fonts_zoom", &mut zoom_v, 0.7..=2.0, 0.05, 100.0, if zh { "正文字号" } else { "Body text size" }) {
+                zoom = (zoom_v * 100.0).round() / 100.0;
+                *changed = true;
+            }
             if ui.button("A+").clicked() { zoom = (zoom + 0.1).min(2.0); *changed = true; }
             ui.label(egui::RichText::new(format!("{:.0}%", zoom * 100.0)).size(11.5).color(theme::ink_faint()));
         });
         if (zoom - app.config.zoom).abs() > 0.001 { app.config.zoom = zoom; app.zoom = zoom; *changed = true; }
 
-        // 字重：与字号同样的数值化滑杆，连续 400–900；问号放在滑杆与数值之后，像功能尾注而不是前置图标。
+        // 字重：多档滑条，只列出当前字体真实存在的字重面（字体自身没有的中间值不生成、不合成）。
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(if zh { "基础字重" } else { "Base weight" }).size(12.5).color(theme::ink()));
             let mut weight = app.config.font_weight;
-            if ui.add(egui::Slider::new(&mut weight, 400..=900).step_by(1.0).show_value(false)).changed() {
-                app.config.font_weight = weight;
-                *changed = true;
+            if prefs_stepped_slider(ui, "font_weight", &mut weight, &weight_stops, 104.0, if zh { "基础字重" } else { "Base weight" }) {
+                if weight != app.config.font_weight {
+                    app.config.font_weight = weight;
+                    *changed = true;
+                }
             }
             ui.label(egui::RichText::new(format!("{}", app.config.font_weight)).size(11.5).color(theme::ink_faint()));
             help_button(ui, &ctx, "prefs_weight_help", if zh { "基础字重" } else { "Base weight" },
-                "400 为常规，数值越大笔画越粗。用合成描边模拟连续字重，并与 Markdown 粗体叠加。",
-                "400 is regular; higher values thicken strokes. Weight is synthesised continuously and stacks with Markdown bold.", zh);
+                "滑条的每一档都是当前字体真实存在的字重（读取字体的字重表），不合成字体没有的中间值。Markdown 粗体使用同族已有的真实粗体档；字族没有更重档位时保持当前档，不再描边或膨胀。",
+                "Each stop is a real weight present in the current font family (read from its weight table); missing intermediate weights are never synthesized. Markdown bold switches to a heavier real face in the same family, or stays at the current weight when none exists — no outline or bitmap emboldening.", zh);
         });
         ui.add_space(8.0);
         let mut line_spacing = app.config.line_spacing;
-        if prefs_slider_row(ui, zh, if zh { "行距" } else { "Line spacing" }, &mut line_spacing, 1.0..=2.6, 0.02, "", |v| format!("{v:.2}×")) {
+        if prefs_slider_row(ui, zh, "line_spacing", if zh { "行距" } else { "Line spacing" }, &mut line_spacing, 1.0..=2.6, 0.02, "", |v| format!("{v:.2}×")) {
             app.config.line_spacing = (line_spacing * 100.0).round() / 100.0;
             *changed = true;
         }
         ui.add_space(8.0);
         let mut cjk_sp = app.config.cjk_letter_spacing;
-        if prefs_slider_row(ui, zh, if zh { "中文字距" } else { "CJK tracking" }, &mut cjk_sp, -1.0..=8.0, 0.1, " pt", |v| format!("{v:+.1} pt")) {
+        if prefs_slider_row(ui, zh, "cjk_tracking", if zh { "中文字距" } else { "CJK tracking" }, &mut cjk_sp, -1.0..=8.0, 0.1, " pt", |v| format!("{v:+.1} pt")) {
             app.config.cjk_letter_spacing = (cjk_sp * 10.0).round() / 10.0;
             *changed = true;
         }
@@ -852,7 +880,7 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(if zh { "英文字距" } else { "Latin tracking" }).size(12.5).color(theme::ink()));
             let mut v = app.config.latin_letter_spacing;
-            if ui.add(egui::Slider::new(&mut v, -1.0..=8.0).step_by(0.1).show_value(false)).changed() {
+            if prefs_kit_slider(ui, "latin_tracking", &mut v, -1.0..=8.0, 0.1, 112.0, if zh { "英文字距 pt" } else { "Latin tracking pt" }) {
                 app.config.latin_letter_spacing = (v * 10.0).round() / 10.0;
                 *changed = true;
             }
@@ -865,7 +893,7 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(if zh { "英文词距" } else { "Word spacing" }).size(12.5).color(theme::ink()));
             let mut v = app.config.latin_word_spacing;
-            if ui.add(egui::Slider::new(&mut v, -2.0..=16.0).step_by(0.1).show_value(false)).changed() {
+            if prefs_kit_slider(ui, "word_spacing", &mut v, -2.0..=16.0, 0.1, 112.0, if zh { "英文词距 pt" } else { "Word spacing pt" }) {
                 app.config.latin_word_spacing = (v * 10.0).round() / 10.0;
                 *changed = true;
             }
@@ -1003,10 +1031,12 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, ch
     prefs_small_label(ui, zh, "自动保存", "Autosave");
     let mut secs = app.config.autosave_secs;
     ui.horizontal(|ui| {
-        ui.add(egui::Slider::new(&mut secs, 0..=300).step_by(15.0).suffix(" s"));
-        if secs == 0 {
-            ui.label(egui::RichText::new(if zh { "关" } else { "off" }).size(11.5).color(theme::ink_faint()));
+        let mut secsf = secs as f32;
+        if prefs_kit_slider(ui, "autosave_secs", &mut secsf, 0.0..=300.0, 15.0, 52.0, if zh { "自动保存间隔" } else { "Autosave interval" }) {
+            secs = secsf.round().clamp(0.0, 300.0) as u32;
         }
+        let readout = if secs == 0 { if zh { "关".to_string() } else { "off".to_string() } } else { format!("{secs} s") };
+        ui.label(egui::RichText::new(readout).size(11.5).color(theme::ink_faint()));
     });
     if secs != app.config.autosave_secs {
         app.config.autosave_secs = secs;
@@ -1027,35 +1057,63 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, ch
             ui.add_space(6.0);
             let mut major_minutes = app.config.timeline_major_minutes;
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(if zh { "自动大版本间隔" } else { "Checkpoint interval" }).size(12.5).color(theme::ink()));
-                if ui.add(egui::Slider::new(&mut major_minutes, 1..=120).suffix(if zh { " 分钟" } else { " min" })).changed() {
-                    app.config.timeline_major_minutes = major_minutes;
-                    *changed = true;
+                let label = if zh { "自动大版本间隔" } else { "Checkpoint interval" };
+                ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
+                let mut vf = major_minutes as f32;
+                if prefs_kit_slider(ui, "timeline_major_minutes", &mut vf, 1.0..=120.0, 1.0, 84.0, label) {
+                    let v = vf.round().clamp(1.0, 120.0) as u32;
+                    if v != app.config.timeline_major_minutes {
+                        major_minutes = v;
+                        app.config.timeline_major_minutes = v;
+                        *changed = true;
+                    }
                 }
+                ui.label(egui::RichText::new(format!("{major_minutes} {}", if zh { "分钟" } else { "min" })).size(11.5).color(theme::ink_faint()));
             });
             let mut mb = app.config.timeline_max_mb;
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(if zh { "容量上限" } else { "Size budget" }).size(12.5).color(theme::ink()));
-                if ui.add(egui::Slider::new(&mut mb, 32..=2048).step_by(32.0).suffix(" MB")).changed() {
-                    app.config.timeline_max_mb = mb;
-                    *changed = true;
+                let label = if zh { "容量上限" } else { "Size budget" };
+                ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
+                let mut vf = mb as f32;
+                if prefs_kit_slider(ui, "timeline_max_mb", &mut vf, 32.0..=2048.0, 32.0, 70.0, label) {
+                    let v = vf.round().clamp(32.0, 2048.0) as u32;
+                    if v != app.config.timeline_max_mb {
+                        mb = v;
+                        app.config.timeline_max_mb = v;
+                        *changed = true;
+                    }
                 }
+                ui.label(egui::RichText::new(format!("{mb} MB")).size(11.5).color(theme::ink_faint()));
             });
             let mut days = app.config.timeline_keep_days;
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(if zh { "自动版本保留" } else { "Keep automatic" }).size(12.5).color(theme::ink()));
-                if ui.add(egui::Slider::new(&mut days, 1..=365).suffix(if zh { " 天" } else { " d" })).changed() {
-                    app.config.timeline_keep_days = days;
-                    *changed = true;
+                let label = if zh { "自动版本保留" } else { "Keep automatic" };
+                ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
+                let mut vf = days as f32;
+                if prefs_kit_slider(ui, "timeline_keep_days", &mut vf, 1.0..=365.0, 1.0, 64.0, label) {
+                    let v = vf.round().clamp(1.0, 365.0) as u32;
+                    if v != app.config.timeline_keep_days {
+                        days = v;
+                        app.config.timeline_keep_days = v;
+                        *changed = true;
+                    }
                 }
+                ui.label(egui::RichText::new(format!("{days} {}", if zh { "天" } else { "d" })).size(11.5).color(theme::ink_faint()));
             });
             let mut recent = app.config.timeline_keep_recent;
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(if zh { "最近自动版本" } else { "Recent automatic" }).size(12.5).color(theme::ink()));
-                if ui.add(egui::Slider::new(&mut recent, 4..=200).suffix(if zh { " 个" } else { " kept" })).changed() {
-                    app.config.timeline_keep_recent = recent;
-                    *changed = true;
+                let label = if zh { "最近自动版本" } else { "Recent automatic" };
+                ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
+                let mut vf = recent as f32;
+                if prefs_kit_slider(ui, "timeline_keep_recent", &mut vf, 4.0..=200.0, 1.0, 74.0, label) {
+                    let v = vf.round().clamp(4.0, 200.0) as u32;
+                    if v != app.config.timeline_keep_recent {
+                        recent = v;
+                        app.config.timeline_keep_recent = v;
+                        *changed = true;
+                    }
                 }
+                ui.label(egui::RichText::new(format!("{recent} {}", if zh { "个" } else { "kept" })).size(11.5).color(theme::ink_faint()));
             });
             ui.add_space(6.0);
             if let Some(root) = app.project.as_ref().map(|p| p.root().to_path_buf()) {

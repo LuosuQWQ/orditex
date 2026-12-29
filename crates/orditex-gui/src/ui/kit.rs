@@ -628,6 +628,272 @@ pub fn switch(ui: &mut Ui, rect: Rect, id: Id, on: bool, enabled: bool, a11y: &s
     }
     enabled && activated(ui, &resp)
 }
+// ==================================================================== 方形滑条
+
+/// 滑条轨道高 / 方形手柄边长（手柄与开关的 12×12 墨钮同尺寸、同圆角）。
+pub const SLIDER_RAIL_H: f32 = 6.0;
+pub const SLIDER_KNOB: f32 = 12.0;
+
+/// 方形手柄滑条：颜色与 [`switch`] 同一套主题角色，**没有描边**。
+///
+/// - 轨道：已走过部分 `accent`（按下向 ink 12%），未走过部分取当前控件的静止底色
+///   `widgets.inactive.bg_fill`（普通页面是 `surface_2`；`surface_2` 卡片内由调用方把该令牌向墨色抬一档，
+///   因此轨道不会和卡底融在一起）；
+/// - 手柄：12×12 方形、圆角 2、`paper` 实心，不画描边/阴影；disabled 时轨道向纸退 55%、手柄向墨退 38%；
+/// - 键盘焦点在轨道外垫 `accent_wash` 色块（与开关同一规则，是色块不是描边）；
+/// - 指针：点击轨道任意位置直接跳到该值，按住左右拖动连续更新；步长量化在值域里进行，不会越过两端；
+/// - 键盘：聚焦后 ←/↓ 减一步、→/↑ 加一步、Home/End 到两端；a11y `Role::Slider` + 当前值/最小值/最大值/步长。
+///
+/// `rect` 是已分配的命中区（建议高 24），轨道在垂直方向居中，手柄中心在 `rect.x_range()` 两端各缩进 6pt。
+/// 返回 `true` 表示本帧值被用户改变（`*value` 已写入量化后的新值）。
+pub fn slider(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    enabled: bool,
+    a11y: &str,
+) -> bool {
+    let lo = *range.start();
+    let hi = *range.end();
+    if !(hi > lo) || !value.is_finite() {
+        return false;
+    }
+    let before = *value;
+    let step = if step.is_finite() && step > 0.0 { step } else { 0.0 };
+    let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+    let mut resp = a11y::interact_with(ui, rect, id, sense, Role::Slider, a11y, |n| {
+        n.set_numeric_value(*value as f64);
+        n.set_min_numeric_value(lo as f64);
+        n.set_max_numeric_value(hi as f64);
+        if step > 0.0 {
+            n.set_numeric_value_step(step as f64);
+        }
+        n.set_orientation(eframe::egui::accesskit::Orientation::Horizontal);
+        if !enabled {
+            n.set_disabled();
+        }
+    });
+    resp.enabled = enabled;
+    // A slider that only senses drag is not automatically focused by egui on pointer press; request it
+    // explicitly so arrow keys/Home/End keep working right after clicking or dragging.
+    if enabled && (resp.is_pointer_button_down_on() || resp.clicked() || resp.dragged()) {
+        ui.ctx().memory_mut(|m| m.request_focus(id));
+    }
+
+    let quantize = |v: f32| -> f32 {
+        let clamped = v.clamp(lo, hi);
+        if step > 0.0 {
+            (lo + ((clamped - lo) / step).round() * step).clamp(lo, hi)
+        } else {
+            clamped
+        }
+    };
+
+    let keyboard_step = if step > 0.0 { step } else { (hi - lo) / 100.0 };
+    let mut next = *value;
+    if enabled {
+        if resp.has_focus() {
+            ui.ctx().memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+        // 指针：按下即定位，拖动时每帧按指针位置重算（包含首帧点击）。
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let travel = (rect.width() - SLIDER_KNOB).max(1.0);
+            let t = ((pos.x - (rect.left() + SLIDER_KNOB * 0.5)) / travel).clamp(0.0, 1.0);
+            next = quantize(lo + t * (hi - lo));
+        } else if resp.has_focus() {
+            let (left, right, up, down, home, end) = ui.input(|i| {
+                (
+                    i.key_pressed(Key::ArrowLeft),
+                    i.key_pressed(Key::ArrowRight),
+                    i.key_pressed(Key::ArrowUp),
+                    i.key_pressed(Key::ArrowDown),
+                    i.key_pressed(Key::Home),
+                    i.key_pressed(Key::End),
+                )
+            });
+            if home {
+                next = lo;
+            } else if end {
+                next = hi;
+            } else {
+                let delta = (if right || up { keyboard_step } else { 0.0 })
+                    - (if left || down { keyboard_step } else { 0.0 });
+                if delta != 0.0 {
+                    next = quantize(next + delta);
+                }
+            }
+        }
+    }
+    let changed = (next - before).abs() > f32::EPSILON;
+    if changed {
+        *value = next;
+        // 节点每帧由 interact_with 重建，这里补写交互后的最新数值。
+        ui.ctx()
+            .accesskit_node_builder(id, |n| n.set_numeric_value(*value as f64));
+    }
+
+    let state = if enabled { state_of(&resp, false) } else { State::Disabled };
+    let t = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
+    paint_slider(ui, rect, id, t, state, enabled, &[]);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    changed
+}
+
+/// 多档位滑条：只接受 `stops` 里真实存在的档位，指针/键盘都在相邻档位之间吸附，不产生中间值。
+///
+/// 与 [`slider`] 同一外观（方形纸色手柄、accent 已选段、无描边），并在每个非当前档位画一个
+/// 2×4 的小方形刻度（不是圆点）。指针点击/拖动按轨道位置选最近的一档；聚焦后 ←/↓ 上一档、
+/// →/↑ 下一档、Home/End 到首尾。`stops` 必须升序非空；返回 `true` 表示选中的档位发生变化。
+pub fn stepped_slider(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    value: &mut u16,
+    stops: &[u16],
+    enabled: bool,
+    a11y: &str,
+) -> bool {
+    if stops.is_empty() {
+        return false;
+    }
+    let before = *value;
+    let last = stops.len() - 1;
+    let mut index = stops.iter().enumerate().min_by(|(_, a), (_, b)| {
+        a.abs_diff(before).cmp(&b.abs_diff(before)).then_with(|| b.cmp(a))
+    }).map(|(i, _)| i).unwrap_or(0);
+    let sense = if enabled && last > 0 { Sense::click_and_drag() } else { Sense::hover() };
+    let mut resp = a11y::interact_with(ui, rect, id, sense, Role::Slider, a11y, |n| {
+        n.set_numeric_value(stops[index] as f64);
+        n.set_min_numeric_value(stops[0] as f64);
+        n.set_max_numeric_value(stops[last] as f64);
+        n.set_orientation(eframe::egui::accesskit::Orientation::Horizontal);
+        if !enabled || last == 0 {
+            n.set_disabled();
+        }
+    });
+    resp.enabled = enabled && last > 0;
+    if resp.enabled && (resp.is_pointer_button_down_on() || resp.clicked() || resp.dragged()) {
+        ui.ctx().memory_mut(|m| m.request_focus(id));
+    }
+    if resp.enabled {
+        if resp.has_focus() {
+            ui.ctx().memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let travel = (rect.width() - SLIDER_KNOB).max(1.0);
+            let t = ((pos.x - (rect.left() + SLIDER_KNOB * 0.5)) / travel).clamp(0.0, 1.0);
+            index = ((t * last as f32).round() as usize).min(last);
+        } else if resp.has_focus() {
+            let (left, right, up, down, home, end) = ui.input(|i| {
+                (
+                    i.key_pressed(Key::ArrowLeft),
+                    i.key_pressed(Key::ArrowRight),
+                    i.key_pressed(Key::ArrowUp),
+                    i.key_pressed(Key::ArrowDown),
+                    i.key_pressed(Key::Home),
+                    i.key_pressed(Key::End),
+                )
+            });
+            if home {
+                index = 0;
+            } else if end {
+                index = last;
+            } else if (right || up) && index < last {
+                index += 1;
+            } else if (left || down) && index > 0 {
+                index -= 1;
+            }
+        }
+    }
+    let next = stops[index];
+    let changed = next != before;
+    if changed {
+        *value = next;
+        ui.ctx().accesskit_node_builder(id, |n| n.set_numeric_value(next as f64));
+    }
+    let state = if enabled && last > 0 { state_of(&resp, false) } else { State::Disabled };
+    let t = if last == 0 { 0.5 } else { index as f32 / last as f32 };
+    let ticks: Vec<f32> = if last == 0 { Vec::new() } else { (0..=last).map(|i| i as f32 / last as f32).collect() };
+    paint_slider(ui, rect, id, t, state, enabled, &ticks);
+    if enabled && last > 0 && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    changed
+}
+
+/// 两种滑条共用的绘制：6pt 轨道 + accent 填充 + 12×12 方形纸色手柄 + 可选方形刻度；全程无描边。
+fn paint_slider(ui: &Ui, rect: Rect, id: Id, t: f32, state: State, enabled: bool, ticks: &[f32]) {
+    let p = ui.painter().clone();
+    let cy = rect.center().y;
+    let track = Rect::from_min_max(
+        egui::pos2(rect.left(), cy - SLIDER_RAIL_H * 0.5),
+        egui::pos2(rect.right(), cy + SLIDER_RAIL_H * 0.5),
+    );
+    let rail_rounding = Rounding::same(SLIDER_RAIL_H * 0.5);
+    if state == State::Focus {
+        p.rect_filled(track.expand(HALO), Rounding::same(SLIDER_RAIL_H * 0.5 + HALO), theme::accent_wash());
+    }
+    let rest_track = ui.visuals().widgets.inactive.bg_fill;
+    let fill_state = match state { State::Focus => State::Rest, s => s };
+    let bg_target = if enabled { tint(rest_track, fill_state) } else { theme::mix(rest_track, theme::paper(), FADE_T) };
+    let bg = motion_fill(ui, id.with("ks_slider_rail"), bg_target, state);
+    p.rect_filled(track, rail_rounding, bg);
+
+    let t = t.clamp(0.0, 1.0);
+    let travel = (rect.width() - SLIDER_KNOB).max(0.0);
+    let knob_x = rect.left() + SLIDER_KNOB * 0.5 + t * travel;
+    let fill_target = if !enabled {
+        theme::mix(theme::accent(), theme::paper(), FADE_T)
+    } else if state == State::Pressed {
+        theme::mix(theme::accent(), theme::ink(), 0.12)
+    } else {
+        theme::accent()
+    };
+    let fill = motion_fill(ui, id.with("ks_slider_fill"), fill_target, state);
+    let fill_right = (knob_x + SLIDER_KNOB * 0.5).min(track.right());
+    if fill_right > track.left() {
+        let filled = Rect::from_min_max(track.min, egui::pos2(fill_right, track.max.y));
+        p.rect_filled(filled, rail_rounding, fill);
+    }
+    // 档位刻度：当前档被手柄遮住，其它档在轨道上显示为小方块缺口（已走过/未走过各取对比色）。
+    for &tt in ticks {
+        if (tt - t).abs() < 0.001 { continue; }
+        let x = rect.left() + SLIDER_KNOB * 0.5 + tt.clamp(0.0, 1.0) * travel;
+        let color = if tt < t {
+            if enabled { theme::mix(fill, theme::paper(), 0.45) } else { theme::mix(fill, theme::paper(), 0.55) }
+        } else if enabled {
+            theme::mix(bg, theme::ink(), 0.35)
+        } else {
+            theme::mix(bg, theme::paper(), 0.55)
+        };
+        p.rect_filled(Rect::from_center_size(egui::pos2(x, cy), Vec2::new(2.0, 4.0)), Rounding::same(1.0), color);
+    }
+    let knob_fill = if enabled { theme::paper() } else { theme::mix(theme::paper(), theme::ink(), 0.38) };
+    p.rect_filled(Rect::from_center_size(egui::pos2(knob_x, cy), Vec2::splat(SLIDER_KNOB)), Rounding::same(2.0), knob_fill);
+}
 // ==================================================================== 分段 / 选中胶囊
 
 /// 分段控件里的选中胶囊（也用于互斥选项，如外观页明暗）。

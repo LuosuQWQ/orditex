@@ -37,6 +37,8 @@ orditex-index = { version = "0.1.2", path = "../orditex-index" }
 regex = "1"
 # Font preview samples: validate font bytes before handing them to egui (same parser epaint uses).
 ab_glyph = "0.2.32"
+# Read real font family / weight / style tables to build the discrete weight list (no synthetic weights).
+ttf-parser = "0.25"
 # Font picker pinyin filtering: only the plain (no-tone) readings are needed.
 pinyin = { version = "0.11.0", default-features = false, features = ["plain"] }
 

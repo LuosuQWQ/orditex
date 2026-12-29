@@ -27,5 +27,3 @@ strip = true
 
 [patch.crates-io]
 wgpu = { path = "vendor/wgpu" }
-# Local backport: smoothed outline emboldening in the glyph atlas (upstream epaint 0.38 / issue #9012).
-epaint = { path = "vendor/epaint" }

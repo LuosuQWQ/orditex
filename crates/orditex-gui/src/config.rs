@@ -185,7 +185,7 @@ pub struct Config {
     /// 距上一个大版本（含手动快照）多少分钟后，下一次自动保存升级为自动大版本。
     pub timeline_major_minutes: u32,
     /// 正文基础字重（CSS 式数值 400 常规 … 900 最粗，可连续调节）。独立于 Markdown `**粗体**`。
-    /// egui 没有 font_weight，编辑器按这个数值连续计算合成加粗半径。
+    /// 基础字重：渲染时吸附到当前字体族真实存在的字重档位（OS/2 usWeightClass），不做合成/位图膨胀。
     pub font_weight: u16,
     /// 正文行距倍率：行高 = 字体行高 × 该系数。默认 1.66，与旧版一致。
     pub line_spacing: f32,
@@ -516,7 +516,7 @@ impl Config {
         }
         // 排版与时间轴：手改坏的配置回退到安全的默认档，不让异常值进入布局。
         // 字重和字号一样是连续数值，只钳制到可合成的 400..=900，不再吸附到整百档。
-        self.font_weight = self.font_weight.clamp(400, 900);
+        self.font_weight = self.font_weight.clamp(100, 900);
         if !self.line_spacing.is_finite() || !(0.8..=3.5).contains(&self.line_spacing) {
             self.line_spacing = if self.line_spacing.is_finite() && self.line_spacing > 0.0 { self.line_spacing.clamp(0.8, 3.5) } else { 1.66 };
         }

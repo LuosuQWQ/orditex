@@ -741,3 +741,180 @@ fn accesskit_roles_names_and_states_are_attached() {
     assert_eq!(close.0, "Button");
     assert!(!close.3);
 }
+#[test]
+fn square_slider_uses_switch_palette_without_strokes_and_handles_pointer_keyboard_a11y() {
+    let _g = lock();
+    reset_theme();
+    let rect = Rect::from_min_size(Pos2::new(40.0, 40.0), Vec2::new(200.0, 28.0));
+    let id = Id::new("f43_kit.slider");
+    let s2 = theme::surface_2();
+    let ink = theme::ink();
+    let accent = theme::accent();
+    let paper = theme::paper();
+    let track = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.center().y - 3.0),
+        Pos2::new(rect.right(), rect.center().y + 3.0),
+    );
+    let knob_at = |t: f32| {
+        let x = rect.left() + 6.0 + t * (rect.width() - 12.0);
+        Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::splat(12.0))
+    };
+    let shapes = |out: &egui::FullOutput| -> Vec<(Rect, Color32, egui::Rounding, egui::Stroke)> {
+        fn walk(s: &egui::epaint::Shape, acc: &mut Vec<(Rect, Color32, egui::Rounding, egui::Stroke)>) {
+            match s {
+                egui::epaint::Shape::Rect(r) => acc.push((r.rect, r.fill, r.rounding, r.stroke)),
+                egui::epaint::Shape::Vec(v) => for x in v { walk(x, acc); },
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for c in &out.shapes { walk(&c.shape, &mut acc); }
+        acc
+    };
+    let same = |a: Rect, b: Rect| a.min.distance(b.min) < 0.02 && a.max.distance(b.max) < 0.02;
+
+    // Rest, value 0: rail = inactive token (surface_2 on a plain page), square paper knob at the left end, no stroke.
+    let mut h = H::new();
+    let mut value = 0.0f32;
+    let (out, _) = h.frame(vec![], |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, true, "Weight"));
+    assert!(has_fill(&out, track, s2), "rest rail uses the inactive surface token");
+    let ss = shapes(&out);
+    let knob = ss.iter().find(|(r, c, _, _)| same(*r, knob_at(0.0)) && *c == paper).expect("12x12 paper knob at the left end");
+    assert_eq!(knob.2, egui::Rounding::same(2.0), "knob is a square with 2pt corners, not a circle");
+    for (r, _, _, stroke) in &ss {
+        if r.intersects(rect.expand(4.0)) {
+            assert_eq!(stroke.width, 0.0, "slider paints no stroke/outline: {stroke:?} on {r:?}");
+        }
+    }
+
+    // Value in the middle: filled half is accent, knob stays paper and centred, still no stroke.
+    let mut h = H::new();
+    let mut value = 50.0f32;
+    let (out, changed) = h.frame(vec![], |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, true, "Weight"));
+    assert!(!changed, "idle frame does not report a change");
+    let ss = shapes(&out);
+    let filled = ss.iter().find(|(_, c, _, _)| *c == accent).expect("accent fill on the left half");
+    assert!(filled.0.left() == track.left() && filled.0.right() <= knob_at(0.5).center().x + 6.01 && filled.0.height() == kit::SLIDER_RAIL_H);
+    assert!(ss.iter().any(|(r, c, rounding, _)| same(*r, knob_at(0.5)) && *c == paper && *rounding == egui::Rounding::same(2.0)), "knob centred at 50%");
+    for (r, _, _, stroke) in &ss {
+        if r.intersects(rect.expand(4.0)) { assert_eq!(stroke.width, 0.0, "no stroke in active state either"); }
+    }
+
+    // Hover only deepens the unfilled track (neutral ink 7%), accent stays accent.
+    let _ = h.frame(vec![moved(rect.center())], |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, true, "Weight"));
+    let (out, _) = h.frame(vec![], |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, true, "Weight"));
+    assert!(has_fill(&out, track, theme::mix(s2, ink, 0.07)), "hover track = mix(surface_2, ink, 7%) like other kit controls");
+
+    // Pointer: click at 42% jumps to 42 and quantizes to 40; dragging to 26% yields 30; release keeps it.
+    let at = |t: f32| Pos2::new(rect.left() + 6.0 + t * (rect.width() - 12.0), rect.center().y);
+    let (_, changed) = h.frame(vec![press(at(0.42))], |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, true, "Weight"));
+    assert!(changed, "press on the rail edits the value");
+    assert!((value - 40.0).abs() < 0.001, "42 quantizes to the nearest step 40, got {value}");
+    let (_, changed) = h.frame(vec![Event::PointerMoved(at(0.26))], |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, true, "Weight"));
+    assert!(changed, "dragging while held keeps editing");
+    assert!((value - 30.0).abs() < 0.001, "26% quantizes to 30, got {value}");
+    let _ = h.frame(vec![release(at(0.26))], |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, true, "Weight"));
+    assert!((value - 30.0).abs() < 0.001, "release keeps the dragged value");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(id), "clicking the slider hands it keyboard focus");
+
+    // Keyboard: arrows step by the same quantization, Home/End go to both ends.
+    let (_, changed) = h.frame(key(Key::ArrowRight), |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, true, "Weight"));
+    assert!(changed && (value - 40.0).abs() < 0.001, "ArrowRight adds one step, got {value}");
+    let (_, changed) = h.frame(key(Key::ArrowLeft), |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, true, "Weight"));
+    assert!(changed && (value - 30.0).abs() < 0.001, "ArrowLeft subtracts one step, got {value}");
+    let (_, _) = h.frame(key(Key::Home), |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, true, "Weight"));
+    assert!(value.abs() < 0.001, "Home goes to the minimum, got {value}");
+    let (_, _) = h.frame(key(Key::End), |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, true, "Weight"));
+    assert!((value - 100.0).abs() < 0.001, "End goes to the maximum, got {value}");
+
+    // a11y: Role::Slider with a real numeric value, range, step and horizontal orientation.
+    h.ctx.enable_accesskit();
+    value = 50.0;
+    let (out, _) = h.frame(vec![], |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, true, "Weight"));
+    let upd = out.platform_output.accesskit_update.clone().expect("accesskit update");
+    let node = upd.nodes.iter().map(|(_, n)| n).find(|n| n.name().as_deref() == Some("Weight")).expect("slider node by accessible name");
+    assert_eq!(node.role(), Role::Slider);
+    assert_eq!(node.numeric_value(), Some(50.0));
+    assert_eq!(node.min_numeric_value(), Some(0.0));
+    assert_eq!(node.max_numeric_value(), Some(100.0));
+    assert_eq!(node.numeric_value_step(), Some(10.0));
+
+    // Disabled: both rail and accent fill fade toward paper, knob toward ink; clicking does nothing.
+    let mut h = H::new();
+    let mut value = 50.0f32;
+    let (out, changed) = h.frame(vec![press(at(0.9))], |ui| kit::slider(ui, rect, id, &mut value, 0.0..=100.0, 10.0, false, "Weight"));
+    assert!(!changed && (value - 50.0).abs() < 0.001, "disabled slider ignores pointer input");
+    assert!(has_fill(&out, track, theme::mix(s2, paper, 0.55)), "disabled rail fades 55% toward paper");
+    assert!(shapes(&out).iter().any(|(_, c, _, _)| *c == theme::mix(accent, paper, 0.55)), "disabled fill fades 55% toward paper");
+    assert!(shapes(&out).iter().any(|(r, c, rounding, _)| same(*r, knob_at(0.5)) && *c == theme::mix(paper, ink, 0.38) && *rounding == egui::Rounding::same(2.0)), "disabled knob = mix(paper, ink, 38%)");
+}
+
+#[test]
+fn stepped_slider_only_visits_real_stops_with_pointer_and_keys() {
+    let _g = lock();
+    reset_theme();
+    let rect = Rect::from_min_size(Pos2::new(40.0, 40.0), Vec2::new(200.0, 28.0));
+    let id = Id::new("f43_kit.stepped_slider");
+    let stops = [290u16, 400, 700];
+    let paper = theme::paper();
+    let accent = theme::accent();
+
+    // Start at 400 (middle stop).
+    let mut h = H::new();
+    let mut value = 400u16;
+    let (out, changed) = h.frame(vec![], |ui| kit::stepped_slider(ui, rect, id, &mut value, &stops, true, "Base weight"));
+    assert!(!changed && value == 400);
+    // Knob centred at middle stop; two square ticks (at 0 and 1) visible; no strokes; knob is 12x12 paper.
+    let knob = Rect::from_center_size(rect.center(), Vec2::splat(12.0));
+    assert!(has_fill(&out, knob, paper), "middle-stop knob is a 12x12 paper square at centre");
+    let ticks: Vec<Rect> = painted_rects(&out).into_iter().filter(|(r, _)| (r.width() - 2.0).abs() < 0.01 && (r.height() - 4.0).abs() < 0.01).map(|(r, _)| r).collect();
+    assert_eq!(ticks.len(), 2, "three stops minus the current one = two visible square ticks: {ticks:?}");
+    for (r, _, _, stroke) in [] as [(Rect, Color32, egui::Rounding, egui::Stroke); 0] { let _ = (r, stroke); }
+    fn strokes_in(out: &egui::FullOutput) -> usize {
+        fn walk(s: &egui::epaint::Shape, n: &mut usize) {
+            match s {
+                egui::epaint::Shape::Rect(r) => { if r.stroke.width > 0.0 { *n += 1; } }
+                egui::epaint::Shape::Vec(v) => for x in v { walk(x, n); },
+                _ => {}
+            }
+        }
+        let mut n = 0;
+        for c in &out.shapes { walk(&c.shape, &mut n); }
+        n
+    }
+    assert_eq!(strokes_in(&out), 0, "stepped slider paints zero strokes");
+
+    // Click the middle knob first: focuses the slider without changing the 400 value.
+    let _ = h.frame(vec![press(rect.center())], |ui| kit::stepped_slider(ui, rect, id, &mut value, &stops, true, "Base weight"));
+    let _ = h.frame(vec![release(rect.center())], |ui| kit::stepped_slider(ui, rect, id, &mut value, &stops, true, "Base weight"));
+    assert_eq!(value, 400, "clicking current knob keeps value");
+    // ArrowRight moves to the NEXT REAL stop (700), never an intermediate number.
+    let (_, changed) = h.frame(key(Key::ArrowRight), |ui| kit::stepped_slider(ui, rect, id, &mut value, &stops, true, "Base weight"));
+    assert!(changed && value == 700, "ArrowRight from 400 jumps straight to real stop 700, got {value}");
+    let (_, changed) = h.frame(key(Key::ArrowRight), |ui| kit::stepped_slider(ui, rect, id, &mut value, &stops, true, "Base weight"));
+    assert!(!changed && value == 700, "cannot go past the last real stop");
+    let (_, _) = h.frame(key(Key::ArrowLeft), |ui| kit::stepped_slider(ui, rect, id, &mut value, &stops, true, "Base weight"));
+    assert_eq!(value, 400, "ArrowLeft goes back to 400");
+    let (_, _) = h.frame(key(Key::Home), |ui| kit::stepped_slider(ui, rect, id, &mut value, &stops, true, "Base weight"));
+    assert_eq!(value, 290, "Home goes to the lightest real face (290)");
+    let (_, _) = h.frame(key(Key::End), |ui| kit::stepped_slider(ui, rect, id, &mut value, &stops, true, "Base weight"));
+    assert_eq!(value, 700, "End goes to the heaviest real face (700)");
+
+    // Pointer click near the left quarter picks 290 or 400 (nearest real stop), never a value between them.
+    let (_, changed) = h.frame(vec![press(Pos2::new(rect.left() + 6.0, rect.center().y))], |ui| kit::stepped_slider(ui, rect, id, &mut value, &stops, true, "Base weight"));
+    assert!(changed && value == 290, "click at far left picks first real stop 290, got {value}");
+    let _ = h.frame(vec![release(Pos2::new(rect.left() + 6.0, rect.center().y))], |ui| kit::stepped_slider(ui, rect, id, &mut value, &stops, true, "Base weight"));
+
+    // Requested non-stop initial value (e.g. config had 600) snaps on keyboard navigation to adjacent real stop.
+    value = 600;
+    let (_, _) = h.frame(key(Key::ArrowRight), |ui| kit::stepped_slider(ui, rect, id, &mut value, &stops, true, "Base weight"));
+    assert!(stops.contains(&value), "keyboard result is always an existing real stop: {value}");
+    assert!(accent != paper);
+
+    // Single-weight family: slider is disabled and value never changes.
+    let one = [400u16];
+    let mut h = H::new();
+    let mut v = 400u16;
+    let (_, changed) = h.frame(vec![press(rect.right_center())], |ui| kit::stepped_slider(ui, rect, id, &mut v, &one, true, "Weight"));
+    assert!(!changed && v == 400, "a font with one real weight cannot be moved to an invented weight");
+}
