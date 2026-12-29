@@ -112,38 +112,12 @@ impl Typography {
     pub fn latin_letter_pt(&self) -> f32 { self.latin_letter_spacing * self.zoom }
     /// 实际绘制/换行使用的英文词距（叠加在每个词间空格的原宽度之上）。
     pub fn latin_word_pt(&self) -> f32 { self.latin_word_spacing * self.zoom }
-    /// 连续字重 → 合成加粗半径（逻辑点）。400 为 0；每 +100 按原六档表线性插值，
-    /// 中间值（如 437、655）和字号一样可连续量化，不再吸附到整百档。
-    pub fn base_weight_radius(&self) -> f32 {
-        const STEPS: [f32; 6] = [0.0, 0.20, 0.36, 0.52, 0.72, 0.95];
-        let t = (self.weight.clamp(400, 900) - 400) as f32 / 100.0;
-        let i = (t.floor() as usize).min(STEPS.len() - 1);
-        let f = t - i as f32;
-        let r = if i + 1 < STEPS.len() { STEPS[i] + (STEPS[i + 1] - STEPS[i]) * f } else { STEPS[i] };
-        r * self.zoom
-    }
-    /// Markdown `**粗体**` 在基础字重之上再叠加的描边半径。真实粗体不可靠（中文字体常只有
-    /// 常规面），所以统一用受控合成加粗：基础字重与 Markdown 强调可同时生效、互不覆盖。
-    pub fn strong_extra_radius(&self) -> f32 {
-        0.42 * self.zoom
-    }
-    /// 基础字重 + 是否 Markdown 粗体的最终描边半径（封顶，避免糊成一团）。
-    pub fn weight_radius(&self, strong: bool) -> f32 {
-        let base = self.base_weight_radius();
-        if strong { (base + self.strong_extra_radius()).min(1.32 * self.zoom) } else { base }
-    }
 }
 
-/// 以受控的多遍偏移描画模拟字重：主字形保持原位置，再向右/右下各补一至两遍同色字形。
-/// 只改变笔画视觉厚度，不改变 adv/行高，因此换行、命中、光标与选区仍共用同一份度量。
-pub(crate) fn paint_weighted(painter: &egui::Painter, pos: egui::Pos2, galley: std::sync::Arc<egui::Galley>, radius: f32) {
-    painter.galley(pos, galley.clone(), theme::ink());
-    if radius > 0.02 {
-        let r = radius.min(2.0);
-        for (dx, dy) in [(r, 0.0), (r * 0.5, r * 0.5), (0.0, r * 0.5)] {
-            painter.galley(pos + egui::vec2(dx, dy), galley.clone(), theme::ink());
-        }
-    }
+/// 正文绘制入口（保留统一调用点）。字重不再靠叠画多遍，而是由字体安装阶段登记带轮廓膨胀的
+/// `body` / `body-bold` 字族在栅格化时一次生成干净的字形位图；这里只画一遍真实 galley。
+pub(crate) fn paint_weighted(painter: &egui::Painter, pos: egui::Pos2, galley: std::sync::Arc<egui::Galley>) {
+    painter.galley(pos, galley, theme::ink());
 }
 
 /// 单行 galley 第一行的字形基线（相对 galley 顶）。行号与正文按同一条基线对齐，
@@ -1527,8 +1501,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 let baseline = pos.y + first_baseline(&galley);
                 paint_line_number(&painter, rect.left() + gutter_w - 10.0, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
             }
-            let weight_radius = typo.base_weight_radius();
-            paint_weighted(&painter, pos, galley.clone(), weight_radius);
+            paint_weighted(&painter, pos, galley.clone());
             let src: Vec<u32> = pl.src.into_iter().map(|o| o + hs as u32).collect();
             painted.push(RowPaint {
                 line: li,
@@ -1605,8 +1578,6 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         let mut job = LayoutJob::default();
         let mut row_text = String::new();
         let mut src_bytes: Vec<u32> = Vec::with_capacity(c1.saturating_sub(c0));
-        // 本段最重的一处：基础字重（所有字符）与 Markdown 粗体（部分 run）叠加后的最大值。
-        let mut weight_radius = typo.base_weight_radius();
         {
             let mut k = c0;
             while k < c1 {
@@ -1616,14 +1587,13 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 if dim_row {
                     color = theme::dimmed(color);
                 }
-                // 字形：斜体/删除线用 TextFormat；粗体不依赖系统粗体面（中文用户字体常只有常规面），
-                // 改由 paint_weighted 与基础字重叠加合成。
+                // 字形：斜体/删除线用 TextFormat；粗体切换到底层字族（轮廓已按「基础字重 + 粗体」加粗）。
                 let (strong, italics, strike) = role.emph_bits();
-                if strong {
-                    weight_radius = weight_radius.max(typo.weight_radius(true));
-                }
                 let fmt_for = |spacing: f32| -> TextFormat {
-                    let mut fmt = TextFormat { font_id: row_font.clone(), color, extra_letter_spacing: spacing, ..Default::default() };
+                    let mut rf = row_font.clone();
+                    // Markdown 粗体：切到安装阶段已按「基础字重 + 粗体叠加」生成轮廓加粗的独立字族。
+                    if strong { rf.family = egui::FontFamily::Name("body-bold".into()); }
+                    let mut fmt = TextFormat { font_id: rf, color, extra_letter_spacing: spacing, ..Default::default() };
                     if italics { fmt.italics = true; }
                     if strike { fmt.strikethrough = egui::Stroke::new(1.2_f32, color); }
                     fmt
@@ -1675,7 +1645,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             let baseline = pos.y + first_baseline(&galley);
             paint_line_number(&painter, rect.left() + gutter_w - 10.0, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
         }
-        paint_weighted(&painter, pos, galley.clone(), weight_radius);
+        paint_weighted(&painter, pos, galley.clone());
 
         let row_start = if ri == 0 {
             0
@@ -2750,7 +2720,6 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let font = font_for_size(body_font_size(zoom), ppp);
     let row_h = ui.ctx().fonts(|f| f.row_height(&font));
     let line_h = row_h * typo.line_spacing;
-    let weight_radius = typo.base_weight_radius();
 
     // 视觉行模型：普通大文件 = 一行一段；「少数几行但每行超长」= 按 200 字符硬切（LB-02）。
     // 6MB 单行整行 layout 会吃 2.4GB 内存，硬切之后每段只有 200 字符，和普通行一样便宜。
@@ -2815,7 +2784,7 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             let baseline = pos.y + first_baseline(&galley);
             paint_line_number(&painter, rect.left() + gutter_w - 10.0, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
         }
-        paint_weighted(&painter, pos, galley.clone(), weight_radius);
+        paint_weighted(&painter, pos, galley.clone());
         if cursor_byte >= s && cursor_byte <= e {
             let col = app.doc().buffer.slice(s..cursor_byte).chars().count();
             let shown = pl.boundaries.get(col).copied().unwrap_or(col);

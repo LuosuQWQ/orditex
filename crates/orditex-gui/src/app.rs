@@ -2282,7 +2282,7 @@ impl OrditexApp {
         // 单开的 md/txt（小窗）不装粗体字体：省一份 ~19MB 的字体常驻，
         // 代价只是 `**粗体**` 用描边模拟（editor.rs 里早有这条退化路径）
         let shell = startup_shell();
-        crate::fonts::install_tuned(&cc.egui_ctx, cjk, latin, shell != Shell::Compact);
+        crate::fonts::install_tuned_weighted(&cc.egui_ctx, cjk, latin, shell != Shell::Compact, config.font_weight);
         theme::set_mode(theme_arg.unwrap_or_else(|| config.theme_mode()));
         // docs/43 P1: apply the configured four-colour preset/custom theme right after the light/dark mode
         theme::apply_config(&config);

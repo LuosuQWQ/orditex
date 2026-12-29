@@ -295,6 +295,18 @@ pub fn font_display_name(path: &std::path::Path, options: &[(String, PathBuf)]) 
     if stem.is_empty() { path.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default() } else { stem }
 }
 
+/// 数值字重（400–900）→ 字形轮廓整体加粗量（占字号比例）。每 +100 在锚点间线性插值，
+/// 与字号一样连续可量化；400 为 0（原始轮廓）。由 vendored epaint 的覆盖位图膨胀在栅格化时一次完成。
+pub fn weight_embolden(weight: u16) -> f32 {
+    const EM: [f32; 6] = [0.0, 0.014, 0.027, 0.040, 0.054, 0.068];
+    let t = (weight.clamp(400, 900) - 400) as f32 / 100.0;
+    let i = (t.floor() as usize).min(EM.len() - 1);
+    let f = t - i as f32;
+    if i + 1 < EM.len() { EM[i] + (EM[i + 1] - EM[i]) * f } else { EM[i] }
+}
+/// Markdown `**粗体**` 在基础字重之上叠加的轮廓加粗量（相对字号），与基础档位相加后封顶。
+pub const STRONG_EXTRA_EMBOLDEN: f32 = 0.034;
+
 /// 装进 egui：CJK 字体插到 Proportional 首位，等宽族把 CJK 追加为回退
 pub fn install(ctx: &egui::Context) {
     install_with(ctx, None, None, true);
@@ -314,7 +326,7 @@ pub fn install_tuned(
     want_bold: bool,
 ) {
     let _ = want_bold;
-    install_with(ctx, cjk, latin, true);
+    install_with_weight(ctx, cjk, latin, true, 400);
 }
 
 /// 带用户选择：`cjk` / `latin` 是字体文件的绝对路径（`None` = 自动挑）。
@@ -323,7 +335,7 @@ pub fn install_with(
     cjk: Option<&std::path::Path>,
     latin: Option<&std::path::Path>,
     want_bold: bool,
-) { install_with_previews(ctx, cjk, latin, want_bold, &[]); }
+) { install_with_weight(ctx, cjk, latin, want_bold, 400); }
 
 /// 安装正文/UI 字体，并仅为当前字体下拉可见行注册至多 8 个样例字体族（mmap 文件页，滚动时替换）。
 pub fn install_tuned_with_previews(
@@ -331,7 +343,29 @@ pub fn install_tuned_with_previews(
     cjk: Option<&std::path::Path>,
     latin: Option<&std::path::Path>,
     previews: &[PathBuf],
-) { install_with_previews(ctx, cjk, latin, true, previews); }
+) { install_with_previews(ctx, cjk, latin, true, previews, 400); }
+
+/// 正文按数值字重安装：同一份字体字节登记成带不同轮廓加粗量的 `body` / `body-bold` 字族。
+pub fn install_tuned_weighted_with_previews(
+    ctx: &egui::Context,
+    cjk: Option<&std::path::Path>,
+    latin: Option<&std::path::Path>,
+    previews: &[PathBuf],
+    weight: u16,
+) { install_with_previews(ctx, cjk, latin, true, previews, weight); }
+
+/// 启动路径：与 install_tuned 相同，但带上配置的字重。
+pub fn install_tuned_weighted(
+    ctx: &egui::Context,
+    cjk: Option<&std::path::Path>,
+    latin: Option<&std::path::Path>,
+    want_bold: bool,
+    weight: u16,
+) { install_with_weight(ctx, cjk, latin, want_bold, weight); }
+
+fn install_with_weight(ctx: &egui::Context, cjk: Option<&std::path::Path>, latin: Option<&std::path::Path>, want_bold: bool, weight: u16) {
+    install_with_previews(ctx, cjk, latin, want_bold, &[], weight);
+}
 
 fn install_with_previews(
     ctx: &egui::Context,
@@ -339,6 +373,7 @@ fn install_with_previews(
     latin: Option<&std::path::Path>,
     want_bold: bool,
     previews: &[PathBuf],
+    weight: u16,
 ) {
     let mut fonts = egui::FontDefinitions::default();
     let sys = system_fonts();
@@ -405,9 +440,28 @@ fn install_with_previews(
         body.push("orditex-cjk".to_owned());
     }
     body.push("Hack".to_owned());
-    if explicit_latin || fonts.font_data.contains_key("orditex-cjk") {
-        fonts.families.insert(egui::FontFamily::Name("body".into()), body.clone());
+    // ---- 正文数值字重：同一份字体字节按轮廓加粗量生成独立字体数据。epaint 在栅格化时把
+    // 轮廓覆盖位图做一次平滑膨胀后写入 atlas，绘制仍是单个 galley/单次采样 —— 不是叠画多遍，
+    // 所以不会糊边。`body` = 基础字重；`body-bold` = 基础字重 + Markdown 粗体叠加（封顶）。
+    let base_em = weight_embolden(weight);
+    let strong_em = (base_em + STRONG_EXTRA_EMBOLDEN).min(0.105);
+    let mut weighted_body: Vec<String> = Vec::new();
+    let mut weighted_bold: Vec<String> = Vec::new();
+    for source in &body {
+        let Some(fd) = fonts.font_data.get(source).cloned() else { continue };
+        let bname = format!("orditex-wb-{source}");
+        fonts.font_data.insert(bname.clone(), fd.clone().embolden(base_em));
+        weighted_body.push(bname);
+        let sname = format!("orditex-ws-{source}");
+        fonts.font_data.insert(sname.clone(), fd.embolden(strong_em));
+        weighted_bold.push(sname);
     }
+    if weighted_body.is_empty() {
+        weighted_body = body.clone();
+        weighted_bold = body.clone();
+    }
+    fonts.families.insert(egui::FontFamily::Name("body".into()), weighted_body);
+    fonts.families.insert(egui::FontFamily::Name("body-bold".into()), weighted_bold);
 
     let mut bold_list: Vec<String> = Vec::new();
     if explicit_latin && fonts.font_data.contains_key("orditex-mono") {

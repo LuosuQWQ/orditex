@@ -91,3 +91,13 @@
 - **构建**：release 重建成功，`orditex.exe` 8,576,000 B SHA-256 `8C391D6B3716BEE168BA98762072B352C27EA77BE26FEB7A62EDE842EA1505AC`；`orditex-cli.exe` 3,097,088 B SHA-256 `4A944AEF1CA15AE0CCC020E8B22538E6C34229CD5922DE26C9001666D2E8BFC0`。版本号仍 0.1.2，未打 tag/未覆盖正式发布包。
 - **边界**：字重仍是合成描边且只支持 400–900（更细需真实 Light 字体面）；英文词距是「在原有空格宽度上额外增减 pt」，负值过大会受实际空格宽度限制；拼音取常用读音+常见别名，生僻多音字可能需改输汉字/文件名；并行阈值以下的小文档维持单线程以避免调度成本。
 - 交付包：``out/orditex-20261229-r2-win64.zip` 5,799,913 B，SHA-256 `CAB96352B45E120AF7E3684393C1ABC17F63546716E6BFEF0A82B5098E2BE8FA`（只含两个 exe）。
+
+## 2026-12-29 · 第三轮：界面收窄、真实输入框与轮廓级字重
+
+- **分块只留两处**：只有「正文排版」与「快照时间轴 · 仅工程」使用设置卡；字体选择、界面语言/启动欢迎/动效、会话与自动保存全部恢复普通页面排布。只有这两块有各自的「默认」；底栏「恢复本页默认 / Reset page」仍整页恢复（含块内参数），外观页同样只复位本页主题参数。
+- **滑条可见性**：根因是卡底 `surface_2` 与 egui 滑条轨道 `widgets.inactive.bg_fill` 同色。`prefs_block` 内部把静止控件底色按主题向墨色混合（bg_fill 24%、weak_bg_fill 8%、line_strong 描边），轨道/按钮/勾选框在深浅主题下均清晰；非块页面维持原主题色。
+- **问号**：改成无圆圈的普通 `?`，静止仅 ink_faint；hover/pressed 淡墨底、focus accent_wash+accent+左缘条、open accent 字色，仍保留 TICK 过渡/可点手型/a11y。字重、英文字距、英文词距的问号移到滑条及数值之后；时间轴问号仍在块标题尾部。气泡样式/点外关闭/Esc 行为不变。
+- **字体筛选真正可输入**：双击后在字段内部放真正 `egui::TextEdit`（id `font_filter_input`）并 `request_focus`，`ctx.wants_keyboard_input()` 为真，winit 才会送字符/粘贴/输入法与 IME 组合；不再手工猜 `ctx.input.events`。关闭/采用时主动归还焦点。拼音筛选仍支持全拼/首字母；另把中文输入法上屏的汉字（如「微软」）也转拼音匹配英文注册族名 Microsoft YaHei。
+- **字重渲染重做（解决糊成一坨）**：根因是旧算法叠画 4 遍亚像素字形、重复抗锯齿 alpha 累加。调研上游 [emilk/egui#9012](https://github.com/emilk/egui/issues/9012) 与 epaint 0.38 的轮廓描边方案后，将 epaint 0.29.1 本地 vendor 到 `vendor/epaint`（[vendor/epaint/ORDITEX-PATCH.md](vendor/epaint/ORDITEX-PATCH.md)）：`FontData::embolden` 控制字形覆盖位图做一次形态学圆盘膨胀（多圈 16 方向亚像素采样取 max），生成单一干净抗锯齿 mask 再写入 atlas；单次采样、无重复 overdraw，advance/行高不变；400 走原始栅格路径。`fonts.rs` 按数值插值 `weight_embolden` 登记 `body` 与 `body-bold`（基础+粗体叠加封顶），字重改变时重建字体；Markdown 粗体切 `body-bold`，正文入口只画一遍 galley。编辑器/预览/硬切/大文件均走新字重。
+- **验证**：全量 workspace exit 0，143 结果合计 **1708 passed / 0 failed / 40 ignored**（`work/verify/testrun-20261229-r3-workspace.log`）；invariants 全过（`work/verify/invariants-20261229-r3.log`）。f51 新测试断言：粗体仅 1 个 Text 绘制且族为 `body-bold`；对 48px「重」字统计 atlas 覆盖量，400<437<451<600<700<900 连续增长；body-bold 墨量明显高于 body；覆盖值不超 1、边缘保留柔和抗锯齿梯度；双击后 `wants_keyboard_input()` 为真且真实 TextEdit 接收合成文本/退格。修复了 f51 测试因 help a11y 回调重入 data 锁造成的卡死。
+- **产物**：release `orditex.exe` 8,574,464 B SHA-256 `6BF635AFFDFD2263E5E328D80F868754FAA2C3547D91C4D37CA79F2236EEB553`；`orditex-cli.exe` 3,097,088 B SHA-256 `4A944AEF1CA15AE0CCC020E8B22538E6C34229CD5922DE26C9001666D2E8BFC0`。交付包 `out/orditex-20261229-r3-win64.zip` 5,800,745 B SHA-256 `DE754090F229B2929CD212468843BDDABDF5CC9EA773FDE76569AD796D4BDC9F`。

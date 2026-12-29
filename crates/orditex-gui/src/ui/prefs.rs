@@ -199,8 +199,8 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut OrditexApp) {
         let cjk = if app.config.font_cjk.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_cjk)) };
         let latin = if app.config.font_latin.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_latin)) };
         let previews = visible_font_preview_paths(ctx);
-        crate::fonts::install_tuned_with_previews(ctx, cjk.as_deref(), latin.as_deref(), &previews);
-        let key = format!("{:?}|{:?}|{:?}", cjk, latin, previews);
+        crate::fonts::install_tuned_weighted_with_previews(ctx, cjk.as_deref(), latin.as_deref(), &previews, app.config.font_weight);
+        let key = format!("{:?}|{:?}|{:?}|w{}", cjk, latin, previews, app.config.font_weight);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(FONT_INSTALL_KEY), key));
     }
     // Preview fonts are submitted at end-of-frame so egui applies the new definitions and the registered path slots together on the next frame.
@@ -227,6 +227,8 @@ struct FontMenuState {
     open: Option<&'static str>,
     /// 双击字段后进入输入筛选态；单开列表时普通按键不拦截。
     filter_active: bool,
+    /// 刚进入筛选态：下一帧把真实的 egui 焦点交给筛选 TextEdit（只有它拿到焦点，系统才会送字符/输入法事件）。
+    focus_pending: bool,
     /// 筛选查询（字体显示名 / 文件名 / 拼音全拼 / 拼音首字母）；打开或关闭时清空。
     query: String,
     active: usize,
@@ -234,12 +236,12 @@ struct FontMenuState {
     anchor: egui::Rect,
     popup: egui::Rect,
 }
-impl Default for FontMenuState { fn default() -> Self { Self { open: None, filter_active: false, query: String::new(), active: 0, scroll: 0.0, anchor: egui::Rect::NOTHING, popup: egui::Rect::NOTHING } } }
+impl Default for FontMenuState { fn default() -> Self { Self { open: None, filter_active: false, focus_pending: false, query: String::new(), active: 0, scroll: 0.0, anchor: egui::Rect::NOTHING, popup: egui::Rect::NOTHING } } }
 fn font_menu_state(ctx: &egui::Context) -> FontMenuState { ctx.data(|d| d.get_temp::<FontMenuState>(egui::Id::new(FONT_MENU_STATE)).unwrap_or_default()) }
 fn set_font_menu_state(ctx: &egui::Context, st: FontMenuState) { ctx.data_mut(|d| d.insert_temp(egui::Id::new(FONT_MENU_STATE), st)); }
 fn font_menu_enter_id(id: &'static str) -> egui::Id { egui::Id::new(("font_menu_enter", id)) }
 pub fn font_menu_is_open(ctx: &egui::Context) -> bool { font_menu_state(ctx).open.is_some() }
-fn close_font_menu(ctx: &egui::Context, st: &mut FontMenuState) { if let Some(id) = st.open.take() { crate::ui::motion::reset_enter(ctx, font_menu_enter_id(id)); } st.filter_active = false; st.query.clear(); st.active = 0; st.scroll = 0.0; st.popup = egui::Rect::NOTHING; }
+fn close_font_menu(ctx: &egui::Context, st: &mut FontMenuState) { if let Some(id) = st.open.take() { crate::ui::motion::reset_enter(ctx, font_menu_enter_id(id)); ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(("font_filter_input", id)))); } st.filter_active = false; st.focus_pending = false; st.query.clear(); st.active = 0; st.scroll = 0.0; st.popup = egui::Rect::NOTHING; }
 
 /// 字体名 → (无声调全拼连写, 拼音首字母)。非汉字字母数字原样保留，供 `hanyi` / `han yi` / `hyqh` 等查询命中汉字名称。
 fn font_pinyin_keys(label: &str) -> (String, String) {
@@ -303,9 +305,17 @@ pub(crate) fn font_matches(label: &str, path: &std::path::Path, query: &str) -> 
     if file.contains(&raw) { return true; }
     let compact: String = raw.chars().filter(|c| !c.is_whitespace() && *c != '\'' && *c != '\u{2019}').collect();
     if compact.is_empty() { return true; }
+    let (label_full, label_initials) = font_pinyin_keys(label);
     if compact.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        let (full, initials) = font_pinyin_keys(label);
-        if full.contains(&compact) || initials.contains(&compact) { return true; }
+        // 直接键入拼音字母（如 weiruan / wryh）。
+        if label_full.contains(&compact) || label_initials.contains(&compact) { return true; }
+    } else if compact.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+        // 中文输入法把拼音上屏成了汉字（如「微软」）：把查询也转成拼音再比，
+        // 这样即使字体注册名是英文 Microsoft YaHei，输入「微软」/「微」也能命中。
+        let (qf, qi) = font_pinyin_keys(&compact);
+        let qf = qf.split('|').next().unwrap_or("");
+        let qi = qi.split('|').next().unwrap_or("");
+        if !qf.is_empty() && (label_full.contains(qf) || (!qi.is_empty() && label_initials.contains(qi))) { return true; }
     }
     false
 }
@@ -330,10 +340,10 @@ fn ensure_prefs_fonts(ctx: &egui::Context, app: &OrditexApp) {
     let cjk = if app.config.font_cjk.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_cjk)) };
     let latin = if app.config.font_latin.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_latin)) };
     let previews = visible_font_preview_paths(ctx);
-    let key = format!("{:?}|{:?}|{:?}", cjk, latin, previews);
+    let key = format!("{:?}|{:?}|{:?}|w{}", cjk, latin, previews, app.config.font_weight);
     let id = egui::Id::new(FONT_INSTALL_KEY);
     if ctx.data(|d| d.get_temp::<String>(id).as_deref() == Some(key.as_str())) { return; }
-    crate::fonts::install_tuned_with_previews(ctx, cjk.as_deref(), latin.as_deref(), &previews);
+    crate::fonts::install_tuned_weighted_with_previews(ctx, cjk.as_deref(), latin.as_deref(), &previews, app.config.font_weight);
     ctx.data_mut(|d| d.insert_temp(id, key));
 }
 
@@ -353,117 +363,132 @@ fn font_scroll_to_active(st: &mut FontMenuState, rows: usize) {
 /// 自绘字体选择器：按钮 surface_2/细边/hover 淡墨/focus accent_wash；弹层 surface+细边+shadow、最多7行可滚动、
 /// QUICK 淡入+4pt 落位（Off 即时）、键盘 Up/Down/Enter/Esc、点外关闭、a11y ComboBox/ListBoxOption。
 ///
-/// 筛选：**双击字段**进入输入态（下拉保持打开，字段成为筛选框），此后键入文字/拼音、粘贴、
-/// Backspace 删字都会实时过滤列表；拼音支持无声调全拼与首字母（微软雅黑 → weiruanyahei / wryh）。
-/// 单开列表时不拦截普通按键，Enter 采用高亮项，Esc 收起。
+/// 筛选：**双击字段**后，字段内部放一个真正的 egui `TextEdit` 并请求键盘焦点（因此窗口/egui 认为
+/// 正在输入，系统才会送字符、退格、粘贴与输入法组合事件）；键入名称、文件名、无声调全拼或拼音首字母
+/// 实时过滤列表。单开列表时只是一个绘画按钮，不拦截按键。
 fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_label: &str, selected: Option<&std::path::Path>, all_options: &[(String, std::path::PathBuf)], zh: bool) -> Option<Option<std::path::PathBuf>> {
     let mut st = font_menu_state(ctx);
-    // 只有双击后的输入态才消费文本事件；查询先于本帧过滤生效。
-    if st.open == Some(id) && st.filter_active {
-        let events = ctx.input(|i| i.events.clone());
-        let mut edited = false;
-        for ev in events {
-            match ev {
-                egui::Event::Text(t) if !t.is_empty() && !t.chars().any(|c| c.is_control()) => { st.query.push_str(&t); edited = true; }
-                egui::Event::Paste(t) => { st.query.extend(t.chars().filter(|c| !c.is_control())); edited = true; }
-                egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. } => { st.query.pop(); edited = true; }
-                _ => {}
-            }
-        }
-        if edited {
-            st.scroll = 0.0;
-            st.active = if all_options.iter().any(|(l, p)| font_matches(l, p, &st.query)) { 1 } else { 0 };
-        }
-    }
-    let filtered: Vec<(String, std::path::PathBuf)> = if st.open == Some(id) && st.filter_active {
+    let was_open = st.open == Some(id);
+    let filtering_before = was_open && st.filter_active;
+    let filtered: Vec<(String, std::path::PathBuf)> = if filtering_before {
         all_options.iter().filter(|(l, p)| font_matches(l, p, &st.query)).cloned().collect()
     } else {
         all_options.to_vec()
     };
     let options: &[(String, std::path::PathBuf)] = &filtered;
     let auto_label = if zh { "自动" } else { "Auto" };
-    let selected_idx = selected.and_then(|p| options.iter().position(|(_, q)| q == p || q.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()))).map(|i| i + 1).unwrap_or(0);
+    let selected_pos = selected.and_then(|p| options.iter().position(|(_, q)| q == p || q.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()))).map(|i| i + 1);
+    let selected_idx = if filtering_before { selected_pos.unwrap_or(usize::MAX) } else { selected_pos.unwrap_or(0) };
     let rows = options.len() + 1;
     let label_at = |idx: usize| -> String { if idx == 0 { auto_label.to_string() } else { options.get(idx - 1).map(|(n, _)| n.clone()).unwrap_or_default() } };
-    let was_open = st.open == Some(id);
-    let filtering = was_open && st.filter_active;
-    let (current_label, current_color) = if filtering {
-        if st.query.is_empty() { ((if zh { "输入字体名或拼音" } else { "Type name or pinyin" }).to_string(), theme::ink_faint()) } else { (format!("{}▏", st.query), theme::ink()) }
-    } else {
-        (label_at(selected_idx), theme::ink())
-    };
     let field_w = (ui.available_width() - 2.0).clamp(220.0, 340.0);
-    let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(field_w, FONT_FIELD_H), egui::Sense::click());
-    let access_name = if zh { format!("{field_label}：{current_label}") } else { format!("{field_label}: {current_label}") };
-    let resp = crate::ui::a11y::interact_with(ui, rect, egui::Id::new(("font_select", id)), egui::Sense::click(), eframe::egui::accesskit::Role::ComboBox, access_name.as_str(), |b| { b.set_expanded(was_open); });
-    let state = crate::ui::kit::state_of(&resp, false);
-    let rest_bg = theme::surface_2();
-    let target_bg = if filtering {
-        theme::paper()
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(field_w, FONT_FIELD_H), egui::Sense::hover());
+    let tx = rect.left() + 12.0;
+    let arrow_x = rect.right() - 16.0;
+    let tw = (arrow_x - 10.0 - tx).max(40.0);
+    let access_name = if zh { format!("{field_label}：{}", label_at(if selected_pos.is_some() { selected_pos.unwrap_or(0) } else { 0 })) } else { format!("{field_label}: {}", label_at(if selected_pos.is_some() { selected_pos.unwrap_or(0) } else { 0 })) };
+    let resp_opt = if filtering_before {
+        None
     } else {
+        Some(crate::ui::a11y::interact_with(ui, rect, egui::Id::new(("font_select", id)), egui::Sense::click(), eframe::egui::accesskit::Role::ComboBox, access_name.as_str(), |b| { b.set_expanded(was_open); }))
+    };
+    let mut picked: Option<Option<std::path::PathBuf>> = None;
+    if let Some(resp) = &resp_opt {
+        if resp.double_clicked() {
+            // 双击（第一击可能刚打开列表）→ 真正的输入态：下拉保持打开，内部 TextEdit 拿焦点。
+            if !was_open { st.anchor = rect; }
+            st.open = Some(id);
+            st.filter_active = true;
+            st.focus_pending = true;
+            st.query.clear();
+            st.scroll = 0.0;
+            st.active = if !all_options.is_empty() { 1 } else { 0 };
+            font_scroll_to_active(&mut st, all_options.len() + 1);
+            if resp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::Text); }
+        } else if resp.clicked() {
+            if was_open { close_font_menu(ctx, &mut st); }
+            else { st.query.clear(); st.filter_active = false; st.focus_pending = false; st.open = Some(id); st.active = selected_idx; st.scroll = 0.0; font_scroll_to_active(&mut st, rows); st.anchor = rect; }
+        } else if !was_open && crate::ui::kit::activated(ui, resp) {
+            st.query.clear(); st.filter_active = false; st.focus_pending = false; st.open = Some(id); st.active = selected_idx; st.scroll = 0.0; font_scroll_to_active(&mut st, rows); st.anchor = rect;
+        }
+    }
+    let now_open = st.open == Some(id);
+    let filtering_now = now_open && st.filter_active;
+    let state = resp_opt.as_ref().map(|r| crate::ui::kit::state_of(r, false)).unwrap_or(crate::ui::kit::State::Rest);
+    let rest_bg = theme::surface_2();
+    let target_bg = if filtering_now { theme::paper() } else {
         match state {
             crate::ui::kit::State::Hover | crate::ui::kit::State::Pressed => crate::ui::kit::tint(rest_bg, state),
             crate::ui::kit::State::Focus => theme::accent_wash(),
             _ => rest_bg,
         }
     };
-    let bg = if state == crate::ui::kit::State::Focus || filtering { crate::ui::motion::snap_color(ctx, egui::Id::new(("font_select_bg", id)), target_bg) } else { crate::ui::motion::color(ctx, egui::Id::new(("font_select_bg", id)), target_bg, crate::ui::motion::TICK) };
-    let p = ui.painter();
-    p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), bg);
-    let border = if filtering { theme::accent() } else if state == crate::ui::kit::State::Focus { theme::accent() } else if resp.hovered() || was_open { theme::line_strong() } else { theme::line() };
-    p.rect_stroke(rect, egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.0_f32, border));
-    if state == crate::ui::kit::State::Focus && !filtering { crate::ui::kit::focus_bar(p, rect); }
-    let tx = rect.left() + 12.0;
-    let arrow_x = rect.right() - 16.0;
-    let tw = (arrow_x - 10.0 - tx).max(40.0);
-    let mut job = egui::text::LayoutJob::simple_singleline(current_label.clone(), egui::FontId::new(13.0, egui::FontFamily::Proportional), current_color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(tw);
-    let galley = p.layout_job(job);
-    p.galley(egui::pos2(tx, rect.center().y - galley.size().y * 0.5), galley, current_color);
-    let c = egui::pos2(arrow_x, rect.center().y);
-    let ac = if resp.hovered() || state == crate::ui::kit::State::Focus || filtering { theme::ink() } else { theme::ink_dim() };
-    let st_arrow = egui::Stroke::new(1.35_f32, ac);
-    if was_open {
-        p.line_segment([egui::pos2(c.x - 4.0, c.y + 2.0), c], st_arrow);
-        p.line_segment([c, egui::pos2(c.x + 4.0, c.y + 2.0)], st_arrow);
-    } else {
-        p.line_segment([egui::pos2(c.x - 4.0, c.y - 2.0), c], st_arrow);
-        p.line_segment([c, egui::pos2(c.x + 4.0, c.y - 2.0)], st_arrow);
-    }
-    if resp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
-
-    let mut picked: Option<Option<std::path::PathBuf>> = None;
-    if resp.double_clicked() {
-        // 双击（无论第一击是否刚打开列表）→ 进入输入筛选态；下拉保持打开，字段变筛选框。
-        if !was_open { st.anchor = rect; }
-        st.open = Some(id);
-        st.filter_active = true;
-        st.query.clear();
-        st.scroll = 0.0;
-        st.active = if all_options.len() >= 1 { 1 } else { 0 };
-        font_scroll_to_active(&mut st, all_options.len() + 1);
-        if resp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::Text); }
-    } else if resp.clicked() {
-        if was_open { close_font_menu(ctx, &mut st); }
-        else {
-            st.query.clear(); st.filter_active = false; st.open = Some(id); st.active = selected_idx; st.scroll = 0.0; font_scroll_to_active(&mut st, rows); st.anchor = rect;
+    let bg = if state == crate::ui::kit::State::Focus || filtering_now { crate::ui::motion::snap_color(ctx, egui::Id::new(("font_select_bg", id)), target_bg) } else { crate::ui::motion::color(ctx, egui::Id::new(("font_select_bg", id)), target_bg, crate::ui::motion::TICK) };
+    {
+        let p = ui.painter();
+        p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), bg);
+        let border = if filtering_now || state == crate::ui::kit::State::Focus { theme::accent() } else if resp_opt.as_ref().map(|r| r.hovered()).unwrap_or(false) || was_open { theme::line_strong() } else { theme::line() };
+        p.rect_stroke(rect, egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.0_f32, border));
+        if state == crate::ui::kit::State::Focus && !filtering_now { crate::ui::kit::focus_bar(p, rect); }
+        let c = egui::pos2(arrow_x, rect.center().y);
+        let ac = if filtering_now || resp_opt.as_ref().map(|r| r.hovered()).unwrap_or(false) || state == crate::ui::kit::State::Focus { theme::ink() } else { theme::ink_dim() };
+        let st_arrow = egui::Stroke::new(1.35_f32, ac);
+        if was_open {
+            p.line_segment([egui::pos2(c.x - 4.0, c.y + 2.0), c], st_arrow);
+            p.line_segment([c, egui::pos2(c.x + 4.0, c.y + 2.0)], st_arrow);
+        } else {
+            p.line_segment([egui::pos2(c.x - 4.0, c.y - 2.0), c], st_arrow);
+            p.line_segment([c, egui::pos2(c.x + 4.0, c.y - 2.0)], st_arrow);
         }
-    } else if !was_open && crate::ui::kit::activated(ui, &resp) {
-        st.query.clear(); st.filter_active = false; st.open = Some(id); st.active = selected_idx; st.scroll = 0.0; font_scroll_to_active(&mut st, rows); st.anchor = rect;
     }
-    let now_open = st.open == Some(id);
+    if filtering_now {
+        // 真正的输入框：焦点由 egui 管理，winit 才会送 Event::Text / Paste / Ime，退格/光标/选区也都真实可用。
+        let input_rect = egui::Rect::from_min_max(egui::pos2(rect.left() + 9.0, rect.top() + 3.0), egui::pos2(arrow_x - 6.0, rect.bottom() - 3.0));
+        let filter_id = egui::Id::new(("font_filter_input", id));
+        let hint = if zh { "输入字体名或拼音" } else { "Type name or pinyin" };
+        let te = egui::TextEdit::singleline(&mut st.query)
+            .id(filter_id)
+            .frame(false)
+            .margin(egui::Margin::symmetric(1.0, 5.0))
+            .font(egui::FontId::new(13.0, egui::FontFamily::Proportional))
+            .text_color(theme::ink())
+            .hint_text(egui::RichText::new(hint).color(theme::ink_faint()))
+            .desired_width(input_rect.width());
+        let te_resp = ui.put(input_rect, te);
+        if st.focus_pending {
+            te_resp.request_focus();
+            st.focus_pending = false;
+        }
+        if te_resp.changed() {
+            st.scroll = 0.0;
+            let has = all_options.iter().any(|(l, p)| font_matches(l, p, &st.query));
+            st.active = if has { 1 } else { 0 };
+        }
+        if te_resp.has_focus() {
+            ctx.memory_mut(|m| m.request_focus(filter_id));
+        }
+    } else {
+        let current_label = label_at(if selected_pos.is_some() { selected_pos.unwrap_or(0) } else { 0 });
+        let p = ui.painter();
+        let mut job = egui::text::LayoutJob::simple_singleline(current_label.clone(), egui::FontId::new(13.0, egui::FontFamily::Proportional), theme::ink());
+        job.wrap = egui::text::TextWrapping::truncate_at_width(tw);
+        let galley = p.layout_job(job);
+        p.galley(egui::pos2(tx, rect.center().y - galley.size().y * 0.5), galley, theme::ink());
+        if resp_opt.as_ref().map(|r| r.hovered()).unwrap_or(false) { ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
+    }
+
     if now_open {
         st.anchor = rect;
         if was_open {
-            // 键盘：Esc 收下拉；Up/Down 移动活动项；Enter 采用。筛选态下字母键由上方文本事件处理。
+            // 键盘：Esc 收下拉；Up/Down 移动活动项；Enter 采用。筛选态下文字由上面的 TextEdit 真正接收。
             let (esc, up, down, enter) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::Enter)));
             if esc { close_font_menu(ctx, &mut st); }
             else {
-                if up { st.active = if st.active == 0 { rows - 1 } else { st.active - 1 }; font_scroll_to_active(&mut st, rows); }
-                if down { st.active = (st.active + 1) % rows; font_scroll_to_active(&mut st, rows); }
+                if up && !filtering_now { st.active = if st.active == 0 || st.active == usize::MAX { rows - 1 } else { st.active - 1 }; font_scroll_to_active(&mut st, rows); }
+                if down { st.active = if st.active == usize::MAX || st.active + 1 >= rows { 0 } else { st.active + 1 }; font_scroll_to_active(&mut st, rows); }
                 if enter {
                     let idx = st.active.min(rows - 1);
-                    picked = Some(if idx == 0 { None } else { Some(options[idx - 1].1.clone()) });
+                    picked = Some(if idx == 0 { None } else { options.get(idx - 1).map(|x| x.1.clone()) });
                     close_font_menu(ctx, &mut st);
                 }
             }
@@ -479,7 +504,6 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
             let top = if below + popup_h <= screen.bottom() - 8.0 { below } else { (rect.top() - 4.0 - popup_h).max(screen.top() + 8.0) };
             let popup_x = rect.left().min(screen.right() - field_w - 8.0).max(screen.left() + 8.0);
             let base = egui::Rect::from_min_size(egui::pos2(popup_x, top), egui::vec2(field_w, popup_h));
-            // 滚轮只在弹层上滚选项，最多7行；活动项始终跟随键盘。
             if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
                 if base.contains(ptr) {
                     let dy = ctx.input_mut(|i| { let d = i.raw_scroll_delta.y; if d.abs() > 0.1 { i.raw_scroll_delta.y = 0.0; i.smooth_scroll_delta.y = 0.0; } d });
@@ -512,7 +536,7 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
                     let r = crate::ui::a11y::interact_with(ui, rr, egui::Id::new(("font_option", id, idx)), if was_open { egui::Sense::click() } else { egui::Sense::hover() }, eframe::egui::accesskit::Role::ListBoxOption, label_at(idx).as_str(), |b| { b.set_selected(idx == selected_idx); });
                     if r.hovered() { hovered_idx = Some(idx); }
                     if r.clicked() && was_open {
-                        picked = Some(if idx == 0 { None } else { Some(options[idx - 1].1.clone()) });
+                        picked = Some(if idx == 0 { None } else { options.get(idx - 1).map(|x| x.1.clone()) });
                         close_font_menu(ctx, &mut st);
                     }
                 }
@@ -529,8 +553,6 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
                     }
                     let lc = if idx == st.active || idx == selected_idx { theme::ink() } else { theme::ink_dim() };
                     let preview_family = if idx > 0 { options.get(idx - 1).and_then(|(_, path)| crate::fonts::preview_family_for(ctx, path)) } else { None };
-                    // 共享字体库里既有 CJK 字体也有纯拉丁字体：只给真有汉字能力的字体画中文样例，
-                    // 纯拉丁字体展示英文样例，避免把缺字方框当成字体预览。
                     let cjk_capable = idx > 0 && options.get(idx - 1).is_some_and(|(n, path)| crate::fonts::is_cjk_font(n, path));
                     let sample = if id == "font_cjk" && cjk_capable { "永字八法 Aa" } else { "Aa Bb Mm 123" };
                     let sample_g = preview_family.as_ref().map(|family| pp.layout_no_wrap(sample.to_string(), egui::FontId::new(12.0, family.clone()), theme::ink_dim()));
@@ -556,7 +578,6 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
     } else {
         st.popup = egui::Rect::NOTHING;
     }
-    // 页面里有两个下拉。处理非当前打开的那个时，绝不能把另一个下拉的 open/popup 状态覆盖成空。
     if st.open == Some(id) || was_open {
         set_font_menu_state(ctx, st);
     }
@@ -604,11 +625,12 @@ fn help_button(ui: &mut egui::Ui, ctx: &egui::Context, key: &'static str, subjec
     let p = ui.painter();
     let c = rect.center();
     let on = surface;
+    // 普通的无圈问号：静止只是一枚很淡的 ?，hover/pressed 才浮出极淡的底，focus 用 accent_wash + 左缘条，
+    // 打开时 accent_wash + accent 字色。没有常显圆圈/描边，不再抢滑杆的注意力。
     let fill_target = match state {
-        crate::ui::kit::State::Rest => on,
+        crate::ui::kit::State::Rest | crate::ui::kit::State::Selected => on,
         crate::ui::kit::State::Disabled => crate::ui::kit::tint(on, state),
         crate::ui::kit::State::Focus => theme::accent_wash(),
-        crate::ui::kit::State::Selected => theme::accent_sel(),
         other => crate::ui::kit::tint(on, other),
     };
     let fill = if matches!(state, crate::ui::kit::State::Focus | crate::ui::kit::State::Disabled) {
@@ -616,7 +638,9 @@ fn help_button(ui: &mut egui::Ui, ctx: &egui::Context, key: &'static str, subjec
     } else {
         crate::ui::motion::color(ctx, egui::Id::new(("orditex_help_fill", key)), fill_target, crate::ui::motion::TICK)
     };
-    if fill != on { p.circle_filled(c, 10.0, fill); }
+    if fill != on {
+        p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), fill);
+    }
     if state == crate::ui::kit::State::Focus { crate::ui::kit::focus_bar(p, rect); }
     let fg_target = match state {
         crate::ui::kit::State::Rest | crate::ui::kit::State::Disabled => theme::ink_faint(),
@@ -628,8 +652,7 @@ fn help_button(ui: &mut egui::Ui, ctx: &egui::Context, key: &'static str, subjec
     } else {
         crate::ui::motion::color(ctx, egui::Id::new(("orditex_help_fg", key)), fg_target, crate::ui::motion::TICK)
     };
-    p.circle_stroke(c, 8.5, egui::Stroke::new(1.25_f32, fg));
-    let g = p.layout_no_wrap("?".to_string(), egui::FontId::proportional(12.0), fg);
+    let g = p.layout_no_wrap("?".to_string(), egui::FontId::proportional(12.5), fg);
     p.galley(c - g.size() * 0.5 + egui::vec2(0.0, 0.5), g, fg);
     if resp.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -683,6 +706,12 @@ fn prefs_block<R>(ui: &mut egui::Ui, zh: bool, key: &'static str, title: &str, h
         .inner_margin(egui::Margin::same(14.0))
         .show(ui, |ui| {
             ui.set_width((outer_w - 28.0).max(120.0));
+            // 卡片底色是 surface_2；egui 滑条轨道直接用 widgets.inactive.bg_fill（默认也是 surface_2）→ 会与卡底同色消失。
+            // 只在分块内部把控件静止底色朝墨色偏一档：轨道、按钮、勾选框在纸面卡上都清晰可见（深浅主题通吃）。
+            let vis = &mut ui.style_mut().visuals;
+            vis.widgets.inactive.bg_fill = theme::mix(on, theme::ink(), 0.24);
+            vis.widgets.inactive.weak_bg_fill = theme::mix(on, theme::ink(), 0.08);
+            vis.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, theme::line_strong());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(title).size(13.0).strong().color(theme::ink()));
                 if let Some((hkey, zh_text, en_text)) = help {
@@ -747,7 +776,7 @@ fn reset_prefs_page(app: &mut OrditexApp, ctx: &egui::Context, page: u8) -> bool
     true
 }
 
-/// 「字体与字号」页：字体（中英共用库、各角色独立选择）与正文排版（字号/字重/行距/三套间距）分成两张设置卡。
+/// 「字体与字号」页：字体选择直接排在页面上（不加块）；只有「正文排版」是一张独立设置卡，可单独恢复本块默认。
 fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: &mut bool) {
     let ctx = ui.ctx().clone();
     let cjk_fonts = crate::fonts::selectable_font_files();
@@ -765,27 +794,23 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
         }
     }
 
-    // ---- 分块 1：字体 ----
-    let (reset_family, _) = prefs_block(ui, zh, "fonts-family", if zh { "字体" } else { "Fonts" }, None, |ui| {
-        prefs_small_label(ui, zh, "中文字体", "CJK font");
-        let cjk_sel = if app.config.font_cjk.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_cjk)) };
-        if let Some(pick) = font_select(ui, &ctx, "font_cjk", if zh { "中文字体" } else { "CJK font" }, cjk_sel.as_deref(), &cjk_fonts, zh) {
-            match pick { Some(p) => app.config.font_cjk = p.to_string_lossy().into_owned(), None => app.config.font_cjk.clear() }
-            *changed = true;
-        }
-        ui.add_space(8.0);
-        prefs_small_label(ui, zh, "英文字体", "Latin font");
-        let latin_sel = if app.config.font_latin.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_latin)) };
-        if let Some(pick) = font_select(ui, &ctx, "font_latin", if zh { "英文字体" } else { "Latin font" }, latin_sel.as_deref(), &latin_fonts, zh) {
-            match pick { Some(p) => app.config.font_latin = p.to_string_lossy().into_owned(), None => app.config.font_latin.clear() }
-            *changed = true;
-        }
-    });
-    if reset_family {
-        app.config.reset_font_family_block();
+    // ---- 字体（普通页面内容，不是设置块）----
+    prefs_small_label(ui, zh, "中文字体", "CJK font");
+    let cjk_sel = if app.config.font_cjk.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_cjk)) };
+    if let Some(pick) = font_select(ui, &ctx, "font_cjk", if zh { "中文字体" } else { "CJK font" }, cjk_sel.as_deref(), &cjk_fonts, zh) {
+        match pick { Some(p) => app.config.font_cjk = p.to_string_lossy().into_owned(), None => app.config.font_cjk.clear() }
         *changed = true;
     }
-    // ---- 分块 2：正文排版 ----
+    ui.add_space(8.0);
+    prefs_small_label(ui, zh, "英文字体", "Latin font");
+    let latin_sel = if app.config.font_latin.is_empty() { None } else { Some(std::path::PathBuf::from(&app.config.font_latin)) };
+    if let Some(pick) = font_select(ui, &ctx, "font_latin", if zh { "英文字体" } else { "Latin font" }, latin_sel.as_deref(), &latin_fonts, zh) {
+        match pick { Some(p) => app.config.font_latin = p.to_string_lossy().into_owned(), None => app.config.font_latin.clear() }
+        *changed = true;
+    }
+    ui.add_space(16.0);
+
+    // ---- 设置卡：正文排版（唯一需要成块的排版区域）----
     let (reset_typo, _) = prefs_block(ui, zh, "fonts-typography", if zh { "正文排版" } else { "Body typography" }, None, |ui| {
         prefs_small_label(ui, zh, "正文字号", "Body text size");
         let mut zoom = app.config.zoom;
@@ -796,19 +821,20 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
             ui.label(egui::RichText::new(format!("{:.0}%", zoom * 100.0)).size(11.5).color(theme::ink_faint()));
         });
         if (zoom - app.config.zoom).abs() > 0.001 { app.config.zoom = zoom; app.zoom = zoom; *changed = true; }
-        // 字重：与字号同样的数值化滑杆，连续 400–900，不再只是六个名字按钮。
+
+        // 字重：与字号同样的数值化滑杆，连续 400–900；问号放在滑杆与数值之后，像功能尾注而不是前置图标。
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(if zh { "基础字重" } else { "Base weight" }).size(12.5).color(theme::ink()));
-            help_button(ui, &ctx, "prefs_weight_help", if zh { "基础字重" } else { "Base weight" },
-                "400 为常规，数值越大笔画越粗。用合成描边模拟连续字重，并与 Markdown 粗体叠加。",
-                "400 is regular; higher values thicken strokes. Weight is synthesised continuously and stacks with Markdown bold.", zh);
             let mut weight = app.config.font_weight;
             if ui.add(egui::Slider::new(&mut weight, 400..=900).step_by(1.0).show_value(false)).changed() {
                 app.config.font_weight = weight;
                 *changed = true;
             }
             ui.label(egui::RichText::new(format!("{}", app.config.font_weight)).size(11.5).color(theme::ink_faint()));
+            help_button(ui, &ctx, "prefs_weight_help", if zh { "基础字重" } else { "Base weight" },
+                "400 为常规，数值越大笔画越粗。用合成描边模拟连续字重，并与 Markdown 粗体叠加。",
+                "400 is regular; higher values thicken strokes. Weight is synthesised continuously and stacks with Markdown bold.", zh);
         });
         ui.add_space(8.0);
         let mut line_spacing = app.config.line_spacing;
@@ -825,31 +851,31 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(if zh { "英文字距" } else { "Latin tracking" }).size(12.5).color(theme::ink()));
-            help_button(ui, &ctx, "prefs_latin_tracking_help", if zh { "英文字距" } else { "Latin tracking" },
-                "只调英文单词内部字母之间的距离，不影响汉字，也不改变词间空格。",
-                "Adjusts spacing between letters inside English words only; Chinese text and word gaps are untouched.", zh);
             let mut v = app.config.latin_letter_spacing;
             if ui.add(egui::Slider::new(&mut v, -1.0..=8.0).step_by(0.1).show_value(false)).changed() {
                 app.config.latin_letter_spacing = (v * 10.0).round() / 10.0;
                 *changed = true;
             }
             ui.label(egui::RichText::new(format!("{:+.1} pt", app.config.latin_letter_spacing)).size(11.5).color(theme::ink_faint()));
+            help_button(ui, &ctx, "prefs_latin_tracking_help", if zh { "英文字距" } else { "Latin tracking" },
+                "只调英文单词内部字母之间的距离，不影响汉字，也不改变词间空格。",
+                "Adjusts spacing between letters inside English words only; Chinese text and word gaps are untouched.", zh);
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(if zh { "英文词距" } else { "Word spacing" }).size(12.5).color(theme::ink()));
-            help_button(ui, &ctx, "prefs_word_spacing_help", if zh { "英文词距" } else { "Word spacing" },
-                "只增减英文单词之间空格的宽度，不拆散单词；中文没有词距概念，不受影响。",
-                "Only widens or tightens the spaces between English words; letters stay together and Chinese text is unaffected.", zh);
             let mut v = app.config.latin_word_spacing;
             if ui.add(egui::Slider::new(&mut v, -2.0..=16.0).step_by(0.1).show_value(false)).changed() {
                 app.config.latin_word_spacing = (v * 10.0).round() / 10.0;
                 *changed = true;
             }
             ui.label(egui::RichText::new(format!("{:+.1} pt", app.config.latin_word_spacing)).size(11.5).color(theme::ink_faint()));
+            help_button(ui, &ctx, "prefs_word_spacing_help", if zh { "英文词距" } else { "Word spacing" },
+                "只增减英文单词之间空格的宽度，不拆散单词；中文没有词距概念，不受影响。",
+                "Only widens or tightens the spaces between English words; letters stay together and Chinese text is unaffected.", zh);
         });
 
-        // 实时预览：与编辑器共用 same Typography + layout_plain_text（中文只吃中文字距，英文单词吃英文字距，
+        // 实时预览：与编辑器共用同一 Typography + layout_plain_text（中文只吃中文字距，英文单词吃英文字距，
         // 词间空格吃词距），所见即所得。
         ui.add_space(12.0);
         let typo = crate::ui::editor::Typography::for_app(app);
@@ -871,11 +897,12 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
         pp.rect_filled(prect, egui::Rounding::same(theme::RADIUS_CARD), theme::surface());
         pp.rect_stroke(prect, egui::Rounding::same(theme::RADIUS_CARD), egui::Stroke::new(1.0_f32, theme::line_soft()));
         for (i, (text, strong)) in samples.iter().enumerate() {
-            let pl = crate::ui::editor::layout_plain_text(text, &pfont, theme::ink(), &typo);
+            let pf = egui::FontId::new(px, egui::FontFamily::Name(if *strong { "body-bold".into() } else { "body".into() }));
+            let pl = crate::ui::editor::layout_plain_text(text, &pf, theme::ink(), &typo);
             let galley = ctx.fonts(|f| f.layout_job(pl.job));
             let row_top = prect.top() + pad + i as f32 * pline_h;
             let pos = egui::pos2(prect.left() + pad + 1.0, row_top + (pline_h - galley.size().y) * 0.5);
-            crate::ui::editor::paint_weighted(pp, pos, galley, typo.weight_radius(*strong));
+            pp.galley(pos, galley, theme::ink());
         }
     });
     if reset_typo {
@@ -885,136 +912,109 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
     }
 }
 
-/// 「语言与启动」页：界面语言 / 启动与欢迎页 / 界面动效，三张分块各自可恢复默认。
+/// 「语言与启动」页：普通页面排版（不加块）；整页默认由底栏「恢复本页默认」负责。
 fn prefs_page_language_startup(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: &mut bool) {
-    // ---- 分块 1：界面语言 ----
-    let (reset_lang, _) = prefs_block(ui, zh, "lang-language", if zh { "界面语言" } else { "Language" }, None, |ui| {
+    prefs_small_label(ui, zh, "界面语言", "Language");
+    ui.horizontal(|ui| {
+        let cur = app.lang;
+        for (l, label) in [(crate::i18n::Lang::Zh, "中文"), (crate::i18n::Lang::En, "English")] {
+            if ui.selectable_label(cur == l, label).clicked() && cur != l {
+                app.lang = l;
+                app.config.lang = l.as_config().to_string();
+                *changed = true;
+            }
+        }
+    });
+    ui.add_space(16.0);
+    prefs_small_label(ui, zh, "启动时", "On startup");
+    use crate::config::StartupMode;
+    let cur = app.config.startup();
+    let modes = [
+        (StartupMode::Welcome, if zh { "欢迎页" } else { "Welcome" }),
+        (StartupMode::File, if zh { "文件模式" } else { "File" }),
+        (StartupMode::Project, if zh { "工程模式" } else { "Project" }),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        for (mode, label) in modes {
+            if ui.selectable_label(cur == mode, label).clicked() && cur != mode {
+                app.config.set_startup(mode);
+                *changed = true;
+            }
+        }
+    });
+    ui.add_space(16.0);
+    prefs_small_label(ui, zh, "界面动效", "Motion");
+    use crate::config::MotionPref;
+    let cur_m = app.config.motion;
+    let opts = [
+        (MotionPref::System, if zh { "跟随系统" } else { "Follow Windows" }),
+        (MotionPref::Gentle, if zh { "轻柔" } else { "Gentle" }),
+        (MotionPref::Off, if zh { "关闭" } else { "Off" }),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        for (m, label) in opts {
+            if ui.selectable_label(cur_m == m, label).clicked() && cur_m != m {
+                app.config.motion = m;
+                crate::ui::motion::refresh(ui.ctx(), m);
+                *changed = true;
+            }
+        }
+    });
+    ui.add_space(16.0);
+    prefs_small_label(ui, zh, "欢迎页", "Welcome page");
+    let toggle_row = |ui: &mut egui::Ui, id: &str, label: &str, value: bool| -> bool {
+        let mut v = value;
         ui.horizontal(|ui| {
-            let cur = app.lang;
-            for (l, label) in [(crate::i18n::Lang::Zh, "中文"), (crate::i18n::Lang::En, "English")] {
-                if ui.selectable_label(cur == l, label).clicked() && cur != l {
-                    app.lang = l;
-                    app.config.lang = l.as_config().to_string();
-                    *changed = true;
-                }
-            }
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(30.0, 24.0), egui::Sense::hover());
+            if crate::ui::kit::switch(ui, rect, egui::Id::new(id), v, true, label) { v = !v; }
+            ui.label(egui::RichText::new(label).size(12.0).color(theme::ink()));
         });
-    });
-    if reset_lang {
-        app.config.reset_language_block();
-        app.lang = crate::i18n::Lang::Zh;
-        *changed = true;
-    }
-
-    // ---- 分块 2：启动与欢迎页 ----
-    let (reset_startup, _) = prefs_block(ui, zh, "lang-startup", if zh { "启动与欢迎页" } else { "Startup & welcome" }, None, |ui| {
-        prefs_small_label(ui, zh, "启动时", "On startup");
-        use crate::config::StartupMode;
-        let cur = app.config.startup();
-        let modes = [
-            (StartupMode::Welcome, if zh { "欢迎页" } else { "Welcome" }),
-            (StartupMode::File, if zh { "文件模式" } else { "File" }),
-            (StartupMode::Project, if zh { "工程模式" } else { "Project" }),
-        ];
-        ui.horizontal_wrapped(|ui| {
-            for (mode, label) in modes {
-                if ui.selectable_label(cur == mode, label).clicked() && cur != mode {
-                    app.config.set_startup(mode);
-                    *changed = true;
-                }
-            }
-        });
-        ui.add_space(10.0);
-        prefs_small_label(ui, zh, "欢迎页", "Welcome page");
-        let toggle_row = |ui: &mut egui::Ui, id: &str, label: &str, value: bool| -> bool {
-            let mut v = value;
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(30.0, 24.0), egui::Sense::hover());
-                if crate::ui::kit::switch(ui, rect, egui::Id::new(id), v, true, label) { v = !v; }
-                ui.label(egui::RichText::new(label).size(12.0).color(theme::ink()));
-            });
-            v
-        };
-        let vp = toggle_row(ui, "prefs_show_recent_projects", if zh { "显示最近工程" } else { "Show recent projects" }, app.config.show_recent_projects);
-        if vp != app.config.show_recent_projects { app.config.show_recent_projects = vp; *changed = true; }
-        ui.add_space(2.0);
-        let vf = toggle_row(ui, "prefs_show_recent_files", if zh { "显示最近文件" } else { "Show recent files" }, app.config.show_recent_files);
-        if vf != app.config.show_recent_files { app.config.show_recent_files = vf; *changed = true; }
-    });
-    if reset_startup {
-        app.config.reset_startup_block();
-        *changed = true;
-    }
-
-    // ---- 分块 3：界面动效 ----
-    let (reset_motion, _) = prefs_block(ui, zh, "lang-motion", if zh { "界面动效" } else { "Motion" }, None, |ui| {
-        use crate::config::MotionPref;
-        let cur_m = app.config.motion;
-        let opts = [
-            (MotionPref::System, if zh { "跟随系统" } else { "Follow Windows" }),
-            (MotionPref::Gentle, if zh { "轻柔" } else { "Gentle" }),
-            (MotionPref::Off, if zh { "关闭" } else { "Off" }),
-        ];
-        ui.horizontal_wrapped(|ui| {
-            for (m, label) in opts {
-                if ui.selectable_label(cur_m == m, label).clicked() && cur_m != m {
-                    app.config.motion = m;
-                    crate::ui::motion::refresh(ui.ctx(), m);
-                    *changed = true;
-                }
-            }
-        });
-    });
-    if reset_motion {
-        app.config.reset_motion_block();
-        crate::ui::motion::refresh(ui.ctx(), app.config.motion);
-        *changed = true;
-    }
+        v
+    };
+    let vp = toggle_row(ui, "prefs_show_recent_projects", if zh { "显示最近工程" } else { "Show recent projects" }, app.config.show_recent_projects);
+    if vp != app.config.show_recent_projects { app.config.show_recent_projects = vp; *changed = true; }
+    ui.add_space(2.0);
+    let vf = toggle_row(ui, "prefs_show_recent_files", if zh { "显示最近文件" } else { "Show recent files" }, app.config.show_recent_files);
+    if vf != app.config.show_recent_files { app.config.show_recent_files = vf; *changed = true; }
 }
 
-/// 「保存与恢复」页：会话与自动保存、快照时间轴两张独立设置卡，各带「默认」；说明收进问号气泡。
+/// 「保存与恢复」页：会话与自动保存是普通页面内容；只有「快照时间轴」成块并带自己的「默认」，长说明收进问号气泡。
 fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: &mut bool) {
-    // ---- 分块 1：会话与自动保存 ----
-    let (reset_session, _) = prefs_block(ui, zh, "save-session", if zh { "会话与自动保存" } else { "Session & autosave" }, None, |ui| {
-        prefs_small_label(ui, zh, "关闭时", "On exit");
-        for (mode, label) in [
-            (HotExit::Off, if zh { "不保存" } else { "Off" }),
-            (HotExit::OnExit, if zh { "保存会话" } else { "Save session" }),
-            (HotExit::OnExitAndWindowClose, if zh { "保存会话和窗口布局" } else { "Save session and window layout" }),
-        ] {
-            if ui.radio(app.config.hot_exit == mode, label).clicked() {
-                app.config.hot_exit = mode;
-                app.hot_exit = mode != HotExit::Off;
-                *changed = true;
-                if mode == HotExit::Off {
-                    // off 必须真的不写盘：顺手把已有的会话文件删掉
-                    if let Some(root) = app.session_root() {
-                        crate::session::clear(&root, std::process::id(), true);
-                    }
+    // ---- 会话与自动保存：普通页面内容，不加块（保持原来的紧凑排布）----
+    prefs_small_label(ui, zh, "关闭时", "On exit");
+    for (mode, label) in [
+        (HotExit::Off, if zh { "不保存" } else { "Off" }),
+        (HotExit::OnExit, if zh { "保存会话" } else { "Save session" }),
+        (HotExit::OnExitAndWindowClose, if zh { "保存会话和窗口布局" } else { "Save session and window layout" }),
+    ] {
+        if ui.radio(app.config.hot_exit == mode, label).clicked() {
+            app.config.hot_exit = mode;
+            app.hot_exit = mode != HotExit::Off;
+            *changed = true;
+            if mode == HotExit::Off {
+                // off 必须真的不写盘：顺手把已有的会话文件删掉
+                if let Some(root) = app.session_root() {
+                    crate::session::clear(&root, std::process::id(), true);
                 }
             }
         }
-        ui.add_space(10.0);
-        prefs_small_label(ui, zh, "自动保存", "Autosave");
-        let mut secs = app.config.autosave_secs;
-        ui.horizontal(|ui| {
-            ui.add(egui::Slider::new(&mut secs, 0..=300).step_by(15.0).suffix(" s"));
-            if secs == 0 {
-                ui.label(egui::RichText::new(if zh { "关" } else { "off" }).size(11.5).color(theme::ink_faint()));
-            }
-        });
-        if secs != app.config.autosave_secs {
-            app.config.autosave_secs = secs;
-            *changed = true;
+    }
+    ui.add_space(16.0);
+    prefs_small_label(ui, zh, "自动保存", "Autosave");
+    let mut secs = app.config.autosave_secs;
+    ui.horizontal(|ui| {
+        ui.add(egui::Slider::new(&mut secs, 0..=300).step_by(15.0).suffix(" s"));
+        if secs == 0 {
+            ui.label(egui::RichText::new(if zh { "关" } else { "off" }).size(11.5).color(theme::ink_faint()));
         }
     });
-    if reset_session {
-        app.config.reset_session_block();
-        app.hot_exit = app.config.hot_exit != HotExit::Off;
+    if secs != app.config.autosave_secs {
+        app.config.autosave_secs = secs;
         *changed = true;
     }
+    ui.add_space(18.0);
 
-    // ---- 分块 2：快照时间轴（仅工程模式） ----
+    // ---- 设置卡：快照时间轴（仅工程模式）——页面上唯一需要成块的保存/恢复项 ----
     let help_zh = "仅工程模式。保存时留下修订点；距上次手动快照或自动大版本满间隔后的首次保存，升级为自动大版本。清理只回收超出规则的自动版本，手动快照与恢复保护点始终保留。入口：编辑 → 建立快照；文件 → 快照时间轴。";
     let help_en = "Projects only. Saves leave revisions; the first save after the interval since the last manual snapshot or automatic checkpoint becomes a new checkpoint. Pruning only removes automatic revisions outside the rules; manual snapshots and restore safety points are kept. Open via Edit → Create snapshot or File → Snapshot timeline.";
     let (reset_timeline, _) = prefs_block(ui, zh, "save-timeline", if zh { "快照时间轴 · 仅工程" } else { "Snapshot timeline · projects" }, Some(("prefs_timeline_help", help_zh, help_en)), |ui| {
@@ -1365,6 +1365,8 @@ mod font_filter_tests {
         assert!(font_matches("方正中黑", p, "fangzheng"));
         assert!(font_matches("Microsoft YaHei & Microsoft YaHei UI", p, "weiruan"));
         assert!(font_matches("Microsoft YaHei & Microsoft YaHei UI", p, "wryh"));
+        assert!(font_matches("Microsoft YaHei & Microsoft YaHei UI", p, "微软"), "IME may commit Chinese for pinyin input");
+        assert!(font_matches("Microsoft YaHei & Microsoft YaHei UI", p, "微"), "partial Chinese commit still matches by pinyin");
         assert!(font_matches("SimSun & NSimSun", p, "songti"));
         assert!(font_matches("Source Han Sans SC", p, "siyuanheiti"));
         assert!(!font_matches("微软雅黑", p, "weiruans"));

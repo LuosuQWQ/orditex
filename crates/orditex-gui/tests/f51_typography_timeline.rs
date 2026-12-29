@@ -193,6 +193,19 @@ fn collect_text(out: &FullOutput) -> Vec<PaintedText> {
     acc
 }
 
+fn rect_fills(out: &FullOutput) -> Vec<(Rect, egui::Color32)> {
+    fn walk(s: &egui::Shape, acc: &mut Vec<(Rect, egui::Color32)>) {
+        match s {
+            egui::Shape::Rect(r) => acc.push((r.rect, r.fill)),
+            egui::Shape::Vec(v) => for s in v { walk(s, acc); },
+            _ => {}
+        }
+    }
+    let mut acc = Vec::new();
+    for c in &out.shapes { walk(&c.shape, &mut acc); }
+    acc
+}
+
 fn text_rect(out: &FullOutput, label: &str) -> Option<Rect> {
     collect_text(out)
         .into_iter()
@@ -372,79 +385,92 @@ fn letter_spacing_is_applied_to_drawn_runs_and_to_wrapping() {
     assert_eq!(one[0].text, text);
 }
 
+fn glyph_coverage(ctx: &egui::Context, family: &str, ch: char, px: f32) -> (f32, usize) {
+    // Context::fonts is valid only after the first run; this also applies a freshly installed font set.
+    let _ = ctx.run(egui::RawInput::default(), |_| {});
+    let font = egui::FontId::new(px, egui::FontFamily::Name(family.into()));
+    let galley = ctx.fonts(|f| f.layout_no_wrap(ch.to_string(), font, theme::ink()));
+    let uv = galley.rows[0].glyphs[0].uv_rect;
+    let img = ctx.fonts(|f| f.image());
+    let mut sum = 0.0f32;
+    let mut nonzero = 0usize;
+    for y in uv.min[1] as usize..uv.max[1] as usize {
+        for x in uv.min[0] as usize..uv.max[0] as usize {
+            let v = img.pixels[y * img.size[0] + x];
+            sum += v;
+            if v > 0.0 { nonzero += 1; }
+        }
+    }
+    (sum, nonzero)
+}
+
 #[test]
-fn base_weight_and_markdown_bold_stack_as_synthetic_passes() {
+fn weight_is_continuous_and_bold_is_one_clean_emboldened_atlas_mask() {
     use orditex_syntax::RenderMode;
+    // 1) Actual painted runs: regular uses `body`, Markdown bold uses the separate `body-bold` face.
+    // Each is exactly ONE galley draw — no shifted copies / alpha overdraw (the old blurry workaround is gone).
     let mut h = H::new(1000.0, WIN_H, "普通文字\n**强调文字**\n");
     h.app.render_mode = RenderMode::Hidden;
     h.app.config.font_weight = 400;
     let out = h.settle(3);
     let rect = h.app.last_editor_rect;
     let copies = |out: &FullOutput, needle: &str| -> Vec<PaintedText> {
-        collect_text(out)
-            .into_iter()
-            .filter(|p| {
-                p.rect().intersects(rect)
-                    && p.text == needle
-                    && p.font_size > 13.0
-                    && p.font_size < 17.0
-            })
-            .collect()
+        collect_text(out).into_iter().filter(|p| p.rect().intersects(rect) && p.text == needle && p.font_size > 13.0 && p.font_size < 17.0).collect()
     };
     let plain = copies(&out, "普通文字");
     let strong = copies(&out, "强调文字");
-    assert_eq!(plain.len(), 1, "regular weight paints one crisp pass");
-    assert!(
-        strong.len() >= 4,
-        "Markdown bold paints base + offset passes even at regular base weight: {}",
-        strong.len()
-    );
-    let spread = |v: &[PaintedText]| -> f32 {
-        let min = v.iter().map(|p| p.pos.x).fold(f32::INFINITY, f32::min);
-        let max = v.iter().map(|p| p.pos.x).fold(f32::NEG_INFINITY, f32::max);
-        max - min
+    assert_eq!(plain.len(), 1, "regular text is painted exactly once");
+    assert_eq!(strong.len(), 1, "bold text is painted exactly once as a real emboldened glyph mask, not stacked copies");
+    assert_eq!(plain[0].family, "body");
+    assert_eq!(strong[0].family, "body-bold");
+
+    // 2) Numeric weight drives real outline dilation in the glyph atlas, continuously between hundreds.
+    // Use a fresh Context per weight so each measurement runs against exactly one installed font set.
+    let measure_weight = |w: u16, family: &str| -> f32 {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        orditex_gui::fonts::install_tuned_weighted_with_previews(&ctx, None, None, &[], w);
+        glyph_coverage(&ctx, family, '重', 48.0).0
     };
-    assert!(
-        spread(&strong) > 0.2,
-        "strong run is visibly thickened: spread={}",
-        spread(&strong)
-    );
-    // Raise the independent base weight to the heaviest level: plain text now thickens too, and
-    // Markdown strong on top is still heavier than plain at the same base weight.
-    h.app.config.font_weight = 900;
-    let out = h.settle(3);
-    let plain9 = copies(&out, "普通文字");
-    let strong9 = copies(&out, "强调文字");
-    assert!(
-        plain9.len() >= 4,
-        "heavy base weight thickens all body text: {}",
-        plain9.len()
-    );
-    assert!(
-        spread(&plain9) > 0.6,
-        "heavy base spread={}",
-        spread(&plain9)
-    );
-    assert!(
-        spread(&strong9) > spread(&plain9) + 0.15,
-        "Markdown bold stacks above base weight: plain={} strong={}",
-        spread(&plain9),
-        spread(&strong9)
-    );
-    // Weight is a continuous number like font size: arbitrary values such as 437 / 451 are not snapped
-    // to hundreds and produce monotonically different synthetic radii.
+    let mut prev = 0.0f32;
+    for (w, expect_heavier) in [(400u16, false), (437, true), (451, true), (600, true), (700, true), (900, true)] {
+        let cov = measure_weight(w, "body");
+        assert!(cov > 50.0, "glyph rasterised at weight {w}: coverage {cov}");
+        if expect_heavier { assert!(cov > prev + 0.01, "weight {w} must be heavier than previous: {prev} -> {cov}"); }
+        prev = cov;
+    }
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    orditex_gui::fonts::install_tuned_weighted_with_previews(&ctx, None, None, &[], 400);
+    // 3) Markdown bold stacks above the regular face; at base 400 it is visibly heavier, still one bitmap.
+    let (regular, _) = glyph_coverage(&ctx, "body", '重', 48.0);
+    let (bold, _) = glyph_coverage(&ctx, "body-bold", '重', 48.0);
+    assert!(bold > regular * 1.10, "body-bold carries more ink than regular at the same base weight: {regular} -> {bold}");
+    // The dilation is a clean coverage mask: every texel is a valid alpha value, and no repeated overdraw
+    // can push values past 1.0 (the old four-pass alpha accumulation saturated interior edges).
+    let _ = ctx.run(egui::RawInput::default(), |_| {});
+    let font = egui::FontId::new(48.0, egui::FontFamily::Name("body-bold".into()));
+    let galley = ctx.fonts(|f| f.layout_no_wrap("重".into(), font, theme::ink()));
+    let uv = galley.rows[0].glyphs[0].uv_rect;
+    let img = ctx.fonts(|f| f.image());
+    let mut max = 0.0f32;
+    let mut soft_edges = 0usize;
+    for y in uv.min[1] as usize..uv.max[1] as usize {
+        for x in uv.min[0] as usize..uv.max[0] as usize {
+            let v = img.pixels[y * img.size[0] + x];
+            max = max.max(v);
+            if v > 0.02 && v < 0.98 { soft_edges += 1; }
+        }
+    }
+    assert!(max <= 1.0 + 1e-6, "coverage never exceeds full opacity: {max}");
+    assert!(soft_edges > 10, "edges keep an anti-aliased coverage ramp rather than binary/overdrawn fringes");
+    // 4) Numeric value is stored exactly as chosen, and the endpoint mapping is monotonic.
     h.app.config.font_weight = 437;
-    let out = h.settle(3);
-    let w437 = spread(&copies(&out, "普通文字"));
-    h.app.config.font_weight = 451;
-    let out = h.settle(3);
-    let w451 = spread(&copies(&out, "普通文字"));
-    h.app.config.font_weight = 600;
-    let out = h.settle(3);
-    let w600 = spread(&copies(&out, "普通文字"));
-    assert!(w437 > 0.02 && w437 < w451, "437 must be lighter than 451: {w437} vs {w451}");
-    assert!(w451 < w600 && w600 < spread(&plain9), "continuous order 451 < 600 < 900: {w451}, {w600}, {}", spread(&plain9));
-    assert_eq!(h.app.config.font_weight, 600, "arbitrary intermediate weights stay stored as typed, not snapped");
+    assert_eq!(h.app.config.font_weight, 437);
+    assert!(orditex_gui::fonts::weight_embolden(437) < orditex_gui::fonts::weight_embolden(451));
+    assert!(orditex_gui::fonts::weight_embolden(451) < orditex_gui::fonts::weight_embolden(600));
+    assert!(orditex_gui::fonts::weight_embolden(900) > orditex_gui::fonts::weight_embolden(800));
+    assert_eq!(orditex_gui::fonts::weight_embolden(400), 0.0, "400 keeps the untouched regular outline");
 }
 
 #[test]
@@ -875,6 +901,22 @@ fn font_dropdown_filters_by_typed_query_and_enter_selects_the_match() {
         assert!(txt.contains(want), "typography controls missing {want}:\n{txt}");
     }
     for gone in ["常规", "特粗", "半粗"] { assert!(!txt.contains(gone), "weight should be a numeric slider, not named presets: {gone}"); }
+    // Slider rails inside the surface_2 card must use the contrasted inactive fill, otherwise they vanish into the card.
+    let rail = theme::mix(theme::surface_2(), theme::ink(), 0.24);
+    let rails = rect_fills(&out).into_iter().filter(|(r, c)| *c == rail && r.height() <= 8.0 && r.width() >= 30.0).count();
+    assert!(rails >= 6, "typography sliders need a visible rail distinct from the card fill, found {rails}");
+    // The plain question mark sits AFTER the slider's numeric readout, at the tail of the feature row.
+    let pts = collect_text(&out);
+    let weight_val = pts.iter().find(|p| p.text == "400").expect("weight readout").rect();
+    let hw = h.ctx.read_response(egui::Id::new(("orditex_help_button", "prefs_weight_help"))).unwrap().rect;
+    assert!(hw.left() > weight_val.right() + 2.0, "weight help must trail the slider/value: help={hw:?} value={weight_val:?}");
+    let pt_x = pts.iter().filter(|p| p.text == "+0.0 pt").map(|p| p.pos.x).fold(0.0_f32, f32::max);
+    for key in ["prefs_latin_tracking_help", "prefs_word_spacing_help"] {
+        let hr = h.ctx.read_response(egui::Id::new(("orditex_help_button", key))).unwrap().rect;
+        assert!(hr.left() > pt_x + 2.0, "{key} must trail its slider/value: help={hr:?} value_x={pt_x}");
+    }
+    assert_eq!(h.ctx.read_response(egui::Id::new(("prefs_block_default", "fonts-typography"))).map(|r| r.rect.width()).unwrap_or(0.0) > 0.0, true, "typography block keeps its own default");
+    assert!(h.ctx.read_response(egui::Id::new(("prefs_block_default", "fonts-family"))).is_none(), "font selectors are plain page content, not a block");
     let anchor = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).expect("CJK font control").rect;
     // Single click only opens the list. Typing at this stage must NOT filter (the user asked for double-click to type).
     h.click(anchor.center());
@@ -899,11 +941,13 @@ fn font_dropdown_filters_by_typed_query_and_enter_selects_the_match() {
     let out = h.settle(3);
     let txt = all_text(&out);
     assert!(txt.contains("输入字体名或拼音"), "double-click should enter filter mode with a visible input placeholder:\n{txt}");
+    assert!(h.ctx.wants_keyboard_input(), "double-click must hand real keyboard focus to the filter TextEdit (so winit/IME deliver text)");
+    assert!(h.ctx.memory(|m| m.focused()).is_some(), "an egui widget owns focus");
     // Pinyin full spelling WITHOUT tones filters Chinese-named fonts (华文... → huawen...).
     h.frame(vec![Event::Text("huawen".into())]);
     let out = h.settle(3);
     let txt = all_text(&out);
-    assert!(txt.contains("huawen▏"), "typed pinyin appears in the filter field:\n{txt}");
+    assert!(txt.contains("huawen"), "typed pinyin appears in the real filter TextEdit:\n{txt}");
     assert!(txt.contains("华文中宋") && txt.contains("华文楷体"), "pinyin 'huawen' should surface Chinese-named fonts:\n{txt}");
     assert!(!txt.contains("Arial") && !txt.contains("Bookshelf"), "non-matching rows are hidden:\n{txt}");
     h.tap(Key::Enter);
@@ -928,7 +972,7 @@ fn font_dropdown_filters_by_typed_query_and_enter_selects_the_match() {
     h.frame(vec![Event::Text("hyqh".into())]);
     let out = h.settle(3);
     let txt = all_text(&out);
-    assert!(txt.contains("hyqh▏"), "pinyin initials appear in the filter field:\n{txt}");
+    assert!(txt.contains("hyqh"), "pinyin initials appear in the real filter TextEdit:\n{txt}");
     assert!(txt.contains("汉仪旗黑") || txt.contains("HanYiQiHei"), "pinyin initials 'hyqh' should find 汉仪旗黑:\n{txt}");
     assert!(!txt.contains("华文中宋") && !txt.contains("Arial"), "non-matching rows hidden for initials query:\n{txt}");
     // Backspace removes the last initial and still filters (hyq → 汉仪旗黑 remains a prefix match).
@@ -937,7 +981,7 @@ fn font_dropdown_filters_by_typed_query_and_enter_selects_the_match() {
     h.frame(vec![bs_down, bs_up]);
     let out = h.settle(3);
     let txt = all_text(&out);
-    assert!(txt.contains("hyq▏"), "Backspace edits the filter query:\n{txt}");
+    assert!(txt.contains("hyq") && !txt.contains("hyqh"), "Backspace edits the filter query:\n{txt}");
     h.tap(Key::Escape);
     let _ = h.settle(2);
     assert!(h.app.prefs_open, "Esc closes only the font dropdown, not Preferences");
@@ -967,30 +1011,22 @@ fn block_defaults_restore_only_their_block_or_current_page() {
     h.app.zoom = 1.4;
     let out = open_prefs_at(&mut h, 1);
     let txt = all_text(&out);
-    for want in ["字体", "正文排版", "默认"] { assert!(txt.contains(want), "fonts page blocks missing {want}:\n{txt}"); }
-    // --- block: fonts-family → only font choices reset
-    let r = h.ctx.read_response(egui::Id::new(("prefs_block_default", "fonts-family"))).expect("fonts-family default button").rect;
-    h.click(r.center());
-    let _ = h.settle(3);
-    let c = &h.app.config;
-    assert!(c.font_cjk.is_empty() && c.font_latin.is_empty(), "font block default returns both roles to Auto");
-    assert_eq!((c.zoom, c.font_weight, c.line_spacing, c.cjk_letter_spacing, c.latin_letter_spacing, c.latin_word_spacing), (1.4, 650, 2.06, 2.0, 1.5, 4.0), "font-family default must not touch typography");
-    assert_eq!((c.timeline_major_minutes, c.theme_preset.as_str()), (42, "qingci"), "nor other pages");
-    // --- block: fonts-typography → only typography reset; font family untouched
-    h.app.config.font_cjk = valid_font.clone();
-    let _ = h.settle(2);
+    for want in ["正文排版", "默认"] { assert!(txt.contains(want), "fonts page missing {want}:\n{txt}"); }
+    // Fonts are plain page content now: no "字体" card / block-default button for them.
+    assert!(h.ctx.read_response(egui::Id::new(("prefs_block_default", "fonts-family"))).is_none(), "font selectors must not be wrapped in a block");
+    // --- block: only 正文排版 has its own default → only typography reset; font choices and other pages untouched.
     let r = h.ctx.read_response(egui::Id::new(("prefs_block_default", "fonts-typography"))).expect("typography default button").rect;
     h.click(r.center());
     let _ = h.settle(3);
     let c = &h.app.config;
     assert_eq!((c.zoom, c.font_weight, c.line_spacing, c.cjk_letter_spacing, c.latin_letter_spacing, c.latin_word_spacing), (1.0, 400, 1.66, 0.0, 0.0, 0.0), "typography block default resets size/weight/spacings");
     assert!((h.app.zoom - 1.0).abs() < 1e-6, "runtime zoom follows");
-    assert_eq!(c.font_cjk, valid_font, "typography default leaves chosen font family alone");
-    assert_eq!(c.timeline_major_minutes, 42);
-    // --- page default (footer) → all fonts-page parameters reset; unrelated pages untouched
+    assert_eq!((c.font_cjk.as_str(), c.font_latin.as_str()), (valid_font.as_str(), valid_font.as_str()), "typography block default leaves chosen font families alone");
+    assert_eq!((c.timeline_major_minutes, c.theme_preset.as_str()), (42, "qingci"), "nor other pages");
+    // --- page default (footer) → whole fonts page including the typography block; other pages untouched.
     {
         let c = &mut h.app.config;
-        c.font_cjk = valid_font.clone(); c.font_latin = valid_font.clone(); c.zoom = 1.7; c.font_weight = 777; c.line_spacing = 2.3; c.cjk_letter_spacing = 3.0; c.latin_letter_spacing = 2.0; c.latin_word_spacing = 5.0;
+        c.zoom = 1.7; c.font_weight = 777; c.line_spacing = 2.3; c.cjk_letter_spacing = 3.0; c.latin_letter_spacing = 2.0; c.latin_word_spacing = 5.0;
     }
     h.app.zoom = 1.7;
     let out = h.settle(3);
@@ -998,12 +1034,38 @@ fn block_defaults_restore_only_their_block_or_current_page() {
     h.click(reset.center());
     let _ = h.settle(4);
     let c = &h.app.config;
-    assert!(c.font_cjk.is_empty() && c.font_latin.is_empty());
-    assert_eq!((c.zoom, c.font_weight, c.line_spacing, c.cjk_letter_spacing, c.latin_letter_spacing, c.latin_word_spacing), (1.0, 400, 1.66, 0.0, 0.0, 0.0));
+    assert!(c.font_cjk.is_empty() && c.font_latin.is_empty(), "page default also resets plain font choices");
+    assert_eq!((c.zoom, c.font_weight, c.line_spacing, c.cjk_letter_spacing, c.latin_letter_spacing, c.latin_word_spacing), (1.0, 400, 1.66, 0.0, 0.0, 0.0), "page default includes block parameters");
+    assert!((h.app.zoom - 1.0).abs() < 1e-6);
     assert_eq!((c.timeline_major_minutes, c.theme_preset.as_str()), (42, "qingci"), "page default only resets the current page");
     drop(h);
 
-    // ---- Saving & recovery page: session block / timeline block / whole page
+    // ---- Language page: plain sections only, no block-default buttons; page default restores all its parameters.
+    let mut h = H::new(1280.0, 950.0, "正文预览\n");
+    {
+        let c = &mut h.app.config;
+        c.lang = "en".into(); c.startup_mode = Some(orditex_gui::config::StartupMode::File); c.motion = orditex_gui::config::MotionPref::Gentle;
+        c.show_recent_projects = false; c.show_recent_files = false; c.font_weight = 777;
+    }
+    h.app.lang = orditex_gui::i18n::Lang::En;
+    let out = open_prefs_at(&mut h, 2);
+    let txt = all_text(&out);
+    for want in ["Language", "On startup", "Welcome page", "Motion"] { assert!(txt.contains(want), "language page missing {want}:\n{txt}"); }
+    for id in ["lang-language", "lang-startup", "lang-motion", "fonts-family", "save-session"] {
+        assert!(h.ctx.read_response(egui::Id::new(("prefs_block_default", id))).is_none(), "plain section {id} must not be a block with its own default");
+    }
+    let reset = text_rect(&out, "Reset page").expect("language page default");
+    h.click(reset.center());
+    let _ = h.settle(5);
+    let c = &h.app.config;
+    assert_eq!(h.app.lang, orditex_gui::i18n::Lang::Zh, "page default restores UI language default (Chinese)");
+    assert!(c.lang.is_empty(), "config follows the language default (empty = Chinese), not the previous en");
+    assert!(c.startup() == orditex_gui::config::StartupMode::Welcome && c.show_recent_projects && c.show_recent_files, "startup/welcome defaults restored");
+    assert!(c.motion == orditex_gui::config::MotionPref::System, "motion default restored");
+    assert_eq!(c.font_weight, 777, "other pages untouched");
+    drop(h);
+
+    // ---- Saving & recovery page: plain session section + ONLY the snapshot timeline block.
     let mut h = H::new(1280.0, 950.0, "正文预览\n");
     {
         let c = &mut h.app.config;
@@ -1014,39 +1076,28 @@ fn block_defaults_restore_only_their_block_or_current_page() {
     h.app.hot_exit = false;
     let out = open_prefs_at(&mut h, 3);
     let txt = all_text(&out);
-    for want in ["会话与自动保存", "快照时间轴 · 仅工程", "恢复本页默认", "默认", "关闭时", "自动保存"] { assert!(txt.contains(want), "save page missing {want}:\n{txt}"); }
-    for gone in ["期间的每次实际保存记为内部修订点", "手动快照永久保护，不参与自动清理", "恢复入口：编辑 → 建立快照"] { assert!(!txt.contains(gone), "long timeline explanation should live in the help bubble, not on the page: {gone}"); }
+    for want in ["快照时间轴 · 仅工程", "恢复本页默认", "默认", "关闭时", "自动保存"] { assert!(txt.contains(want), "save page missing {want}:\n{txt}"); }
+    for gone in ["会话与自动保存", "期间的每次实际保存记为内部修订点", "手动快照永久保护，不参与自动清理", "恢复入口：编辑 → 建立快照"] { assert!(!txt.contains(gone), "unnecessary block/long explanation visible: {gone}"); }
+    assert!(h.ctx.read_response(egui::Id::new(("prefs_block_default", "save-session"))).is_none(), "session/autosave section must not be a block");
     // timeline block default
     let r = h.ctx.read_response(egui::Id::new(("prefs_block_default", "save-timeline"))).expect("timeline default button").rect;
     h.click(r.center());
     let _ = h.settle(3);
     let c = &h.app.config;
     assert!(c.timeline_enabled && c.timeline_max_mb == 256 && c.timeline_keep_days == 30 && c.timeline_keep_recent == 24 && c.timeline_major_minutes == 5, "timeline block defaults restored: {c:?}");
-    assert!(c.hot_exit == orditex_gui::config::HotExit::Off && c.autosave_secs == 120 && !h.app.hot_exit, "session block untouched by timeline default");
+    assert!(c.hot_exit == orditex_gui::config::HotExit::Off && c.autosave_secs == 120 && !h.app.hot_exit, "plain session section untouched by timeline default");
     assert_eq!((c.font_weight, c.cjk_letter_spacing), (777, 3.0), "other pages untouched");
-    // session block default
+    // page default resets the whole page: plain session section + inside the timeline block
     {
-        let c = &mut h.app.config; c.timeline_max_mb = 128; c.timeline_major_minutes = 17;
+        let c = &mut h.app.config; c.timeline_enabled = false; c.timeline_max_mb = 96; c.timeline_keep_days = 9; c.timeline_keep_recent = 6; c.timeline_major_minutes = 33;
     }
-    let _ = h.settle(2);
-    let r = h.ctx.read_response(egui::Id::new(("prefs_block_default", "save-session"))).expect("session default button").rect;
-    h.click(r.center());
-    let _ = h.settle(3);
-    let c = &h.app.config;
-    assert!(c.hot_exit == orditex_gui::config::HotExit::OnExit && c.autosave_secs == 0 && h.app.hot_exit, "session block default restored + runtime hot_exit on");
-    assert_eq!((c.timeline_max_mb, c.timeline_major_minutes), (128, 17), "timeline custom values survive session default");
-    // page default resets both blocks only
-    {
-        let c = &mut h.app.config; c.hot_exit = orditex_gui::config::HotExit::Off; c.autosave_secs = 45; c.timeline_enabled = false; c.timeline_max_mb = 96; c.timeline_keep_days = 9; c.timeline_keep_recent = 6; c.timeline_major_minutes = 33;
-    }
-    h.app.hot_exit = false;
     let out = h.settle(3);
     let reset = text_rect(&out, "恢复本页默认").expect("save page default");
     h.click(reset.center());
     let _ = h.settle(4);
     let c = &h.app.config;
-    assert!(c.hot_exit == orditex_gui::config::HotExit::OnExit && c.autosave_secs == 0 && h.app.hot_exit);
-    assert!(c.timeline_enabled && c.timeline_max_mb == 256 && c.timeline_keep_days == 30 && c.timeline_keep_recent == 24 && c.timeline_major_minutes == 5);
+    assert!(c.hot_exit == orditex_gui::config::HotExit::OnExit && c.autosave_secs == 0 && h.app.hot_exit, "page default restores plain session section");
+    assert!(c.timeline_enabled && c.timeline_max_mb == 256 && c.timeline_keep_days == 30 && c.timeline_keep_recent == 24 && c.timeline_major_minutes == 5, "page default also restores inside the timeline block");
     assert_eq!((c.font_weight, c.cjk_letter_spacing), (777, 3.0), "saving page default must not reset typography or other pages");
 }
 

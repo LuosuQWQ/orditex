@@ -2861,7 +2861,9 @@ fn painted_runs(out: &FullOutput) -> Vec<(String, String, f32)> {
 }
 
 fn is_boldish(fam: &str, spacing: f32) -> bool {
-    fam == "bold" || spacing > 0.0
+    // Editor weight now comes from real outline-emboldened atlas families (`body` / `body-bold`);
+    // `bold` and spacing remain accepted for other UI/synthetic paths.
+    fam == "bold" || fam == "body-bold" || spacing > 0.0
 }
 
 /// 隐藏标记档：正文里不许画出 `#` / `**` / `*`，跨行那两行都要画出来。
@@ -2893,18 +2895,16 @@ fn cross_line_bold_paints_a_bold_run_on_both_lines() {
     for needle in ["跨行粗体", "第二行结尾", "这一段应该是粗体"] {
         let hit = find(needle);
         assert!(!hit.is_empty(), "没画到 {needle:?}：{runs:?}");
-        // Synthetic weight (2026-12 update): a strong run is painted as several identical
-        // galley copies offset by a sub-point radius, so the same text appears more than once.
-        // This works with any user-selected face (including fonts with only a regular face) and
-        // stacks on top of the base weight without changing advances or line metrics.
-        let synthetic = hit.len() >= 2 && hit.iter().all(|(t, _, _)| t == &hit[0].0);
+        // 2026-12 update: strong runs switch to the separately registered `body-bold` family,
+        // whose glyphs are rasterised from a single clean emboldened coverage mask (never stacked copies).
         assert!(
-            synthetic || hit.iter().any(|(_, fam, sp)| is_boldish(fam, *sp)),
-            "{needle:?} 没变粗（族={:?} 字距={:?} 描画次数={}）",
+            hit.len() == 1 && hit.iter().all(|(_, fam, sp)| is_boldish(fam, *sp)),
+            "{needle:?} 没变粗或不是单次绘制（族={:?} 字距={:?} 描画次数={}）",
             hit.iter().map(|(_, f, _)| f.clone()).collect::<Vec<_>>(),
             hit.iter().map(|(_, _, s)| *s).collect::<Vec<_>>(),
             hit.len()
         );
+        assert_eq!(hit[0].1, "body-bold", "strong run uses dedicated emboldened family");
     }
 }
 
