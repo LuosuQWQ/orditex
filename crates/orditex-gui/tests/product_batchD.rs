@@ -220,7 +220,7 @@ fn font_dropdown_is_kit_controlled_keyboard_scrollable_accessible_and_closes_cle
     for bad in ["Wingdings", "Webdings", "Segoe MDL2", ".ttf", ".TTF", ".ttc", ".TTC"] { assert!(!txt.contains(bad), "共享字体弹层不应出现图标字体或原始文件名：{bad}"); }
     let pr = h.ctx.memory(|m| m.area_rect(egui::Id::new(("font_menu_popup", "font_latin")))).expect("拉丁弹层 Area");
     assert!(pr.width() <= 342.0, "弹层宽度应受控不溢出设置卡：{:?}", pr.width());
-    assert!(pr.height() <= 7.0 * 30.0 + 10.0, "弹层最多 7 行可滚动：{:?}", pr.height());
+    assert!(pr.height() <= 7.0 * 30.0 + 10.0 + 22.0, "弹层最多 7 行可滚动 + 一行输入提示：{:?}", pr.height());
     assert!(pr.bottom() <= 800.0 && pr.left() >= 0.0 && pr.right() <= 1280.0, "弹层应留在屏幕内：{pr:?}");
     let hover_pt = Pos2::new(pr.center().x, pr.center().y);
     let _ = h.frame(vec![Event::PointerMoved(hover_pt)]);
@@ -433,8 +433,8 @@ fn font_dropdown_gentle_fades_and_settles_then_off_is_immediate() {
     use orditex_gui::ui::motion::{Policy, QUICK, SLIDE_POPOVER};
     let surface = theme::surface();
     let popup_rect = |out: &FullOutput| -> Option<(Rect, u8)> {
-        // 纸面弹层：宽 340、高 218（7×30+上下各4）；同尺寸阴影较暗，取亮度/alpha 最高的纸面。
-        rect_fills(out).into_iter().filter(|(r, _c)| (r.width() - 340.0).abs() < 1.5 && (r.height() - 218.0).abs() < 1.5).map(|(r, c)| (r, c)).max_by_key(|(_, c)| c.r() as u32 + c.g() as u32 + c.b() as u32).map(|(r, c)| (r, c.a()))
+        // 纸面弹层：宽 340、高 240（7×30+上下各4+22 输入提示行）；同尺寸阴影较暗，取亮度/alpha 最高的纸面。
+        rect_fills(out).into_iter().filter(|(r, _c)| (r.width() - 340.0).abs() < 1.5 && (r.height() - 240.0).abs() < 1.5).map(|(r, c)| (r, c)).max_by_key(|(_, c)| c.r() as u32 + c.g() as u32 + c.b() as u32).map(|(r, c)| (r, c.a()))
     };
     // Gentle：实际帧输出 alpha 从低到 255、top 从 base+~4 收到 base；没有缩放文字，仅 opacity+translate。
     let mut h = H::new_editing(); h.app.motion_override = Some(Policy::Gentle);
@@ -661,8 +661,11 @@ fn open_font_dropdown_renders_each_visible_row_in_its_own_loaded_font_with_sampl
     let cjk_rect = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).unwrap().rect;
     let _ = h.click_at(cjk_rect.center()); let _ = h.idle(); let out = h.idle();
     let entries = text_entries(&out);
-    let cjk_samples: Vec<_> = entries.iter().filter(|(t, f, _)| t == "永字八法 Aa" && matches!(f, egui::FontFamily::Name(n) if n.starts_with("orditex-preview-"))).collect();
-    assert!(cjk_samples.len() >= 5, "visible CJK rows must each render a Chinese sample in their own preview font: {:?}", entries.iter().filter(|(t,_,_)| t.contains("永字")).collect::<Vec<_>>());
+    // The shared library contains CJK-capable and Latin-only faces. Each visible row renders a sample in
+    // its own preview font; Chinese sample only for CJK-capable faces, English sample for the rest.
+    let cjk_samples: Vec<_> = entries.iter().filter(|(t, f, _)| (t == "永字八法 Aa" || t == "Aa Bb Mm 123") && matches!(f, egui::FontFamily::Name(n) if n.starts_with("orditex-preview-"))).collect();
+    assert!(cjk_samples.len() >= 5, "visible rows must each render a sample in their own preview font: {:?}", entries.iter().filter(|(t,_,_)| t.starts_with("永字") || t.starts_with("Aa Bb")).collect::<Vec<_>>());
+    assert!(entries.iter().any(|(t, f, _)| t == "Aa Bb Mm 123" && matches!(f, egui::FontFamily::Name(n) if n.starts_with("orditex-preview-"))), "first visible rows on this host are Latin-only faces and show the English sample instead of tofu");
     let mut names: Vec<_> = cjk_samples.iter().map(|(_, f, _)| format!("{f:?}")).collect(); names.sort(); names.dedup();
     assert_eq!(names.len(), cjk_samples.len(), "each row uses a distinct preview family: {names:?}");
     assert!(entries.iter().any(|(t, f, _)| t == &cjk_font_files_test_first() && matches!(f, egui::FontFamily::Name(n) if n.starts_with("orditex-preview-"))), "font name label itself is drawn with that row's font");

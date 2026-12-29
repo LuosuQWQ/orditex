@@ -260,7 +260,7 @@ pub fn system_font_files() -> Vec<(String, PathBuf)> {
 }
 
 /// 常见东亚/中日韩字体族判断（显示名或文件名）。无字体解析依赖，覆盖系统自带与常见开源 CJK 字体。
-fn is_cjk_font(label: &str, path: &std::path::Path) -> bool {
+pub fn is_cjk_font(label: &str, path: &std::path::Path) -> bool {
     let hay = format!("{} {}", label.to_lowercase(), path.file_name().and_then(|x| x.to_str()).unwrap_or("").to_lowercase());
     const KEYS: &[&str] = &["hanyi", "han yi", "qihei", "汉仪", "旗黑", "yahei", "雅黑", "simsun", "宋体", "nsimsun", "simhei", "黑体", "kaiti", "楷体", "fangsong", "仿宋", "dengxian", "等线", "jhenghei", "正黑", "mingliu", "细明体", "meiryo", "メイリオ", "yu gothic", "游ゴシック", "yu mincho", "游明朝", "ms gothic", "ms mincho", "msgothic", "msmincho", "malgun", "맑은", "batang", "gulim", "gungsuh", "noto sans cjk", "noto serif cjk", "source han", "思源", "pingfang", "苹方", "heiti", "songti", "hiragino", "wenquanyi", "sarasa", "lxgw", "霞鹜", "harmonyos", "鸿蒙", "华文", "方正", "stxihei", "stkaiti", "stheiti", "stsong", "stfangsong", "simsunb", "mingliub", "deng"];
     KEYS.iter().any(|k| hay.contains(k))

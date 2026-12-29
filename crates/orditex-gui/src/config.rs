@@ -184,13 +184,18 @@ pub struct Config {
     pub timeline_keep_recent: u32,
     /// 距上一个大版本（含手动快照）多少分钟后，下一次自动保存升级为自动大版本。
     pub timeline_major_minutes: u32,
-    /// 正文基础字重档位（400 常规 … 900 最粗），独立于 Markdown 的 `**粗体**` 叠加。
-    /// egui 没有 font_weight，编辑器用受控的合成加粗描画档位实现。
+    /// 正文基础字重（CSS 式数值 400 常规 … 900 最粗，可连续调节）。独立于 Markdown `**粗体**`。
+    /// egui 没有 font_weight，编辑器按这个数值连续计算合成加粗半径。
     pub font_weight: u16,
     /// 正文行距倍率：行高 = 字体行高 × 该系数。默认 1.66，与旧版一致。
     pub line_spacing: f32,
-    /// 正文基础字距（逻辑点，随缩放等比）。默认 0；独立于 Markdown 强调。
-    pub letter_spacing: f32,
+    /// 中文字距（逻辑点，随缩放等比）。只作用于汉字/全角标点，不扩散到英文单词。
+    #[serde(alias = "letter_spacing")]
+    pub cjk_letter_spacing: f32,
+    /// 英文（拉丁）字距：只作用于英文单词内部的字母之间，不改变中文。
+    pub latin_letter_spacing: f32,
+    /// 英文词距：在英文单词之间的空格上额外增加的宽度（逻辑点，随缩放等比）。中文没有词距概念，不受影响。
+    pub latin_word_spacing: f32,
     /// 界面语言：`zh` / `en`，空/认不出 = 中文（默认档，和旧行为一致）
     pub lang: String,
     /// 界面主题：`light` / `dark`，空 = 纸白（默认）。只管明暗档，不管四原色。
@@ -261,7 +266,9 @@ impl Default for Config {
             timeline_major_minutes: 5,
             font_weight: 400,
             line_spacing: 1.66,
-            letter_spacing: 0.0,
+            cjk_letter_spacing: 0.0,
+            latin_letter_spacing: 0.0,
+            latin_word_spacing: 0.0,
             lang: String::new(),
             theme: String::new(),
             theme_preset: String::new(),
@@ -381,6 +388,90 @@ impl Config {
         let mut v = ViewPrefs::default(); v.render_mode = c.render_mode.clone(); v.typewriter = c.typewriter; v.normalized()
     }
 
+    // ---- 分块 / 分页恢复默认：每个方法只碰自己那一组参数，不牵连别的页面。----
+
+    /// 外观页整页：主题明暗、预设选择、自定义四色、隐藏的内置预设。用户另存的预设属于数据，不删除。
+    pub fn reset_appearance_page(&mut self) {
+        let d = Self::default();
+        self.theme = d.theme;
+        self.theme_preset = d.theme_preset;
+        self.theme_custom = d.theme_custom;
+        self.theme_active_user = d.theme_active_user;
+        self.theme_hidden_presets = d.theme_hidden_presets;
+    }
+
+    /// 字体块：中英两个角色都交回「自动」挑选，各自存的文件路径清空。
+    pub fn reset_font_family_block(&mut self) {
+        self.font_cjk.clear();
+        self.font_latin.clear();
+    }
+
+    /// 正文排版块：字号、字重、行距、中文字距、英文字距、英文词距。
+    pub fn reset_typography_block(&mut self) {
+        let d = Self::default();
+        self.zoom = d.zoom;
+        self.font_weight = d.font_weight;
+        self.line_spacing = d.line_spacing;
+        self.cjk_letter_spacing = d.cjk_letter_spacing;
+        self.latin_letter_spacing = d.latin_letter_spacing;
+        self.latin_word_spacing = d.latin_word_spacing;
+    }
+
+    /// 字体与字号整页。
+    pub fn reset_fonts_page(&mut self) {
+        self.reset_font_family_block();
+        self.reset_typography_block();
+    }
+
+    /// 界面语言块。
+    pub fn reset_language_block(&mut self) {
+        self.lang = Self::default().lang;
+    }
+
+    /// 启动与欢迎页块：启动落点 + 欢迎页两张最近卡片。
+    pub fn reset_startup_block(&mut self) {
+        let d = Self::default();
+        self.show_welcome = d.show_welcome;
+        self.startup_mode = d.startup_mode;
+        self.show_recent_projects = d.show_recent_projects;
+        self.show_recent_files = d.show_recent_files;
+    }
+
+    /// 界面动效块。
+    pub fn reset_motion_block(&mut self) {
+        self.motion = Self::default().motion;
+    }
+
+    /// 语言与启动整页。
+    pub fn reset_language_page(&mut self) {
+        self.reset_language_block();
+        self.reset_startup_block();
+        self.reset_motion_block();
+    }
+
+    /// 会话与自动保存块。
+    pub fn reset_session_block(&mut self) {
+        let d = Self::default();
+        self.hot_exit = d.hot_exit;
+        self.autosave_secs = d.autosave_secs;
+    }
+
+    /// 快照时间轴块：开关、自动大版本间隔与清理策略。
+    pub fn reset_timeline_block(&mut self) {
+        let d = Self::default();
+        self.timeline_enabled = d.timeline_enabled;
+        self.timeline_max_mb = d.timeline_max_mb;
+        self.timeline_keep_days = d.timeline_keep_days;
+        self.timeline_keep_recent = d.timeline_keep_recent;
+        self.timeline_major_minutes = d.timeline_major_minutes;
+    }
+
+    /// 保存与恢复整页。
+    pub fn reset_save_page(&mut self) {
+        self.reset_session_block();
+        self.reset_timeline_block();
+    }
+
     pub fn sanitize(&mut self) {
         if let Some(v) = self.view_file.take() { self.view_file = Some(v.normalized()); }
         if let Some(v) = self.view_project.take() { self.view_project = Some(v.normalized()); }
@@ -424,15 +515,18 @@ impl Config {
             self.zoom = 1.0;
         }
         // 排版与时间轴：手改坏的配置回退到安全的默认档，不让异常值进入布局。
-        if !(400..=900).contains(&self.font_weight) || self.font_weight % 100 != 0 {
-            // Snap to the nearest supported hundred (451 -> 500, 949 -> 900), then clamp.
-            self.font_weight = ((self.font_weight.saturating_add(50)) / 100 * 100).clamp(400, 900);
-        }
+        // 字重和字号一样是连续数值，只钳制到可合成的 400..=900，不再吸附到整百档。
+        self.font_weight = self.font_weight.clamp(400, 900);
         if !self.line_spacing.is_finite() || !(0.8..=3.5).contains(&self.line_spacing) {
             self.line_spacing = if self.line_spacing.is_finite() && self.line_spacing > 0.0 { self.line_spacing.clamp(0.8, 3.5) } else { 1.66 };
         }
-        if !self.letter_spacing.is_finite() || !(-2.0..=16.0).contains(&self.letter_spacing) {
-            self.letter_spacing = if self.letter_spacing.is_finite() { self.letter_spacing.clamp(-2.0, 16.0) } else { 0.0 };
+        for v in [&mut self.cjk_letter_spacing, &mut self.latin_letter_spacing] {
+            if !v.is_finite() || !(-2.0..=16.0).contains(v) {
+                *v = if v.is_finite() { v.clamp(-2.0, 16.0) } else { 0.0 };
+            }
+        }
+        if !self.latin_word_spacing.is_finite() || !(-2.0..=24.0).contains(&self.latin_word_spacing) {
+            self.latin_word_spacing = if self.latin_word_spacing.is_finite() { self.latin_word_spacing.clamp(-2.0, 24.0) } else { 0.0 };
         }
         self.timeline_major_minutes = self.timeline_major_minutes.clamp(1, 1440);
         self.timeline_max_mb = self.timeline_max_mb.clamp(16, 8192);

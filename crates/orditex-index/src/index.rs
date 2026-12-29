@@ -378,24 +378,75 @@ impl Index {
             }
         };
         out.candidate_docs = candidates.len();
-        for id in candidates {
-            let Some(doc) = self.docs[id as usize].as_ref() else { continue };
-            out.docs_scanned += 1;
-            let found = matcher::find_all(&doc.text, &q.text, q.case_sensitive, q.whole_word);
-            if found.is_empty() {
-                continue;
+        // 两档并行，互不嵌套以免线程过度订阅：
+        // 1) 候选多、总字节大 → 文档分片并行（每篇内部用单线程逐字验证）；
+        // 2) 只有一篇很大的文档 → 走 matcher::find_all 的块级并行。
+        let total_bytes: usize = candidates.iter().filter_map(|&id| self.docs[id as usize].as_ref()).map(|d| d.text.len()).sum();
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
+        let parallel_docs = candidates.len() >= 2 && total_bytes >= 256 * 1024 && threads > 1;
+        if parallel_docs {
+            let workers = threads.min(candidates.len());
+            let chunk = candidates.len().div_ceil(workers);
+            let parts: Vec<(usize, Vec<crate::query::SearchHit>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers).filter_map(|t| {
+                    let start = t * chunk;
+                    let end = ((t + 1) * chunk).min(candidates.len());
+                    if start >= end { return None; }
+                    let slice = &candidates[start..end];
+                    let docs = &self.docs;
+                    let text = q.text.as_str();
+                    let (cs, ww) = (q.case_sensitive, q.whole_word);
+                    Some(scope.spawn(move || {
+                        let mut scanned = 0usize;
+                        let mut hits = Vec::new();
+                        for &id in slice {
+                            let Some(doc) = docs[id as usize].as_ref() else { continue };
+                            scanned += 1;
+                            let found = matcher::find_all_serial(&doc.text, text, cs, ww);
+                            if !found.is_empty() {
+                                hits.extend(matcher::hits_for_doc(&doc.path, &doc.text, &found));
+                            }
+                        }
+                        (scanned, hits)
+                    }))
+                }).collect();
+                handles.into_iter().map(|h| h.join().expect("search worker")).collect()
+            });
+            // 合并严格按候选文档原顺序：与逐篇扫描的命中顺序、截断位置完全一致。
+            'merge: for (scanned, hits) in parts {
+                out.docs_scanned += scanned;
+                let room = limit.saturating_sub(out.hits.len());
+                if hits.len() > room {
+                    out.hits.extend(hits.into_iter().take(room));
+                    out.truncated = true;
+                    break 'merge;
+                }
+                out.hits.extend(hits);
+                if out.hits.len() >= limit {
+                    out.truncated = true;
+                    break 'merge;
+                }
             }
-            let hits = matcher::hits_for_doc(&doc.path, &doc.text, &found);
-            let room = limit.saturating_sub(out.hits.len());
-            if hits.len() > room {
-                out.hits.extend(hits.into_iter().take(room));
-                out.truncated = true;
-                break;
-            }
-            out.hits.extend(hits);
-            if out.hits.len() >= limit {
-                out.truncated = true;
-                break;
+        } else {
+            for id in candidates {
+                let Some(doc) = self.docs[id as usize].as_ref() else { continue };
+                out.docs_scanned += 1;
+                let found = matcher::find_all(&doc.text, &q.text, q.case_sensitive, q.whole_word);
+                if found.is_empty() {
+                    continue;
+                }
+                let hits = matcher::hits_for_doc(&doc.path, &doc.text, &found);
+                let room = limit.saturating_sub(out.hits.len());
+                if hits.len() > room {
+                    out.hits.extend(hits.into_iter().take(room));
+                    out.truncated = true;
+                    break;
+                }
+                out.hits.extend(hits);
+                if out.hits.len() >= limit {
+                    out.truncated = true;
+                    break;
+                }
             }
         }
         out.elapsed_us = t0.elapsed().as_micros() as u64;

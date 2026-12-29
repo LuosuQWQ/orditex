@@ -219,11 +219,11 @@ fn ui_m01_prefs_geometry_stays_bounded_with_ultra_long_unicode_config_path() {
     let mut h=H::new_editing(); h.app.persist_to_disk=false; h.app.prefs_open=true;
     let _=frame_at(&mut h,1280.0,800.0); let _=frame_at(&mut h,1280.0,800.0); let out=frame_at(&mut h,1280.0,800.0);
     let ar=h.ctx.memory(|m|m.area_rect(egui::Id::new("prefs"))).expect("prefs area"); assert!(ar.width()<=820.5,"1280宽窗设置外框应≤820，不被路径撑成 {:?}",ar); assert!(ar.left()>=-0.5&&ar.right()<=1280.5,"外框在屏内 {:?}",ar);
-    let txt=texts_in(&out,ar).join("|"); for want in ["设置","保存","恢复默认"] { assert!(txt.contains(want),"宽窗设置关键控件「{want}」可见：{txt}"); }
+    let txt=texts_in(&out,ar).join("|"); for want in ["设置","保存","恢复本页默认"] { assert!(txt.contains(want),"宽窗设置关键控件「{want}」可见：{txt}"); }
     // 窄窗 640×420：Area 合法居中且不越界，保存/恢复默认仍可见。
     let mut h2=H::new_editing(); h2.app.persist_to_disk=false; h2.app.prefs_open=true; for _ in 0..4 { let _=frame_at(&mut h2,640.0,420.0); } let narrow=frame_at(&mut h2,640.0,420.0); let ar2=h2.ctx.memory(|m|m.area_rect(egui::Id::new("prefs"))).expect("narrow prefs area");
     assert!(ar2.left()>=-0.5 && ar2.right()<=640.5,"640×420 设置外框横向越界：{ar2:?}"); assert!(ar2.width()<=640.5,"窄窗设置外框宽应≤窗口：{ar2:?}"); assert!(ar2.top()>=-0.5 && ar2.bottom()<=420.5,"窄窗设置外框纵向越界：{ar2:?}");
-    let nt=texts_in(&narrow,ar2).join("|"); for want in ["设置","保存","恢复默认"] { assert!(nt.contains(want),"窄窗设置关键控件「{want}」可见：{nt}"); }
+    let nt=texts_in(&narrow,ar2).join("|"); for want in ["设置","保存","恢复本页默认"] { assert!(nt.contains(want),"窄窗设置关键控件「{want}」可见：{nt}"); }
 }
 
 // ============================================================ CARD-M01 卡片只在主窗激活文档；拆窗继续编辑器并吃自己的键入，不覆盖主窗 board 选中/热区

@@ -812,7 +812,7 @@ fn reset_button_restores_default_theme_runtime_and_config() {
     assert_eq!(Config::load().theme, "dark");
     // 点底栏「恢复默认」
     let out = h.idle();
-    let reset = text_rect(&out, "恢复默认").expect("底栏应画出恢复默认");
+    let reset = text_rect(&out, "恢复本页默认").expect("底栏应画出恢复本页默认");
     let _ = h.click_at(reset.center());
     let out = h.settle(8);
     // 运行时：回到默认蓝黑·浅色；纸墨等角色色回到默认；草稿重建为默认卡选中

@@ -39,23 +39,27 @@ fn anchors(first: u8, case_sensitive: bool) -> (u8, u8) {
     }
 }
 
-/// 在 `text` 里找出全部命中（允许重叠，升序）。
+/// 在 `text` 的字节区间 `[core_start, core_end)` 内找「起点」落在该区间的全部命中。
 ///
-/// - `case_sensitive = false` 时只折叠 **ASCII** 大小写；CJK 逐字节精确比较；
-/// - `whole_word = true` 时要求两侧都不紧邻词字符。
-pub fn find_all(text: &str, needle: &str, case_sensitive: bool, whole_word: bool) -> Vec<Match> {
+/// 分块并行时每块只负责起点在自己区间里的命中；匹配比较仍可越过区间末尾读取完整正文，
+/// 因此跨块边界的词不会漏，也不会被相邻块重复报告。
+fn find_all_range(text: &str, needle: &str, case_sensitive: bool, whole_word: bool, core_start: usize, core_end: usize) -> Vec<Match> {
     let hay = text.as_bytes();
     let ndl = needle.as_bytes();
     let mut out = Vec::new();
-    if ndl.is_empty() || hay.len() < ndl.len() {
+    if ndl.is_empty() || hay.len() < ndl.len() || core_start >= core_end {
         return out;
     }
     let (a1, a2) = anchors(ndl[0], case_sensitive);
-    let mut i = 0usize;
-    while i + ndl.len() <= hay.len() {
+    let mut i = core_start;
+    let core_end = core_end.min(hay.len());
+    while i < core_end && i + ndl.len() <= hay.len() {
         let rel = if a1 == a2 { memchr(a1, &hay[i..]) } else { memchr2(a1, a2, &hay[i..]) };
         let Some(rel) = rel else { break };
         let start = i + rel;
+        if start >= core_end {
+            break;
+        }
         let end = start + ndl.len();
         if end > hay.len() {
             break;
@@ -69,6 +73,68 @@ pub fn find_all(text: &str, needle: &str, case_sensitive: bool, whole_word: bool
             out.push(Match { start, end });
         }
         i = start + 1; // 逐字节推进 → 支持重叠命中（如 aaa 里搜 aa）
+    }
+    out
+}
+
+/// 单线程全量匹配（并行版本按块调用它；测试也用它做基准）。
+pub(crate) fn find_all_serial(text: &str, needle: &str, case_sensitive: bool, whole_word: bool) -> Vec<Match> {
+    let hay = text.as_bytes();
+    if needle.is_empty() || hay.len() < needle.len() {
+        return Vec::new();
+    }
+    find_all_range(text, needle, case_sensitive, whole_word, 0, hay.len())
+}
+
+/// 大正文按块并行的最小总字节数：小块文档开线程的调度成本高于扫描本身，仍走单线程。
+const PARALLEL_MIN_BYTES: usize = 256 * 1024;
+/// 每块至少处理这么多字节，避免小文档被切得过碎。
+const PARALLEL_BLOCK_BYTES: usize = 64 * 1024;
+/// 最多使用的工作线程数（与索引批量读取的上限一致，避免在超大核数机器上过度订阅）。
+const MAX_SEARCH_THREADS: usize = 16;
+
+/// 在 `text` 里找出全部命中（允许重叠，升序）。
+///
+/// - `case_sensitive = false` 时只折叠 **ASCII** 大小写；CJK 逐字节精确比较；
+/// - `whole_word = true` 时要求两侧都不紧邻词字符。
+/// - 大正文（≥256 KiB）按字符边界切成块，用 `std::thread::scope` 并行扫描；每块只收起点
+///   属于自己区间的命中，再按块序拼回，因此结果与单线程逐字节同序同值。
+pub fn find_all(text: &str, needle: &str, case_sensitive: bool, whole_word: bool) -> Vec<Match> {
+    let hay = text.as_bytes();
+    if needle.is_empty() || hay.len() < needle.len() {
+        return Vec::new();
+    }
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(MAX_SEARCH_THREADS);
+    if threads <= 1 || hay.len() < PARALLEL_MIN_BYTES {
+        return find_all_serial(text, needle, case_sensitive, whole_word);
+    }
+    let blocks = (hay.len() / PARALLEL_BLOCK_BYTES).clamp(1, threads);
+    if blocks <= 1 {
+        return find_all_serial(text, needle, case_sensitive, whole_word);
+    }
+    // 切点必须落在 UTF-8 字符边界；向后找到边界再夹紧，保持切点严格递增并覆盖到 len。
+    let mut cuts: Vec<usize> = Vec::with_capacity(blocks + 1);
+    cuts.push(0);
+    for k in 1..blocks {
+        let mut p = hay.len() * k / blocks;
+        while p < hay.len() && !text.is_char_boundary(p) {
+            p += 1;
+        }
+        if p > *cuts.last().unwrap() && p < hay.len() {
+            cuts.push(p);
+        }
+    }
+    cuts.push(hay.len());
+    let parts: Vec<Vec<Match>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = cuts.windows(2).map(|w| {
+            let (start, end) = (w[0], w[1]);
+            scope.spawn(move || find_all_range(text, needle, case_sensitive, whole_word, start, end))
+        }).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let mut out = Vec::new();
+    for mut part in parts {
+        out.append(&mut part);
     }
     out
 }
@@ -309,3 +375,56 @@ mod tests {
     }
 }
 
+
+
+#[cfg(test)]
+mod block_parallel_tests {
+    use super::*;
+
+    fn big_text() -> String {
+        // > 1 MiB mixed CJK/ASCII/emoji, includes the needle crossing block boundaries, overlaps and word pairs.
+        let mut s = String::new();
+        for i in 0..60_000u32 {
+            s.push_str(&format!("第{i}行 alpha 海风abcabc aaaa 边界词foo-bar 🌊浪 end 海风\n"));
+        }
+        s
+    }
+
+    #[test]
+    fn parallel_block_scan_matches_serial_exactly_for_case_word_overlap_and_boundaries() {
+        let text = big_text();
+        assert!(text.len() >= PARALLEL_MIN_BYTES * 2);
+        for (needle, cs, ww) in [("海风", true, false), ("abc", true, false), ("aaa", true, false), ("fo", true, false), ("foo", true, true), ("ALPHA", false, true), ("end", true, true), ("🌊浪", true, false), ("不存在", true, false)] {
+            let serial = find_all_serial(&text, needle, cs, ww);
+            let parallel = find_all(&text, needle, cs, ww);
+            assert_eq!(parallel, serial, "needle {needle:?} cs={cs} ww={ww}");
+            assert_eq!(matches_any(&text, needle, cs, ww), !serial.is_empty());
+        }
+    }
+
+    #[test]
+    fn large_document_parallel_scan_is_actually_faster_and_still_sorted() {
+        let text = big_text();
+        assert!(find_all(&text, "海风", true, false).windows(2).all(|w| w[0].start < w[1].start));
+        if std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) >= 2 {
+            let t0 = std::time::Instant::now();
+            let a = find_all_serial(&text, "边界", true, false);
+            let serial = t0.elapsed();
+            let t1 = std::time::Instant::now();
+            let b = find_all(&text, "边界", true, false);
+            let parallel = t1.elapsed();
+            assert_eq!(a, b);
+            let t2 = std::time::Instant::now();
+            let a2 = find_all_serial(&text, "alpha", true, false);
+            let serial2 = t2.elapsed();
+            let t3 = std::time::Instant::now();
+            let b2 = find_all(&text, "alpha", true, false);
+            let parallel2 = t3.elapsed();
+            assert_eq!(a2, b2);
+            eprintln!("parallel block scan: serial={serial:?} parallel={parallel:?}; alpha serial={serial2:?} parallel={parallel2:?}");
+            // On a multi-core machine the 4 MiB scan is CPU-bound and the block pool must pay for its
+            // spawn cost many times over. Keep a loose bound to avoid flaking on loaded CI.
+            assert!(parallel2 < serial2, "parallel block scan should beat serial on a multi-core host: serial={serial2:?} parallel={parallel2:?}");
+        }
+    }
+}

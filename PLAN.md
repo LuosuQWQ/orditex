@@ -78,3 +78,16 @@
 - **排版**：基础字重六档合成加粗、行距、字距实时作用于编辑器常规/硬切/大文件路径与页内预览；Markdown 粗体叠加在基础字重上；行号与正文按同一字形基线对齐。字体页中英角色共享可选库，键入即筛。
 - **验证**：`cargo test -q --workspace --offline --no-fail-fast` → 143 个测试结果汇总 **1702 passed / 0 failed / 40 ignored**，日志 `work/verify/testrun-20261229-workspace.log`。新增 `f51_typography_timeline.rs` 6 条无头验收；store 快照迁移/回溯/损坏测试与 core blocks 测试通过。
 - **构建**：`cargo build --release -p orditex-gui -p orditex-cli --offline` 成功；`target/release/orditex.exe` 8,320,512 B SHA-256 `4297AF4F645F72397E6647470DF98A6FD9FEBF292CB875A7809833EC4E42FD6D`；`orditex-cli.exe` 3,089,408 B SHA-256 `A26B39173E5EA1C279DA50EF771333AF9335F09662A450710B96B70FC225DBC4`。正式 Release 仍是 v0.1.2；本轮未改版本号、未打 tag、未覆盖 `out` 正式包（发布待确认）。详录见 `NOTES/2026-12-29-时间轴统一与排版.md`。
+
+## 2026-12-29 · 第二轮：量化字重、中英间距分离、设置分块与并行查找
+
+- **字重连续数值化**：`font_weight` 400–900 整数连续可调（默认 400），首选项改为数值滑杆；`Typography` 在六档锚点间线性插值合成半径，中间值不再吸附整百。Markdown 粗体仍在其上叠加。
+- **字距/词距按语言分离**：新增 `cjk_letter_spacing`（旧 `letter_spacing` serde 别名迁移）、`latin_letter_spacing`、`latin_word_spacing`。编辑器按脚本分类拆 LayoutJob 段：汉字/全角只吃中文字距；英文单词内部只吃英文字距；英文词间空格用 `[空格, U+200B]` 独立段只吃词距（零宽哨兵仅渲染层，源稿/复制不变）。绘制、逐字测量换行、光标/选区/查找命中/上下行/大文件与硬切路径同源；预览框复用同一 `layout_plain_text`。
+- **字体下拉**：单击仅开列表并显示「双击输入」提示；**双击字段**进入输入筛选态，键入/粘贴/Backspace 实时过滤，Enter 采用。引入 `pinyin 0.11`（仅 plain 特性）：中文标签支持无声调全拼与拼音首字母，查询忽略空格/撇号，并为 Microsoft YaHei / SimSun / Source Han / Noto SC / Hanyi QiHei 等英文族名补常见拼音别名。纯拉丁字体在共享库预览中显示英文样例，不再显示缺字方框。中文与英文角色仍共用 `selectable_font_files()`。
+- **首选项分块与默认**：`prefs_block` 圆角卡片（surface_2 + line_soft + RADIUS_CARD）用于字体页（字体 / 正文排版）、语言页（界面语言 / 启动与欢迎页 / 界面动效）、保存页（会话与自动保存 / 快照时间轴 · 仅工程）。每卡右上「默认」只复位本块；底栏「恢复默认」改为「恢复本页默认」（English: Reset page），只复位当前页全部参数并同步运行时（zoom/theme/motion/hot_exit）。移除全局一键清空式底栏复位；外观页只复位主题字段，不删除用户自存预设。
+- **说明收敛与问号气泡**：时间轴的间隔/保护/清理长段落从界面移除，改入标题尾圆圈 `?` 的说明气泡；字重、英文字距、英文词距也各有 `?`。帮助按钮 22×22 圆圈六态（hover/pressed 淡墨、focus accent_wash+accent+focus bar、open accent_sel、TICK 动效、a11y「…说明」）；气泡与设置同纸面/圆角/描边/浮层阴影，QUICK 淡入+落位；点外/Esc 只关气泡，再 Esc 才关设置；中英文案分开。
+- **并行查找**：`orditex-index::matcher::find_all` 对 ≥256 KiB 正文按 UTF-8 字符边界切块（每块≥64 KiB，最多16线程），每块只收起点属于自己区间的命中，跨块词由完整正文边界判断保证不漏不重，结果按块序合并与单线程逐元素一致。`Index::search` 对多候选、总字节≥256 KiB 的工程搜索按文档分片并行（内部单线程，避免嵌套过订阅），按候选原序合并与截断；单篇大文档走块级并行。索引批量读盘 `read_many` 原本已有线程池。替换写回仍保持逐文件原子提交/回滚顺序，不并行破坏事务性。
+- **验证**：全量 `cargo test -q --workspace --offline --no-fail-fast` exit 0，143 测试结果合计 **1708 passed / 0 failed / 40 ignored**（日志 `work/verify/testrun-20261229-r2-workspace.log`）；`scripts/check-invariants.ps1` 全部通过（`work/verify/invariants-20261229-r2.log`）。f51 新增/更新覆盖：三套间距独立与词距哨兵、437/451/600 连续字重、serde 旧键迁移与清洗、双击才筛选、全拼 huawen 与首字母 hyqh 实机字体列表、分块默认互不牵连、页默认、气泡点外/Esc/英文、时间轴回归仍绿。matcher 实测（debug，本机多核）：`边界` 23.2ms→3.85ms，`alpha` 48.3ms→6.16ms；第二次 21.2→3.56ms、45.3→10.9ms。
+- **构建**：release 重建成功，`orditex.exe` 8,576,000 B SHA-256 `8C391D6B3716BEE168BA98762072B352C27EA77BE26FEB7A62EDE842EA1505AC`；`orditex-cli.exe` 3,097,088 B SHA-256 `4A944AEF1CA15AE0CCC020E8B22538E6C34229CD5922DE26C9001666D2E8BFC0`。版本号仍 0.1.2，未打 tag/未覆盖正式发布包。
+- **边界**：字重仍是合成描边且只支持 400–900（更细需真实 Light 字体面）；英文词距是「在原有空格宽度上额外增减 pt」，负值过大会受实际空格宽度限制；拼音取常用读音+常见别名，生僻多音字可能需改输汉字/文件名；并行阈值以下的小文档维持单线程以避免调度成本。
+- 交付包：``out/orditex-1f221a1-win64.zip` 5,799,913 B，SHA-256 `CAB96352B45E120AF7E3684393C1ABC17F63546716E6BFEF0A82B5098E2BE8FA`（只含两个 exe）。

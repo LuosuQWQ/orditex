@@ -312,7 +312,7 @@ fn letter_spacing_is_applied_to_drawn_runs_and_to_wrapping() {
     let text = "甲乙丙丁戊己庚辛壬癸".repeat(18); // 180 CJK glyphs, one long logical line
     let mut h = H::new(900.0, 720.0, &text);
     h.app.wrap = true;
-    h.app.config.letter_spacing = 0.0;
+    h.app.config.cjk_letter_spacing = 0.0;
     let out = h.settle(3);
     let rect = h.app.last_editor_rect;
     let rows = |out: &FullOutput| -> Vec<PaintedText> {
@@ -336,7 +336,7 @@ fn letter_spacing_is_applied_to_drawn_runs_and_to_wrapping() {
         narrow.iter().all(|p| p.spacing.abs() < 0.01),
         "default letter spacing is zero"
     );
-    h.app.config.letter_spacing = 4.0;
+    h.app.config.cjk_letter_spacing = 4.0;
     let out = h.settle(3);
     let wide = rows(&out);
     assert!(
@@ -363,7 +363,7 @@ fn letter_spacing_is_applied_to_drawn_runs_and_to_wrapping() {
         "no text lost or duplicated across wrapped rows"
     );
     // Fixed (unwrapped) mode keeps one row but still draws with the tracking.
-    h.app.config.letter_spacing = 1.5;
+    h.app.config.cjk_letter_spacing = 1.5;
     h.app.wrap = false;
     let out = h.settle(3);
     let one = rows(&out);
@@ -431,15 +431,20 @@ fn base_weight_and_markdown_bold_stack_as_synthetic_passes() {
         spread(&plain9),
         spread(&strong9)
     );
-    // Mid weight sits strictly between regular and heaviest: real intermediate levels, not a boolean.
+    // Weight is a continuous number like font size: arbitrary values such as 437 / 451 are not snapped
+    // to hundreds and produce monotonically different synthetic radii.
+    h.app.config.font_weight = 437;
+    let out = h.settle(3);
+    let w437 = spread(&copies(&out, "普通文字"));
+    h.app.config.font_weight = 451;
+    let out = h.settle(3);
+    let w451 = spread(&copies(&out, "普通文字"));
     h.app.config.font_weight = 600;
-    let out = h.settle(2);
-    let mid = copies(&out, "普通文字");
-    assert!(
-        spread(&mid) > 0.05 && spread(&mid) < spread(&plain9),
-        "weight 600 between 400 and 900: {}",
-        spread(&mid)
-    );
+    let out = h.settle(3);
+    let w600 = spread(&copies(&out, "普通文字"));
+    assert!(w437 > 0.02 && w437 < w451, "437 must be lighter than 451: {w437} vs {w451}");
+    assert!(w451 < w600 && w600 < spread(&plain9), "continuous order 451 < 600 < 900: {w451}, {w600}, {}", spread(&plain9));
+    assert_eq!(h.app.config.font_weight, 600, "arbitrary intermediate weights stay stored as typed, not snapped");
 }
 
 #[test]
@@ -447,24 +452,33 @@ fn typography_config_sanitizes_hostile_values() {
     let mut c = orditex_gui::config::Config::default();
     c.font_weight = 451;
     c.line_spacing = f32::NAN;
-    c.letter_spacing = 999.0;
+    c.cjk_letter_spacing = 999.0;
+    c.latin_letter_spacing = -99.0;
+    c.latin_word_spacing = 100.0;
     c.timeline_major_minutes = 0;
     c.timeline_keep_recent = 0;
     c.sanitize();
-    assert_eq!(c.font_weight, 500, "rounded to a supported hundred");
-    assert!(
-        (c.line_spacing - 1.66).abs() < 1e-6,
-        "NaN falls back to default"
-    );
-    assert_eq!(c.letter_spacing, 16.0, "absurd spacing clamped");
+    assert_eq!(c.font_weight, 451, "measurable weight stays as entered");
+    assert!((c.line_spacing - 1.66).abs() < 1e-6, "NaN falls back to default");
+    assert_eq!(c.cjk_letter_spacing, 16.0, "absurd CJK spacing clamped");
+    assert_eq!(c.latin_letter_spacing, -2.0, "Latin spacing clamped separately");
+    assert_eq!(c.latin_word_spacing, 24.0, "word spacing clamped separately");
     assert_eq!(c.timeline_major_minutes, 1);
     assert_eq!(c.timeline_keep_recent, 1);
     c.font_weight = 50;
     c.sanitize();
     assert_eq!(c.font_weight, 400);
+    c.font_weight = 999;
+    c.sanitize();
+    assert_eq!(c.font_weight, 900);
     c.line_spacing = 100.0;
     c.sanitize();
     assert!((c.line_spacing - 3.5).abs() < 1e-6);
+    // Old single global letter_spacing key migrates into the CJK tracking field.
+    let old: orditex_gui::config::Config = serde_json::from_str(r#"{"letter_spacing":2.5}"#).unwrap();
+    assert_eq!(old.cjk_letter_spacing, 2.5);
+    assert_eq!(old.latin_letter_spacing, 0.0);
+    assert_eq!(old.latin_word_spacing, 0.0);
 }
 
 // ============================================================ timeline UI
@@ -731,63 +745,360 @@ fn timeline_window_shows_three_panes_diff_and_confirms_overwrite_restore_delete(
     let _ = std::fs::remove_dir_all(&root);
 }
 
+fn section_spacings(p: &PaintedText) -> Vec<(String, f32)> {
+    p.galley
+        .job
+        .sections
+        .iter()
+        .map(|sec| (p.galley.job.text[sec.byte_range.clone()].to_string(), sec.format.extra_letter_spacing))
+        .collect()
+}
+
+#[test]
+fn cjk_and_latin_tracking_are_independent_and_word_spacing_only_moves_english_spaces() {
+    let text = "中文测试 English words here 中文继续\n";
+    let mut h = H::new(1100.0, WIN_H, text);
+    h.app.wrap = false;
+    h.app.config.cjk_letter_spacing = 0.0;
+    h.app.config.latin_letter_spacing = 0.0;
+    h.app.config.latin_word_spacing = 0.0;
+    let out = h.settle(3);
+    let rect = h.app.last_editor_rect;
+    let row = |out: &FullOutput| -> PaintedText {
+        collect_text(out)
+            .into_iter()
+            .find(|p| p.rect().intersects(rect) && p.text.starts_with("中文测试") && p.font_size > 13.0 && p.font_size < 17.0)
+            .expect("mixed body row")
+    };
+    let base = row(&out);
+    assert_eq!(base.text, "中文测试 English words here 中文继续", "default draws the original text with no synthetic glyphs");
+    let w0 = base.size.x;
+
+    // 1) Chinese tracking only: only Han/full-width sections receive spacing; English letters and spaces stay 0.
+    h.app.config.cjk_letter_spacing = 4.0;
+    let out = h.settle(3);
+    let cjk = row(&out);
+    let wc = cjk.size.x;
+    assert!(wc > w0 + 20.0, "CJK tracking widens the Han sections (6 gaps x 4pt): {w0} -> {wc}");
+    let secs = section_spacings(&cjk);
+    assert!(secs.iter().filter(|(t, _)| t.contains('中') || t.contains('文')).all(|(_, sp)| (*sp - 4.0).abs() < 0.01), "Han runs use CJK tracking: {secs:?}");
+    for (t, sp) in &secs {
+        if t.chars().any(|c| c.is_ascii_alphanumeric()) {
+            assert!(sp.abs() < 0.01, "ASCII letters in {t:?} must NOT be spread by CJK tracking (got {sp})");
+        }
+        if t.chars().all(|c| c == ' ' || c == '\u{200B}') {
+            assert!(sp.abs() < 0.01, "spaces stay untouched by CJK tracking: {secs:?}");
+        }
+    }
+    // English word widths are identical to baseline: measure the painted English run in isolation.
+    let mut h_en = H::new(1100.0, WIN_H, "English words here\n");
+    h_en.app.config.cjk_letter_spacing = 0.0;
+    let out_en0 = h_en.settle(3);
+    let rect_en = h_en.app.last_editor_rect;
+    let en0 = collect_text(&out_en0).into_iter().find(|p| p.rect().intersects(rect_en) && p.text == "English words here").unwrap().size.x;
+    h_en.app.config.cjk_letter_spacing = 8.0;
+    let out_en1 = h_en.settle(3);
+    let en1 = collect_text(&out_en1).into_iter().find(|p| p.rect().intersects(rect_en) && p.text == "English words here").unwrap().size.x;
+    assert!((en1 - en0).abs() < 0.01, "changing Chinese tracking must not change pure-English layout: {en0} -> {en1}");
+
+    // 2) Latin tracking only: English letters inside words spread; Han sections and spaces stay 0.
+    h.app.config.cjk_letter_spacing = 0.0;
+    h.app.config.latin_letter_spacing = 2.0;
+    let out = h.settle(3);
+    let lat = row(&out);
+    assert!(lat.size.x > w0 + 20.0, "Latin tracking widens English words (13 inner gaps x 2pt): {w0} -> {}", lat.size.x);
+    let secs = section_spacings(&lat);
+    for (t, sp) in &secs {
+        if t.chars().any(|c| c.is_ascii_alphanumeric()) {
+            assert!((sp - 2.0).abs() < 0.01, "English word run {t:?} uses Latin tracking, got {sp}");
+        } else if t.chars().any(|c| is_cjk_test(c)) {
+            assert!(sp.abs() < 0.01, "Han run {t:?} must NOT be spread by Latin tracking (got {sp})");
+        }
+    }
+    // Pure Chinese width unchanged by Latin tracking.
+    let mut h_zh = H::new(1100.0, WIN_H, "中文测试继续排版\n");
+    let out_z0 = h_zh.settle(3);
+    let rect_z = h_zh.app.last_editor_rect;
+    let z0 = collect_text(&out_z0).into_iter().find(|p| p.rect().intersects(rect_z) && p.text == "中文测试继续排版").unwrap().size.x;
+    h_zh.app.config.latin_letter_spacing = 8.0;
+    let out_z1 = h_zh.settle(3);
+    let z1 = collect_text(&out_z1).into_iter().find(|p| p.rect().intersects(rect_z) && p.text == "中文测试继续排版").unwrap().size.x;
+    assert!((z1 - z0).abs() < 0.01, "changing Latin tracking must not move Chinese text: {z0} -> {z1}");
+
+    // 3) Word spacing only: spaces get a zero-width sentinel + spacing; letters keep ZERO tracking and do not split.
+    h.app.config.latin_letter_spacing = 0.0;
+    h.app.config.latin_word_spacing = 6.0;
+    let out = h.settle(3);
+    let word = row(&out);
+    let ww = word.size.x;
+    assert!(ww > w0 + 20.0, "word spacing widens the four English word gaps: {w0} -> {ww}");
+    assert!(ww < w0 + 30.0, "only the 4 spaces grow (4 x 6pt expected): {w0} -> {ww}");
+    assert_eq!(word.text.matches('\u{200B}').count(), 4, "one zero-width sentinel per word gap, only when word spacing is non-zero: {:?}", word.text);
+    let secs = section_spacings(&word);
+    let mut gaps = 0;
+    for (t, sp) in &secs {
+        if t == " \u{200B}" {
+            gaps += 1;
+            assert!((sp - 6.0).abs() < 0.01, "word gap uses word spacing only: {sp}");
+        } else if t.chars().any(|c| c.is_ascii_alphanumeric()) {
+            assert!(sp.abs() < 0.01, "word spacing must not add tracking inside {t:?}: {sp}");
+        }
+    }
+    assert_eq!(gaps, 4, "four word-gap sections");
+    // Word-spacing does not touch Chinese-only width either.
+    let mut h_z = H::new(1100.0, WIN_H, "中文测试继续排版\n");
+    let o0 = h_z.settle(3);
+    let w_z0 = collect_text(&o0).into_iter().find(|p| p.rect().intersects(h_z.app.last_editor_rect) && p.text == "中文测试继续排版").unwrap().size.x;
+    h_z.app.config.latin_word_spacing = 16.0;
+    let o1 = h_z.settle(3);
+    let w_z1 = collect_text(&o1).into_iter().find(|p| p.rect().intersects(h_z.app.last_editor_rect) && p.text == "中文测试继续排版").unwrap().size.x;
+    assert!((w_z1 - w_z0).abs() < 0.01, "word spacing is an English-only concept: {w_z0} -> {w_z1}");
+    // Zero resets to exact original layout/text again.
+    h.app.config.latin_word_spacing = 0.0;
+    let out = h.settle(3);
+    let reset = row(&out);
+    assert_eq!(reset.text, base.text);
+    assert!((reset.size.x - w0).abs() < 0.01, "zero word spacing restores exact width");
+}
+fn is_cjk_test(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x9FFF | 0xF900..=0xFAFF)
+}
+
 #[test]
 fn font_dropdown_filters_by_typed_query_and_enter_selects_the_match() {
     let mut h = H::new(1280.0, 900.0, "正文预览\n");
     h.app.prefs_open = true;
-    h.ctx
-        .data_mut(|d| d.insert_temp(egui::Id::new("f43_prefs_page"), 1u8));
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("f43_prefs_page"), 1u8));
     let out = h.settle(8);
     let txt = all_text(&out);
-    assert!(
-        txt.contains("字体与字号")
-            && txt.contains("基础字重")
-            && txt.contains("行距")
-            && txt.contains("字距"),
-        "typography controls not rendered:\n{txt}"
-    );
-    for label in ["常规", "中等", "半粗", "粗", "很粗", "特粗"] {
-        assert!(txt.contains(label), "weight label {label} missing");
+    for want in ["字体与字号", "字体", "正文排版", "中文字体", "英文字体", "正文字号", "基础字重", "行距", "中文字距", "英文字距", "英文词距", "默认"] {
+        assert!(txt.contains(want), "typography controls missing {want}:\n{txt}");
     }
-    let anchor = h
-        .ctx
-        .read_response(egui::Id::new(("font_select", "font_cjk")))
-        .expect("CJK font control")
-        .rect;
+    for gone in ["常规", "特粗", "半粗"] { assert!(!txt.contains(gone), "weight should be a numeric slider, not named presets: {gone}"); }
+    let anchor = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).expect("CJK font control").rect;
+    // Single click only opens the list. Typing at this stage must NOT filter (the user asked for double-click to type).
     h.click(anchor.center());
-    assert!(
-        h.ctx
-            .data(|d| d.get_temp::<String>(egui::Id::new("orditex_timeline_ui_v2")))
-            .is_none(),
-        "sanity: timeline state separate"
-    );
-    h.frame(vec![Event::Text("hanyi".into())]);
     let out = h.settle(3);
     let txt = all_text(&out);
-    assert!(
-        txt.contains("hanyi▏") || txt.contains("hanyi"),
-        "typed filter query should be visible in the control:\n{txt}"
-    );
-    assert!(
-        txt.contains("HanYiQiHei") || txt.contains("汉仪旗黑"),
-        "filtered rows should contain the Hanyi family:\n{txt}"
-    );
-    assert!(
-        !txt.contains("Bahnhof") && !txt.contains("Bookshelf"),
-        "non-matching fonts hidden while filtering"
-    );
+    assert!(txt.contains("双击输入"), "opened dropdown should hint the double-click input affordance:\n{txt}");
+    h.frame(vec![Event::Text("zzzz".into())]);
+    let out = h.settle(2);
+    let txt = all_text(&out);
+    assert!(!txt.contains("zzzz"), "single-open list ignores typing until the field is double-clicked:\n{txt}");
+    assert!(txt.contains("Arial"), "full list is still shown:\n{txt}");
+    drop(h);
+
+    // Fresh session: double-click the field → it becomes a filter input and keeps the dropdown open.
+    let mut h = H::new(1280.0, 900.0, "正文预览\n");
+    h.app.prefs_open = true;
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("f43_prefs_page"), 1u8));
+    let _ = h.settle(8);
+    let anchor = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).expect("CJK font control").rect;
+    h.click(anchor.center());
+    h.click(anchor.center());
+    let out = h.settle(3);
+    let txt = all_text(&out);
+    assert!(txt.contains("输入字体名或拼音"), "double-click should enter filter mode with a visible input placeholder:\n{txt}");
+    // Pinyin full spelling WITHOUT tones filters Chinese-named fonts (华文... → huawen...).
+    h.frame(vec![Event::Text("huawen".into())]);
+    let out = h.settle(3);
+    let txt = all_text(&out);
+    assert!(txt.contains("huawen▏"), "typed pinyin appears in the filter field:\n{txt}");
+    assert!(txt.contains("华文中宋") && txt.contains("华文楷体"), "pinyin 'huawen' should surface Chinese-named fonts:\n{txt}");
+    assert!(!txt.contains("Arial") && !txt.contains("Bookshelf"), "non-matching rows are hidden:\n{txt}");
     h.tap(Key::Enter);
     let _ = h.settle(3);
-    let picked = h.app.config.font_cjk.to_lowercase();
-    assert!(
-        picked.contains("hanyi") || picked.contains("qihei"),
-        "Enter chooses the filtered Hanyi option, got {picked}"
-    );
-    // Live typography controls update config + real editor rows (weight button, line-spacing slider keys).
+    let picked = h.app.config.font_cjk.clone();
+    let chosen = orditex_gui::fonts::selectable_font_files().into_iter().find(|(_, p)| p.to_string_lossy() == picked).map(|(n, _)| n).unwrap_or_default();
+    assert!(chosen.contains("华文"), "Enter adopts the filtered Chinese-named font, got {chosen:?} ({picked})");
+    // Case file name is still available for the Latin role; pinyin filter also works for Latin role via shared library.
     let out = h.settle(2);
-    let heavy = text_rect(&out, "特粗").expect("heavy weight button");
-    h.click(heavy.center());
-    let _ = h.settle(2);
-    assert_eq!(h.app.config.font_weight, 900);
+    assert!(all_text(&out).contains("华文"), "selected friendly name is shown");
     let _ = std::fs::remove_dir_all(work_root("font-filter"));
+    drop(h);
+    // Fresh session for pinyin INITIALS: h y q h → 汉仪旗黑; Backspace edits the query; Esc closes only the dropdown.
+    let mut h = H::new(1280.0, 900.0, "正文预览\n");
+    h.app.prefs_open = true;
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("f43_prefs_page"), 1u8));
+    let _ = h.settle(8);
+    let anchor = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).expect("CJK font control again").rect;
+    h.click(anchor.center());
+    h.click(anchor.center());
+    let _ = h.settle(2);
+    h.frame(vec![Event::Text("hyqh".into())]);
+    let out = h.settle(3);
+    let txt = all_text(&out);
+    assert!(txt.contains("hyqh▏"), "pinyin initials appear in the filter field:\n{txt}");
+    assert!(txt.contains("汉仪旗黑") || txt.contains("HanYiQiHei"), "pinyin initials 'hyqh' should find 汉仪旗黑:\n{txt}");
+    assert!(!txt.contains("华文中宋") && !txt.contains("Arial"), "non-matching rows hidden for initials query:\n{txt}");
+    // Backspace removes the last initial and still filters (hyq → 汉仪旗黑 remains a prefix match).
+    let bs_down = Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let bs_up = Event::Key { key: Key::Backspace, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE };
+    h.frame(vec![bs_down, bs_up]);
+    let out = h.settle(3);
+    let txt = all_text(&out);
+    assert!(txt.contains("hyq▏"), "Backspace edits the filter query:\n{txt}");
+    h.tap(Key::Escape);
+    let _ = h.settle(2);
+    assert!(h.app.prefs_open, "Esc closes only the font dropdown, not Preferences");
+    let _ = std::fs::remove_dir_all(work_root("font-filter"));
+}
+
+// ============================================================ preferences: blocks, scoped defaults, help bubbles
+
+fn open_prefs_at(h: &mut H, page: u8) -> FullOutput {
+    h.app.prefs_open = true;
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::new("f43_prefs_page"), page));
+    h.settle(10)
+}
+
+#[test]
+fn block_defaults_restore_only_their_block_or_current_page() {
+    let mut h = H::new(1280.0, 950.0, "正文预览\n");
+    let valid_font = orditex_gui::fonts::selectable_font_files().into_iter().next().map(|(_, p)| p.to_string_lossy().into_owned()).unwrap_or_default();
+    {
+        let c = &mut h.app.config;
+        c.font_cjk = valid_font.clone();
+        c.font_latin = valid_font.clone();
+        c.zoom = 1.4; c.font_weight = 650; c.line_spacing = 2.06;
+        c.cjk_letter_spacing = 2.0; c.latin_letter_spacing = 1.5; c.latin_word_spacing = 4.0;
+        c.timeline_major_minutes = 42; c.theme_preset = "qingci".into();
+    }
+    h.app.zoom = 1.4;
+    let out = open_prefs_at(&mut h, 1);
+    let txt = all_text(&out);
+    for want in ["字体", "正文排版", "默认"] { assert!(txt.contains(want), "fonts page blocks missing {want}:\n{txt}"); }
+    // --- block: fonts-family → only font choices reset
+    let r = h.ctx.read_response(egui::Id::new(("prefs_block_default", "fonts-family"))).expect("fonts-family default button").rect;
+    h.click(r.center());
+    let _ = h.settle(3);
+    let c = &h.app.config;
+    assert!(c.font_cjk.is_empty() && c.font_latin.is_empty(), "font block default returns both roles to Auto");
+    assert_eq!((c.zoom, c.font_weight, c.line_spacing, c.cjk_letter_spacing, c.latin_letter_spacing, c.latin_word_spacing), (1.4, 650, 2.06, 2.0, 1.5, 4.0), "font-family default must not touch typography");
+    assert_eq!((c.timeline_major_minutes, c.theme_preset.as_str()), (42, "qingci"), "nor other pages");
+    // --- block: fonts-typography → only typography reset; font family untouched
+    h.app.config.font_cjk = valid_font.clone();
+    let _ = h.settle(2);
+    let r = h.ctx.read_response(egui::Id::new(("prefs_block_default", "fonts-typography"))).expect("typography default button").rect;
+    h.click(r.center());
+    let _ = h.settle(3);
+    let c = &h.app.config;
+    assert_eq!((c.zoom, c.font_weight, c.line_spacing, c.cjk_letter_spacing, c.latin_letter_spacing, c.latin_word_spacing), (1.0, 400, 1.66, 0.0, 0.0, 0.0), "typography block default resets size/weight/spacings");
+    assert!((h.app.zoom - 1.0).abs() < 1e-6, "runtime zoom follows");
+    assert_eq!(c.font_cjk, valid_font, "typography default leaves chosen font family alone");
+    assert_eq!(c.timeline_major_minutes, 42);
+    // --- page default (footer) → all fonts-page parameters reset; unrelated pages untouched
+    {
+        let c = &mut h.app.config;
+        c.font_cjk = valid_font.clone(); c.font_latin = valid_font.clone(); c.zoom = 1.7; c.font_weight = 777; c.line_spacing = 2.3; c.cjk_letter_spacing = 3.0; c.latin_letter_spacing = 2.0; c.latin_word_spacing = 5.0;
+    }
+    h.app.zoom = 1.7;
+    let out = h.settle(3);
+    let reset = text_rect(&out, "恢复本页默认").expect("page default in footer");
+    h.click(reset.center());
+    let _ = h.settle(4);
+    let c = &h.app.config;
+    assert!(c.font_cjk.is_empty() && c.font_latin.is_empty());
+    assert_eq!((c.zoom, c.font_weight, c.line_spacing, c.cjk_letter_spacing, c.latin_letter_spacing, c.latin_word_spacing), (1.0, 400, 1.66, 0.0, 0.0, 0.0));
+    assert_eq!((c.timeline_major_minutes, c.theme_preset.as_str()), (42, "qingci"), "page default only resets the current page");
+    drop(h);
+
+    // ---- Saving & recovery page: session block / timeline block / whole page
+    let mut h = H::new(1280.0, 950.0, "正文预览\n");
+    {
+        let c = &mut h.app.config;
+        c.hot_exit = orditex_gui::config::HotExit::Off; c.autosave_secs = 120;
+        c.timeline_enabled = false; c.timeline_max_mb = 64; c.timeline_keep_days = 7; c.timeline_keep_recent = 8; c.timeline_major_minutes = 42;
+        c.font_weight = 777; c.cjk_letter_spacing = 3.0;
+    }
+    h.app.hot_exit = false;
+    let out = open_prefs_at(&mut h, 3);
+    let txt = all_text(&out);
+    for want in ["会话与自动保存", "快照时间轴 · 仅工程", "恢复本页默认", "默认", "关闭时", "自动保存"] { assert!(txt.contains(want), "save page missing {want}:\n{txt}"); }
+    for gone in ["期间的每次实际保存记为内部修订点", "手动快照永久保护，不参与自动清理", "恢复入口：编辑 → 建立快照"] { assert!(!txt.contains(gone), "long timeline explanation should live in the help bubble, not on the page: {gone}"); }
+    // timeline block default
+    let r = h.ctx.read_response(egui::Id::new(("prefs_block_default", "save-timeline"))).expect("timeline default button").rect;
+    h.click(r.center());
+    let _ = h.settle(3);
+    let c = &h.app.config;
+    assert!(c.timeline_enabled && c.timeline_max_mb == 256 && c.timeline_keep_days == 30 && c.timeline_keep_recent == 24 && c.timeline_major_minutes == 5, "timeline block defaults restored: {c:?}");
+    assert!(c.hot_exit == orditex_gui::config::HotExit::Off && c.autosave_secs == 120 && !h.app.hot_exit, "session block untouched by timeline default");
+    assert_eq!((c.font_weight, c.cjk_letter_spacing), (777, 3.0), "other pages untouched");
+    // session block default
+    {
+        let c = &mut h.app.config; c.timeline_max_mb = 128; c.timeline_major_minutes = 17;
+    }
+    let _ = h.settle(2);
+    let r = h.ctx.read_response(egui::Id::new(("prefs_block_default", "save-session"))).expect("session default button").rect;
+    h.click(r.center());
+    let _ = h.settle(3);
+    let c = &h.app.config;
+    assert!(c.hot_exit == orditex_gui::config::HotExit::OnExit && c.autosave_secs == 0 && h.app.hot_exit, "session block default restored + runtime hot_exit on");
+    assert_eq!((c.timeline_max_mb, c.timeline_major_minutes), (128, 17), "timeline custom values survive session default");
+    // page default resets both blocks only
+    {
+        let c = &mut h.app.config; c.hot_exit = orditex_gui::config::HotExit::Off; c.autosave_secs = 45; c.timeline_enabled = false; c.timeline_max_mb = 96; c.timeline_keep_days = 9; c.timeline_keep_recent = 6; c.timeline_major_minutes = 33;
+    }
+    h.app.hot_exit = false;
+    let out = h.settle(3);
+    let reset = text_rect(&out, "恢复本页默认").expect("save page default");
+    h.click(reset.center());
+    let _ = h.settle(4);
+    let c = &h.app.config;
+    assert!(c.hot_exit == orditex_gui::config::HotExit::OnExit && c.autosave_secs == 0 && h.app.hot_exit);
+    assert!(c.timeline_enabled && c.timeline_max_mb == 256 && c.timeline_keep_days == 30 && c.timeline_keep_recent == 24 && c.timeline_major_minutes == 5);
+    assert_eq!((c.font_weight, c.cjk_letter_spacing), (777, 3.0), "saving page default must not reset typography or other pages");
+}
+
+#[test]
+fn help_bubbles_open_at_feature_tail_and_close_on_outside_click_or_escape() {
+    let mut h = H::new(1280.0, 950.0, "正文预览\n");
+    let _ = open_prefs_at(&mut h, 1);
+    // Circle question buttons exist for the software-specific typography features.
+    for key in ["prefs_weight_help", "prefs_latin_tracking_help", "prefs_word_spacing_help"] {
+        assert!(h.ctx.read_response(egui::Id::new(("orditex_help_button", key))).is_some(), "missing help button {key}");
+    }
+    let r = h.ctx.read_response(egui::Id::new(("orditex_help_button", "prefs_weight_help"))).unwrap().rect;
+    assert!((r.width() - 22.0).abs() < 0.6 && (r.height() - 22.0).abs() < 0.6);
+    h.click(r.center());
+    let out = h.settle(4);
+    let txt = all_text(&out);
+    assert!(txt.contains("合成描边模拟连续字重") && txt.contains("与 Markdown 粗体叠加"), "weight help bubble should explain only the non-obvious mechanism:\n{txt}");
+    let bubble = h.ctx.memory(|m| m.area_rect(egui::Id::new(("orditex_help_bubble", "prefs_weight_help")))).expect("help bubble Area");
+    assert!(bubble.width() >= 250.0 && bubble.height() > 24.0, "bubble has wrapped readable size: {bubble:?}");
+    // Click outside closes the bubble without closing Preferences or changing any setting.
+    h.click(Pos2::new(8.0, 8.0));
+    let out = h.settle(3);
+    let txt = all_text(&out);
+    assert!(!txt.contains("合成描边模拟连续字重"), "outside click closes bubble:\n{txt}");
+    assert!(h.app.prefs_open, "Preferences stays open");
+    // Esc closes bubble first, second Esc closes Preferences.
+    h.click(r.center());
+    let out = h.settle(3);
+    assert!(all_text(&out).contains("合成描边模拟连续字重"));
+    h.tap(Key::Escape);
+    let out = h.settle(3);
+    assert!(!all_text(&out).contains("合成描边模拟连续字重") && h.app.prefs_open, "first Esc closes only the help bubble");
+    h.tap(Key::Escape);
+    let _ = h.settle(2);
+    assert!(!h.app.prefs_open, "second Esc closes Preferences");
+    // Timeline block: the long unique explanation lives behind its trailing question mark.
+    let _ = open_prefs_at(&mut h, 3);
+    let r = h.ctx.read_response(egui::Id::new(("orditex_help_button", "prefs_timeline_help"))).expect("timeline help button").rect;
+    h.click(r.center());
+    let out = h.settle(4);
+    let txt = all_text(&out);
+    assert!(txt.contains("仅工程模式") && txt.contains("手动快照") && txt.contains("快照时间轴"), "timeline help bubble text:\n{txt}");
+    // English UI renders the English explanation (no leaked Chinese).
+    h.tap(Key::Escape);
+    h.app.lang = orditex_gui::i18n::Lang::En;
+    let out = h.settle(6);
+    let r = h.ctx.read_response(egui::Id::new(("orditex_help_button", "prefs_timeline_help"))).expect("timeline help EN").rect;
+    h.click(r.center());
+    let out = h.settle(4);
+    let txt = all_text(&out);
+    assert!(txt.contains("Projects only") && txt.contains("restore safety points are kept"), "English bubble:\n{txt}");
+    let bubble_start = txt.find("Projects only").unwrap_or(0);
+    let segment = &txt[bubble_start..(bubble_start + 260).min(txt.len())];
+    assert!(!segment.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "English help bubble leaked Chinese: {segment}");
 }

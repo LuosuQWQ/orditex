@@ -135,7 +135,7 @@ fn appearance_surface_shows_only_concise_theme_names_neutral_palette_samples_and
     open_prefs_page(&mut h, 0);
     let out = h.settle(4);
     let txt = painted(&out);
-    for want in ["设置", "外观", "宣纸·蓝黑", "夜读·灯下", "青瓷", "牛皮·铅笔", "白纸·黑墨", "原稿·赭石", "● 使用中", "自定四色", "纸", "墨", "强调", "警示", "应用", "示例文字", "正文文字", "次要文字", "强调文字", "主要按钮", "次要按钮", "输入文字", "未选中", "已选中", "标签", "警示文字", "恢复默认"] {
+    for want in ["设置", "外观", "宣纸·蓝黑", "夜读·灯下", "青瓷", "牛皮·铅笔", "白纸·黑墨", "原稿·赭石", "● 使用中", "自定四色", "纸", "墨", "强调", "警示", "应用", "示例文字", "正文文字", "次要文字", "强调文字", "主要按钮", "次要按钮", "输入文字", "未选中", "已选中", "标签", "警示文字", "恢复本页默认"] {
         assert!(txt.contains(want), "外观页缺必要短标签「{want}」：\n{txt}");
     }
     for gone in ["暖纸、蓝黑钢笔水", "朱笔改稿", "安静而有书卷气", "深暖黑纸", "一盏琥珀台灯", "松烟墨", "清凉干净", "手账感", "原教旨", "旧书稿味", "雨夜校稿", "纸很安静", "墨在灯下慢慢干", "第 2 稿", "1,280", "第三章 · 雨夜", "搜索手稿", "保存手稿", "导出副本", "引文出处找不到", "仅本章", "定稿", "草稿", "这四支是你自己选的", "改动任意一支颜色", "其余颜色由它们算出来", "应用这四色", "已朝墨色方向加深", "无需手动处理", "仍可使用；想更稳妥"] {
@@ -159,13 +159,13 @@ fn appearance_surface_shows_only_concise_theme_names_neutral_palette_samples_and
 #[test]
 fn prefs_language_startup_save_recovery_crash_and_import_use_minimal_standard_labels() {
     let mut h = H::new_editing(); open_prefs_page(&mut h, 2); let out = h.settle(4); let txt = painted(&out);
-    for want in ["界面语言", "启动时", "欢迎页", "文件模式", "工程模式", "界面动效", "跟随系统", "轻柔", "关闭", "显示最近工程", "显示最近文件", "保存", "恢复默认"] { assert!(txt.contains(want), "语言与启动缺短标签「{want}」：\n{txt}"); }
+    for want in ["界面语言", "启动时", "欢迎页", "文件模式", "工程模式", "界面动效", "跟随系统", "轻柔", "关闭", "显示最近工程", "显示最近文件", "保存", "恢复本页默认"] { assert!(txt.contains(want), "语言与启动缺短标签「{want}」：\n{txt}"); }
     for gone in ["默认文件模式", "空白未命名文档", "默认工程模式", "最近工程，或新建工程", "下次启动生效", "Takes effect", "轻柔：轻微", "不移动正文", "Windows「显示动画」", "关闭后全部即时显示", "只在欢迎页列出", "关闭后立即隐藏", "立即隐藏对应卡片区"] { assert!(!txt.contains(gone), "语言与启动仍出现已撤说明「{gone}」：\n{txt}"); }
     let nodes = a11y(&mut h, 5);
     for name in ["欢迎页", "文件模式", "工程模式", "跟随系统", "轻柔", "关闭", "显示最近工程", "显示最近文件"] { assert!(nodes.iter().any(|n| n.name == name), "a11y 缺选项「{name}」：{nodes:?}"); }
     let mut e = H::new_editing(); e.app.lang = orditex_gui::i18n::Lang::En; open_prefs_page(&mut e, 2); let out = e.settle(4);
     let area = e.ctx.memory(|m| m.area_rect(egui::Id::new("prefs"))).expect("prefs area"); let txt = texts_in(&out, area).join("\n");
-    for want in ["Language", "On startup", "Welcome", "File", "Project", "Motion", "Follow Windows", "Gentle", "Off", "Welcome page", "Show recent projects", "Show recent files", "Save", "Reset"] { assert!(txt.contains(want), "English language/startup missing「{want}」:\n{txt}"); }
+    for want in ["Language", "On startup", "Welcome", "File", "Project", "Motion", "Follow Windows", "Gentle", "Off", "Welcome page", "Show recent projects", "Show recent files", "Save", "Reset page"] { assert!(txt.contains(want), "English language/startup missing「{want}」:\n{txt}"); }
     for gone in ["File mode (blank", "Project mode (recent", "Takes effect on next launch", "Gentle: brief fades", "never moving document text", "Shown only on the welcome page", "turning one off hides", "blank untitled document", "Default project mode"] { assert!(!txt.contains(gone), "English prefs still shows removed copy「{gone}」:\n{txt}"); }
     assert!(!cjk(&txt.replace("中文", "")), "English prefs leaked Chinese:\n{txt}");
     let mut s = H::new_editing(); open_prefs_page(&mut s, 3); let txt = painted(&s.settle(4));
