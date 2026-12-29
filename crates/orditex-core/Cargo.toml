@@ -8,3 +8,6 @@ description = "orditex 契约层：缓冲区接口 / 文档模型 / 命令表 / 
 ropey = "1.6.1"
 serde.workspace = true
 serde_json.workspace = true
+# 统一内容块原语（SHA-256 + LZ4）：历史 CAS 块与大文件脏分片共用。
+sha2 = "0.10"
+lz4_flex = "0.11"

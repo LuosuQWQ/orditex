@@ -441,7 +441,7 @@ struct RefreshSummary {
     skipped: Vec<String>,
 }
 
-fn same_file(a: Option<&PathBuf>, b: &Path) -> bool {
+pub(crate) fn same_file(a: Option<&PathBuf>, b: &Path) -> bool {
     let Some(a) = a else { return false };
     let norm = |p: &Path| -> String {
         std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().replace('\\', "/")
@@ -455,7 +455,7 @@ fn same_file(a: Option<&PathBuf>, b: &Path) -> bool {
 }
 
 /// 把一个干净的、已打开的文档就地换成磁盘上的新内容（保留标签身份、光标位置尽量夹住）。
-fn refresh_doc_from_disk(doc: &mut Document, path: &Path, raw: &[u8]) -> bool {
+pub(crate) fn refresh_doc_from_disk(doc: &mut Document, path: &Path, raw: &[u8]) -> bool {
     let decoded = encoding::decode(raw);
     if decoded.encoding == TextEncoding::Unknown || decoded.had_errors {
         return false;

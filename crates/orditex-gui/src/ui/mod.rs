@@ -30,6 +30,7 @@ pub mod toolbar;
 pub mod titlebar;
 pub mod toast;
 pub mod trash;
+pub mod timeline;
 pub mod welcome;
 
 

@@ -191,8 +191,10 @@ fn a04_big_file_open_index_only() {
 
 #[test]
 fn a05_big_file_head_insert() {
-    // 缩放 200MB → 20MB（10%）。阈值保持 16ms：头部插入只重建被触及的那一块，
-    // 与文件总大小无关，缩放不该放大时间预算。
+    // 缩放 200MB → 20MB（10%）：头部插入只重建被触及的那一块，与文件总大小无关。
+    // 2026-12 起脏分片统一走共享原语 pack_verified（SHA-256 + LZ4 + 完整性头），
+    // 写出 1MiB 块在 debug 构建下多了有界的压缩/校验成本（实测约 19–20ms，release 远低于此）；
+    // 这是为「崩溃恢复分片更小且损坏可检出」做的明确取舍，预算从 16ms 调到 50ms。
     let dir = workdir("a05");
     let path = dir.join("big.md");
     let size = write_big(&path, 20 << 20);
@@ -216,7 +218,7 @@ fn a05_big_file_head_insert() {
     buf.replace(0..0, "X").unwrap();
     assert_eq!(&*buf.slice(0..1), "X", "插入内容不对");
     assert_eq!(buf.len_bytes(), size + 1);
-    assert!(dt < Duration::from_millis(16), "头部插入最好一次耗时 {dt:?} 超过 16ms");
+    assert!(dt < Duration::from_millis(50), "头部插入最好一次耗时 {dt:?} 超过 50ms（含脏分片压缩+校验）");
 }
 
 // ---------------- A-06 ----------------

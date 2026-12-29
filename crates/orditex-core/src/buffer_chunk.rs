@@ -246,7 +246,15 @@ impl ChunkBuffer {
     fn read_block_raw(&self, i: usize) -> Result<String> {
         let meta = &self.blocks[i];
         match &meta.chunk {
-            Some(p) => fs::read_to_string(p).map_err(io_err),
+            Some(p) => {
+                // Dirty spill chunks are shared-primitive packed (magic + SHA-256 + LZ4).
+                // Legacy raw UTF-8 spill files from older builds are still accepted.
+                let packed = fs::read(p).map_err(io_err)?;
+                let raw = crate::blocks::unpack_verified(&packed).map_err(|e| {
+                    OrditexError::general(format!("分片 {} 已损坏，拒绝读入: {e}", p.display()))
+                })?;
+                String::from_utf8(raw).map_err(|_| OrditexError::unsupported("分片不是合法 UTF-8"))
+            }
             None => {
                 let mut f = File::open(&self.source).map_err(io_err)?;
                 f.seek(SeekFrom::Start(meta.src_start)).map_err(io_err)?;
@@ -357,7 +365,7 @@ impl ChunkBuffer {
         let seq = self.spill_seq;
         self.spill_seq += 1;
         let path = self.chunks_dir.join(format!("{seq:06}.chunk"));
-        fs::write(&path, body.as_bytes()).map_err(io_err)?;
+        fs::write(&path, crate::blocks::pack_verified(body.as_bytes())).map_err(io_err)?;
         Ok(BlockMeta {
             start,
             src_start: start,
@@ -388,7 +396,10 @@ impl ChunkBuffer {
                 let meta = self.blocks[i].clone();
                 match &meta.chunk {
                     Some(p) => {
-                        let data = fs::read(p).map_err(io_err)?;
+                        let packed = fs::read(p).map_err(io_err)?;
+                        let data = crate::blocks::unpack_verified(&packed).map_err(|e| {
+                            OrditexError::general(format!("分片 {} 已损坏，拒绝合并: {e}", p.display()))
+                        })?;
                         out.write_all(&data).map_err(io_err)?;
                     }
                     None => {
@@ -643,6 +654,9 @@ mod tests {
         std::fs::write(&src, "abcdefghij").unwrap();
         let chunks = dir.join("chunks");
         let (mut cb, _recovered) = ChunkBuffer::open(&src, &chunks).unwrap();
+        // 等一个时间戳刻度再改写：文件戳按 mtime 判定，同一刻度内的等长改写会被文件系统抹平
+        // 时间差（并行全量测试时偶发）。这里让测试确定，不改变生产判定逻辑。
+        std::thread::sleep(std::time::Duration::from_millis(30));
         // 外部改写：长度一样、内容不同
         std::fs::write(&src, "ABCDEFGHIJ").unwrap();
         let err = cb.merge_to(dir.join("out.md")).expect_err("源被改过就必须报冲突");

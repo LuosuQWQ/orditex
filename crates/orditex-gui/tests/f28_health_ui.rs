@@ -671,7 +671,7 @@ fn backup_core_default_sibling_excludes_and_include_orditex() {
     for bad in [".orditex/index/head.json", ".orditex/stats.json", "out/book.html", "foo.tmp"] {
         assert!(!br.entries.iter().any(|e| e == bad), "不该打进包：{bad} → {:?}", br.entries);
     }
-    assert!(!br.entries.iter().any(|e| e.contains("snapshots/")), "未勾选时不应含快照");
+    assert!(!br.entries.iter().any(|e| e.contains("snapshots/") || e.contains(".orditex/history/")), "未勾选时不应含快照/历史");
     assert_safe_zip_entries(&br.entries);
     let zip1 = br.zip_path.clone();
     let out = h.settle(2);
@@ -693,8 +693,10 @@ fn backup_core_default_sibling_excludes_and_include_orditex() {
     assert_ne!(br2.zip_path, zip1, "连续备份不能互相覆盖");
     assert!(br2.zip_path.is_file() && zip1.is_file());
     assert!(br2.entries.iter().any(|e| e == ".orditex/stats.json"));
-    assert!(br2.entries.iter().any(|e| e.starts_with(".orditex/snapshots/第一卷-第一章/") && e.ends_with(".json")), "应含快照清单：{:?}", br2.entries);
-    assert!(br2.entries.iter().any(|e| e.starts_with(".orditex/snapshots/第一卷-第一章/") && e.ends_with(".md.lz4")), "应含快照正文：{:?}", br2.entries);
+    assert!(br2.entries.iter().any(|e| e == ".orditex/history/index.json"), "应含统一版本历史索引：{:?}", br2.entries);
+    assert!(br2.entries.iter().any(|e| e.starts_with(".orditex/history/versions/") && e.ends_with(".json")), "应含版本清单：{:?}", br2.entries);
+    assert!(br2.entries.iter().any(|e| e.starts_with(".orditex/history/objects/")), "应含内容寻址块：{:?}", br2.entries);
+    assert!(!br2.entries.iter().any(|e| e.starts_with(".orditex/snapshots/")), "新快照不再写旧目录：{:?}", br2.entries);
     assert!(!br2.entries.iter().any(|e| e == ".orditex/index/head.json"), "索引缓存永远不进包");
     assert!(!br2.entries.iter().any(|e| e == "out/book.html" || e == "foo.tmp"));
     assert_safe_zip_entries(&br2.entries);
@@ -791,7 +793,8 @@ fn import_via_panel_roundtrip_and_open_imported() {
     assert!(dest.join("第一卷/第一章.md").is_file());
     assert_eq!(fs::read_to_string(dest.join("第一卷/第一章.md")).unwrap(), CH1);
     assert!(dest.join(".orditex/project.json").is_file());
-    assert!(dest.join(".orditex/snapshots").is_dir(), "含 .orditex 的备份应还原快照");
+    assert!(dest.join(".orditex/history/index.json").is_file() && dest.join(".orditex/history/versions").is_dir(), "含 .orditex 的备份应还原统一版本历史");
+    assert!(orditex_store::HistoryStore::new(&dest).list().map(|l| !l.is_empty()).unwrap_or(false), "导入后的历史可读");
     assert!(!dest.join(".orditex/index/head.json").exists(), "索引缓存不进包也不该出现");
     assert!(!dest.join("out/book.html").exists());
     // 导入后的目录是真正可用的工程
@@ -881,7 +884,7 @@ fn import_refusals_are_explained_and_never_touch_existing_data() {
     let ir = h.state().import_report.clone().expect("重试应成功");
     assert!(!ir.included_orditex, "这次是不含 .orditex 的普通备份");
     assert!(dest_ok.join("第一卷/第一章.md").is_file());
-    assert!(!dest_ok.join(".orditex/snapshots").exists(), "普通备份不含快照");
+    assert!(!dest_ok.join(".orditex/snapshots").exists() && !dest_ok.join(".orditex/history").exists(), "普通备份不含快照/历史");
     assert!(dest_ok.join(".orditex/project.json").is_file());
     let vis3 = screen_text(&h.settle(2));
     assert!(vis3.contains("导入成功"), "{vis3}");

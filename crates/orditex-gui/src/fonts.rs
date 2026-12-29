@@ -182,43 +182,47 @@ fn registry_font_entries() -> Vec<(String, PathBuf)> {
         fn RegEnumValueW(key: isize, index: u32, name: *mut u16, name_len: *mut u32, reserved: *mut u32, typ: *mut u32, data: *mut u8, data_len: *mut u32) -> i32;
         fn RegCloseKey(key: isize) -> i32;
     }
-    
     const HKLM: isize = 0x8000_0002_u32 as i32 as isize;
+    const HKCU: isize = 0x8000_0001_u32 as i32 as isize;
     const KEY_READ: u32 = 0x20019;
     const KEY_WOW64_64KEY: u32 = 0x0100;
     let sub: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts\0".encode_utf16().collect();
-    let mut hkey: isize = 0;
-    let rc = unsafe { RegOpenKeyExW(HKLM, sub.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut hkey) };
-    if rc != 0 { return Vec::new(); }
     let mut out = Vec::new();
-    let mut index: u32 = 0;
-    loop {
-        let mut name = [0u16; 512];
-        let mut nlen = name.len() as u32;
-        let mut data = [0u8; 2048];
-        let mut dlen = data.len() as u32;
-        let mut typ: u32 = 0;
-        let r = unsafe { RegEnumValueW(hkey, index, name.as_mut_ptr(), &mut nlen, std::ptr::null_mut(), &mut typ, data.as_mut_ptr(), &mut dlen) };
-        if r != 0 { break; }
-        index += 1;
-        if typ != 1 && typ != 2 { continue; }
-        let wide_name = &name[..(nlen as usize).min(name.len())];
-        let display = String::from_utf16_lossy(wide_name).trim_matches('\0').trim().to_string();
-        if display.is_empty() || dlen < 2 { continue; }
-        let wide_data: Vec<u16> = data[..dlen as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let raw_path = String::from_utf16_lossy(&wide_data).trim_matches('\0').trim().to_string();
-        if raw_path.is_empty() { continue; }
-        // 显示名去掉 "(TrueType)" / "(OpenType)" 等注册表后缀；保留族名与 Bold/Italic 等字重以区分变体。
-        let label = match display.rfind(" (") {
-            Some(pos) if display.ends_with(')') => display[..pos].trim().to_string(),
-            _ => display.clone(),
-        };
-        if label.is_empty() { continue; }
-        let mut p = PathBuf::from(raw_path.replace("\\", "/"));
-        if !p.is_absolute() { p = PathBuf::from(r"C:\Windows\Fonts").join(p); }
-        if p.is_file() { out.push((label, p)); }
+    // Windows 10 1809+ lets a normal user install fonts without elevation. Those entries live in
+    // HKCU and the files under %LOCALAPPDATA%\Microsoft\Windows\Fonts; reading only HKLM hid them.
+    for root in [HKLM, HKCU] {
+        let mut hkey: isize = 0;
+        let rc = unsafe { RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut hkey) };
+        if rc != 0 { continue; }
+        let mut index: u32 = 0;
+        loop {
+            let mut name = [0u16; 512];
+            let mut nlen = name.len() as u32;
+            let mut data = [0u8; 2048];
+            let mut dlen = data.len() as u32;
+            let mut typ: u32 = 0;
+            let r = unsafe { RegEnumValueW(hkey, index, name.as_mut_ptr(), &mut nlen, std::ptr::null_mut(), &mut typ, data.as_mut_ptr(), &mut dlen) };
+            if r != 0 { break; }
+            index += 1;
+            if typ != 1 && typ != 2 { continue; }
+            let wide_name = &name[..(nlen as usize).min(name.len())];
+            let display = String::from_utf16_lossy(wide_name).trim_matches('\0').trim().to_string();
+            if display.is_empty() || dlen < 2 { continue; }
+            let wide_data: Vec<u16> = data[..dlen as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let raw_path = String::from_utf16_lossy(&wide_data).trim_matches('\0').trim().to_string();
+            if raw_path.is_empty() { continue; }
+            // 显示名去掉 "(TrueType)" / "(OpenType)" 等注册表后缀；保留族名与 Bold/Italic 等字重以区分变体。
+            let label = match display.rfind(" (") {
+                Some(pos) if display.ends_with(')') => display[..pos].trim().to_string(),
+                _ => display.clone(),
+            };
+            if label.is_empty() { continue; }
+            let mut p = PathBuf::from(raw_path.replace("\\", "/"));
+            if !p.is_absolute() { p = PathBuf::from(r"C:\Windows\Fonts").join(p); }
+            if p.is_file() { out.push((label, p)); }
+        }
+        unsafe { RegCloseKey(hkey); }
     }
-    unsafe { RegCloseKey(hkey); }
     out
 }
 #[cfg(not(windows))] fn registry_font_entries() -> Vec<(String, PathBuf)> { Vec::new() }
@@ -232,7 +236,12 @@ pub fn system_font_files() -> Vec<(String, PathBuf)> {
         let key = path.to_string_lossy().to_lowercase();
         if seen.insert(key) { out.push((label, path)); }
     }
-    if let Ok(rd) = std::fs::read_dir(r"C:\Windows\Fonts") {
+    let mut font_dirs = vec![PathBuf::from(r"C:\Windows\Fonts")];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        font_dirs.push(PathBuf::from(local).join(r"Microsoft\Windows\Fonts"));
+    }
+    for dir in font_dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue; };
         for e in rd.flatten() {
             let p = e.path();
             let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -253,14 +262,20 @@ pub fn system_font_files() -> Vec<(String, PathBuf)> {
 /// 常见东亚/中日韩字体族判断（显示名或文件名）。无字体解析依赖，覆盖系统自带与常见开源 CJK 字体。
 fn is_cjk_font(label: &str, path: &std::path::Path) -> bool {
     let hay = format!("{} {}", label.to_lowercase(), path.file_name().and_then(|x| x.to_str()).unwrap_or("").to_lowercase());
-    const KEYS: &[&str] = &["yahei", "雅黑", "simsun", "宋体", "nsimsun", "simhei", "黑体", "kaiti", "楷体", "fangsong", "仿宋", "dengxian", "等线", "jhenghei", "正黑", "mingliu", "细明体", "meiryo", "メイリオ", "yu gothic", "游ゴシック", "yu mincho", "游明朝", "ms gothic", "ms mincho", "msgothic", "msmincho", "malgun", "맑은", "batang", "gulim", "gungsuh", "noto sans cjk", "noto serif cjk", "source han", "思源", "pingfang", "苹方", "heiti", "songti", "hiragino", "wenquanyi", "sarasa", "lxgw", "霞鹜", "harmonyos", "鸿蒙", "华文", "方正", "stxihei", "stkaiti", "stheiti", "stsong", "stfangsong", "simsunb", "mingliub", "deng"];
+    const KEYS: &[&str] = &["hanyi", "han yi", "qihei", "汉仪", "旗黑", "yahei", "雅黑", "simsun", "宋体", "nsimsun", "simhei", "黑体", "kaiti", "楷体", "fangsong", "仿宋", "dengxian", "等线", "jhenghei", "正黑", "mingliu", "细明体", "meiryo", "メイリオ", "yu gothic", "游ゴシック", "yu mincho", "游明朝", "ms gothic", "ms mincho", "msgothic", "msmincho", "malgun", "맑은", "batang", "gulim", "gungsuh", "noto sans cjk", "noto serif cjk", "source han", "思源", "pingfang", "苹方", "heiti", "songti", "hiragino", "wenquanyi", "sarasa", "lxgw", "霞鹜", "harmonyos", "鸿蒙", "华文", "方正", "stxihei", "stkaiti", "stheiti", "stsong", "stfangsong", "simsunb", "mingliub", "deng"];
     KEYS.iter().any(|k| hay.contains(k))
 }
 
 /// 英文字体下拉：排除纯 CJK 字体与符号/图标字体，只列可用于拉丁正文的字体（友好显示名）。
 pub fn latin_font_files() -> Vec<(String, PathBuf)> {
-    system_font_files().into_iter().filter(|(label, path)| {
-        if is_cjk_font(label, path) { return false; }
+    // A role selects the first glyph source, not a separate font library. CJK typefaces
+    // (including Hanyi Qihei / YaHei) also carry Latin glyphs and are valid choices here.
+    selectable_font_files()
+}
+
+/// One shared, selectable library for both typography roles. Only symbol/icon faces are hidden.
+pub fn selectable_font_files() -> Vec<(String, PathBuf)> {
+    system_font_files().into_iter().filter(|(label, _path)| {
         let l = label.to_lowercase();
         const ICON: &[&str] = &["wingding", "webding", "marlett", "segment mdl2", "segmdl2", "holomdl2", "fabric", "awesome", "symbola", "emoji", "icon", "braille", "music", "mdl2 assets"];
         !ICON.iter().any(|k| l.contains(k))
@@ -449,4 +464,41 @@ fn preview_font_key(path: &std::path::Path) -> String {
 /// 当前进程有没有装粗体字体（没有就退化成描边加粗）
 pub fn has_bold() -> bool {
     BOLD_LOADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+
+#[cfg(test)]
+mod font_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn chinese_font_heuristics_include_hanyi_qihei_and_not_latin_ui_fonts() {
+        assert!(is_cjk_font("汉仪旗黑 35简", std::path::Path::new("HanYiQiHei-35Jian-Regular-2.ttf")));
+        assert!(is_cjk_font("HYQiHei-60S", std::path::Path::new("x.ttf")));
+        assert!(is_cjk_font("微软雅黑", std::path::Path::new("msyh.ttc")));
+        assert!(!is_cjk_font("Segoe UI", std::path::Path::new("segoeui.ttf")));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod per_user_font_integration {
+    use super::*;
+    #[test]
+    fn installed_per_user_hanyi_font_is_in_cjk_dropdown_options() {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else { return; };
+        let dir = PathBuf::from(local).join(r"Microsoft\Windows\Fonts");
+        let Ok(rd) = std::fs::read_dir(&dir) else { return; };
+        let installed: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| {
+            let n = p.file_name().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+            (n.contains("hanyi") || n.contains("qihei")) && matches!(p.extension().and_then(|x| x.to_str()), Some("ttf" | "ttc" | "otf"))
+        }).collect();
+        if installed.is_empty() { return; }
+        let options = cjk_font_files();
+        let shared_latin = latin_font_files();
+        for path in &installed {
+            assert!(shared_latin.iter().any(|(_, p)| p.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy())), "CJK font must be selectable in shared Latin role");
+            let hit = options.iter().any(|(_, p)| p.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy()));
+            assert!(hit, "per-user installed font {:?} missing from CJK options: {:?}", path, options.iter().map(|x| &x.0).collect::<Vec<_>>());
+        }
+    }
 }

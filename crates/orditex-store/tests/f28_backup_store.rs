@@ -225,10 +225,17 @@ fn backup_include_orditex_whitelists_history_and_still_excludes_volatile() {
         ".orditex/mentions.json",
         ".orditex/stats.json",
         ".orditex/trash/t1/payload/x.txt",
-        &format!(".orditex/snapshots/第一章/{}.json", snap.id),
-        &format!(".orditex/snapshots/第一章/{}.md.lz4", snap.id),
+        ".orditex/history/index.json",
     ] {
         want.push(extra.to_string());
+    }
+    want.push(format!(".orditex/history/versions/{}.json", snap.id));
+    // Unified history objects are content-addressed: include exactly the object files present on disk.
+    for e in walkdir::WalkDir::new(root.join(".orditex/history/objects")).into_iter().flatten() {
+        if e.file_type().is_file() {
+            let rel = e.path().strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            want.push(rel);
+        }
     }
     let want_set: BTreeSet<String> = want.into_iter().collect();
     assert_eq!(names_set(&r.entries), want_set, "实际：{:?}", r.entries);
@@ -238,12 +245,15 @@ fn backup_include_orditex_whitelists_history_and_still_excludes_volatile() {
         assert!(!n.ends_with(".tmp") && !n.ends_with(".lock"), "{n}");
     }
     assert!(!r.entries.iter().any(|n| n.contains("unknown-cache")), "{:?}", r.entries);
-    // 快照正文可从包里原样还原且通过校验
-    let meta_bytes = zip_read(&r.zip_path, &format!(".orditex/snapshots/第一章/{}.json", snap.id));
-    let meta: orditex_core::layout::SnapshotMeta = serde_json::from_slice(&meta_bytes).unwrap();
-    let body = zip_read(&r.zip_path, &format!(".orditex/snapshots/第一章/{}.md.lz4", snap.id));
-    assert_eq!(body, read(&root, &format!(".orditex/snapshots/第一章/{}.md.lz4", snap.id)));
-    assert_eq!(meta.doc, "第一章.md");
+    // 统一版本库进了包：版本清单记录了文档路径，内容对象与磁盘上的内容块逐字节一致。
+    let meta_bytes = zip_read(&r.zip_path, &format!(".orditex/history/versions/{}.json", snap.id));
+    let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+    assert_eq!(meta["docs"][0]["path"], "第一章.md");
+    assert_eq!(meta["meta"]["snapshot_doc"], "第一章.md");
+    let chunk_hash = meta["docs"][0]["chunks"][0]["hash"].as_str().unwrap();
+    let obj_name = format!(".orditex/history/objects/{}/{}", &chunk_hash[..2], chunk_hash);
+    assert_eq!(zip_read(&r.zip_path, &obj_name), read(&root, &obj_name));
+    assert!(!r.entries.iter().any(|n| n.starts_with(".orditex/snapshots/")), "new snapshots no longer write the legacy directory");
     assert_eq!(zip_read(&r.zip_path, ".orditex/archive/旧章.md"), "归档的旧章\n".as_bytes());
     cleanup(&root);
     cleanup(&outdir);

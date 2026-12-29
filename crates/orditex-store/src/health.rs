@@ -288,7 +288,8 @@ pub fn check_project(root: impl AsRef<Path>) -> Result<HealthReport> {
     inspect_conflicts(&root, &mut items);
     inspect_wal(&root, &known, &mut items);
     inspect_locks(&root, now, &mut items);
-    inspect_snapshots(&root, &known, &mut items);
+    inspect_history(&root, &mut items);
+   inspect_snapshots(&root, &known, &mut items);
     inspect_temps(&root, &mut items);
     inspect_caches(&root, &mut items);
     // F-41：相对 Markdown 链接断链检查（只报告 link.broken，不改稿、不参与自动修复）。
@@ -755,6 +756,111 @@ fn inspect_locks(root: &Path, now: SystemTime, items: &mut Vec<HealthItem>) {
                         fixable: true,
                         fix_action: Some(FIX_DELETE_STALE_CLAIM),
                         advice: "可一键安全清理：接管令牌只在一瞬间有效，过期后不再保护任何操作。".to_string(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 统一版本库（时间轴）
+
+/// Read-only audit of `.orditex/history`: index, manifests, and every referenced content block.
+/// Missing/corrupt blocks make the affected versions unreadable; nothing is auto-deleted here
+/// because history may be the only surviving copy of a draft.
+fn inspect_history(root: &Path, items: &mut Vec<HealthItem>) {
+    let dir = root.join(".orditex/history");
+    if !dir.is_dir() {
+        return;
+    }
+    let store = crate::timeline::HistoryStore::new(root);
+    let entries = match store.list() {
+        Ok(e) => e,
+        Err(e) => {
+            items.push(HealthItem {
+                severity: Severity::Warning,
+                code: "history.index_unreadable",
+                message: format!("版本历史索引 index.json 损坏或读不出来：{}", e.message),
+                path: ".orditex/history/index.json".into(),
+                doc: None,
+                fixable: false,
+                fix_action: None,
+                advice: "体检不会改动历史索引。先备份整个 .orditex/history 目录；可从工程备份恢复，或人工修复/移走损坏的索引（历史版本清单仍在 versions/ 中）。".into(),
+            });
+            return;
+        }
+    };
+    let content = crate::content::ContentStore::new(root);
+    let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for e in &entries {
+        let rels = match store.docs_at(&e.id) {
+            Ok(r) => r,
+            Err(err) => {
+                let path = format!(".orditex/history/versions/{}.json", e.id);
+                if reported.insert(path.clone()) {
+                    items.push(HealthItem {
+                        severity: Severity::Warning,
+                        code: "history.manifest_unreadable",
+                        message: format!("历史版本 {} 的清单缺失或损坏，该版本目前不可用：{}", e.id, err.message),
+                        path,
+                        doc: None,
+                        fixable: false,
+                        fix_action: None,
+                        advice: "体检不会改动历史清单。先备份 .orditex/history；其他版本与当前稿件不受影响。".into(),
+                    });
+                }
+                continue;
+            }
+        };
+        for rel in rels {
+            let Ok(Some(blob)) = store.doc_blob(&e.id, &rel) else {
+                let path = format!(".orditex/history/versions/{}.json", e.id);
+                if reported.insert(path.clone()) {
+                    items.push(HealthItem {
+                        severity: Severity::Warning,
+                        code: "history.manifest_unreadable",
+                        message: format!("历史版本 {} 的清单无法读出文档 {rel}", e.id),
+                        path,
+                        doc: Some(rel.clone()),
+                        fixable: false,
+                        fix_action: None,
+                        advice: "体检不会改动历史清单。先备份 .orditex/history 再人工处理。".into(),
+                    });
+                }
+                continue;
+            };
+            for c in &blob.chunks {
+                let obj_rel = format!(".orditex/history/objects/{}/{}", &c.hash[..c.hash.len().min(2)], c.hash);
+                if reported.contains(&obj_rel) {
+                    continue;
+                }
+                let valid_hash = c.hash.len() == 64 && c.hash.bytes().all(|b| b.is_ascii_hexdigit());
+                let path = content.dir().join(&c.hash[..c.hash.len().min(2)]).join(&c.hash);
+                if !valid_hash || !path.is_file() {
+                    reported.insert(obj_rel.clone());
+                    items.push(HealthItem {
+                        severity: Severity::Warning,
+                        code: "history.object_missing",
+                        message: format!("历史版本 {} 引用的内容块 {} 缺失（文档 {rel}），相关版本无法完整还原", e.id, c.hash),
+                        path: obj_rel,
+                        doc: Some(rel.clone()),
+                        fixable: false,
+                        fix_action: None,
+                        advice: "缺失的内容块无法凭空重建；体检不会自动删除历史。可从含 .orditex/history 的完整备份恢复该文件，或确认不再需要相关版本后由用户手动清理。".into(),
+                    });
+                    continue;
+                }
+                if let Err(err) = content.get(c) {
+                    reported.insert(obj_rel.clone());
+                    items.push(HealthItem {
+                        severity: Severity::Warning,
+                        code: "history.object_corrupt",
+                        message: format!("历史版本 {} 引用的内容块 {} 校验失败（文档 {rel}）：{}", e.id, c.hash, err.message),
+                        path: obj_rel,
+                        doc: Some(rel.clone()),
+                        fixable: false,
+                        fix_action: None,
+                        advice: "内容块长度/SHA-256 校验或解压失败，相关版本不可用。体检不会改动或删除历史；请从备份恢复 .orditex/history，其他完好的版本仍可使用。".into(),
                     });
                 }
             }

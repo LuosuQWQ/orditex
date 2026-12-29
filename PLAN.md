@@ -68,3 +68,13 @@
 - 根因：自定义四色只存一组 spec、`Pal::derive` 不读 mode → 深浅两套色板相同。修复：`theme::custom_for_mode` 按四色朝向在反向模式下派生（纸墨互换、强调/警示提到 ≥4.5:1）；`refresh()` 对 custom 使用；`current_spec()` 仍原样。
 - 规格变更：自定义四色不再浅深共用一组原色；`tests/f43_theme.rs` 两处断言同步改写。记录：`NOTES/2026-12-25-v0.1.2-自定义预设深色模式修复.md`。
 - `cargo test -p orditex-gui`：847 passed / 0 failed / 21 ignored。
+
+## 2026-12-29 续作落地（时间轴统一 + 排版）
+
+- **统一版本库**：`orditex_core::blocks` 提供 SHA-256 / LZ4 / CDC 分块原语；`orditex-store` 的 `ContentStore` + `HistoryStore` 负责工程级版本。自动保存写修订点，默认 5 分钟窗口（可配 1–1440 分钟）后首次保存升为自动大版本；手动快照总是新的大版本并重置计时；清理策略（容量、天数、最近 N 个自动版本、手动保护）可配置，字节计数为真实前后差值。
+- **快照统一**：`SnapshotStore` 变为兼容门面，新写入全部进 `.orditex/history`（文档作用域版本，标签/ID/文本不变）；旧 `.orditex/snapshots` 在读取时校验迁移，损坏遗留原样保留；旧历史面板、CLI `snapshot.*`、替换/回滚、备份、体检继续工作；体检新增 `history.*` 只读检查；完整备份包含 `history/`。
+- **分块收口**：删除未使用的 `orditex-store::chunk`；活跃大文件 `ChunkBuffer` 的脏分片改用共享 `pack_verified/unpack_verified`（魔数 + SHA-256 + LZ4，旧原始分片仍可读），其可变脏块仍不入 CAS。
+- **快照时间轴 UI**：文件 → 快照时间轴；三栏（文档 / 列表或图形 / 与当前稿差异）、右键菜单、建快照、还原工程与覆盖当前稿及删除均二次确认；还原拒绝未保存工程修改并重载干净标签、关闭失效标签；覆盖写入内存稿且 Ctrl+Z 可撤销。
+- **排版**：基础字重六档合成加粗、行距、字距实时作用于编辑器常规/硬切/大文件路径与页内预览；Markdown 粗体叠加在基础字重上；行号与正文按同一字形基线对齐。字体页中英角色共享可选库，键入即筛。
+- **验证**：`cargo test -q --workspace --offline --no-fail-fast` → 143 个测试结果汇总 **1702 passed / 0 failed / 40 ignored**，日志 `work/verify/testrun-20261229-workspace.log`。新增 `f51_typography_timeline.rs` 6 条无头验收；store 快照迁移/回溯/损坏测试与 core blocks 测试通过。
+- **构建**：`cargo build --release -p orditex-gui -p orditex-cli --offline` 成功；`target/release/orditex.exe` 8,320,512 B SHA-256 `4297AF4F645F72397E6647470DF98A6FD9FEBF292CB875A7809833EC4E42FD6D`；`orditex-cli.exe` 3,089,408 B SHA-256 `A26B39173E5EA1C279DA50EF771333AF9335F09662A450710B96B70FC225DBC4`。正式 Release 仍是 v0.1.2；本轮未改版本号、未打 tag、未覆盖 `out` 正式包（发布待确认）。详录见 `NOTES/2026-12-29-时间轴统一与排版.md`。

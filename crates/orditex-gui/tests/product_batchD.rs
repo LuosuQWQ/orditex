@@ -144,7 +144,17 @@ fn font_registry_lists_friendly_names_and_filters_cjk_latin_icon_fonts() {
     for (label, _) in &cjk { let l = label.to_lowercase(); assert!(!l.contains("arial") && !l.contains("wingding") && !l.contains("webding") && !l.contains("segoe ui emoji"), "中文字体下拉不应混入无关拉丁/图标字体：{label}"); }
     let sample_latin = latin.iter().filter(|(_, p)| p.file_name().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("arial.ttf") || s.eq_ignore_ascii_case("arialn.ttf")).unwrap_or(false)).collect::<Vec<_>>();
     assert!(!sample_latin.is_empty() || latin.iter().any(|(n,_)| n.to_lowercase().contains("arial")), "英文字体下拉应列本机 Arial 系列（友好名）");
-    for (label, _) in &latin { let l = label.to_lowercase(); assert!(!l.contains("yahei") && !label.contains("雅黑") && !l.contains("simsun") && !l.contains("microsoft jhenghei") && !l.contains("dengxian"), "拉丁下拉不应混入中文字体：{label}"); assert!(!l.contains("wingding") && !l.contains("webding") && !l.contains("marlett") && !l.contains("segmdl2") && !l.contains("symbola"), "拉丁下拉不应混入符号/图标字体：{label}"); }
+    // 共用字体库：中英两个角色都从同一份可选字体里挑，CJK 字体（含用户安装的汉仪旗黑）也能作为拉丁/英文角色的首选，
+    // 拉丁字体同样出现在中文角色的选项里；只排除图标/符号字体。
+    let shared = orditex_gui::fonts::selectable_font_files();
+    assert_eq!(latin.len(), shared.len(), "拉丁角色与共享库是同一份列表");
+    // cjk_font_files() is the legacy CJK-capability helper; the two preference roles both use
+    // selectable_font_files() (same library, independent stored paths per role).
+    assert!(cjk.iter().all(|x| shared.iter().any(|y| y.1 == x.1)), "共享库必须包含全部 CJK 能力字体");
+    assert!(shared.iter().any(|(_, p)| p.file_name().and_then(|x| x.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("arial.ttf"))), "共享库同时包含纯拉丁字体");
+    assert!(shared.iter().any(|(n, _)| { let l = n.to_lowercase(); l.contains("yahei") || l.contains("dengxian") || l.contains("simhei") }), "共享库应包含本机中文字体");
+    assert!(shared.iter().any(|(n, _)| n.to_lowercase().contains("hanyi") || n.contains("汉仪") || n.to_lowercase().contains("qihei") || n.contains("旗黑")), "共享库应包含本机为用户安装的汉仪旗黑：{:?}", shared.iter().map(|x| &x.0).collect::<Vec<_>>());
+    for (label, _) in &shared { let l = label.to_lowercase(); assert!(!l.contains("wingding") && !l.contains("webding") && !l.contains("marlett") && !l.contains("segmdl2") && !l.contains("segmdl2") && !l.contains("symbola") && !l.contains("fabric") && !l.contains("awesome"), "共享字体库不应混入符号/图标字体：{label}"); }
     if let Some((label, path)) = all.iter().find(|(_, p)| p.file_name().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("arialn.ttf")).unwrap_or(false)) {
         assert!(!label.to_lowercase().ends_with(".ttf") && label.to_lowercase().contains("arial"), "ARIALN.TTF 应显示注册表友好名：{label}");
         assert_eq!(font_display_name(path, &all), *label);
@@ -167,9 +177,10 @@ fn rect_fills(out: &FullOutput) -> Vec<(Rect, egui::Color32)> {
 // ============================================================ D2. 字体下拉：kit 自绘受控弹层、友好名、分类、键盘/滚动/a11y、选择/关闭/即时 Off
 #[test]
 fn font_dropdown_is_kit_controlled_keyboard_scrollable_accessible_and_closes_cleanly() {
-    use orditex_gui::fonts::{cjk_font_files, latin_font_files};
+    use orditex_gui::fonts::selectable_font_files;
     use orditex_gui::ui::prefs::font_menu_is_open;
-    let cjk = cjk_font_files(); let latin = latin_font_files();
+    // Both roles draw from one shared library; the CJK and Latin dropdowns expose the same options.
+    let shared = selectable_font_files(); let cjk = shared.clone(); let latin = shared.clone();
     assert!(cjk.len() > 7 && latin.len() > 7);
     let mut h = H::new_editing(); open_prefs_page(&mut h, 1);
     let out = h.idle(); let txt = painted(&out);
@@ -206,7 +217,7 @@ fn font_dropdown_is_kit_controlled_keyboard_scrollable_accessible_and_closes_cle
     assert!(font_menu_is_open(&h.ctx));
     let out = h.idle(); let txt = painted(&out);
     assert!(txt.contains(&latin[0].0), "拉丁下拉首项友好名 {} 应可见：\n{txt}", latin[0].0);
-    for bad in ["Microsoft YaHei", "微软雅黑", "SimSun", "Wingdings", "Webdings", "Segoe MDL2", ".ttf", ".TTF", ".ttc", ".TTC"] { assert!(!txt.contains(bad), "拉丁字体弹层不应出现中文/图标字体或原始文件名：{bad}"); }
+    for bad in ["Wingdings", "Webdings", "Segoe MDL2", ".ttf", ".TTF", ".ttc", ".TTC"] { assert!(!txt.contains(bad), "共享字体弹层不应出现图标字体或原始文件名：{bad}"); }
     let pr = h.ctx.memory(|m| m.area_rect(egui::Id::new(("font_menu_popup", "font_latin")))).expect("拉丁弹层 Area");
     assert!(pr.width() <= 342.0, "弹层宽度应受控不溢出设置卡：{:?}", pr.width());
     assert!(pr.height() <= 7.0 * 30.0 + 10.0, "弹层最多 7 行可滚动：{:?}", pr.height());
@@ -566,10 +577,10 @@ fn sidebar_drag_ghost_eases_in_while_following_pointer_one_to_one() {
 
 #[test]
 fn font_dropdown_mouse_selects_cjk_rows_instead_of_falling_back_to_auto() {
-    use orditex_gui::fonts::{cjk_font_files, latin_font_files};
+    use orditex_gui::fonts::selectable_font_files;
     use orditex_gui::ui::prefs::font_menu_is_open;
-    let cjk = cjk_font_files(); let latin = latin_font_files();
-    assert!(cjk.len() > 2 && latin.len() > 2);
+    let cjk = selectable_font_files();
+    assert!(cjk.len() > 2);
     let mut h = H::new_editing(); open_prefs_page(&mut h, 1);
     let cjk_rect = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).unwrap().rect;
     let _ = h.click_at(cjk_rect.center());
@@ -666,7 +677,7 @@ fn open_font_dropdown_renders_each_visible_row_in_its_own_loaded_font_with_sampl
     let mut names: Vec<_> = latin_samples.iter().map(|(_, f, _)| format!("{f:?}")).collect(); names.sort(); names.dedup();
     assert_eq!(names.len(), latin_samples.len());
 }
-fn cjk_font_files_test_first() -> String { orditex_gui::fonts::cjk_font_files()[0].0.clone() }
+fn cjk_font_files_test_first() -> String { orditex_gui::fonts::selectable_font_files()[0].0.clone() }
 #[test]
 fn choosing_latin_font_actually_changes_rendered_body_latin_and_zoom_changes_glyph_size() {
     let mut h = H::new_editing();

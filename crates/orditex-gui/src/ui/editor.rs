@@ -38,8 +38,80 @@ pub fn heading_font_size(level: u8, zoom: f32) -> f32 {
     SIZES[(level.clamp(1, 6) - 1) as usize] * zoom
 }
 
-/// 行距：行高 = 字体行高 × 这个系数（1.66，整份文档的观感都靠它，别动）
-const LINE_SPACING: f32 = 1.66;
+/// 默认行距倍率；实际值来自 `Config::line_spacing`（旧默认 1.66 保持观感不变）。
+pub const DEFAULT_LINE_SPACING: f32 = 1.66;
+/// 默认字重档位（400 常规）。
+pub const DEFAULT_FONT_WEIGHT: u16 = 400;
+
+/// 编辑器正文排版参数（由首选项实时驱动）。Markdown 的强调只叠加在基础档位之上。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Typography {
+    pub zoom: f32,
+    pub weight: u16,
+    pub line_spacing: f32,
+    /// 配置里的基础字距（逻辑点 @100%），绘制时乘 zoom。
+    pub letter_spacing: f32,
+}
+impl Typography {
+    pub fn for_app(app: &OrditexApp) -> Self {
+        let c = &app.config;
+        let zoom = if app.zoom.is_finite() { app.zoom.clamp(0.5, 3.0) } else { 1.0 };
+        Self {
+            zoom,
+            weight: if (400..=900).contains(&c.font_weight) { c.font_weight / 100 * 100 } else { DEFAULT_FONT_WEIGHT }.clamp(400, 900),
+            line_spacing: if c.line_spacing.is_finite() { c.line_spacing.clamp(0.8, 3.5) } else { DEFAULT_LINE_SPACING },
+            letter_spacing: if c.letter_spacing.is_finite() { c.letter_spacing.clamp(-2.0, 16.0) } else { 0.0 },
+        }
+    }
+    /// 实际绘制/换行使用的字距（逻辑点，已含缩放）。可能为负（收紧）。
+    pub fn letter_spacing_pt(&self) -> f32 {
+        self.letter_spacing * self.zoom
+    }
+    /// 基础字重的合成加粗半径（逻辑点）。400 为 0（不描边）；每升一档略增，900 最粗。
+    pub fn base_weight_radius(&self) -> f32 {
+        const STEPS: [f32; 6] = [0.0, 0.20, 0.36, 0.52, 0.72, 0.95];
+        let idx = ((self.weight.saturating_sub(400) / 100) as usize).min(STEPS.len() - 1);
+        STEPS[idx] * self.zoom
+    }
+    /// Markdown `**粗体**` 在基础字重之上再叠加的描边半径。真实粗体不可靠（中文字体常只有
+    /// 常规面），所以统一用受控合成加粗：基础字重与 Markdown 强调可同时生效、互不覆盖。
+    pub fn strong_extra_radius(&self) -> f32 {
+        0.42 * self.zoom
+    }
+    /// 基础字重 + 是否 Markdown 粗体的最终描边半径（封顶，避免糊成一团）。
+    pub fn weight_radius(&self, strong: bool) -> f32 {
+        let base = self.base_weight_radius();
+        if strong { (base + self.strong_extra_radius()).min(1.32 * self.zoom) } else { base }
+    }
+}
+
+/// 以受控的多遍偏移描画模拟字重：主字形保持原位置，再向右/右下各补一至两遍同色字形。
+/// 只改变笔画视觉厚度，不改变 adv/行高，因此换行、命中、光标与选区仍共用同一份度量。
+pub(crate) fn paint_weighted(painter: &egui::Painter, pos: egui::Pos2, galley: std::sync::Arc<egui::Galley>, radius: f32) {
+    painter.galley(pos, galley.clone(), theme::ink());
+    if radius > 0.02 {
+        let r = radius.min(2.0);
+        for (dx, dy) in [(r, 0.0), (r * 0.5, r * 0.5), (0.0, r * 0.5)] {
+            painter.galley(pos + egui::vec2(dx, dy), galley.clone(), theme::ink());
+        }
+    }
+}
+
+/// 单行 galley 第一行的字形基线（相对 galley 顶）。行号与正文按同一条基线对齐，
+/// 而不是各自在自己的行盒里垂直居中（两者字体/字号不同，居中会视觉错位）。
+pub(crate) fn first_baseline(galley: &egui::Galley) -> f32 {
+    galley.rows.first().and_then(|r| r.glyphs.first()).map(|g| g.pos.y).unwrap_or_else(|| galley.size().y * 0.8)
+}
+
+/// 在行号槽右侧对齐地画一个行号，其基线落在 `body_baseline_y` 上。
+pub(crate) fn paint_line_number(painter: &egui::Painter, gutter_right_x: f32, body_baseline_y: f32, number: &str, zoom: f32, color: egui::Color32) {
+    let px = (11.5 * zoom).max(6.0);
+    let font = FontId::new(px, egui::FontFamily::Monospace);
+    let galley = painter.layout_no_wrap(number.to_string(), font, color);
+    let x = gutter_right_x - galley.size().x;
+    let y = body_baseline_y - first_baseline(&galley);
+    painter.galley(egui::pos2(x, y), galley, color);
+}
 
 /// 这一行用多大的字：行首是 ATX 标题就按级别，其余（含围栏内）一律正文（UI-21）。
 fn size_for_line(line: &str, in_fence: bool, zoom: f32) -> f32 {
@@ -310,13 +382,20 @@ fn paragraph_of(lines: &[&str], cur: usize) -> (usize, usize) {
     (a, b)
 }
 
-fn x_of_char_index(ui: &egui::Ui, line: &str, chars: usize, font: &FontId) -> f32 {
+fn x_of_char_index(ui: &egui::Ui, line: &str, chars: usize, font: &FontId, letter_spacing: f32) -> f32 {
     if chars == 0 {
         return 0.0;
     }
+    let total = line.chars().count();
     let prefix: String = line.chars().take(chars).collect();
-    let galley = ui.ctx().fonts(|f| f.layout_no_wrap(prefix, font.clone(), theme::ink()));
-    galley.size().x
+    let galley = ui.ctx().fonts(|f| {
+        let mut job = LayoutJob::default();
+        job.append(&prefix, 0.0, TextFormat { font_id: font.clone(), color: theme::ink(), extra_letter_spacing: letter_spacing, ..Default::default() });
+        f.layout_job(job)
+    });
+    // egui 只在两个字形之间加字距：前缀 k 个字的宽度不含「下一个字之前」的间隙。
+    // 光标/选区边界落在第 k 个字之前时要补上这个间隙；k == 总字数（行尾）不补。
+    if chars < total { galley.size().x + letter_spacing } else { galley.size().x }
 }
 
 // ======================= 软换行（仅 rich 路径） =======================
@@ -380,6 +459,10 @@ struct WrapKey {
     cursor_line: usize,
     /// 缩放（千分之一）。行高按字号算，缩放一变整份行高表就要重排（UI-21）
     zoom_milli: u32,
+    /// 行距倍率（千分之一）。行高表依赖它，变了必须重排高度前缀和。
+    line_milli: u32,
+    /// 基础字距（千分之一逻辑点，含正负）。逐字测量宽度随它变化，必须重排换行。
+    letter_milli: i32,
     /// F-10：光标所在的图片行（这一行显示源码，其余图片行渲染成块）
     image_edit_line: usize,
     /// F-11：图片宽度覆盖变了就 +1，逼着行高表重建
@@ -595,6 +678,8 @@ struct RowPaint {
     line: usize,
     pos: egui::Pos2,
     galley: std::sync::Arc<egui::Galley>,
+    /// 本段实际使用的字距（逻辑点），光标/选区前缀测量必须用同一个值。
+    letter_spacing: f32,
     /// 本段用的字体（标题行比正文行大：量坐标必须用它，不能再用整篇统一那个）
     font: FontId,
     /// 本段所在视觉行的顶端 y 与高度
@@ -646,10 +731,10 @@ fn paint_find_hits(
             let hi = b.min(re).saturating_sub(line_base);
             let nchars = rp.text.chars().count();
             let n0 = rp.src.partition_point(|&x| (x as usize) < lo).min(nchars);
-            let x1 = rp.pos.x + x_of_char_index(ui, &rp.text, n0, &rp.font);
+            let x1 = rp.pos.x + x_of_char_index(ui, &rp.text, n0, &rp.font, rp.letter_spacing);
             let x2 = if hi > lo {
                 let n1 = rp.src.partition_point(|&x| (x as usize) < hi).min(nchars);
-                rp.pos.x + x_of_char_index(ui, &rp.text, n1, &rp.font)
+                rp.pos.x + x_of_char_index(ui, &rp.text, n1, &rp.font, rp.letter_spacing)
             } else {
                 // 0 宽命中（正则的 `^`）：给一根 2px 的竖条，否则画不出来就是"搜不到"
                 x1 + 2.0
@@ -900,7 +985,10 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         return;
     }
 
-    let zoom = app.zoom;
+    let typo = Typography::for_app(app);
+    let zoom = typo.zoom;
+    let line_spacing = typo.line_spacing;
+    let letter_pt = typo.letter_spacing_pt();
     let render_mode = app.render_mode;
     // 字号**对齐到物理像素整数**：`15pt × 1.5 = 22.5px` 这种半像素会让字形插值发糊
     // （用户："项目里很多字都发糊"）。先把目标 px 四舍五入，再换回 points。
@@ -908,8 +996,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     // 正文字体（整篇的"基准"）。每一行真正的字体由 `size_for_line` 决定（UI-21）。
     let font = font_for_size(body_font_size(zoom), ppp);
     let row_h = ui.ctx().fonts(|f| f.row_height(&font));
-    // 正文行高：翻页步长、`last_line_h` 这类"估算量"仍按它算
-    let line_h = row_h * LINE_SPACING;
+    // 正文行高 = 字体行高 × 用户在首选项里设定的行距倍率（默认 1.66）
+    let line_h = row_h * line_spacing;
     // 切档还原（`record_scroll_anchor`）要用真实行高把像素偏移换成行号
     app.last_line_h = line_h;
 
@@ -983,9 +1071,6 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let focus_para: Option<(usize, usize)> = None;
     let _ = cursor_line;
 
-    // 有没有真正的粗体字体（决定粗体怎么画）
-    let has_bold_font = crate::fonts::has_bold();
-
     // ---- 段数缓存：只在版本 / 列宽 / 档位（CursorLine 还要光标行）变化时重排全文 ----
     let key = WrapKey {
         doc: app.active,
@@ -996,6 +1081,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         // 两档之后"光标行"不再影响排版，缓存键里固定 0
         cursor_line: 0,
         zoom_milli: (zoom * 1000.0).round().max(0.0) as u32,
+        line_milli: (line_spacing * 1000.0).round().max(0.0) as u32,
+        letter_milli: (letter_pt * 1000.0).round() as i32,
         image_edit_line,
         image_epoch: app.image_epoch,
     };
@@ -1013,20 +1100,17 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             }
             let in_fence = fences.get(i).copied().unwrap_or(false);
             let fid = font_for_size(size_for_line(line, in_fence, zoom), ppp);
-            ctx_h.fonts(|f| f.row_height(&fid)) * LINE_SPACING
+            ctx_h.fonts(|f| f.row_height(&fid)) * line_spacing
         }
     };
-    // Actual rendered advances for this line's font size. Do not add a per-character fudge factor: across a
-    // full CJK row even 0.75px per glyph accumulates into a large empty tail. Advances already match the galley.
+    // Actual rendered advances for this line's font plus the user's base letter spacing.
+    // Markdown bold is synthetic (advance unchanged), so only the regular face is measured here.
+    // Measured wrapping, drawing, caret/selection probes and hit testing all use this same spacing.
     let measure_line_char = |li: usize, ch: char| -> f32 {
         let in_fence = fences.get(li).copied().unwrap_or(false);
         let fid = font_for_size(size_for_line(lines[li], in_fence, zoom), ppp);
         let regular = ui.ctx().fonts(|f| f.layout_no_wrap(ch.to_string(), fid.clone(), theme::ink()).size().x);
-        let strong = if has_bold_font {
-            let mut bf = fid; bf.family = egui::FontFamily::Name("bold".into());
-            ui.ctx().fonts(|f| f.layout_no_wrap(ch.to_string(), bf, theme::ink()).size().x)
-        } else { regular };
-        regular.max(strong)
+        (regular + letter_pt).max(0.0)
     };
     let px_wrap_on = wrap_on && cols > 0;
     let mut cache_guard = WRAP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1295,16 +1379,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         // `**` / `_` 被当成强调。（语法着色也去掉了，见 `lang_for_fence` 的赋值。）
         let code_indent = 0.0f32;
 
-        // 行号只画在逻辑行的第一段（换行不会多出行号）
-        if ri == 0 && app.line_numbers {
-            painter.text(
-                egui::pos2(rect.left() + gutter_w - 10.0, y + rh * 0.5),
-                Align2::RIGHT_CENTER,
-                format!("{}", li + 1),
-                FontId::new(11.5 * zoom, egui::FontFamily::Monospace),
-                theme::ink_faint(),
-            );
-        }
+        // 行号延后到本段 galley 建好之后再画：按正文第一行的真实字形基线对齐（见 paint_line_number）。
 
         // ---- 超长行：按固定字符宽度硬切虚拟行，只给可见那一段造 galley（PF-01） ----
         //
@@ -1319,19 +1394,25 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             let slice = &line[hs..he];
             let mut job = LayoutJob::default();
             let base_color = if dim_row { theme::dimmed(theme::ink()) } else { theme::ink() };
-            let fmt = TextFormat { font_id: row_font.clone(), color: base_color, ..Default::default() };
+            let fmt = TextFormat { font_id: row_font.clone(), color: base_color, extra_letter_spacing: letter_pt, ..Default::default() };
             job.append(slice, 0.0, fmt.clone());
             if slice.is_empty() {
                 job.append(" ", 0.0, fmt);
             }
             let galley = ui.ctx().fonts(|f| f.layout_job(job));
             let pos = egui::pos2(text_x + code_indent, y + (rh - galley.size().y) * 0.5);
-            painter.galley(pos, galley.clone(), theme::ink());
+            if ri == 0 && app.line_numbers {
+                let baseline = pos.y + first_baseline(&galley);
+                paint_line_number(&painter, rect.left() + gutter_w - 10.0, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
+            }
+            let weight_radius = typo.base_weight_radius();
+            paint_weighted(&painter, pos, galley.clone(), weight_radius);
             let src: Vec<u32> = slice.char_indices().map(|(o, _)| (hs + o) as u32).collect();
             painted.push(RowPaint {
                 line: li,
                 pos,
                 galley,
+                letter_spacing: letter_pt,
                 font: row_font.clone(),
                 row_top: y,
                 row_h: rh,
@@ -1396,6 +1477,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         // 段内 LayoutJob（同角色连续字符合并成一次 append）
         let mut job = LayoutJob::default();
         let mut row_text = String::new();
+        // 本段最重的一处：基础字重（所有字符）与 Markdown 粗体（部分 run）叠加后的最大值。
+        let mut weight_radius = typo.base_weight_radius();
         {
             let mut k = c0;
             while k < c1 {
@@ -1411,33 +1494,33 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 if dim_row {
                     color = theme::dimmed(color);
                 }
-                // 字形：斜体/删除线用 TextFormat；粗体优先用真正的粗体字体族，
-                // 找不到就用 0.5px 描边模拟（egui 没有 bold 字重属性）
+                // 字形：斜体/删除线用 TextFormat；粗体不依赖系统粗体面（中文用户字体常只有常规面，
+                // 以前把常规面挂到 "bold" 家族等于没加粗），改由 paint_weighted 与基础字重叠加合成。
                 let (strong, italics, strike) = role.emph_bits();
-                let mut f = row_font.clone();
-                if strong && has_bold_font {
-                    f.family = egui::FontFamily::Name("bold".into());
+                if strong {
+                    weight_radius = weight_radius.max(typo.weight_radius(true));
                 }
-                let mut fmt = TextFormat { font_id: f, color, ..Default::default() };
-                // 叠加格式（UI-25）：斜体/删除线各自独立，粗体走字体家族
+                let mut fmt = TextFormat { font_id: row_font.clone(), color, extra_letter_spacing: letter_pt, ..Default::default() };
+                // 叠加格式（UI-25）：斜体/删除线各自独立，粗体由本段加粗半径合成
                 if italics {
                     fmt.italics = true;
                 }
                 if strike {
                     fmt.strikethrough = egui::Stroke::new(1.2_f32, color);
                 }
-                if strong && !has_bold_font {
-                    fmt.extra_letter_spacing = 0.35;
-                }
                 job.append(&buf, 0.0, fmt);
             }
         }
         if row_text.is_empty() {
-            job.append(" ", 0.0, TextFormat { font_id: row_font.clone(), color: theme::ink(), ..Default::default() });
+            job.append(" ", 0.0, TextFormat { font_id: row_font.clone(), color: theme::ink(), extra_letter_spacing: letter_pt, ..Default::default() });
         }
         let galley = ui.ctx().fonts(|f| f.layout_job(job));
         let pos = egui::pos2(text_x + code_indent, y + (rh - galley.size().y) * 0.5);
-        painter.galley(pos, galley.clone(), theme::ink());
+        if ri == 0 && app.line_numbers {
+            let baseline = pos.y + first_baseline(&galley);
+            paint_line_number(&painter, rect.left() + gutter_w - 10.0, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
+        }
+        paint_weighted(&painter, pos, galley.clone(), weight_radius);
 
         // 段内每个字符的源码字节 + 段首/段尾（行内相对）
         let mut src_bytes: Vec<u32> = Vec::with_capacity(c1.saturating_sub(c0));
@@ -1466,6 +1549,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             line: li,
             pos,
             galley,
+            letter_spacing: letter_pt,
             font: row_font.clone(),
             row_top: y,
             row_h: rh,
@@ -1596,8 +1680,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 .src
                 .partition_point(|&x| (x as usize) < hi.saturating_sub(s))
                 .min(nchars);
-            let x1 = rp.pos.x + x_of_char_index(ui, &rp.text, c1, &rp.font);
-            let mut x2 = rp.pos.x + x_of_char_index(ui, &rp.text, c2, &rp.font);
+            let x1 = rp.pos.x + x_of_char_index(ui, &rp.text, c1, &rp.font, rp.letter_spacing);
+            let mut x2 = rp.pos.x + x_of_char_index(ui, &rp.text, c2, &rp.font, rp.letter_spacing);
             if hi >= s + line_len {
                 x2 = rp.pos.x + rp.galley.size().x + 6.0;
             }
@@ -1642,7 +1726,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 if let Some(rp) = target {
                     let nchars = rp.text.chars().count();
                     let n = rp.src.partition_point(|&s| (s as usize) < b).min(nchars);
-                    let x = rp.pos.x + x_of_char_index(ui, &rp.text, n, &rp.font);
+                    let x = rp.pos.x + x_of_char_index(ui, &rp.text, n, &rp.font, rp.letter_spacing);
                     let y = rp.pos.y - 2.0;
 
                     // IME 预编辑串：**不跟光标一起闪**；光标画在拼音之后；下划线贴字底。
@@ -1743,8 +1827,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                     if n1 <= n0 {
                         continue;
                     }
-                    let x0 = rp.pos.x + x_of_char_index(ui, &rp.text, n0, &rp.font);
-                    let x1 = rp.pos.x + x_of_char_index(ui, &rp.text, n1, &rp.font);
+                    let x0 = rp.pos.x + x_of_char_index(ui, &rp.text, n0, &rp.font, rp.letter_spacing);
+                    let x1 = rp.pos.x + x_of_char_index(ui, &rp.text, n1, &rp.font, rp.letter_spacing);
                     let yb = rp.row_top + rp.row_h - 3.0;
                     let mut px = x0;
                     let mut up = true;
@@ -2212,7 +2296,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                     let Some(cur_idx) = cur_idx else { continue; };
                     let cur = &painted[cur_idx];
                     let cur_n = cur.src.partition_point(|&s| (s as usize) < local_b).min(cur.text.chars().count());
-                    let current_x = cur.pos.x + x_of_char_index(ui, &cur.text, cur_n, &cur.font);
+                    let current_x = cur.pos.x + x_of_char_index(ui, &cur.text, cur_n, &cur.font, cur.letter_spacing);
                     let goal_x: f32 = ui.ctx().data(|d| d.get_temp(vgoal_id)).unwrap_or(current_x);
                     let target_idx = if up { cur_idx.checked_sub(1) } else { Some(cur_idx + 1).filter(|&i| i < painted.len()) };
                     let Some(target_idx) = target_idx else {
@@ -2232,7 +2316,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                     let nchars = target.text.chars().count();
                     let mut best_n = 0usize; let mut best_d = f32::INFINITY;
                     for n in 0..=nchars {
-                        let x = target.pos.x + x_of_char_index(ui, &target.text, n, &target.font);
+                        let x = target.pos.x + x_of_char_index(ui, &target.text, n, &target.font, target.letter_spacing);
                         let d = (x - goal_x).abs();
                         if d + 0.001 < best_d { best_d = d; best_n = n; }
                     }
@@ -2508,10 +2592,15 @@ impl LargeRows {
 fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let _ = ui.interact(rect, egui::Id::new("editor_large"), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    let zoom = app.zoom;
-    let font = FontId::new(15.0 * zoom, egui::FontFamily::Monospace);
+    // 大文件路径同样服从首选项的字体/字重/行距/字距；只渲染可见行，排版成本与普通行一致。
+    let typo = Typography::for_app(app);
+    let zoom = typo.zoom;
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let font = font_for_size(body_font_size(zoom), ppp);
     let row_h = ui.ctx().fonts(|f| f.row_height(&font));
-    let line_h = row_h * 1.66;
+    let line_h = row_h * typo.line_spacing;
+    let letter_pt = typo.letter_spacing_pt();
+    let weight_radius = typo.base_weight_radius();
 
     // 视觉行模型：普通大文件 = 一行一段；「少数几行但每行超长」= 按 200 字符硬切（LB-02）。
     // 6MB 单行整行 layout 会吃 2.4GB 内存，硬切之后每段只有 200 字符，和普通行一样便宜。
@@ -2545,7 +2634,8 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let (cur_line, _cur_col) = app.doc().line_col();
     let cursor_byte = app.doc().cursor;
 
-    let mut caret_at: Option<(f32, f32)> = None;
+    // 光标位置 (x, 顶部 y, 高度)：高度跟真实字形而不是整行行距，行距拉大时光标不会被拉成细长条。
+    let mut caret_at: Option<(f32, f32, f32)> = None;
     for k in 0..visible {
         let r = first + k;
         if r >= total_rows {
@@ -2562,29 +2652,22 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 theme::surface(),
             );
         }
-        if s == line_start {
-            painter.text(
-                egui::pos2(rect.left() + gutter_w - 10.0, y + line_h * 0.5),
-                Align2::RIGHT_CENTER,
-                format!("{}", li + 1),
-                FontId::new(11.5 * zoom, egui::FontFamily::Monospace),
-                theme::ink_faint(),
-            );
-        }
         let text = app.doc().buffer.slice(s..e).to_string();
-        if text.is_empty() {
-            continue;
-        }
-        let galley = painter.layout_no_wrap(text.clone(), font.clone(), theme::ink());
+        // 空行也要布局一个空格占位，才能拿到真实基线给行号对齐，并让光标仍落在本行。
+        let laid_out = if text.is_empty() { " ".to_string() } else { text.clone() };
+        let mut job = LayoutJob::default();
+        job.append(&laid_out, 0.0, TextFormat { font_id: font.clone(), color: theme::ink(), extra_letter_spacing: letter_pt, ..Default::default() });
+        let galley = ui.ctx().fonts(|f| f.layout_job(job));
         let pos = egui::pos2(text_x, y + (line_h - galley.size().y) * 0.5);
-        painter.galley(pos, galley.clone(), theme::ink());
+        if s == line_start && app.line_numbers {
+            let baseline = pos.y + first_baseline(&galley);
+            paint_line_number(&painter, rect.left() + gutter_w - 10.0, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
+        }
+        paint_weighted(&painter, pos, galley.clone(), weight_radius);
         if cursor_byte >= s && cursor_byte <= e {
             let col = app.doc().buffer.slice(s..cursor_byte).chars().count();
-            let prefix: String = text.chars().take(col).collect();
-            let w = ui
-                .ctx()
-                .fonts(|f| f.layout_no_wrap(prefix, font.clone(), theme::ink()).size().x);
-            caret_at = Some((pos.x + w, pos.y));
+            let w = x_of_char_index(ui, &laid_out, col, &font, letter_pt);
+            caret_at = Some((pos.x + w, pos.y, galley.size().y));
         }
     }
 
@@ -2596,10 +2679,10 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         let ms = if left > 0.0 { (left * 1000.0) as u64 + 10 } else { 120 };
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(ms));
         if (solid || (now * 1.8).sin() > -0.35) && !app.sidebar.renaming.is_some() {
-            if let Some((x, y)) = caret_at {
+            if let Some((x, y, h)) = caret_at {
                 painter.line_segment(
-                    [egui::pos2(x, y - 2.0), egui::pos2(x, y + line_h - 2.0)],
-                    Stroke::new(1.6_f32, theme::ink()),
+                    [egui::pos2(x, y), egui::pos2(x, y + h)],
+                    Stroke::new(1.5_f32, theme::caret()),
                 );
             }
         }
@@ -2617,16 +2700,15 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             let (_li, s, e) = rows.at(row, &app.doc().buffer);
             let line = app.doc().buffer.slice(s..e).to_string();
             let mut byte_in_line = line.len();
-            let mut acc = String::new();
-            for ch in line.chars() {
-                acc.push(ch);
-                let w = ui.ctx().fonts(|f| {
-                    f.layout_no_wrap(acc.clone(), font.clone(), theme::ink()).size().x
-                });
+            let mut off = 0usize;
+            for (i, ch) in line.chars().enumerate() {
+                // 命中：点击位置落在第 i 个字的右边界之前 → 光标放到该字之前。与绘制共用字距。
+                let w = x_of_char_index(ui, &line, i + 1, &font, letter_pt);
                 if press.x - text_x < w {
-                    byte_in_line = acc.len() - ch.len_utf8();
+                    byte_in_line = off;
                     break;
                 }
+                off += ch.len_utf8();
             }
             app.doc_mut().cursor = s + byte_in_line;
             app.doc_mut().anchor = None;

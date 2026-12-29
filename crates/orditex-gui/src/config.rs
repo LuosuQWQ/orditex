@@ -177,6 +177,20 @@ pub struct Config {
     pub hot_exit: HotExit,
     /// 自动保存间隔（秒），0 = 关
     pub autosave_secs: u32,
+    /// 工程时间轴：只记录工程内文档，独立文件模式不参与。
+    pub timeline_enabled: bool,
+    pub timeline_max_mb: u32,
+    pub timeline_keep_days: u32,
+    pub timeline_keep_recent: u32,
+    /// 距上一个大版本（含手动快照）多少分钟后，下一次自动保存升级为自动大版本。
+    pub timeline_major_minutes: u32,
+    /// 正文基础字重档位（400 常规 … 900 最粗），独立于 Markdown 的 `**粗体**` 叠加。
+    /// egui 没有 font_weight，编辑器用受控的合成加粗描画档位实现。
+    pub font_weight: u16,
+    /// 正文行距倍率：行高 = 字体行高 × 该系数。默认 1.66，与旧版一致。
+    pub line_spacing: f32,
+    /// 正文基础字距（逻辑点，随缩放等比）。默认 0；独立于 Markdown 强调。
+    pub letter_spacing: f32,
     /// 界面语言：`zh` / `en`，空/认不出 = 中文（默认档，和旧行为一致）
     pub lang: String,
     /// 界面主题：`light` / `dark`，空 = 纸白（默认）。只管明暗档，不管四原色。
@@ -240,6 +254,14 @@ impl Default for Config {
             zoom: 1.0,
             hot_exit: HotExit::OnExit,
             autosave_secs: 0,
+            timeline_enabled: true,
+            timeline_max_mb: 256,
+            timeline_keep_days: 30,
+            timeline_keep_recent: 24,
+            timeline_major_minutes: 5,
+            font_weight: 400,
+            line_spacing: 1.66,
+            letter_spacing: 0.0,
             lang: String::new(),
             theme: String::new(),
             theme_preset: String::new(),
@@ -401,5 +423,20 @@ impl Config {
         if !(0.6..=2.5).contains(&self.zoom) || self.zoom.is_nan() {
             self.zoom = 1.0;
         }
+        // 排版与时间轴：手改坏的配置回退到安全的默认档，不让异常值进入布局。
+        if !(400..=900).contains(&self.font_weight) || self.font_weight % 100 != 0 {
+            // Snap to the nearest supported hundred (451 -> 500, 949 -> 900), then clamp.
+            self.font_weight = ((self.font_weight.saturating_add(50)) / 100 * 100).clamp(400, 900);
+        }
+        if !self.line_spacing.is_finite() || !(0.8..=3.5).contains(&self.line_spacing) {
+            self.line_spacing = if self.line_spacing.is_finite() && self.line_spacing > 0.0 { self.line_spacing.clamp(0.8, 3.5) } else { 1.66 };
+        }
+        if !self.letter_spacing.is_finite() || !(-2.0..=16.0).contains(&self.letter_spacing) {
+            self.letter_spacing = if self.letter_spacing.is_finite() { self.letter_spacing.clamp(-2.0, 16.0) } else { 0.0 };
+        }
+        self.timeline_major_minutes = self.timeline_major_minutes.clamp(1, 1440);
+        self.timeline_max_mb = self.timeline_max_mb.clamp(16, 8192);
+        self.timeline_keep_days = self.timeline_keep_days.clamp(1, 3650);
+        self.timeline_keep_recent = self.timeline_keep_recent.clamp(1, 1000);
     }
 }

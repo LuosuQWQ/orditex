@@ -7,7 +7,7 @@
 //! - 先写同目录 `.part` 临时文件 → 关闭 → 重新打开逐条解压校验 CRC/清单 → 再改名到位；
 //!   任何一步失败都删掉临时文件，目标位置不会出现半个 zip；
 //! - 始终包含：`project.json` 清单 + 工程内所有普通用户文件（md/txt 稿件、图片等附件、`.gitignore`）；
-//! - 可选 `include_orditex`：额外包含 `.orditex` 里**已提交的数据**：`snapshots/`、`archive/`、`trash/`、
+//! - 可选 `include_orditex`：额外包含 `.orditex` 里**已提交的数据**：`history/`（统一版本库与内容块）、`snapshots/`（旧快照兼容）、`archive/`、`trash/`、
 //!   `chunks/`（大文件分片，属于稿件状态）以及 `stats.json` / `mentions.json` / `compile.json` /
 //!   `archive-origins.json` / `README.md`；
 //! - 始终排除：`.orditex/locks/`、`.orditex/wal/`（含 `.applied` 水印，属于活会话的未落盘状态）、
@@ -56,7 +56,7 @@ pub const MAX_IMPORT_RATIO: u64 = 200;
 const RATIO_MIN_BYTES: u64 = 256 * 1024;
 
 /// 可选进备份的 `.orditex` 顶层目录（白名单；`locks` / `wal` / `index` / `audit` 永不进入）。
-const ORDITEX_BACKUP_DIRS: &[&str] = &["snapshots", "archive", "trash", "chunks"];
+const ORDITEX_BACKUP_DIRS: &[&str] = &["history", "snapshots", "archive", "trash", "chunks"];
 /// 可选进备份的 `.orditex` 顶层文件（白名单）。
 const ORDITEX_BACKUP_FILES: &[&str] = &[
     "project.json",

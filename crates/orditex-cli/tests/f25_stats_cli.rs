@@ -221,20 +221,21 @@ fn empty_project_then_records_then_show_json_and_human() {
     assert_eq!(d["today_words"], 0);
     assert_eq!(d["current_chapter_words"], 175);
 
-    // 删字：负增量，不扣今日；基线降到当前字数
+    // 删字：负增量从今日已写里扣除（饱和到 0，不出现负的今日字数）；基线降到当前字数。
+    // 这是 v0.1.2 起的行为（fix(stats): deletions subtract from today and session word totals with saturating floor）。
     let out = run_in(&dir, &["stats.record", "--rel", "第一章.md", "--words", "150", "--day", D1, "--json"]);
     let d = &envelope(&out)["data"];
     assert_eq!(d["delta"], -25);
-    assert_eq!(d["today_words"], 75, "删字不扣今日已写");
+    assert_eq!(d["today_words"], 50, "删字从今日已写里扣 25：75 -> 50");
     let out = run_in(&dir, &["stats.show", "--day", D1, "--json"]);
     let d = &envelope(&out)["data"];
-    assert_eq!(d["today_words"], 75);
+    assert_eq!(d["today_words"], 50);
     assert_eq!(d["current_chapter_words"], 150);
-    // 从新基线再写回去：再计一次（写作量口径）
+    // 从新基线再写回去：净增量再计一次，今日已写随之回升。
     let out = run_in(&dir, &["stats.record", "--rel", "第一章.md", "--words", "160", "--day", D1, "--json"]);
     let d = &envelope(&out)["data"];
     assert_eq!(d["delta"], 10);
-    assert_eq!(d["today_words"], 85);
+    assert_eq!(d["today_words"], 60);
 
     // 统计是派生数据：源稿与 manifest 一字未动
     assert_eq!(doc_before, std::fs::read(dir.join("第一章.md")).unwrap());

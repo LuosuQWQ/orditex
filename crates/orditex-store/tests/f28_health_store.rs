@@ -394,12 +394,18 @@ fn snapshot_states_are_all_report_only() {
     let store = SnapshotStore::new(&root);
     // 好快照（第二章）→ 不应有发现
     let _good = store.create("第二章.md", "第二章旧稿", Some("手动好快照")).unwrap();
-    // 损坏正文（第一章）
+    // 损坏内容块（第一章）：新快照写入统一内容库，不再有整篇 .md.lz4 文件
     let corrupt = store.create("第一章.md", "会坏掉的快照正文", Some("会坏")).unwrap();
-    fs::write(store.body_path("第一章.md", &corrupt.id), b"this is not lz4").unwrap();
-    // 缺正文（第一章）
+    let hy = orditex_store::HistoryStore::new(&root);
+    let corrupt_obj = hy.doc_blob(&corrupt.id, "第一章.md").unwrap().unwrap().chunks[0].clone();
+    let corrupt_path = root.join(".orditex/history/objects").join(&corrupt_obj.hash[..2]).join(&corrupt_obj.hash);
+    fs::write(&corrupt_path, b"this is not lz4").unwrap();
+    // 缺内容块（第一章）
     let missing = store.create("第一章.md", "缺正文的快照", Some("会缺")).unwrap();
-    fs::remove_file(store.body_path("第一章.md", &missing.id)).unwrap();
+    let missing_obj = hy.doc_blob(&missing.id, "第一章.md").unwrap().unwrap().chunks[0].clone();
+    let missing_path = root.join(".orditex/history/objects").join(&missing_obj.hash[..2]).join(&missing_obj.hash);
+    fs::remove_file(&missing_path).unwrap();
+    assert!(!store.body_path("第一章.md", &missing.id).exists(), "unified history must not write legacy whole-doc bodies");
     // 孤儿快照：文档不在工程里
     let orphan_dir = root.join(".orditex/snapshots/已删旧稿");
     fs::create_dir_all(&orphan_dir).unwrap();
@@ -411,19 +417,22 @@ fn snapshot_states_are_all_report_only() {
     fs::create_dir_all(&foreign_dir).unwrap();
     let foreign_meta = serde_json::json!({"id":"20260101-000001","doc":"第一章.md","ts":"2026-01-01T00:00:00Z","bytes":3,"hash":1});
     fs::write(foreign_dir.join("20260101-000001.json"), serde_json::to_vec(&foreign_meta).unwrap()).unwrap();
-    // 元数据损坏
+    // 元数据损坏（旧格式遗留目录；新快照本身不再写这里）
+    fs::create_dir_all(root.join(".orditex/snapshots/第一章")).unwrap();
     fs::write(root.join(".orditex/snapshots/第一章/20260101-000002.json"), b"{not json").unwrap();
     // 只有正文没有清单
     fs::write(root.join(".orditex/snapshots/第一章/20990101-000000.md.lz4"), b"orphan body").unwrap();
 
     let tree = snapshot_tree(&root);
     let r = check_project(&root).unwrap();
-    let corrupt_items = find(&r, "snapshot.corrupt");
+    let corrupt_items = find(&r, "history.object_corrupt");
     assert_eq!(corrupt_items.len(), 1, "{:?}", r.items);
     assert_eq!(corrupt_items[0].doc.as_deref(), Some("第一章.md"));
-    let missing_items = find(&r, "snapshot.body_missing");
+    assert!(corrupt_items[0].message.contains(&corrupt_obj.hash));
+    let missing_items = find(&r, "history.object_missing");
     assert_eq!(missing_items.len(), 1, "{:?}", r.items);
-    assert!(missing_items[0].message.contains(&missing.id));
+    assert!(missing_items[0].message.contains(&missing_obj.hash));
+    assert!(missing_items[0].message.contains(&missing.id), "reports the affected version");
     let orphan_items = find(&r, "snapshot.orphan");
     assert_eq!(orphan_items.len(), 1, "{:?}", r.items);
     assert_eq!(orphan_items[0].doc.as_deref(), Some("已删旧稿.md"));
@@ -439,8 +448,8 @@ fn snapshot_states_are_all_report_only() {
     assert!(!r.items.iter().any(|i| i.path.contains("/第二章/") || i.doc.as_deref() == Some("第二章.md")), "好快照不应被报告：{:?}", r.items);
     // 快照类全部只报告，不可自动修复
     for it in &r.items {
-        if it.code.starts_with("snapshot.") {
-            assert!(!it.fixable, "快照项不应可自动修复：{it:?}");
+        if it.code.starts_with("snapshot.") || it.code.starts_with("history.") {
+            assert!(!it.fixable, "快照/历史项不应可自动修复：{it:?}");
             assert!(it.severity == orditex_store::Severity::Warning);
         }
     }

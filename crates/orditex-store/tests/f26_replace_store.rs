@@ -377,7 +377,8 @@ fn snapshot_failure_writes_no_document() {
     write_bytes(&dir, "a.md", &a_orig);
     Project::create(&dir, "快照失败").unwrap();
     let manifest = manifest_bytes(&dir);
-    let snap_dir = dir.join(".orditex").join("snapshots");
+    // Snapshots now live in the unified history directory; occupying it makes snapshot creation fail.
+    let snap_dir = dir.join(".orditex").join("history");
     assert!(!snap_dir.exists());
     std::fs::write(&snap_dir, b"occupied").unwrap();
     let q = ReplaceQuery::literal("老周", "林晚");
@@ -527,7 +528,7 @@ fn non_project_errors_with_not_found_and_rollback_tolerates_missing_snapshot() {
     let report = apply_replace(&dir, &q, &p.select_all()).unwrap();
     let store = SnapshotStore::new(&dir);
     let a_snap = report.files.iter().find(|f| f.rel == "a.md").unwrap().snapshot_id.clone();
-    std::fs::remove_file(store.meta_path("a.md", &a_snap)).unwrap();
+    orditex_store::HistoryStore::new(&dir).delete_version(&a_snap).unwrap();
     let rb = rollback_replace(&dir, &report).unwrap();
     assert!(!rb.all_ok);
     assert_eq!(rb.restored, 1);

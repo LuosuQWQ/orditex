@@ -2893,11 +2893,17 @@ fn cross_line_bold_paints_a_bold_run_on_both_lines() {
     for needle in ["跨行粗体", "第二行结尾", "这一段应该是粗体"] {
         let hit = find(needle);
         assert!(!hit.is_empty(), "没画到 {needle:?}：{runs:?}");
+        // Synthetic weight (2026-12 update): a strong run is painted as several identical
+        // galley copies offset by a sub-point radius, so the same text appears more than once.
+        // This works with any user-selected face (including fonts with only a regular face) and
+        // stacks on top of the base weight without changing advances or line metrics.
+        let synthetic = hit.len() >= 2 && hit.iter().all(|(t, _, _)| t == &hit[0].0);
         assert!(
-            hit.iter().any(|(_, fam, sp)| is_boldish(fam, *sp)),
-            "{needle:?} 没变粗（族={:?} 字距={:?}）",
+            synthetic || hit.iter().any(|(_, fam, sp)| is_boldish(fam, *sp)),
+            "{needle:?} 没变粗（族={:?} 字距={:?} 描画次数={}）",
             hit.iter().map(|(_, f, _)| f.clone()).collect::<Vec<_>>(),
-            hit.iter().map(|(_, _, s)| *s).collect::<Vec<_>>()
+            hit.iter().map(|(_, _, s)| *s).collect::<Vec<_>>(),
+            hit.len()
         );
     }
 }

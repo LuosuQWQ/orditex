@@ -153,7 +153,7 @@ $hash = $read.data.hash
 1. 先 `snapshot.create` 给要动的文档留可读标签，或使用 `export`/工程备份保留副本。
 2. `--dry-run` 预演范围；小批量先做一篇并回读验证，再扩展。
 3. 不要把 Markdown 当 HTML 整体重排；目标是最小 diff，保留原文用词、换行风格、BOM、行尾和编码。注意 `doc.patch` 行列为 1 起算，字节偏移与字符列可能是不同单位；范围不确定先用 `doc.read --range` 验证锚点。
-4. 不直接编辑 `.orditex/project.json`、`.orditex/wal`、`.orditex/snapshots`、`.orditex/index`、锁或归档 JSON；通过 CLI/GUI 修改。直接写 `.md` 绕过 WAL/快照会丢失审计与并发保护。
+4. 不直接编辑 `.orditex/project.json`、`.orditex/wal`、`.orditex/history`（统一版本历史与内容块）、`.orditex/snapshots`（旧快照兼容区）、`.orditex/index`、锁或归档 JSON；通过 CLI/GUI 修改。直接写 `.md` 绕过 WAL/快照会丢失审计与并发保护。
 
 ## 7. 工程在磁盘上的样子
 

@@ -821,11 +821,10 @@ fn doc_write_can_create_a_new_file_with_absent_hash() {
 #[test]
 fn ds11_snapshot_failure_aborts_the_write() {
     let (dir, _) = project("ds11-snapshot", "原始内容\n");
-    // 把快照目录的位置占成一个**文件**：`SnapshotStore::create` 必然失败
-    let slug = orditex_core::layout::doc_slug("第一章.md");
-    let snap_dir = dir.join(".orditex").join("snapshots");
-    std::fs::create_dir_all(&snap_dir).unwrap();
-    std::fs::write(snap_dir.join(&slug), b"not a dir").unwrap();
+    // 把统一版本库目录的位置占成一个**文件**：`SnapshotStore::create` 必然失败
+    let history = dir.join(".orditex").join("history");
+    std::fs::create_dir_all(dir.join(".orditex")).unwrap();
+    std::fs::write(&history, b"not a dir").unwrap();
 
     let hash = doc_hash(&dir, "第一章.md");
     let out = run_in(
@@ -992,8 +991,8 @@ fn ds14_locked_message_names_the_document() {
 #[test]
 fn ds14_dir_occupied_by_file_says_so() {
     let (dir, _) = project("ds14-dir", "原始内容\n");
-    // 快照目录被同名文件占住：`snapshot.create` 要建目录 → 必然踩到
-    let blocked = dir.join(".orditex").join("snapshots");
+    // 统一版本库目录被同名文件占住：`snapshot.create` 要建目录 → 必然踩到
+    let blocked = dir.join(".orditex").join("history");
     std::fs::create_dir_all(dir.join(".orditex")).unwrap();
     std::fs::write(&blocked, b"i am a file").unwrap();
 

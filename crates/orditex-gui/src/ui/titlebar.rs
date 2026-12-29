@@ -377,6 +377,7 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
             (t("导出为 HTML…", "Export as HTML…"), "", None, MenuAction::ExportHtml),
             (t("打开 Word 文档…", "Open Word document…"), "", None, MenuAction::ImportDocx),
             (t("保存为项目…", "Save as project…"), "", None, MenuAction::SaveAsProject),
+            (t("快照时间轴…", "Snapshot timeline…"), "", None, MenuAction::ShowTimeline),
         ],
         // 2 = 编辑（只留通用：撤销重做、行内格式、单文件查找替换、排版、插图）
         2 => vec![
@@ -389,6 +390,7 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
             (t("替换…", "Replace…"), crate::shortcuts::hint("nav.replace"), None, MenuAction::Replace),
             (t("整理中文排版", "Tidy typography"), "", None, MenuAction::NormalizeCjk),
             (t("插入图片…", "Insert image…"), "", None, MenuAction::InsertImage),
+            (t("建立快照", "Create snapshot"), "", None, MenuAction::CreateSnapshot),
         ],
         // 3 = 视图（只留通用：显示档位/工具栏/行号/侧栏/命令面板/窗口与阅读模式/主题）
         3 => vec![
@@ -449,6 +451,8 @@ pub enum MenuAction {
     Shortcuts,
     /// F-20：版本历史（快照）面板
     ShowHistory,
+    ShowTimeline,
+    CreateSnapshot,
     /// F-24：回收站（恢复 / 永久删除 / 清空）
     ShowTrash,
     /// F-22：检查器（文档元数据：摘要 / 标签 / 关键词）
@@ -629,6 +633,8 @@ fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp, which: usize, at: egui::
             MenuAction::ToggleFocus => app.toggle_focus_mode(),
             MenuAction::NormalizeCjk => app.tidy_typography(),
             MenuAction::ShowHistory => app.history_open_panel(),
+            MenuAction::ShowTimeline => { if app.project.is_some() { app.timeline_open = true; } else { app.last_error = Some(if app.lang == crate::i18n::Lang::Zh { "快照时间轴只在工程模式可用。".into() } else { "Snapshot timeline is available in project mode only.".into() }); } }
+            MenuAction::CreateSnapshot => { app.timeline_create_major(ctx); }
             MenuAction::ShowTrash => app.open_trash(),
             MenuAction::ShowInspector => app.inspector_open_panel(),
             MenuAction::ShowReplace => app.replace_open_panel(),

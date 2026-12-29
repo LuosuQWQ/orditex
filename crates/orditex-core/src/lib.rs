@@ -16,6 +16,7 @@ pub mod buffer_auto;
 pub mod cloud;
 pub mod buffer_chunk;
 pub mod buffer_rope;
+pub mod blocks;
 pub mod buffer_undo;
 pub mod command;
 pub mod doc;

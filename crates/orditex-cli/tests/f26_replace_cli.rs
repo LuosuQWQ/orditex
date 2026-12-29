@@ -303,19 +303,21 @@ fn apply_files_only_touches_those_files_snapshots_first_and_keeps_manifest() {
     assert_eq!(read_file(&dir, "第二章.md"), b_before, "没选中的文件不动");
     assert_eq!(read_file(&dir, "封面.md"), c_before, "所选但没有命中的文件不动");
     assert_eq!(manifest(&dir), before, "manifest 一个字节不变");
-    // 快照：只有被改的文件有，标签「替换前自动」，正文是替换前原文
-    let snap_dir = dir.join(".orditex").join("snapshots");
-    let metas: Vec<PathBuf> = walk_json(&snap_dir);
+    // 快照：写入统一版本库；只有被改的文件有，标签「替换前自动」，正文是替换前原文
+    assert!(!dir.join(".orditex").join("snapshots").exists(), "new snapshots no longer create the legacy directory");
+    let versions_dir = dir.join(".orditex").join("history").join("versions");
+    let metas: Vec<PathBuf> = walk_json(&versions_dir);
     assert_eq!(metas.len(), 1, "只有被改的文件拍了快照: {metas:?}");
-    let meta: Value = serde_json::from_str(&std::fs::read_to_string(&metas[0]).unwrap()).unwrap();
-    assert_eq!(meta["label"], "替换前自动");
-    assert_eq!(meta["doc"], "第一卷/第一章.md");
+    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(&metas[0]).unwrap()).unwrap();
+    assert_eq!(manifest["meta"]["label"], "替换前自动");
+    assert_eq!(manifest["meta"]["snapshot_doc"], "第一卷/第一章.md");
+    assert_eq!(manifest["docs"][0]["path"], "第一卷/第一章.md");
     assert!(a_before.len() > 0);
     let snap_list = run_in(&dir, &["snapshot.list", "第一卷/第一章.md", "--json"]);
     assert_eq!(code(&snap_list), 0, "{}", stderr(&snap_list));
     let sl = envelope(&snap_list);
     assert!(sl["data"].to_string().contains("替换前自动"), "{sl}");
-    let snap_id = meta["id"].as_str().unwrap().to_string();
+    let snap_id = manifest["meta"]["id"].as_str().unwrap().to_string();
     let stat = run_in(&dir, &["doc.stat", "第一卷/第一章.md", "--json"]);
     assert_eq!(code(&stat), 0, "{}", stderr(&stat));
     let cur_hash = envelope(&stat)["data"]["hash"].as_str().unwrap().to_string();

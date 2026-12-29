@@ -1398,6 +1398,8 @@ pub struct OrditexApp {
     pub about_open: bool,
     /// F-20：版本历史（快照）浮层开着没
     pub history_open: bool,
+    /// 工程级内容寻址时间轴弹窗。
+    pub timeline_open: bool,
     /// F-20：版本历史面板的缓存状态（列表 / 选中 / diff / 状态行 / 命中区）
     pub history: crate::ui::history::HistoryState,
     /// F-22：检查器（文档元数据：摘要 / 状态 / 标签 / 关键词）浮层开着没
@@ -2381,6 +2383,7 @@ impl OrditexApp {
             title_cache: String::new(),
             about_open: false,
             history_open: false,
+            timeline_open: false,
             history: crate::ui::history::HistoryState::default(),
             inspector_open: false,
             inspector: crate::ui::inspector::InspectorState::default(),
@@ -2869,6 +2872,7 @@ impl OrditexApp {
             polished: false,
             about_open: false,
             history_open: false,
+            timeline_open: false,
             history: crate::ui::history::HistoryState::default(),
             inspector_open: false,
             inspector: crate::ui::inspector::InspectorState::default(),
@@ -5437,6 +5441,20 @@ pub fn default_save_name(doc: &Document) -> String {
             }
             self.sidebar.invalidate();
         }
+        // Project timeline: every successful real save appends a logical revision. Content is
+        // SHA-256 addressed and chunked; unchanged paragraphs are shared across revisions.
+        if self.config.timeline_enabled {
+            let history = orditex_store::timeline::HistoryStore::new(&root);
+            let window_secs = u64::from(self.config.timeline_major_minutes.clamp(1, 1440)) * 60;
+            let _ = history.capture_doc_with(&rel, window_secs);
+            let policy = orditex_store::TimelinePolicy {
+                max_bytes: u64::from(self.config.timeline_max_mb.clamp(16, 8192)) * 1024 * 1024,
+                keep_days: u64::from(self.config.timeline_keep_days.clamp(1, 3650)),
+                keep_recent: self.config.timeline_keep_recent.clamp(1, 1000) as usize,
+                protect_manual: true,
+            };
+            let _ = history.prune(&policy);
+        }
     }
 
     pub fn run_command(&mut self, id: CommandId) {
@@ -7350,6 +7368,7 @@ impl OrditexApp {
             crate::ui::prefs::draw_import_report(ctx, self);
             // F-20：版本历史浮层（和首选项/关于同一套 Area 卡片，画在浮层区）
             crate::ui::history::draw(ctx, self);
+            crate::ui::timeline::draw(ctx, self);
             // P3b：回收站不再在这里画居中浮层；它住在左栏 Binder 列表末尾（sidebar::view::list → ui::trash::draw_embedded）。
             // F-22：检查器浮层（文档元数据，稿纸边注；和版本历史 / 回收站同一套 Area 卡片）
             crate::ui::inspector::draw(ctx, self);

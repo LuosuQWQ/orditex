@@ -546,7 +546,9 @@ fn history_restore_failure_keeps_buffer_and_explains() {
     h.app.doc_mut().readonly = false;
 
     // 快照正文丢了 → 选中时读到明确错误；恢复失败不改 buffer、不改磁盘
-    std::fs::remove_file(store.body_path("章.md", &s1.id)).unwrap();
+    let blob = orditex_store::HistoryStore::new(&dir).doc_blob(&s1.id, "章.md").unwrap().unwrap();
+    let object = dir.join(".orditex/history/objects").join(&blob.chunks[0].hash[..2]).join(&blob.chunks[0].hash);
+    std::fs::remove_file(object).unwrap();
     assert!(h.app.history_select(0), "选中本身应成功（错误记在 diff_error）");
     assert!(h.app.history.diff.is_none());
     let err = h.app.history.diff_error.clone().expect("应记下读正文失败");

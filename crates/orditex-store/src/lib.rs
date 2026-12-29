@@ -9,7 +9,8 @@
 //! | [`wal`] | 编辑日志：追加 / 重放 / 清理，>64 KiB 编辑改走整篇落盘 |
 //! | [`snapshot`] | 快照创建 / 列表 / 恢复（恢复前自动再拍一份）/ 30 天保留策略 |
 //! | [`trash`] | 回收站：删除进 `.orditex/trash/`（带原路径/时间/大小）、列表、恢复、永久删除、清空（F-24） |
-//! | [`chunk`] | 200MB 大文件分片规划与合并（干净块流式复制，脏块用 `<n>.chunk`） |
+//! | [`content`] | 统一不可变内容库：SHA-256 寻址、CDC 分块、LZ4 压缩与完整性校验（原语在 `orditex_core::blocks`） |
+//! | [`timeline`] | 工程级版本历史：自动修订 / 自动大版本 / 手动快照 / 恢复保护点 |
 //! | [`locks`] | `.orditex/locks/<slug>.lock`：`try_lock` / `release` / `steal_if_stale` |
 //! | [`encoding`] | UTF-8 / UTF-8 BOM / UTF-16 LE+BE / GBK 检测与转换建议 |
 //! | [`newline`] | CRLF / LF 多数派检测与保存时保持 |
@@ -27,7 +28,7 @@
 
 pub mod atomic;
 pub mod backup;
-pub mod chunk;
+pub mod content;
 pub mod clock;
 pub mod encoding;
 pub mod external;
@@ -39,16 +40,13 @@ pub mod project;
 pub mod replace;
 pub mod snapshot;
 pub mod stats;
+pub mod timeline;
 pub mod trash;
 pub mod util;
 pub mod wal;
 
 pub use atomic::{append_sync, remove_file, write_atomic, write_atomic_str, write_atomic_stream};
 pub use backup::{backup_zip, import_project, BackupOptions, BackupReport, ImportOptions, ImportReport};
-pub use chunk::{
-    chunk_path, merge, merge_and_cleanup, plan_index, read_index, write_index, MergeReport,
-    DEFAULT_CHUNK_SIZE,
-};
 pub use clock::{rfc3339, snapshot_id, snapshot_day};
 pub use encoding::{decode, detect, detect_file, EncodingAction, EncodingReport, TextEncoding};
 pub use external::needs_recheck;
@@ -83,3 +81,6 @@ pub use wal::{Replay, Wal, WalAppend, WalRecovery, WAL_INLINE_LIMIT};
 
 /// 存储层实现版本（不是磁盘格式版本；磁盘格式见 `orditex_core::layout::LAYOUT_VERSION`）。
 pub const STORE_VERSION: u32 = 1;
+
+pub use content::{ContentStore,split_blocks,BlobRef,BLOCK_MIN,BLOCK_MAX};
+pub use timeline::{HistoryStore,TimelineStore,TimelinePolicy,TimelineUsage};

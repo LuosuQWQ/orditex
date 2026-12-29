@@ -54,30 +54,41 @@ pub struct PruneReport {
 #[derive(Debug, Clone)]
 pub struct SnapshotStore {
     root: PathBuf,
+    history: crate::timeline::HistoryStore,
 }
 
 impl SnapshotStore {
     pub fn new(project_root: impl AsRef<Path>) -> Self {
-        Self { root: project_root.as_ref().to_path_buf() }
+        let root = project_root.as_ref().to_path_buf();
+        let history = crate::timeline::HistoryStore::new(&root);
+        Self { root, history }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    /// Legacy whole-document snapshot directory. New snapshots live in `.orditex/history`;
+    /// this path is only scanned to read/migrate snapshots written by earlier builds.
     pub fn snapshots_dir(&self) -> PathBuf {
         self.root.join(".orditex").join("snapshots")
     }
 
-    /// `.orditex/snapshots/<slug>/`
+    /// Legacy `.orditex/snapshots/<slug>/` path.
     pub fn dir_for(&self, doc: &str) -> PathBuf {
         self.snapshots_dir().join(doc_slug(&normalize_rel(doc)))
     }
 
+    /// `.orditex/snapshots/<slug>/`
+    pub fn meta_path(&self, doc: &str, id: &str) -> PathBuf {
+        self.dir_for(doc).join(format!("{id}.json"))
+    }
+
+    pub fn body_path(&self, doc: &str, id: &str) -> PathBuf {
+        self.dir_for(doc).join(format!("{id}.{SNAPSHOT_EXT}"))
+    }
+
     /// 快照 id 只允许「数字 + 连字符」（形如 `20261214-101500-2`）。
-    ///
-    /// 以前 id 是直接从 CLI 参数 / JSON 里拼进路径的：`snapshot.restore 甲 ../../x` 会拼到
-    /// 快照目录**外面**去（读得到就返回别人的内容，够不着也能把错误路径暴露出来）。
     fn check_id(id: &str) -> Result<()> {
         let ok = !id.is_empty()
             && id.len() <= 64
@@ -89,98 +100,25 @@ impl SnapshotStore {
         Err(OrditexError::out_of_range(format!("快照 id 不合法：{id:?}（只允许数字和 -）")))
     }
 
-    pub fn meta_path(&self, doc: &str, id: &str) -> PathBuf {
-        self.dir_for(doc).join(format!("{id}.json"))
+    /// Map a unified history version to the legacy `SnapshotMeta` view of one document.
+    fn meta_of(&self, v: &crate::timeline::VersionMeta, doc: &str) -> Option<SnapshotMeta> {
+        let blob = self.history.doc_blob(&v.id, doc).ok().flatten()?;
+        // Only document snapshots and project manual/safety versions carry a user-visible label.
+        // Automatic project revisions use internal reasons ("auto-save") and read as automatic.
+        let label = if v.snapshot_doc.is_some() || v.manual { v.label.clone() } else { None };
+        let ts = clock::rfc3339(clock::from_unix_secs((v.ts_ms / 1000) as i64));
+        Some(SnapshotMeta {
+            id: v.id.clone(),
+            doc: normalize_rel(doc),
+            ts,
+            label,
+            bytes: blob.raw_len,
+            hash: blob.hash.parse::<u64>().unwrap_or(0),
+        })
     }
 
-    pub fn body_path(&self, doc: &str, id: &str) -> PathBuf {
-        self.dir_for(doc).join(format!("{id}.{SNAPSHOT_EXT}"))
-    }
-
-    /// 以「现在」为时间戳拍一份快照。
-    pub fn create(&self, doc: &str, text: &str, label: Option<&str>) -> Result<SnapshotMeta> {
-        self.create_at(doc, text, label, clock::now())
-    }
-
-    /// 指定时间戳拍快照（测试与「当天首次修改」这类补拍用）。
-    pub fn create_at(
-        &self,
-        doc: &str,
-        text: &str,
-        label: Option<&str>,
-        ts: SystemTime,
-    ) -> Result<SnapshotMeta> {
-        let doc = normalize_rel(doc);
-        if doc.is_empty() {
-            return Err(OrditexError::general("快照缺少文档路径"));
-        }
-        let dir = self.dir_for(&doc);
-        ensure_dir(&dir)?;
-        // slug 撞名检查：`第一卷/第一章.md` 和 `第一卷-第一章.md` 会落到同一个快照目录，
-        // 混在一起之后 restore 可能把**别人的章节**写进当前文件（静态审读 ST-09/10）。
-        // 有老快照且 doc 字段对不上 → 直接报错，让人改文件名而不是静默串库。
-        if let Some(latest) = self.list(&doc)?.into_iter().next_back() {
-            if latest.doc != doc {
-                return Err(OrditexError::conflict(format!(
-                    "快照目录 slug 冲突：{} 里已经有 {:?} 的快照",
-                    self.dir_for(&doc).display(),
-                    latest.doc
-                )));
-            }
-        }
-
-        // 内容没变就不重复拍：**只对自动快照**（label 为空）这么做。
-        //
-        // 带 label 的不能合并：手动快照是用户点的，"恢复前自动"那份是恢复操作的回滚点
-        // ——把它合并进一份旧快照，等于把回滚点弄丢（acceptance acc4 就是这么红的）。
-        if label.is_none() {
-            if let Some(latest) = self.list(&doc)?.into_iter().next_back() {
-                if latest.hash == fnv1a64(text.as_bytes()) && latest.bytes == text.len() as u64 {
-                    return Ok(latest);
-                }
-            }
-        }
-        let id = self.unique_id(&doc, clock::snapshot_id(ts))?;
-
-        let bytes = text.as_bytes();
-        let packed = lz4_flex::compress_prepend_size(bytes);
-        let meta = SnapshotMeta {
-            id: id.clone(),
-            doc: doc.clone(),
-            ts: clock::rfc3339(ts),
-            label: label.map(|s| s.to_string()),
-            bytes: bytes.len() as u64,
-            hash: fnv1a64(bytes),
-        };
-        let body = self.body_path(&doc, &id);
-        let meta_file = self.meta_path(&doc, &id);
-
-        // 先正文、后元数据：元数据存在性即「快照可用」的判据。
-        write_atomic(&body, &packed)?;
-        let mut json = serde_json::to_string_pretty(&meta)
-            .map_err(|e| OrditexError::general(format!("快照元数据序列化失败: {e}")))?;
-        json.push('\n');
-        if let Err(e) = write_atomic_str(&meta_file, &json) {
-            let _ = remove_file(&body);
-            return Err(e);
-        }
-        Ok(meta)
-    }
-
-    fn unique_id(&self, doc: &str, base: String) -> Result<String> {
-        if !self.meta_path(doc, &base).exists() {
-            return Ok(base);
-        }
-        for n in 2..10_000u32 {
-            let candidate = format!("{base}-{n}");
-            if !self.meta_path(doc, &candidate).exists() {
-                return Ok(candidate);
-            }
-        }
-        Err(OrditexError::general(format!("同一秒内快照过多: {doc}")))
-    }
-
-    pub fn read_meta(&self, doc: &str, id: &str) -> Result<SnapshotMeta> {
+    /// Read a legacy on-disk metadata file without touching the unified history.
+    fn legacy_read_meta(&self, doc: &str, id: &str) -> Result<SnapshotMeta> {
         Self::check_id(id)?;
         let path = self.meta_path(doc, id);
         if !path.exists() {
@@ -193,37 +131,8 @@ impl SnapshotStore {
             .map_err(|e| OrditexError::general(format!("{} 解析失败: {e}", path.display())))
     }
 
-    /// 列出某文档的全部快照（按 id 升序 == 时间升序）。
-    pub fn list(&self, doc: &str) -> Result<Vec<SnapshotMeta>> {
-        // 只列**本文档**的快照：`doc_slug` 会把 `第一章 上.md` / `第一章_上.md` 折成同一个目录，
-        // 以前这里只按目录读、不校验 `meta.doc`，于是甲的快照清单里混着乙的（DS-03 的另一半 / ST-09）。
-        // `restore` 那边已经校验过归属了，`list` 一直漏着。
-        let want = normalize_rel(doc);
-        let dir = self.dir_for(doc);
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(&dir).map_err(|e| io_error(&dir, e))? {
-            let entry = entry.map_err(|e| io_error(&dir, e))?;
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(id) = p.file_stem().map(|s| s.to_string_lossy().to_string()) else { continue };
-            match self.read_meta(doc, &id) {
-                Ok(m) if normalize_rel(&m.doc) == want => out.push(m),
-                // 损坏的元数据不挡列表；别的文档的快照（slug 撞名）跳过。
-                Ok(_) | Err(_) => continue,
-            }
-        }
-        out.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(out)
-    }
-
-    /// 读出快照正文；长度或哈希不符返回 `HashMismatch(3)`（要求重读）。
-    pub fn read_body(&self, meta: &SnapshotMeta) -> Result<String> {
-        // JSON 里的 id 也可能被人手改过：同样按白名单校验（ST-25）
+    /// Legacy body reader (whole-document LZ4 container). Read-only compatibility path.
+    fn legacy_read_body(&self, meta: &SnapshotMeta) -> Result<String> {
         Self::check_id(&meta.id)?;
         let path = self.body_path(&meta.doc, &meta.id);
         if !path.exists() {
@@ -254,12 +163,186 @@ impl SnapshotStore {
             .map_err(|e| OrditexError::general(format!("{} 不是 UTF-8 文本: {e}", path.display())))
     }
 
+    fn legacy_list(&self, doc: &str) -> Result<Vec<SnapshotMeta>> {
+        let want = normalize_rel(doc);
+        let dir = self.dir_for(&want);
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&dir).map_err(|e| io_error(&dir, e))? {
+            let entry = entry.map_err(|e| io_error(&dir, e))?;
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = p.file_stem().map(|s| s.to_string_lossy().to_string()) else { continue };
+            match self.legacy_read_meta(&want, &id) {
+                Ok(m) if normalize_rel(&m.doc) == want => out.push(m),
+                Ok(_) | Err(_) => continue,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Import legacy `.orditex/snapshots` entries into the unified history store.
+    ///
+    /// Each old whole-document snapshot becomes a document-scoped version with the same id,
+    /// timestamp, label and text, stored as content-addressed chunks. A legacy snapshot is
+    /// deleted only after its new version was committed and verified readable. Corrupted or
+    /// unreadable legacy files are left untouched for inspection. Running it repeatedly is safe.
+    pub fn migrate_legacy(&self) -> Result<usize> {
+        let base = self.snapshots_dir();
+        if !base.is_dir() {
+            return Ok(0);
+        }
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&base)
+            .map_err(|e| io_error(&base, e))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        let mut imported = 0usize;
+        for dir in dirs {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            let mut jsons: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json")).collect();
+            jsons.sort();
+            for jp in jsons {
+                let Some(id) = jp.file_stem().map(|s| s.to_string_lossy().to_string()) else { continue };
+                if Self::check_id(&id).is_err() {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&jp) else { continue };
+                let Ok(meta) = serde_json::from_slice::<SnapshotMeta>(&bytes) else { continue };
+                if meta.id != id || self.meta_path(&meta.doc, &id) != jp {
+                    continue; // foreign/corrupt entry: not ours to migrate
+                }
+                if self.history.meta(&id).is_ok() {
+                    continue; // already imported (or id collision); keep legacy copy untouched
+                }
+                let Ok(text) = self.legacy_read_body(&meta) else { continue };
+                let ts_ms = clock::parse_rfc3339(&meta.ts).map(|t| clock::unix_secs(t).max(0) as u64 * 1000).unwrap_or(0);
+                let manual = is_manual(&meta);
+                let Ok(_) = self.history.append_document_snapshot(&meta.doc, text.as_bytes(), meta.label.clone(), manual, Some(id.clone()), ts_ms) else { continue };
+                // Verify the imported version is readable before removing the legacy pair.
+                if self.history.read_doc(&id, &meta.doc).ok().flatten().as_deref() != Some(text.as_bytes()) {
+                    continue;
+                }
+                let body = self.body_path(&meta.doc, &id);
+                let _ = remove_file(&body);
+                let _ = remove_file(&jp);
+                if std::fs::read_dir(&dir).map(|mut it| it.next().is_none()).unwrap_or(false) {
+                    let _ = std::fs::remove_dir(&dir);
+                }
+                imported += 1;
+            }
+        }
+        Ok(imported)
+    }
+
+    /// 以「现在」为时间戳拍一份快照。
+    pub fn create(&self, doc: &str, text: &str, label: Option<&str>) -> Result<SnapshotMeta> {
+        self.create_at(doc, text, label, clock::now())
+    }
+
+    /// 指定时间戳拍快照（测试与「当天首次修改」这类补拍用）。
+    pub fn create_at(&self, doc: &str, text: &str, label: Option<&str>, ts: SystemTime) -> Result<SnapshotMeta> {
+        let doc = normalize_rel(doc);
+        if doc.is_empty() {
+            return Err(OrditexError::general("快照缺少文档路径"));
+        }
+        let _ = join_rel(&self.root, &doc)?;
+        let _ = self.migrate_legacy();
+        // Automatic snapshots do not duplicate identical latest content. Manual snapshots and
+        // "恢复前自动" safety points are always recorded: merging them would lose a rollback point.
+        if label.is_none() {
+            if let Some(latest) = self.list(&doc)?.into_iter().next_back() {
+                if latest.hash == fnv1a64(text.as_bytes()) && latest.bytes == text.len() as u64 {
+                    return Ok(latest);
+                }
+            }
+        }
+        let id = self.unique_id(&doc, clock::snapshot_id(ts))?;
+        let ts_ms = ts.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let manual = label.map(|l| l != RESTORE_LABEL).unwrap_or(false);
+        let v = self.history.append_document_snapshot(&doc, text.as_bytes(), label.map(|s| s.to_string()), manual, Some(id.clone()), ts_ms)?;
+        self.meta_of(&v, &doc).ok_or_else(|| OrditexError::general(format!("快照元数据写入后不可读: {id}")))
+    }
+
+    fn unique_id(&self, doc: &str, base: String) -> Result<String> {
+        let listed: Vec<String> = self.history.list().map(|v| v.into_iter().map(|e| e.id).collect()).unwrap_or_default();
+        let taken = |cand: &str| listed.iter().any(|x| x == cand) || self.history.has_version_file(cand) || self.meta_path(doc, cand).exists();
+        if !taken(&base) {
+            return Ok(base);
+        }
+        for n in 2..10_000u32 {
+            let candidate = format!("{base}-{n}");
+            if !taken(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(OrditexError::general(format!("同一秒内快照过多: {doc}")))
+    }
+
+    pub fn read_meta(&self, doc: &str, id: &str) -> Result<SnapshotMeta> {
+        Self::check_id(id)?;
+        let want = normalize_rel(doc);
+        if let Ok(v) = self.history.meta(id) {
+            return self.meta_of(&v, &want).ok_or_else(|| OrditexError::not_found(format!("快照 {id} 里没有文档 {want}")));
+        }
+        self.legacy_read_meta(doc, id)
+    }
+
+    /// 列出某文档的全部快照（时间升序）。包含工程级版本里该文档的历史与单文档快照。
+    pub fn list(&self, doc: &str) -> Result<Vec<SnapshotMeta>> {
+        let _ = self.migrate_legacy();
+        let want = normalize_rel(doc);
+        let mut out: Vec<SnapshotMeta> = Vec::new();
+        for v in self.history.list()? {
+            if let Some(m) = self.meta_of(&v, &want) {
+                out.push(m);
+            }
+        }
+        out.extend(self.legacy_list(&want)?);
+        // Stable chronological ordering independent of id format (numeric project ids mix with
+        // legacy timestamp ids). Within the same second keep id order for deterministic tests.
+        out.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+        out.dedup_by(|a, b| a.id == b.id);
+        Ok(out)
+    }
+
+    /// 读出快照正文；长度或哈希不符返回 `HashMismatch(3)`（要求重读）。
+    pub fn read_body(&self, meta: &SnapshotMeta) -> Result<String> {
+        Self::check_id(&meta.id)?;
+        if self.history.meta(&meta.id).is_ok() {
+            let raw = self.history.read_doc(&meta.id, &meta.doc)?.ok_or_else(|| {
+                OrditexError::not_found(format!("快照 {} 里没有 {}", meta.id, meta.doc))
+            })?;
+            if raw.len() as u64 != meta.bytes || fnv1a64(&raw) != meta.hash {
+                return Err(OrditexError::hash_mismatch(format!(
+                    "快照 {} 内容与元数据不符：期望 {} 字节 / hash {:016x}，实际 {} 字节 / hash {:016x}",
+                    meta.id, meta.bytes, meta.hash, raw.len(), fnv1a64(&raw)
+                )));
+            }
+            return match String::from_utf8(raw) {
+                Ok(s) => Ok(s),
+                Err(e) => {
+                    let bytes = e.into_bytes();
+                    let decoded = encoding::decode(&bytes);
+                    if decoded.had_errors || decoded.encoding == TextEncoding::Unknown {
+                        return Err(OrditexError::general(format!("快照 {} 不是可解码文本", meta.id)));
+                    }
+                    Ok(decoded.text)
+                }
+            };
+        }
+        self.legacy_read_body(meta)
+    }
+
     /// 恢复：**先**把当前磁盘状态拍一份，再用快照覆盖正文。
     /// 写回保持原文件的编码 / BOM / 换行风格。
     pub fn restore(&self, doc: &str, id: &str) -> Result<RestoreOutcome> {
-        // **id 是别人文档的就不许恢复**：`doc_slug` 会把 `第一章 上.md` 和 `第一章_上.md`
-        // 折成同一个目录，于是 `snapshot.restore 甲 <乙的id>` 会把乙的正文写进甲、
-        // 而且退出码 0（数据安全 DS-03 / 静态 ST-09）。
         {
             let meta = self.read_meta(doc, id)?;
             let want = normalize_rel(doc);
@@ -296,13 +379,14 @@ impl SnapshotStore {
     }
 
     /// 保留策略：每天 1 份留 30 天；带 `label` 的手动快照永不清。
+    /// Only timestamp-id snapshots take part (legacy-compatible snapshots); numeric project
+    /// versions are managed by `HistoryStore::prune` and are always kept here.
     pub fn prune(&self, doc: &str, now: SystemTime) -> Result<PruneReport> {
         let metas = self.list(doc)?;
         if metas.is_empty() {
             return Ok(PruneReport::default());
         }
         let cutoff = clock::day_index(now) - (KEEP_DAYS - 1);
-        // 每天保留 id 最大（最新）的那一份。
         let mut newest_per_day: BTreeMap<i64, String> = BTreeMap::new();
         let mut report = PruneReport::default();
         for m in &metas {
@@ -325,7 +409,6 @@ impl SnapshotStore {
                 continue;
             }
             let Some(day) = clock::snapshot_day(&m.id) else {
-                // 认不出日期的快照不动（不动比误删好）。
                 report.kept += 1;
                 continue;
             };
@@ -334,8 +417,12 @@ impl SnapshotStore {
                 report.kept += 1;
                 continue;
             }
-            remove_file(&self.meta_path(&m.doc, &m.id))?;
-            remove_file(&self.body_path(&m.doc, &m.id))?;
+            if self.history.meta(&m.id).is_ok() {
+                self.history.delete_version(&m.id)?;
+            } else {
+                remove_file(&self.meta_path(&m.doc, &m.id))?;
+                remove_file(&self.body_path(&m.doc, &m.id))?;
+            }
             report.removed.push(m.id.clone());
         }
         Ok(report)
@@ -348,10 +435,10 @@ impl SnapshotStore {
 
     /// 当天是否已有快照（「当天首次修改前拍一份」用）。
     pub fn has_snapshot_on(&self, doc: &str, day: i64) -> Result<bool> {
-        Ok(self
-            .list(doc)?
-            .iter()
-            .any(|m| clock::snapshot_day(&m.id) == Some(day)))
+        Ok(self.list(doc)?.iter().any(|m| {
+            clock::snapshot_day(&m.id) == Some(day)
+                || clock::parse_rfc3339(&m.ts).map(|t| clock::day_index(t) == day).unwrap_or(false)
+        }))
     }
 }
 
@@ -503,9 +590,13 @@ mod tests {
         let text = "第一章\r\n海风很咸。\r\n".repeat(2_000);
         let meta = store.create("第一卷/第一章.md", &text, None).unwrap();
         assert_eq!(meta.bytes, text.len() as u64);
-        let body = store.body_path(&meta.doc, &meta.id);
-        let packed = std::fs::read(&body).unwrap();
-        assert!(packed.len() < text.len() / 4, "快照没压缩: {} vs {}", packed.len(), text.len());
+        // New snapshots are stored only in the unified content-addressed history, compressed per block.
+        assert!(!store.body_path(&meta.doc, &meta.id).exists(), "legacy whole-document file must not be written");
+        let mut packed_total = 0u64;
+        for e in walkdir::WalkDir::new(dir.join(".orditex/history/objects")).into_iter().flatten() {
+            if e.file_type().is_file() { packed_total += e.metadata().unwrap().len(); }
+        }
+        assert!(packed_total > 0 && packed_total < text.len() as u64 / 4, "快照没压缩: {packed_total} vs {}", text.len());
         assert_eq!(store.read_body(&meta).unwrap(), text);
         remove_dir_all_force(&dir);
     }
@@ -531,12 +622,18 @@ mod tests {
         let dir = tmpdir("corrupt");
         let store = SnapshotStore::new(&dir);
         let meta = store.create("a.md", "正文", None).unwrap();
-        let body = store.body_path(&meta.doc, &meta.id);
-        // 把压缩数据换成另一份合法 lz4 数据：长度/哈希必不符
+        // 把统一内容库里的对象换成另一份合法 lz4 数据：长度/SHA-256 必不符
         let evil = lz4_flex::compress_prepend_size(b"len");
-        std::fs::write(&body, evil).unwrap();
+        let mut hit = 0usize;
+        for e in walkdir::WalkDir::new(dir.join(".orditex/history/objects")).into_iter().flatten() {
+            if e.file_type().is_file() {
+                std::fs::write(e.path(), &evil).unwrap();
+                hit += 1;
+            }
+        }
+        assert!(hit > 0);
         let err = store.read_body(&meta).unwrap_err();
-        assert!(matches!(err.code, orditex_core::ErrCode::HashMismatch | orditex_core::ErrCode::General));
+        assert!(matches!(err.code, orditex_core::ErrCode::HashMismatch | orditex_core::ErrCode::General), "{err:?}");
         remove_dir_all_force(&dir);
     }
 
@@ -697,5 +794,122 @@ mod tests {
         assert_eq!(prune(&dir, 30, 0).unwrap(), 0);
         assert_eq!(names(&dir), vec!["a.md.lz4", "b.md.lz4"]);
         remove_dir_all_force(&dir);
+    }
+}
+
+#[cfg(test)]
+mod unification_tests {
+    use super::*;
+    use crate::timeline::HistoryStore;
+
+    fn root(name: &str) -> PathBuf {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../work/verify/snapshot-unify-tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let d = base.join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Write an old-format `.orditex/snapshots/<slug>/<id>.json + .md.lz4` pair by hand.
+    fn legacy_snapshot(store: &SnapshotStore, doc: &str, id: &str, ts: &str, text: &str, label: Option<&str>) -> SnapshotMeta {
+        let dir = store.dir_for(doc);
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = SnapshotMeta {
+            id: id.into(),
+            doc: doc.into(),
+            ts: ts.into(),
+            label: label.map(str::to_string),
+            bytes: text.len() as u64,
+            hash: fnv1a64(text.as_bytes()),
+        };
+        std::fs::write(store.meta_path(doc, id), serde_json::to_vec(&meta).unwrap()).unwrap();
+        std::fs::write(store.body_path(doc, id), lz4_flex::compress_prepend_size(text.as_bytes())).unwrap();
+        meta
+    }
+
+    #[test]
+    fn legacy_snapshots_migrate_into_unified_history_and_keep_ids_labels_text() {
+        let dir = root("migrate");
+        let store = SnapshotStore::new(&dir);
+        let old_manual = legacy_snapshot(&store, "第一章.md", "20261214-101500", "2026-12-14T10:15:00Z", "旧稿正文\n第二行\n", Some("手动"));
+        let old_auto = legacy_snapshot(&store, "第一章.md", "20261215-120000", "2026-12-15T12:00:00Z", "自动旧稿\r\n换行保持\r\n", None);
+        let _ = old_auto;
+        assert!(store.dir_for("第一章.md").is_dir());
+        // Any normal read path triggers the idempotent migration.
+        let list = store.list("第一章.md").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, old_manual.id);
+        assert_eq!(list[0].label.as_deref(), Some("手动"));
+        assert!(list[1].label.is_none());
+        assert_eq!(store.read_body(&list[0]).unwrap(), "旧稿正文\n第二行\n");
+        assert_eq!(store.read_body(&list[1]).unwrap(), "自动旧稿\r\n换行保持\r\n");
+        // Legacy whole-document files were removed only after verified import.
+        assert!(!store.meta_path("第一章.md", "20261214-101500").exists());
+        assert!(!store.body_path("第一章.md", "20261214-101500").exists());
+        assert!(!store.dir_for("第一章.md").exists(), "empty legacy slug dir is removed");
+        // Stored in the unified content-addressed history with document scope.
+        let hy = HistoryStore::new(&dir);
+        let v = hy.meta(&old_manual.id).unwrap();
+        assert_eq!(v.snapshot_doc.as_deref(), Some("第一章.md"));
+        assert!(v.manual && v.major);
+        let raw = hy.read_doc(&old_manual.id, "第一章.md").unwrap().unwrap();
+        assert_eq!(raw, "旧稿正文\n第二行\n".as_bytes());
+        assert!(!hy.meta("20261215-120000").unwrap().manual);
+        // Re-running migration is a no-op and new snapshots append to the same store.
+        assert_eq!(store.migrate_legacy().unwrap(), 0);
+        let fresh = store.create("第一章.md", "新稿", Some("手动")).unwrap();
+        let all = store.list("第一章.md").unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|m| m.id == fresh.id));
+        assert!(hy.meta(&fresh.id).unwrap().snapshot_doc.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_legacy_snapshot_is_left_untouched_and_reported_unreadable() {
+        let dir = root("corrupt-legacy");
+        let store = SnapshotStore::new(&dir);
+        let meta = legacy_snapshot(&store, "a.md", "20261214-101500", "2026-12-14T10:15:00Z", "good text", Some("手动"));
+        std::fs::write(store.body_path("a.md", &meta.id), b"not lz4").unwrap();
+        let list = store.list("a.md").unwrap();
+        assert_eq!(list.len(), 1, "legacy entry still listed from its intact metadata");
+        assert!(store.read_body(&list[0]).is_err());
+        assert!(store.meta_path("a.md", &meta.id).exists(), "corrupt legacy history is never deleted");
+        assert!(store.body_path("a.md", &meta.id).exists());
+        assert!(HistoryStore::new(&dir).meta(&meta.id).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_manual_and_timeline_versions_are_visible_to_legacy_listing() {
+        let dir = root("project-view");
+        std::fs::write(dir.join("a.md"), "A0\n").unwrap();
+        std::fs::write(dir.join("b.md"), "B0\n").unwrap();
+        let hy = HistoryStore::new(&dir);
+        let major = hy.create_major(Some("手动".into())).unwrap();
+        std::fs::write(dir.join("a.md"), "A1 changed\n").unwrap();
+        let auto = hy.capture_doc("a.md").unwrap().unwrap();
+        let store = SnapshotStore::new(&dir);
+        let a = store.list("a.md").unwrap();
+        assert_eq!(a.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), vec![major.id.clone(), auto.id.clone()]);
+        assert_eq!(a[0].label.as_deref(), Some("手动"));
+        assert!(a[1].label.is_none(), "internal auto-save reason is not shown as a user label");
+        assert_eq!(store.read_body(&a[1]).unwrap(), "A1 changed\n");
+        assert_eq!(store.read_body(&a[0]).unwrap(), "A0\n");
+        // Every project version is a complete logical state: the later auto revision of a.md
+        // still contains the unchanged b.md by reference, so b.md lists both versions.
+        let b = store.list("b.md").unwrap();
+        assert_eq!(b.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), vec![major.id.clone(), auto.id.clone()]);
+        assert!(b.iter().all(|m| store.read_body(m).unwrap() == "B0\n"));
+        // Restoring one document through the compatibility API only writes that file and keeps
+        // the other document untouched; the safety point is recorded in unified history.
+        let outcome = store.restore("a.md", &major.id).unwrap();
+        assert_eq!(outcome.text, "A0\n");
+        assert_eq!(std::fs::read_to_string(dir.join("a.md")).unwrap(), "A0\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.md")).unwrap(), "B0\n");
+        assert_eq!(outcome.safety.label.as_deref(), Some(RESTORE_LABEL));
+        assert!(hy.meta(&outcome.safety.id).unwrap().snapshot_doc.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
