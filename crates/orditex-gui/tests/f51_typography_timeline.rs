@@ -12,6 +12,16 @@ use orditex_store::{HistoryStore, Project};
 const DT: f64 = 1.0 / 60.0;
 const WIN_H: f32 = 800.0;
 
+/// 这些字体用例使用具体中文字体（华文系列、汉仪旗黑）作为拼音筛选夹具；
+/// GitHub Actions 的 Windows runner 未安装这些字体，此时跳过对应夹具而不是误报产品失败。
+fn has_font(name: &str) -> bool {
+    let needle = name.to_lowercase();
+    orditex_gui::fonts::selectable_font_files().iter().any(|(label, path)| {
+        label.to_lowercase().contains(&needle)
+            || path.file_name().and_then(|s| s.to_str()).map(|s| s.to_lowercase().contains(&needle)).unwrap_or(false)
+    })
+}
+
 struct H {
     ctx: egui::Context,
     app: OrditexApp,
@@ -1053,6 +1063,11 @@ fn font_dropdown_filters_by_typed_query_and_enter_selects_the_match() {
     let _ = h.settle(2);
     drop(h);
 
+    if !has_font("华文") {
+        eprintln!("skip pinyin font filter cases: 本机未安装华文系列字体（例如 GitHub Actions runner）");
+        return;
+    }
+
     // Fresh session: double-click the field → it becomes a filter input and keeps the dropdown open.
     let mut h = H::new(1280.0, 900.0, "正文预览\n");
     h.app.prefs_open = true;
@@ -1083,6 +1098,10 @@ fn font_dropdown_filters_by_typed_query_and_enter_selects_the_match() {
     assert!(all_text(&out).contains("华文"), "selected friendly name is shown");
     let _ = std::fs::remove_dir_all(work_root("font-filter"));
     drop(h);
+    if !has_font("汉仪") {
+        eprintln!("skip pinyin initials case: 本机未安装汉仪旗黑（例如 GitHub Actions runner）");
+        return;
+    }
     // Fresh session for pinyin INITIALS: h y q h → 汉仪旗黑; Backspace edits the query; Esc closes only the dropdown.
     let mut h = H::new(1280.0, 900.0, "正文预览\n");
     h.app.prefs_open = true;
@@ -1300,13 +1319,26 @@ fn font_dropdown_popup_is_topmost_and_filters_live_in_the_real_layer_order() {
     assert_ne!(top.id, prefs_id);
 
     // Typing filters both the painted rows and what is actually visible at that position.
-    h.frame(vec![Event::Text("huawen".into())]);
+    let has_huawen = has_font("华文");
+    let (query, want, other) = if has_huawen {
+        ("huawen", "华文中宋", "Arial")
+    } else if has_font("Arial") {
+        // 查询词不要与行标签完全相同：text_rect("Arial") 要命中列表行，而不是筛选输入框里的字。
+        ("aria", "Arial", "Bookshelf")
+    } else {
+        eprintln!("skip filtered top-layer assertion: 本机未安装华文或 Arial 字体");
+        return;
+    };
+    h.frame(vec![Event::Text(query.into())]);
     let out = h.settle(3);
     let txt = all_text(&out);
-    assert!(txt.contains("huawen"), "typed query appears in the field:\n{txt}");
-    assert!(txt.contains("华文中宋") && txt.contains("华文楷体"), "matching fonts are listed live:\n{txt}");
-    assert!(!txt.contains("Arial") && !txt.contains("Bookshelf"), "non-matching rows disappear live:\n{txt}");
-    let row = text_rect(&out, "华文中宋").expect("filtered row painted");
+    assert!(txt.contains(query), "typed query appears in the field:\n{txt}");
+    assert!(txt.contains(want), "matching fonts are listed live:\n{txt}");
+    if has_huawen {
+        assert!(txt.contains("华文楷体"), "matching 华文 fonts are listed live:\n{txt}");
+    }
+    assert!(!txt.contains(other), "non-matching rows disappear live:\n{txt}");
+    let row = text_rect(&out, want).expect("filtered row painted");
     let top = h.ctx.layer_id_at(row.center()).expect("a layer under the filtered row");
     assert_eq!(top.id, popup_id, "filtered dropdown remains top-most above Preferences: {top:?}");
 }
@@ -1361,7 +1393,11 @@ fn ime_enter_commit_in_prefs_filter_does_not_select_font_and_keeps_focus() {
     let out = h.settle(3);
     let txt = all_text(&out);
     assert!(txt.contains("华文"), "committed Chinese text lands in the filter TextEdit:\n{txt}");
-    assert!(txt.contains("华文中宋") || txt.contains("华文楷体") || txt.contains("华文仿宋"), "live filtered list remains visible:\n{txt}");
+    if has_font("华文") {
+        assert!(txt.contains("华文中宋") || txt.contains("华文楷体") || txt.contains("华文仿宋"), "live filtered list remains visible:\n{txt}");
+    } else {
+        eprintln!("skip live CJK list assertion: 本机未安装华文系列字体（例如 GitHub Actions runner）");
+    }
     assert!(h.app.config.font_cjk.is_empty(), "the IME commit Enter must NOT adopt the active font");
     // 筛选态仍保留只悬停的锚点响应（供无障碍/测试查询），因此用真实的筛选输入框焦点 + 弹层仍在来证明仍处筛选态。
     let filter_id = egui::Id::new(("font_filter_input", "font_cjk"));
