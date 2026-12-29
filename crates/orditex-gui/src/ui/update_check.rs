@@ -47,7 +47,10 @@ pub struct ReleaseInfo {
     pub title: String,
     pub html_url: String,
     pub notes: String,
+    /// 完整包资产（-win64.zip）。
     pub asset: Option<AssetInfo>,
+    /// 独立 exe 更新通道资产（release 单独上传的 orditex.exe）。
+    pub exe_asset: Option<AssetInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +70,16 @@ pub enum DownloadState {
     Saved { path: PathBuf },
     Failed { message: String },
 }
+/// 「更新 exe」独立通道的状态：下载独立 exe → 校验 → 后台助手替换并重启。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExeUpdateState {
+    Idle,
+    Downloading { received: u64, total: Option<u64> },
+    Verifying,
+    Ready,
+    Restarting,
+    Failed { message: String },
+}
 
 enum WorkerMsg {
     CheckDone { seq: u64, result: Result<ReleaseInfo, String> },
@@ -74,12 +87,16 @@ enum WorkerMsg {
     DownloadSaved { seq: u64, path: PathBuf },
     DownloadCancelled { seq: u64 },
     DownloadFailed { seq: u64, message: String },
+    ExeProgress { seq: u64, received: u64, total: Option<u64> },
+    ExeReady { seq: u64 },
+    ExeFailed { seq: u64, message: String },
 }
 
 pub struct UpdateCheckState {
     pub open: bool,
     pub status: UpdateStatus,
     pub download: DownloadState,
+    pub exe_update: ExeUpdateState,
     pub notice: Option<String>,
     seq: u64,
     rx: Option<mpsc::Receiver<WorkerMsg>>,
@@ -91,6 +108,7 @@ impl Default for UpdateCheckState {
             open: false,
             status: UpdateStatus::Idle,
             download: DownloadState::Idle,
+            exe_update: ExeUpdateState::Idle,
             notice: None,
             seq: 0,
             rx: None,
@@ -115,6 +133,7 @@ impl UpdateCheckState {
         let seq = self.seq;
         self.status = UpdateStatus::Checking;
         self.download = DownloadState::Idle;
+        self.exe_update = ExeUpdateState::Idle;
         self.notice = None;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -176,6 +195,28 @@ impl UpdateCheckState {
         });
     }
 
+    /// 用户点击「更新 exe」：从 release 的独立 `orditex.exe` 资产下载并校验，暂存到当前程序同目录的
+    /// `<exe名>.new`，再启动一个当前 exe 的临时副本作为替换助手：等本进程正常退出后，助手用新文件
+    /// 原子替换旧文件并重新启动 Orditex。只有显式点击才触发；下载/校验失败不会动当前程序。
+    pub fn start_exe_update(&mut self, asset: AssetInfo) {
+        if self.is_busy() { return; }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        self.exe_update = ExeUpdateState::Downloading { received: 0, total: if asset.size > 0 { Some(asset.size) } else { None } };
+        self.notice = None;
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let res = stage_exe_update(&asset, seq, move |received, total| {
+                let _ = progress_tx.send(WorkerMsg::ExeProgress { seq, received, total });
+            });
+            let _ = tx.send(match res {
+                Ok(()) => WorkerMsg::ExeReady { seq },
+                Err(message) => WorkerMsg::ExeFailed { seq, message },
+            });
+        });
+    }
     /// 非阻塞收取后台消息。返回 `true` 表示仍在进行中的任务，UI 应继续定时重绘。
     pub fn poll(&mut self) -> bool {
         let mut done_rx = false;
@@ -215,6 +256,17 @@ impl UpdateCheckState {
                     self.download = DownloadState::Failed { message };
                     done_rx = true;
                 }
+                WorkerMsg::ExeProgress { seq, received, total } if seq == self.seq => {
+                    self.exe_update = ExeUpdateState::Downloading { received, total };
+                }
+                WorkerMsg::ExeReady { seq } if seq == self.seq => {
+                    self.exe_update = ExeUpdateState::Ready;
+                    done_rx = true;
+                }
+                WorkerMsg::ExeFailed { seq, message } if seq == self.seq => {
+                    self.exe_update = ExeUpdateState::Failed { message };
+                    done_rx = true;
+                }
                 _ => {}
             }
         }
@@ -225,9 +277,181 @@ impl UpdateCheckState {
     pub fn is_busy(&self) -> bool {
         matches!(self.status, UpdateStatus::Checking)
             || matches!(self.download, DownloadState::ChoosingPath | DownloadState::Downloading { .. })
+            || matches!(self.exe_update, ExeUpdateState::Downloading { .. } | ExeUpdateState::Verifying | ExeUpdateState::Ready)
     }
 }
 
+/// 判断字节开头是否是合法 Windows PE 文件（MZ + e_lfanew 指向的 PE\0\0 签名）。
+pub fn has_pe_signature(bytes: &[u8]) -> bool {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" { return false; }
+    let off = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    match off.checked_add(4) {
+        Some(end) if end <= bytes.len() => &bytes[off..end] == b"PE\0\0",
+        _ => false,
+    }
+}
+
+/// 下载独立 exe 并校验、暂存、启动替换助手。只在后台线程调用。
+fn stage_exe_update(asset: &AssetInfo, seq: u64, progress: impl FnMut(u64, Option<u64>)) -> Result<(), String> {
+    if !asset.name.to_ascii_lowercase().ends_with(".exe") {
+        return Err("发布信息里的更新文件不是 exe，已拒绝。".to_string());
+    }
+    if !asset.url.starts_with("https://github.com/") {
+        return Err("更新文件地址不在允许的 GitHub 域名内，已拒绝。".to_string());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("无法确定当前程序位置：{e}"))?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let parent = exe.parent().ok_or_else(|| "无法确定当前程序所在目录。".to_string())?.to_path_buf();
+    let fname = exe.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "orditex.exe".into());
+    let part = parent.join(format!(".{fname}.{seq}.part"));
+    let staged = parent.join(format!("{fname}.new"));
+    let cleanup = |paths: &[&PathBuf]| { for p in paths { let _ = std::fs::remove_file(p); } };
+
+    if let Err(msg) = download_file(&asset.url, &part, progress) {
+        cleanup(&[&part]);
+        return Err(msg);
+    }
+    let meta = match std::fs::metadata(&part) {
+        Ok(m) => m,
+        Err(e) => { cleanup(&[&part]); return Err(format!("无法读取下载的更新程序：{e}")); }
+    };
+    if meta.len() < 500_000 {
+        cleanup(&[&part]);
+        return Err("下载的更新程序过小，可能不完整；当前程序未改动。".to_string());
+    }
+    if asset.size > 0 && meta.len() != asset.size {
+        cleanup(&[&part]);
+        return Err(format!("下载的更新程序大小与发布信息不一致（期望 {} 字节，实际 {} 字节）；当前程序未改动。", asset.size, meta.len()));
+    }
+    let mut head = [0u8; 4096];
+    let head_len = {
+        use std::io::Read;
+        match std::fs::File::open(&part).and_then(|mut f| f.read(&mut head)) {
+            Ok(n) => n,
+            Err(e) => { cleanup(&[&part]); return Err(format!("无法校验下载的更新程序：{e}")); }
+        }
+    };
+    if !has_pe_signature(&head[..head_len]) {
+        cleanup(&[&part]);
+        return Err("下载的文件不是有效的 Windows 可执行文件；当前程序未改动。".to_string());
+    }
+    let _ = std::fs::remove_file(&staged);
+    if let Err(e) = std::fs::rename(&part, &staged) {
+        cleanup(&[&part]);
+        return Err(format!("无法在当前程序目录暂存更新（是否有写入权限？）：{e}"));
+    }
+    // 助手：把当前正在运行的 exe 复制到临时目录再启动，这样它不是被替换的目标文件，不占用目标文件锁。
+    let helper = std::env::temp_dir().join(format!("orditex-update-helper-{}.exe", std::process::id()));
+    let _ = std::fs::remove_file(&helper);
+    if let Err(e) = std::fs::copy(&exe, &helper) {
+        cleanup(&[&staged]);
+        return Err(format!("无法准备更新助手：{e}"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let child = std::process::Command::new(&helper)
+            .arg("--apply-update")
+            .arg(std::process::id().to_string())
+            .arg(&staged)
+            .arg(&exe)
+            .creation_flags(0x0800_0000)
+            .spawn();
+        match child {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                cleanup(&[&staged, &helper]);
+                Err(format!("无法启动更新助手：{e}"))
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = helper;
+        cleanup(&[&staged]);
+        Err("当前平台不支持原地更新 exe。".to_string())
+    }
+}
+
+/// 用新文件替换目标文件（可重试，覆盖已存在目标）。返回是否替换成功。
+#[cfg(windows)]
+pub fn replace_file_with_retry(staged: &std::path::Path, target: &std::path::Path, attempts: u32) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::Duration;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let wide = |p: &std::path::Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(std::iter::once(0)).collect() };
+    let w_staged = wide(staged);
+    let w_target = wide(target);
+    for i in 0..attempts.max(1) {
+        let ok = unsafe { MoveFileExW(w_staged.as_ptr(), w_target.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
+        if ok != 0 { return true; }
+        if i + 1 < attempts { std::thread::sleep(Duration::from_millis(100)); }
+    }
+    false
+}
+/// 更新助手入口（`orditex.exe --apply-update <父进程pid> <新exe> <目标exe>`）。
+/// 在 main 的单实例/界面启动之前调用：等父进程退出 → 重试替换目标 exe → 启动新版本 → 退出。
+pub fn dispatch_apply_update(args: &[String]) -> Option<i32> {
+    if args.first().map(|s| s.as_str()) != Some("--apply-update") || args.len() < 4 {
+        return None;
+    }
+    Some(apply_update_helper(args))
+}
+
+#[cfg(windows)]
+fn apply_update_helper(args: &[String]) -> i32 {
+    use std::os::windows::process::CommandExt;
+    use std::time::Duration;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn WaitForSingleObject(h: *mut core::ffi::c_void, ms: u32) -> u32;
+        fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
+        }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let pid: u32 = args[1].parse().unwrap_or(0);
+    let staged = PathBuf::from(&args[2]);
+    let target = PathBuf::from(&args[3]);
+    if pid != 0 {
+        unsafe {
+            let h = OpenProcess(SYNCHRONIZE, 0, pid);
+            if !h.is_null() {
+                let _ = WaitForSingleObject(h, 60_000);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    // 父进程退出后文件锁通常会立刻释放；保留短暂重试，防止退出收尾稍慢。
+    let replaced = replace_file_with_retry(&staged, &target, 200);
+    if !replaced {
+        let log = std::env::temp_dir().join("orditex-update-error.log");
+        let _ = std::fs::write(&log, format!(
+            "Orditex 更新替换失败：{} -> {}\n旧程序仍会重新启动；请使用「获取完整包」或到项目页面手动下载。\n",
+            staged.display(), target.display()
+        ));
+    }
+    // 启动目标位置（成功则为新版本；失败则至少把旧版本重新打开，不让用户面对空桌面）。
+    if std::process::Command::new(&target).spawn().is_err() {
+        let _ = std::process::Command::new(&target).spawn();
+    }
+    // 助手自身是临时副本：延迟一秒用无窗口 cmd 删除自己，避免 temp 残留。
+    if let Ok(me) = std::env::current_exe() {
+        let _ = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg(format!("ping -n 2 127.0.0.1 >NUL & del /F /Q \"{}\"", me.display()))
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    0
+}
+
+#[cfg(not(windows))]
+fn apply_update_helper(_args: &[String]) -> i32 { 1 }
 fn ensure_zip_suffix(mut p: PathBuf) -> PathBuf {
     let ok = p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false);
     if !ok {
@@ -336,16 +560,15 @@ pub fn parse_release_json(text: &str) -> Result<ReleaseInfo, String> {
         .unwrap_or(RELEASES_URL).to_string();
     let notes = clean_notes(v.get("body").and_then(|s| s.as_str()).unwrap_or(""));
 
-    let mut asset: Option<AssetInfo> = None;
-    if let Some(arr) = v.get("assets").and_then(|a| a.as_array()) {
+    let pick = |suffix: &str, prefer: &dyn Fn(&str) -> u8| -> Option<AssetInfo> {
+        let arr = v.get("assets").and_then(|a| a.as_array())?;
         let mut candidates: Vec<&serde_json::Value> = arr.iter().filter(|it| {
             let name = it.get("name").and_then(|s| s.as_str()).unwrap_or("");
-            name.to_ascii_lowercase().ends_with(".zip")
+            name.to_ascii_lowercase().ends_with(suffix)
         }).collect();
-        // 优先 win64 包，其次第一个 zip。
         candidates.sort_by_key(|it| {
-            let n = it.get("name").and_then(|s| s.as_str()).unwrap_or("").to_ascii_lowercase();
-            if n.ends_with("-win64.zip") { 0 } else { 1 }
+            let n = it.get("name").and_then(|s| s.as_str()).unwrap_or("");
+            prefer(&n.to_ascii_lowercase())
         });
         for it in candidates {
             let Some(name) = it.get("name").and_then(|s| s.as_str()) else { continue };
@@ -353,12 +576,18 @@ pub fn parse_release_json(text: &str) -> Result<ReleaseInfo, String> {
             let Some(url) = it.get("browser_download_url").and_then(|s| s.as_str()) else { continue };
             if safe_name && url.starts_with("https://github.com/") {
                 let size = it.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
-                asset = Some(AssetInfo { name: name.to_string(), url: url.to_string(), size });
-                break;
+                return Some(AssetInfo { name: name.to_string(), url: url.to_string(), size });
             }
         }
-    }
-    Ok(ReleaseInfo { tag, version, title, html_url, notes, asset })
+        None
+    };
+    // 完整包：优先 -win64.zip。
+    let asset = pick(".zip", &|n| if n.ends_with("-win64.zip") { 0 } else { 1 });
+    // 独立 exe 更新通道：只认 orditex 自己的 exe，明确排除 cli / 其它工具；优先精确名 orditex.exe。
+    let exe_asset = pick(".exe", &|n| {
+        if n == "orditex.exe" { 0 } else if n.starts_with("orditex-") && !n.contains("cli") { 1 } else { 9 }
+    }).filter(|a| { let n = a.name.to_ascii_lowercase(); n == "orditex.exe" || (n.starts_with("orditex-") && !n.contains("cli")) });
+    Ok(ReleaseInfo { tag, version, title, html_url, notes, asset, exe_asset })
 }
 
 /// 把资产地址限定为 GitHub 官方域名后才允许请求，避免意外跳到不可信来源。
@@ -594,6 +823,11 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
     app.replay_keys_for(ModalLayer::CheckUpdate, ctx);
 
     let busy_now = app.update_check.poll();
+    if matches!(app.update_check.exe_update, ExeUpdateState::Ready) {
+        app.update_check.exe_update = ExeUpdateState::Restarting;
+        // 新 exe 已校验并暂存，助手在等本进程退出后替换并重启：正常请求关闭窗口（会走正常退出收尾）。
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
     if busy_now {
         ctx.request_repaint_after(Duration::from_millis(90));
     }
@@ -607,6 +841,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
 
     let mut do_check_again = false;
     let mut do_download: Option<AssetInfo> = None;
+    let mut do_update_exe: Option<AssetInfo> = None;
     let mut do_open_folder: Option<PathBuf> = None;
     let mut do_browser = false;
     let _ = kit::modal_scrim(ctx, "update_check_scrim", 1.0);
@@ -727,6 +962,52 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
 
                     ui.add_space(12.0);
 
+                    if let UpdateStatus::UpdateAvailable { release } = &app.update_check.status {
+                        if release.exe_asset.is_none() {
+                            ui.add_space(8.0);
+                            kit::notice(ui, inner_w, if zh {
+                                "该版本未发布独立的 orditex.exe 更新文件；请选择「获取完整包」或「到项目地址下载」。"
+                            } else {
+                                "This release has no standalone orditex.exe asset; use Full package or Project page."
+                            }, kit::Tone::Info);
+                        } else {
+                            match &app.update_check.exe_update {
+                                ExeUpdateState::Downloading { received, total } => {
+                                    ui.add_space(8.0);
+                                    let msg = if zh {
+                                        match total {
+                                            Some(t) if *t > 0 => format!("正在下载更新程序 orditex.exe… {} / {}", format_size(*received), format_size(*t)),
+                                            _ => format!("正在下载更新程序 orditex.exe… {}", format_size(*received)),
+                                        }
+                                    } else {
+                                        format!("Downloading orditex.exe… {}", format_size(*received))
+                                    };
+                                    kit::notice(ui, inner_w, &msg, kit::Tone::Info);
+                                }
+                                ExeUpdateState::Verifying => {
+                                    ui.add_space(8.0);
+                                    kit::notice(ui, inner_w, if zh { "正在校验下载的更新程序…" } else { "Verifying the downloaded executable…" }, kit::Tone::Info);
+                                }
+                                ExeUpdateState::Restarting => {
+                                    ui.add_space(8.0);
+                                    kit::notice(ui, inner_w, if zh { "更新程序已就绪，正在关闭并重启以完成替换…" } else { "Update ready — closing and restarting to finish…" }, kit::Tone::Info);
+                                }
+                                ExeUpdateState::Failed { message } => {
+                                    ui.add_space(8.0);
+                                    kit::notice(ui, inner_w, message, kit::Tone::Error);
+                                }
+                                _ => {}
+                            }
+                            if app.docs.iter().any(|d| d.dirty) && matches!(app.update_check.exe_update, ExeUpdateState::Idle | ExeUpdateState::Failed { .. }) {
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new(if zh {
+                                    "有未保存的修改：请先保存后再使用「更新 exe」。"
+                                } else {
+                                    "Unsaved changes: save first before using Update exe."
+                                }).size(11.5).color(theme::ink_dim()));
+                            }
+                        }
+                    }
                     // 动作按钮行（右到左排布；宽度按文本计算）
                     let font = FontId::new(12.5, FontFamily::Proportional);
                     let p = ui.painter().clone();
@@ -737,30 +1018,32 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
 
 
                     let close_lbl = if zh { "关闭" } else { "Close" };
-                    let web_lbl = if zh { "到项目地址下载" } else { "Download from project" };
+                    let web_lbl = if zh { "到项目地址下载" } else { "Project page" };
                     let retry_lbl = if zh { "重新检查" } else { "Check again" };
-                    let dl_lbl = if zh { "下载更新包" } else { "Download package" };
-                    let folder_lbl = if zh { "打开所在文件夹" } else { "Open containing folder" };
+                    let full_lbl = if zh { "获取完整包" } else { "Full package" };
+                    let exe_lbl = if zh { "更新 exe" } else { "Update exe" };
+                    let folder_lbl = if zh { "打开所在文件夹" } else { "Open folder" };
 
                     let mut actions: Vec<(String, kit::ButtonKind, bool, &'static str)> = Vec::new();
-                    // 从右往左添加顺序即屏幕从右往左显示顺序
+                    // 从右往左加入即屏幕从右往左显示：关闭 | 到项目地址下载 | 获取完整包/打开文件夹 | 更新 exe
                     actions.push((close_lbl.to_string(), kit::ButtonKind::Secondary, true, "close"));
                     match &app.update_check.status {
                         UpdateStatus::UpdateAvailable { release } => {
-                            let dl_busy = matches!(app.update_check.download, DownloadState::ChoosingPath | DownloadState::Downloading { .. });
-                            if let Some(asset) = &release.asset {
+                            let busy = app.update_check.is_busy();
+                            let has_exe = release.exe_asset.is_some();
+                            if release.asset.is_some() {
                                 if let DownloadState::Saved { .. } = &app.update_check.download {
-                                    actions.push((folder_lbl.to_string(), kit::ButtonKind::Primary, true, "folder"));
+                                    actions.push((folder_lbl.to_string(), kit::ButtonKind::Secondary, true, "folder"));
+                                } else if has_exe {
+                                    actions.push((full_lbl.to_string(), kit::ButtonKind::Secondary, !busy, "full_package"));
                                 } else {
-                                    let enabled = !dl_busy;
-                                    let label = if dl_busy { dl_lbl } else { dl_lbl };
-                                    actions.push((label.to_string(), kit::ButtonKind::Primary, enabled, "download"));
+                                    actions.push((full_lbl.to_string(), kit::ButtonKind::Primary, !busy, "full_package"));
                                 }
-                                let _ = asset;
                             }
                             actions.push((web_lbl.to_string(), kit::ButtonKind::Secondary, true, "web"));
-                            if !dl_busy {
-                                actions.push((retry_lbl.to_string(), kit::ButtonKind::Ghost, true, "retry"));
+                            if has_exe {
+                                let enabled = !busy && !app.docs.iter().any(|d| d.dirty);
+                                actions.push((exe_lbl.to_string(), kit::ButtonKind::Primary, enabled, "update_exe"));
                             }
                         }
                         UpdateStatus::Checking | UpdateStatus::Idle => {
@@ -783,9 +1066,14 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                                     "close" => close = true,
                                     "web" => do_browser = true,
                                     "retry" => do_check_again = true,
-                                    "download" => {
+                                    "full_package" => {
                                         if let UpdateStatus::UpdateAvailable { release } = &app.update_check.status {
                                             if let Some(a) = &release.asset { do_download = Some(a.clone()); }
+                                        }
+                                    }
+                                    "update_exe" => {
+                                        if let UpdateStatus::UpdateAvailable { release } = &app.update_check.status {
+                                            if let Some(a) = &release.exe_asset { do_update_exe = Some(a.clone()); }
                                         }
                                     }
                                     "folder" => {
@@ -801,9 +1089,9 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
 
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(if zh {
-                        "手动检查 · 不会自动下载、安装或替换程序；下载只保存 ZIP 包到您选择的位置。"
+                        "仅手动检查，不会自动更新。「更新 exe」只会在您点击后下载并替换当前程序，随后自动重启；「获取完整包」只保存 ZIP 到您选择的位置。"
                     } else {
-                        "Manual check only. Never downloads, installs or replaces the app automatically."
+                        "Manual only — no automatic updates. Update exe replaces the app only after you click and then restarts; Full package just saves the ZIP where you choose."
                     }).size(10.5).color(theme::ink_faint()));
                 });
         });
@@ -819,6 +1107,13 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
     }
     if let Some(asset) = do_download {
         app.update_check.start_download(asset);
+    }
+    if let Some(asset) = do_update_exe {
+        if app.docs.iter().any(|d| d.dirty) {
+            app.last_error = Some(if app.lang == crate::i18n::Lang::Zh { "有未保存的修改，请先保存后再更新 exe。".into() } else { "Save your changes before updating the executable.".into() });
+        } else {
+            app.update_check.start_exe_update(asset);
+        }
     }
     if let Some(path) = do_open_folder {
         let parent = path.parent().map(|p| p.to_path_buf());
@@ -858,5 +1153,24 @@ mod live_download_tests {
         assert_eq!(bytes.len() as u64, last, "progress callback tracks final byte count");
         assert_eq!(&bytes[..4], b"PK\x03\x04", "downloaded file is a real ZIP archive");
         std::fs::remove_file(&part).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    #[test]
+    fn replace_file_with_retry_overwrites_existing_target() {
+        let dir = std::env::temp_dir().join(format!("orditex-replace-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("new.exe");
+        let target = dir.join("old.exe");
+        std::fs::write(&staged, b"NEW-BINARY-CONTENT").unwrap();
+        std::fs::write(&target, b"OLD").unwrap();
+        assert!(super::replace_file_with_retry(&staged, &target, 2), "replace over existing target succeeds");
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW-BINARY-CONTENT");
+        assert!(!staged.exists(), "staged file moved onto target");
+        assert!(!super::replace_file_with_retry(&dir.join("missing"), &target, 1), "missing staged file returns false");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

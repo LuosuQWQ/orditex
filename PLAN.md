@@ -119,3 +119,7 @@
 - 新增「检查更新…」（Orditex 菜单 + 命令面板 Ctrl+K）：模态弹窗显示当前版本 v0.1.2 与查询状态；WinINet 后台查询 GitHub releases/latest（严格手动触发、启动不检查、无自动下载/安装/替换）。有新版本时「下载更新包」（另存为→.part 完整下载→原子改名 zip，不解压不运行）与「到项目地址下载」（ShellExecuteW 打开 Releases 页）；失败可重读、可重新检查。
 - 文件模式侧栏页签改为「文件 | 目录」（目录在右，仅当前文档有标题时显示；工程模式保持「工程 | 文件」）；Document::from_path 两个分支都填 toc；新增 sync_active_toc 用 DocBuffer::version() 在切标签/编辑后实时同步目录。
 - 全量 1723 passed / 0 failed / 42 ignored，invariants 全过；真机验证弹窗与联网状态（work/verify/r6-real-update-*.png）。包 out/orditex-20261229-r6-win64.zip 5826039 B SHA-256 8B2DFA0AAFC81F12F474D5768D2D3031E0821F2313134D0F7DF33B5ED3660FEC。
+
+## 2026-12-29 · 第七轮：更新 exe 独立通道
+- 检查更新三选项：更新 exe（下载 release 独立上传的 orditex.exe → PE/大小校验 → .new 暂存 → 临时助手等退出后 MoveFileExW 替换并重启）、获取完整包（ZIP 另存为）、到项目地址下载。zip-only 版本隐藏更新 exe 并提示；有未保存修改时禁用。
+- 全量 1725 passed / 0 failed / 42 ignored，invariants 全过；orditex.exe SHA-256 557CBA0B8A84B1C348518A809839DE7CB82E0ABD77B8D090CF40DAE86CBEF355；包 out/orditex-20261229-r7-win64.zip 5,833,230 B SHA-256 0FC89535DB9C7C2A3EA1DB92AF4A5E5B8BF4010AAC13903BE3C65AC0CEC1D7FD。

@@ -52,6 +52,8 @@ fn main() -> eframe::Result<()> {
     // 批D自包含：--install/--register、--uninstall/--unregister 在 eframe/单实例前直接走原生注册表，不启动窗口。
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = orditex_gui::associate::dispatch_args(&args) { std::process::exit(code); }
+    // 更新助手模式：被 --apply-update 拉起时在单实例/界面启动前直接完成替换与重启。
+    if let Some(code) = orditex_gui::ui::update_check::dispatch_apply_update(&args) { std::process::exit(code); }
     install_panic_logger();
     #[cfg(windows)]
     set_app_user_model_id();

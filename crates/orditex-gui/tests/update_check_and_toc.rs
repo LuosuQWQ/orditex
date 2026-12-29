@@ -12,7 +12,7 @@ use orditex_gui::sidebar::Mode;
 use orditex_gui::theme;
 use orditex_gui::ui::titlebar::{menu_items, MenuAction};
 use orditex_gui::ui::update_check::{
-    compare_versions, parse_release_json, AssetInfo, DownloadState, ReleaseInfo, UpdateCheckState, UpdateStatus,
+    compare_versions, has_pe_signature, parse_release_json, AssetInfo, DownloadState, ExeUpdateState, ReleaseInfo, UpdateCheckState, UpdateStatus,
     CURRENT_VERSION, RELEASES_URL,
 };
 
@@ -125,6 +125,11 @@ fn sample_release(tag: &str) -> ReleaseInfo {
             name: format!("orditex-{}-win64.zip", tag.trim_start_matches('v')),
             url: format!("https://github.com/LuosuQWQ/orditex/releases/download/{tag}/orditex-win64.zip"),
             size: 5_800_000,
+        }),
+        exe_asset: Some(AssetInfo {
+            name: "orditex.exe".into(),
+            url: format!("https://github.com/LuosuQWQ/orditex/releases/download/{tag}/orditex.exe"),
+            size: 8_624_128,
         }),
     }
 }
@@ -248,6 +253,8 @@ fn release_json_parsing_selects_win64_zip_and_rejects_unsafe_assets() {
         "body": "## 修复\n\n- 修好目录刷新\n\n- 新增检查更新\n",
         "assets": [
             {"name": "orditex-0.2.1-macos.dmg", "browser_download_url": "https://github.com/LuosuQWQ/orditex/releases/download/v0.2.1/a.dmg", "size": 9000},
+            {"name": "orditex-cli.exe", "browser_download_url": "https://github.com/LuosuQWQ/orditex/releases/download/v0.2.1/orditex-cli.exe", "size": 3097088},
+            {"name": "orditex.exe", "browser_download_url": "https://github.com/LuosuQWQ/orditex/releases/download/v0.2.1/orditex.exe", "size": 8624128},
             {"name": "orditex-0.2.1-win64.zip", "browser_download_url": "https://github.com/LuosuQWQ/orditex/releases/download/v0.2.1/orditex-0.2.1-win64.zip", "size": 5800000}
         ]
     }).to_string();
@@ -259,6 +266,10 @@ fn release_json_parsing_selects_win64_zip_and_rejects_unsafe_assets() {
     assert_eq!(a.size, 5_800_000);
     assert!(a.url.starts_with("https://github.com/LuosuQWQ/orditex/releases/download/"));
     assert!(r.notes.contains("修好目录刷新"), "notes summary contains release body: {}", r.notes);
+    let exe = r.exe_asset.expect("standalone orditex.exe update asset found");
+    assert_eq!(exe.name, "orditex.exe");
+    assert_eq!(exe.size, 8_624_128);
+    assert!(exe.url.ends_with("/v0.2.1/orditex.exe"), "exe must come from the same release: {}", exe.url);
 
     let bad = serde_json::json!({
         "tag_name": "v9.0.0",
@@ -269,6 +280,7 @@ fn release_json_parsing_selects_win64_zip_and_rejects_unsafe_assets() {
     }).to_string();
     let rb = parse_release_json(&bad).expect("release still parses");
     assert!(rb.asset.is_none(), "untrusted download URL must not be offered as a direct download");
+    assert!(rb.exe_asset.is_none(), "untrusted exe URL must also be rejected");
 
     let rate = serde_json::json!({"message": "API rate limit exceeded for 1.2.3.4", "documentation_url": "https://docs.github.com/rest"}).to_string();
     assert!(parse_release_json(&rate).is_err());
@@ -322,7 +334,8 @@ fn update_dialog_renders_all_version_states_without_auto_download() {
     assert!(txt.contains("当前已是最新版本"), "up-to-date text: {txt}");
     assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "web"))).is_some(), "到项目地址下载 always available");
     assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "retry"))).is_some(), "重新检查 available");
-    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "download"))).is_none(), "no download button when up-to-date");
+    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "update_exe"))).is_none(), "no update-exe button when up-to-date");
+    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "full_package"))).is_none(), "no full-package button when up-to-date");
 
     // UpdateAvailable with asset
     let rel2 = sample_release("v99.0.0");
@@ -330,9 +343,11 @@ fn update_dialog_renders_all_version_states_without_auto_download() {
     let txt = all_text(&out);
     assert!(txt.contains("发现新版本") && txt.contains("v99.0.0"), "update available banner: {txt}");
     assert!(txt.contains("更新说明"), "release notes section shown");
-    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "download"))).is_some(), "下载更新包 button present");
+    assert!(txt.contains("更新 exe") && txt.contains("获取完整包") && txt.contains("到项目地址下载"), "three explicit choices are offered: {txt}");
+    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "update_exe"))).is_some(), "更新 exe button present when release ships orditex.exe");
+    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "full_package"))).is_some(), "获取完整包 button present");
     assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "web"))).is_some(), "到项目地址下载 button present");
-    assert!(txt.contains("不会自动下载、安装或替换程序"), "manual-only guarantee stated in dialog");
+    assert!(txt.contains("不会自动更新"), "manual-only guarantee stated in dialog");
 
     // Saved state offers Open containing folder, not Download
     let saved = PathBuf::from(env!("TEMP")).join("orditex-test-pkg.zip");
@@ -340,14 +355,24 @@ fn update_dialog_renders_all_version_states_without_auto_download() {
     let txt = all_text(&out);
     assert!(txt.contains("已保存更新包") && txt.contains("未安装"), "saved notice makes clear nothing was installed: {txt}");
     assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "folder"))).is_some());
-    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "download"))).is_none());
+    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "update_exe"))).is_some(), "can still update exe after saving a full package");
+    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "full_package"))).is_none(), "full-package button replaced by Open folder after saving");
 
     // No asset in release -> still offers project download page, no direct download button
     let mut no_asset = sample_release("v99.0.0");
     no_asset.asset = None;
+    no_asset.exe_asset = None;
     let _ = open_dialog_with(&mut h, UpdateStatus::UpdateAvailable { release: no_asset }, DownloadState::Idle);
-    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "download"))).is_none());
+    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "update_exe"))).is_none());
+    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "full_package"))).is_none());
     assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "web"))).is_some());
+    // Zip-only release (like v0.1.2 before exe asset upload): exe update hidden with clear notice, full package offered.
+    let mut zip_only = sample_release("v99.1.0");
+    zip_only.exe_asset = None;
+    let out = open_dialog_with(&mut h, UpdateStatus::UpdateAvailable { release: zip_only }, DownloadState::Idle);
+    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "update_exe"))).is_none(), "no exe asset -> no update-exe button");
+    assert!(h.ctx.read_response(egui::Id::new(("update_check_btn", "full_package"))).is_some(), "full package fallback offered");
+    assert!(all_text(&out).contains("未发布独立的 orditex.exe"), "explains missing exe asset: {}", all_text(&out));
 
     // Failed -> shows message + retry + web
     let out = open_dialog_with(&mut h, UpdateStatus::Failed { message: "连接超时，请检查网络或代理".into() }, DownloadState::Idle);
@@ -367,6 +392,7 @@ fn update_dialog_default_startup_never_checks_in_background() {
     assert!(!app.update_check.open);
     assert_eq!(app.update_check.status, UpdateStatus::Idle, "startup state is Idle: no automatic update check");
     assert_eq!(app.update_check.download, DownloadState::Idle, "no automatic download");
+    assert_eq!(app.update_check.exe_update, ExeUpdateState::Idle, "no automatic exe update");
     // open_and_check is only invoked by explicit user click; status transitions to Checking synchronously.
     app.update_check.open_and_check();
     assert!(app.update_check.open);
@@ -393,4 +419,17 @@ fn live_github_latest_release_fetch_works() {
         }
         other => panic!("live fetch did not return a release status: {other:?}"),
     }
+}
+
+#[test]
+fn pe_signature_validation_accepts_only_real_windows_pe_headers() {
+    let mut exe = vec![0u8; 0x100];
+    exe[0] = b'M'; exe[1] = b'Z';
+    exe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    exe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    assert!(has_pe_signature(&exe), "valid MZ + PE\\0\\0 header accepted");
+    let mut bad = exe.clone(); bad[0x80] = b'X'; assert!(!has_pe_signature(&bad), "wrong PE signature rejected");
+    let mut bad2 = exe.clone(); bad2[0x3C..0x40].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes()); assert!(!has_pe_signature(&bad2), "out-of-bounds e_lfanew rejected without panic");
+    assert!(!has_pe_signature(b"<html>not an exe</html>"), "HTML error page rejected");
+    assert!(!has_pe_signature(b"MZ"), "truncated header rejected");
 }
