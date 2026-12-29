@@ -176,7 +176,7 @@ fn populate(h: &mut H, tag: &str) -> Pop {
 fn clear_menu_opens_confirm_and_cancel_paths_never_touch_any_data() {
     let _g=env_guard(); let mut h=H::new(); let pop=populate(&mut h,"confirm");
     let zh:Vec<&str>=orditex_gui::ui::titlebar::menu_items(&h.app,0).into_iter().map(|x|x.0).collect();
-    let ci=zh.iter().position(|x|x.contains("清空用户数据")).expect("app菜单应有清空用户数据"); assert_eq!(ci,4,"位于崩溃日志之后退出之前"); assert_eq!(zh.last().copied(),Some("退出"));
+    let ci=zh.iter().position(|x|x.contains("清空用户数据")).expect("app菜单应有清空用户数据"); assert!(ci>zh.iter().position(|x|x.contains("崩溃日志")).unwrap_or(0) && ci+1==zh.len()-1,"位于崩溃日志之后退出之前: ci={ci}"); assert_eq!(zh.last().copied(),Some("退出"));
     assert!(!orditex_gui::ui::palette::all_items_for_test().iter().any(|(id,_,_)|id.contains("clear")||id.contains("reset")), "常用命令面板不放危险清空");
     h.app.lang=orditex_gui::i18n::Lang::En; let en:Vec<&str>=orditex_gui::ui::titlebar::menu_items(&h.app,0).into_iter().map(|x|x.0).collect(); assert!(en.contains(&"Clear user data…")); h.app.lang=orditex_gui::i18n::Lang::Zh; let _=h.idle();
     // 真实点击 orditex 菜单 → 点新项。

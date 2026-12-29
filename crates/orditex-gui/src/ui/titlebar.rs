@@ -358,6 +358,7 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
         // 0 = orditex（应用菜单）：关于 / 快捷键 / 首选项 / 崩溃日志 / 退出
         0 => vec![
             (t("关于 Orditex", "About Orditex"), "", None, MenuAction::About),
+            (t("检查更新…", "Check for updates…"), "", None, MenuAction::CheckUpdate),
             (t("快捷键一览…", "Keyboard shortcuts…"), "", None, MenuAction::Shortcuts),
             (t("首选项…", "Preferences…"), crate::shortcuts::hint("view.prefs"), None, MenuAction::ShowPrefs),
             (t("崩溃日志…", "Crash log…"), "", None, MenuAction::ShowCrashLog),
@@ -512,6 +513,7 @@ pub enum MenuAction {
     ToggleLineNumbers,
     Quit,
     About,
+    CheckUpdate,
     /// 生产危险确认：清空全部已知用户数据（应用数据/已知 .orditex/诊断日志），确认后退出。
     ClearUserData,
 }
@@ -660,6 +662,7 @@ fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp, which: usize, at: egui::
             MenuAction::ClearUserData => app.open_clear_data_dialog(),
             MenuAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             MenuAction::About => app.about_open = true,
+            MenuAction::CheckUpdate => app.open_update_check(),
         }
     }
 }

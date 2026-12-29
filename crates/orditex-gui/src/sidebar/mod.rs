@@ -2,7 +2,7 @@
 //!
 //! - `Binder`：工程 manifest 顺序（≠ 磁盘顺序），可拖拽排序
 //! - `Files`：目录树，带上溯 / 换根 / 忽略规则
-//! - `Toc`：epub / mobi 的章节目录（P5 的 ReadonlyDoc）
+//! - `Toc`：文档标题目录（非工程文件有 Markdown 标题时出现，排在「文件」右侧）
 //!
 //! 三者都归一成 `Row`，只走同一套绘制与交互。1 万节点只画可见的几十行。
 use std::collections::HashSet;
@@ -42,15 +42,15 @@ impl Mode {
     /// 设计变更（2026-12-11 用户验收 I-13）：
     /// 侧栏模式**不该靠点击循环切换**，而是跟着"你打开的是什么"自动出现：
     /// - 开了工程 → 只有工程（Binder）与文件；工程稿的 Markdown 标题不再生成侧栏「目录」
-    /// - 非工程的独立导入文档有目录（pdf/epub）→ 目录 + 文件
+    /// - 非工程文件、且当前文档含标题 → 文件 + 目录（目录在右）；没有标题的文件不显示目录
     /// - 都不是 → 文件
     pub fn available(has_project: bool, has_toc: bool) -> Vec<Mode> {
         match (has_project, has_toc) {
             // Project mode has only Binder + Files. Markdown headings in a project document are NOT a
             // sidebar mode; the old heading-outline "目录/Contents" tab must never surface inside a project.
             (true, _) => vec![Mode::Binder, Mode::Files],
-            // Standalone imported read-only books (outside any project) may still expose their TOC.
-            (false, true) => vec![Mode::Toc, Mode::Files],
+            // Non-project file with headings: Files on the left, Contents on its right. Files without headings only show Files.
+            (false, true) => vec![Mode::Files, Mode::Toc],
             (false, false) => vec![Mode::Files],
         }
     }

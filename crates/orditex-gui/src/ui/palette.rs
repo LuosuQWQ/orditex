@@ -24,6 +24,7 @@ enum Action {
     ProjectSearch,
     ToggleTheme,
     OpenPrefs,
+    CheckUpdate,
     ShowImportReport,
     /// 当前标签拆到独立窗口（同进程立即视口）
     DetachTab,
@@ -121,6 +122,7 @@ fn items() -> Vec<Item> {
         },
         Item { id: "ui.project_search", zh: "在工程中查找", en: "Search in project", action: Action::ProjectSearch },
         Item { id: "ui.prefs", zh: "首选项", en: "Preferences", action: Action::OpenPrefs },
+        Item { id: "ui.check_update", zh: "检查更新", en: "Check for updates", action: Action::CheckUpdate },
         Item { id: "ui.typewriter", zh: "打字机模式", en: "Typewriter mode", action: Action::ToggleTypewriter },
         Item { id: "edit.tidy_typography", zh: "整理中文排版", en: "Tidy typography", action: Action::TidyTypography },
         Item { id: "edit.insert_image", zh: "插入图片…", en: "Insert image…", action: Action::InsertImage },
@@ -324,6 +326,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                 app.pending_project_search_open = true;
             }
             Action::OpenPrefs => app.prefs_open = !app.prefs_open,
+        Action::CheckUpdate => app.open_update_check(),
             Action::ShowImportReport => {
                 if app.import_report.is_none() {
                     app.last_error = Some(

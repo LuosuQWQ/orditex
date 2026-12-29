@@ -1574,6 +1574,7 @@ fn open_row_with_policy(app: &mut OrditexApp, key: &str, force_new_tab: bool) {
                                 app.docs.push(target_doc);
                                 app.active = app.docs.len() - 1;
                                 app.sidebar.selected = Some(key.to_string());
+                app.refresh_toc();
                                 return;
                             }
                             None => app.docs.insert(b.slot, target_doc),
@@ -1628,6 +1629,7 @@ fn open_row_with_policy(app: &mut OrditexApp, key: &str, force_new_tab: bool) {
                     app.active = app.docs.len() - 1;
                 }
                 app.sidebar.selected = Some(key.to_string());
+                app.refresh_toc();
                 if app.board_open { app.board_close(); }
             }
         }

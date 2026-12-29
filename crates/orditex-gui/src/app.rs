@@ -191,16 +191,18 @@ impl Document {
                 .unwrap_or_else(|| "untitled".into());
             let replayed = io.replayed;
             let text_for_hash = text.clone();
+            let doc_buf = DocBuffer::from_text(text);
+            let (toc_v, toc_tr) = scan_headings_capped(&doc_buf, TOC_MAX_BYTES, TOC_MAX_ITEMS);
             return Some(Self {
                 serial: next_serial(),
-                toc: Vec::new(),
-                toc_truncated: false,
+                toc: toc_v,
+                toc_truncated: toc_tr,
         spell_hits: Vec::new(),
                 conflict: false,
                 stitch: None,
                 title,
                 path: Some(path),
-                buffer: DocBuffer::from_text(text),
+                buffer: doc_buf,
                 dirty: replayed > 0,
                 // 加载时的内容指纹：撤销回到这个状态就不算脏（UI-15）
                 disk_hash: orditex_store::fnv1a64(text_for_hash.as_bytes()),
@@ -229,14 +231,15 @@ impl Document {
         let proj_root = find_project_root(&path);
         let io = crate::io::DocIo::open_at(&path, proj_root.as_deref());
         let (buffer, recovered) = DocBuffer::open(&path).ok()?;
+        let (toc_v, toc_tr) = scan_headings_capped(&buffer, TOC_MAX_BYTES, TOC_MAX_ITEMS);
         let title = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "untitled".into());
         Some(Self {
             serial: next_serial(),
-            toc: Vec::new(),
-            toc_truncated: false,
+            toc: toc_v,
+            toc_truncated: toc_tr,
         spell_hits: Vec::new(),
             conflict: false,
             stitch: None,
@@ -1218,6 +1221,8 @@ pub enum ModalLayer {
     Palette,
     /// L4 自绘「新建工程」对话框（名称/位置/校验/创建；不调用原生文件夹选择器）
     NewProject,
+    /// 检查更新浮层
+    CheckUpdate,
     /// 磁盘冲突三选一（保存时发现文件被外部改过）：必须明确选择，Esc 不关
     ConflictConfirm,
     /// 「全部替换」确认：Esc = 取消（停留在查找条）
@@ -1230,7 +1235,7 @@ pub enum ModalLayer {
 
 impl ModalLayer {
     /// 从低到高的全部层（与声明顺序一致；诊断与回归用）。
-    pub const ORDER: [ModalLayer; 22] = [
+    pub const ORDER: [ModalLayer; 23] = [
         ModalLayer::About,
         ModalLayer::SidebarRename,
         ModalLayer::Findbar,
@@ -1249,6 +1254,7 @@ impl ModalLayer {
         ModalLayer::ProjectSearch,
         ModalLayer::Palette,
         ModalLayer::NewProject,
+        ModalLayer::CheckUpdate,
         ModalLayer::ConflictConfirm,
         ModalLayer::ReplaceAllConfirm,
         ModalLayer::CloseConfirm,
@@ -1396,6 +1402,8 @@ pub struct OrditexApp {
     pub title_cache: String,
     /// 「关于」窗口是否打开
     pub about_open: bool,
+    pub update_check: crate::ui::update_check::UpdateCheckState,
+    pub toc_sync_key: (u64, u64),
     /// F-20：版本历史（快照）浮层开着没
     pub history_open: bool,
     /// 工程级内容寻址时间轴弹窗。
@@ -2382,6 +2390,8 @@ impl OrditexApp {
             palette_focus_pending: false,
             title_cache: String::new(),
             about_open: false,
+            update_check: crate::ui::update_check::UpdateCheckState::default(),
+            toc_sync_key: (0, u64::MAX),
             history_open: false,
             timeline_open: false,
             history: crate::ui::history::HistoryState::default(),
@@ -2871,6 +2881,8 @@ impl OrditexApp {
             last_error: None,
             polished: false,
             about_open: false,
+            update_check: crate::ui::update_check::UpdateCheckState::default(),
+            toc_sync_key: (0, u64::MAX),
             history_open: false,
             timeline_open: false,
             history: crate::ui::history::HistoryState::default(),
@@ -3084,6 +3096,11 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 组合串是**应用级**状态：以前切标签只改 `active`，拼音还挂在界面上，
     /// 用户按空格上屏，那个字就落进了**新文档**（IX-10）。
     /// 这里同时通知输入法取消组合，免得它还在原处继续画候选窗。
+    pub fn open_update_check(&mut self) {
+        self.about_open = false;
+        self.update_check.open_and_check();
+    }
+
     pub fn clear_ime(&mut self) {
         let was = !self.ime_preedit.is_empty()
             || !self.ime_preedit_egui.is_empty()
@@ -3138,6 +3155,7 @@ pub fn default_save_name(doc: &Document) -> String {
             self.clear_ime();
         }
         self.active = i;
+        self.sync_active_toc();
     }
 
     /// 进入工程模式前，把所有「只在内存里的空白未命名占位稿」清掉（不管是不是当前标签）。
@@ -5689,6 +5707,16 @@ pub fn default_save_name(doc: &Document) -> String {
         d.toc_truncated = truncated;
     }
 
+    /// Keep active document TOC synced on tab switches and live heading edits (O(1) buffer version check).
+    pub fn sync_active_toc(&mut self) {
+        let key = (self.doc().serial, self.doc().buffer.version());
+        if self.toc_sync_key != key {
+            self.toc_sync_key = key;
+            self.refresh_toc();
+            self.sidebar.invalidate();
+        }
+    }
+
     /// 按扩展名分发：md/txt 编辑；docx 导入后编辑并写回；epub/mobi 只读打开。
 
     /// 把第 `i` 个标签"拖出去"：**轻量方案——交给新进程**。
@@ -6744,6 +6772,7 @@ pub fn default_save_name(doc: &Document) -> String {
             }
         };
         add(self.about_open, ModalLayer::About);
+        add(self.update_check.open, ModalLayer::CheckUpdate);
         // F-30：保存的搜索行内重命名 / 侧栏虚拟节点持有键盘焦点时，同样归 SidebarRename 层（编辑器让出键盘）。
         add(
             self.sidebar.renaming.is_some() || self.saved_rt.rename.is_some() || self.saved_rt.sidebar_focus,
@@ -7837,6 +7866,7 @@ impl OrditexApp {
     pub fn ui(&mut self, ctx: &egui::Context) {
         if self.clear_done_quit { ctx.request_repaint(); return; }
         self.ui_now = ctx.input(|i| i.time);
+        self.sync_active_toc();
         // 动效策略：生产读配置+Windows 显示动画；无头测试/new_for_test 默认 Off 直接终态，显式 override 才播。
         if let Some(p) = self.motion_override {
             crate::ui::motion::install_policy(ctx, p);
@@ -8447,6 +8477,7 @@ impl OrditexApp {
         // 不用 `egui::Window` —— 那套系统灰底 / 系统标题栏 / 灰色默认按钮和纸面配色
         // 完全是两个画风（用户截图吐槽过，UI-29）。
         crate::ui::about::draw_about(ctx, self);
+        crate::ui::update_check::draw(ctx, self);
         // 窗口标题跟着当前文档走，便于多窗口时在任务栏区分
         {
             let want = {

@@ -114,3 +114,8 @@
 - 移除 vendor/epaint 与 epaint patch（回到官方 0.29.1），彻底去掉位图膨胀；用 ttf-parser 读取真实家族字重面（默认雅黑 290/400/700），body / body-bold / bold 只切换真实 face；新增 kit::stepped_slider 多档滑条（无描边方钮、刻度、只在真实档位间移动），配置 font_weight 吸附最近真实档（100..900）。
 - 非编辑器 Layer 在 key_frame_begin 前统一剔除输入法提交期的 Enter（覆盖 Commit/Text/VK_PROCESSKEY 三路径，一次性消费，下一次真实 Enter 正常）；组合期 Esc 同样防误关（组合结束后第一下 Esc 不吞）。全量 1716 passed / 0 failed / 40 ignored，invariants 全过。
 - 包 out/orditex-20261229-r5-win64.zip（5,808,324 B，SHA-256 C8F53D56C819EE5AE487E8AD094218B86159E8DFE3AE6096DBC755F5C2240C8F）；详见 NOTES/2026-12-29-第五轮-真实字重档位与输入法回车守卫.md。
+
+## 2026-12-29 · 第六轮：检查更新（手动、无自动更新）与侧栏目录修复
+- 新增「检查更新…」（Orditex 菜单 + 命令面板 Ctrl+K）：模态弹窗显示当前版本 v0.1.2 与查询状态；WinINet 后台查询 GitHub releases/latest（严格手动触发、启动不检查、无自动下载/安装/替换）。有新版本时「下载更新包」（另存为→.part 完整下载→原子改名 zip，不解压不运行）与「到项目地址下载」（ShellExecuteW 打开 Releases 页）；失败可重读、可重新检查。
+- 文件模式侧栏页签改为「文件 | 目录」（目录在右，仅当前文档有标题时显示；工程模式保持「工程 | 文件」）；Document::from_path 两个分支都填 toc；新增 sync_active_toc 用 DocBuffer::version() 在切标签/编辑后实时同步目录。
+- 全量 1723 passed / 0 failed / 42 ignored，invariants 全过；真机验证弹窗与联网状态（work/verify/r6-real-update-*.png）。包 out/orditex-20261229-r6-win64.zip 5826039 B SHA-256 8B2DFA0AAFC81F12F474D5768D2D3031E0821F2313134D0F7DF33B5ED3660FEC。
