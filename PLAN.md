@@ -90,4 +90,4 @@
 - **验证**：全量 `cargo test -q --workspace --offline --no-fail-fast` exit 0，143 测试结果合计 **1708 passed / 0 failed / 40 ignored**（日志 `work/verify/testrun-20261229-r2-workspace.log`）；`scripts/check-invariants.ps1` 全部通过（`work/verify/invariants-20261229-r2.log`）。f51 新增/更新覆盖：三套间距独立与词距哨兵、437/451/600 连续字重、serde 旧键迁移与清洗、双击才筛选、全拼 huawen 与首字母 hyqh 实机字体列表、分块默认互不牵连、页默认、气泡点外/Esc/英文、时间轴回归仍绿。matcher 实测（debug，本机多核）：`边界` 23.2ms→3.85ms，`alpha` 48.3ms→6.16ms；第二次 21.2→3.56ms、45.3→10.9ms。
 - **构建**：release 重建成功，`orditex.exe` 8,576,000 B SHA-256 `8C391D6B3716BEE168BA98762072B352C27EA77BE26FEB7A62EDE842EA1505AC`；`orditex-cli.exe` 3,097,088 B SHA-256 `4A944AEF1CA15AE0CCC020E8B22538E6C34229CD5922DE26C9001666D2E8BFC0`。版本号仍 0.1.2，未打 tag/未覆盖正式发布包。
 - **边界**：字重仍是合成描边且只支持 400–900（更细需真实 Light 字体面）；英文词距是「在原有空格宽度上额外增减 pt」，负值过大会受实际空格宽度限制；拼音取常用读音+常见别名，生僻多音字可能需改输汉字/文件名；并行阈值以下的小文档维持单线程以避免调度成本。
-- 交付包：``out/orditex-1f221a1-win64.zip` 5,799,913 B，SHA-256 `CAB96352B45E120AF7E3684393C1ABC17F63546716E6BFEF0A82B5098E2BE8FA`（只含两个 exe）。
+- 交付包：``out/orditex-20261229-r2-win64.zip` 5,799,913 B，SHA-256 `CAB96352B45E120AF7E3684393C1ABC17F63546716E6BFEF0A82B5098E2BE8FA`（只含两个 exe）。
