@@ -2,7 +2,7 @@
 
 本文给 AI Agent、自动化脚本和希望把 Orditex 接入工作流的开发者。目标不是列举全部旗标，而是说明：**怎样安全、可验证地让机器读写一部长篇工程，而不破坏人的文稿。**
 
-> 适用版本：Orditex `0.2.0`，可执行文件 `orditex-cli.exe`（随发布 zip 提供，无外部依赖）。界面截图、功能总览与下载见 [项目 README](../README.md)。
+> 适用版本：Orditex `0.2.1`，可执行文件 `orditex-cli.exe`（随发布 zip 提供，无外部依赖）。界面截图、功能总览与下载见 [项目 README](../README.md)。历史设计与交接记录见 [PLAN.md](../PLAN.md)。
 
 ## 1. 给 Agent 的三十秒结论
 
@@ -11,7 +11,7 @@
 - **先读后写**：`proj.info` / `doc.read --json` 获取事实和内容哈希；小改优先 `doc.patch` 等 L1 操作，不直接覆盖整个文件。
 - **尊重内容哈希**：`--expect-hash` 不匹配返回退出码 `3`。这不是重试信号，而是并发修改信号：重新读取、重新基于最新内容生成补丁。
 - **尊重锁**：退出码 `4` 表示 GUI 或其他进程持有写锁。等待、告知用户或改为只读，不要删除 `.orditex/locks` 绕过。
-- **默认不破坏**：L1 写入自动快照；L2 必须 `--expect-hash`、`--yes` 且先强制快照。不要把 `--yes` 当作绕过校验的开关。
+- **默认不破坏**：L1 写入自动快照；L2 除多目标 `replace` 外必须 `--expect-hash`、`--yes` 且先强制快照（`replace` 例外见第 4 节）。不要把 `--yes` 当作绕过校验的开关。
 - 面向程序解析时始终加 `--json`；批量输出可用 `--dry-run` 预演。失败必查 `ok`、`code`、`error`，不要只看进程有没有启动。
 
 ## 2. 获取与调用
@@ -70,14 +70,16 @@ PowerShell 中直接调用：
 |---|---|---|
 | **L0 只读** | 无副作用，用于观察 | `doc.read`、`doc.stat`、`proj.info`、`proj.open`、`search`、`gui.status`、`watch`、`snapshot.list/diff` |
 | **L1 可逆** | 修改前自动快照，可回退 | `doc.patch`、`doc.insert`、`doc.delete`、`doc.save`、`doc.save_as`、格式化、`node.*`、`snapshot.create`、`export` |
-| **L2 不可逆** | 高风险，必须强制校验并留快照 | `doc.write`、`node.delete`、`replace`、`snapshot.restore` 等；以 `--help` 的危险级为准 |
+| **L2 不可逆** | 高风险，必须确认并留快照；单目标 L2 还须哈希校验 | `doc.write`、`node.delete`、`replace`、`snapshot.restore` 等；以 `--help` 的危险级为准 |
 
 通用旗标：
 
 - `--json`：机器可读信封。
 - `--dry-run`：只报告计划与影响，尽量不落盘；用于预演高风险操作。
 - `--yes`：显式确认。L2 命令缺它应被拒绝，而不是自动补。
-- `--expect-hash <FNV-1a 16位十六进制>`：乐观并发校验。L1 可选但推荐；L2 必填。哈希可从最近一次 `doc.read --json` 的 `data.hash` 取得。
+- `--expect-hash <FNV-1a 16位十六进制>`：乐观并发校验。L1 可选但推荐；L2 除多目标 `replace` 外必填（`replace` 没有单一哈希，只要求 `--yes` 并建议先 `--dry-run`；以 `replace --help` 的守卫为准）。哈希可从最近一次 `doc.read --json` 的 `data.hash` 取得。
+
+> L2 的唯一例外：`replace` 是多目标批量替换，没有单一文档哈希可声明，CLI 守卫只要求 `--yes` 并建议先 `--dry-run`；其它 L2（如 `doc.write`、`node.delete`、`snapshot.restore`）仍要求 `--expect-hash` + `--yes`。以 `<命令> --help` 的实际守卫为准。
 
 `--dry-run` 与 `--json` 都不等于授权写入。Agent 做批量改动前应先确认用户意图、目标目录与可恢复点。
 
@@ -124,6 +126,8 @@ PowerShell 中直接调用：
 - `audit`：读取操作审计记录；需要追溯自动快照与修改时使用。
 - `gui.open` / `gui.status`：请求 GUI 打开，或读取窗口当前文档、光标、行列等状态。`gui.status` 适合回答用户现在写到哪；没有运行中的 GUI 时不要假设一定有数据。
 
+> 相对图片解析（v0.2.1 起）：整书 `compile` 的 docx/html 图片按工程根优先，根目录没有该文件时回退章节目录；Markdown 合成结果保留原相对引用。
+
 ## 6. 推荐的 Agent 工作流
 
 以下 PowerShell 示例假设当前目录已是 Orditex 工程根：
@@ -163,7 +167,8 @@ $hash = $read.data.hash
 │  ├─ project.json        # 工程清单根，不应当手改
 │  ├─ favorites.json      # 每工程独立的卡片收藏
 │  ├─ wal/ chunks/        # 编辑日志与恢复数据
-│  ├─ snapshots/          # 版本快照
+│  ├─ history/            # 统一版本历史与内容块（当前写入）
+│  ├─ snapshots/          # 旧快照兼容区
 │  ├─ archive/            # 归档区（归档文档实际存放处）
 │  ├─ saved-searches.json # 保存的搜索
 │  └─ locks/              # 并发写锁
@@ -177,7 +182,7 @@ $hash = $read.data.hash
 
 - 标题与文件名可以不同；CLI 的路径以实际相对文件路径为准。用 `proj.info --json` 的 `tree[].path/title` 对照，不要靠标题猜路径。
 - 归档文档存放在 `.orditex/` 内，不在普通目录；移动或还原归档通过 `archive.restore` 或 GUI。
-- 普通文件模式（不在工程内的 `.md`/`.txt`）由 GUI 直接编辑；CLI 多数工程命令需要工程根或当前目录上下文。批处理应明确使用原生工程，不要把任意目录当成工程。
+- 普通文件模式（不在工程内的 `.md`/`.txt`）由 GUI 直接编辑；CLI 多数工程命令需要工程根或当前目录上下文。批处理应明确使用原生工程，不要把任意目录当成工程。纯文件模式的写锁与崩溃恢复 WAL 存放在 `%LOCALAPPDATA%\orditex\standalone\`（按文件路径隔离），不在文稿目录生成 `.orditex`；`doc.stat` 对独立文件会读取该锁状态，独立文件仍不允许 CLI 写入。
 - 上表只列常见成员，实际还有索引、元数据等由软件管理的内容；目录组织可能随版本演进，不要写代码硬依赖内部布局，除只读核对和备份外一律走 CLI/GUI。
 
 ## 8. 绝对不要做的事
@@ -191,7 +196,7 @@ $hash = $read.data.hash
 
 ## 9. 限制与集成建议
 
-- 版本 `0.2.0` 的 CLI 是本地一次性命令模型，不是常驻 API。需要持续监听时用 `watch --json-lines`，按 `--settle-ms` 合并一次保存的多次写入，并设置合理的 `--interval-ms` 与 `--limit`，避免忙轮询。
+- 版本 `0.2.1` 的 CLI 是本地一次性命令模型，不是常驻 API。需要持续监听时用 `watch --json-lines`，按 `--settle-ms` 合并一次保存的多次写入，并设置合理的 `--interval-ms` 与 `--limit`，避免忙轮询。
 - 命令与输出字段可能随版本增加；用 `commands --json`、`<命令> --help` 和真实 `--json` 响应探测能力，不要用正则解析面向人的帮助文本。
 - 没有内置网络接口、账户系统或云端同步。若接入自有 Agent 框架，由宿主负责权限、超时、审计与用户确认；模型只拿完成任务所需的最小文稿片段。
 - 没有通用 Scrivener 导入器；转换其他软件工程属于独立迁移任务，需保留源只读与备份，不应当当作常规 CLI 写入反复试验。

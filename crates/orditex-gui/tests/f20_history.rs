@@ -248,7 +248,7 @@ fn history_lists_diffs_restores_undoes_and_closes() {
 
     let mut h = H::new(1481.0, "");
     attach(&mut h, &dir, "章.md", current);
-    h.app.history_open_panel();
+    h.app.history_open = true;
     let out = h.settle(8);
 
     // 1) 列表：标题、标签（手动 / 空 → 自动）、时间、大小；新的在上
@@ -340,7 +340,7 @@ fn history_take_snapshot_captures_buffer_including_unsaved() {
     h.app.doc_mut().dirty = true;
     h.idle();
 
-    h.app.history_open_panel();
+    h.app.history_open = true;
     let out = h.settle(8);
     let txt = painted_text(&out);
     assert!(txt.contains("还没有快照"), "空状态提示缺失：{txt}");
@@ -376,7 +376,7 @@ fn history_take_snapshot_captures_buffer_including_unsaved() {
 fn history_outside_project_shows_clear_hints_in_both_languages() {
     // 无工程（Harness::new 默认没有 project）
     let mut h = H::new(1511.0, "未命名草稿\n");
-    h.app.history_open_panel();
+    h.app.history_open = true;
     let out = h.settle(6);
     let txt = painted_text(&out);
     assert!(txt.contains("版本历史"), "{txt}");
@@ -446,7 +446,7 @@ fn history_english_ui_has_no_chinese_with_snapshots() {
     attach(&mut h, &dir, "chapter.md", current);
     h.app.lang = Lang::En;
     h.idle();
-    h.app.history_open_panel();
+    h.app.history_open = true;
     let out = h.settle(8);
     let joined = texts_in(&out, h.area("history").unwrap()).join("\n");
     for want in ["Version history", "Manual", "Auto", "KB", "Take snapshot", "Restore this snapshot", "Compared with current text"] {
@@ -477,7 +477,7 @@ fn history_restore_with_unsaved_edits_saves_buffer_first() {
     // 磁盘上还是「磁盘上的版本」，编辑器里有未保存改动。
     h.app.doc_mut().dirty = true;
     h.idle();
-    h.app.history_open_panel();
+    h.app.history_open = true;
     h.settle(6);
     assert!(h.app.history_select(0));
     assert_eq!(h.app.history.selected.as_deref(), Some(target.id.as_str()));
@@ -519,7 +519,7 @@ fn history_restore_failure_keeps_buffer_and_explains() {
 
     let mut h = H::new(1531.0, "");
     attach(&mut h, &dir, "章.md", current);
-    h.app.history_open_panel();
+    h.app.history_open = true;
     h.settle(6);
     assert!(h.app.history_select(0));
 
@@ -589,6 +589,7 @@ fn history_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert!(view.iter().any(|l| l == "版本历史…"), "工程菜单缺版本历史：{view:?}");
     let view3: Vec<String> = orditex_gui::ui::titlebar::menu_items(&app, 3).into_iter().map(|(l, _, _, _)| l.to_string()).collect();
     assert!(!view3.iter().any(|l| l.contains("版本历史")), "版本历史应从视图菜单移走：{view3:?}");
+    assert!(!view.iter().any(|l| l == "快照时间轴…"), "旧的快照时间轴菜单项应删除：{view:?}");
     app.lang = Lang::En;
     let en_view: Vec<String> = orditex_gui::ui::titlebar::menu_items(&app, 4)
         .into_iter()
@@ -602,6 +603,7 @@ fn history_entry_is_reachable_from_menu_palette_and_shortcut() {
     assert_eq!(item.1, "版本历史");
     assert_eq!(item.2, "Version history");
     assert!(!has_cjk(item.2), "命令面板英文名夹了中文");
+    assert!(!pal.iter().any(|(id, ..)| *id == "view.timeline"), "命令面板不再保留重复的 view.timeline");
     let visible_proj = orditex_gui::ui::palette::visible_items_for_test(&app);
     assert!(visible_proj.iter().any(|(id, ..)| *id == "view.history"), "有工程时命令面板应出现版本历史");
     assert_eq!(orditex_gui::shortcuts::hint("view.history"), "Ctrl+Shift+H");
@@ -618,16 +620,13 @@ fn history_entry_is_reachable_from_menu_palette_and_shortcut() {
     h.app.find_replace_mode = false;
     h.idle();
 
-    // Ctrl+Shift+H：无工程也能开面板，看到提示而不是崩；再按一次收起
+    // Ctrl+Shift+H：无工程时不打开面板，而是给出可读提示（正常入口只开统一版本历史面板）
+    h.app.last_error = None;
     h.key_chord(ctrl_shift(), Key::H);
-    assert!(h.app.history_open, "Ctrl+Shift+H 应打开版本历史");
+    assert!(!h.app.history_open && !h.app.timeline_open, "无工程时 Ctrl+Shift+H 不开面板");
     assert!(!h.app.find_open, "Ctrl+Shift+H 不该同时打开查找/替换");
-    let txt = painted_text(&h.settle(6));
-    assert!(txt.contains("版本历史") && txt.contains("只在工程里可用"), "{txt}");
-    h.key_chord(ctrl_shift(), Key::H);
-    assert!(!h.app.history_open, "再按一次 Ctrl+Shift+H 应收起");
-    let out = h.settle(3);
-    assert!(!painted_text(&out).contains("版本历史"));
+    let feedback = h.app.last_error.clone().unwrap_or_default() + " " + &h.app.toasts.iter().map(|t| t.text.clone()).collect::<Vec<_>>().join(" | ");
+    assert!(feedback.contains("版本历史") && feedback.contains("工程"), "无工程时应说明版本历史需在工程中打开：{feedback:?}");
 
     // 无工程：命令面板搜「版本历史」搜不到，Enter 不能打开工程专属动作。
     h.app.lang = Lang::Zh;
@@ -640,7 +639,7 @@ fn history_entry_is_reachable_from_menu_palette_and_shortcut() {
     h.settle(3);
     h.tap(Key::Enter);
     h.idle();
-    assert!(!h.app.history_open, "无工程时命令面板不该命中版本历史");
+    assert!(!h.app.history_open && !h.app.timeline_open, "无工程时命令面板不该命中版本历史");
     assert!(h.app.palette_open, "无结果时命令面板留着等改查询");
     h.tap(Key::Escape);
     h.idle();
@@ -657,10 +656,10 @@ fn history_entry_is_reachable_from_menu_palette_and_shortcut() {
     h.settle(2);
     h.tap(Key::Enter);
     h.idle();
-    assert!(h.app.history_open, "有工程时命令面板里执行版本历史应打开面板");
+    assert!(h.app.timeline_open && !h.app.history_open, "有工程时命令面板里执行版本历史应打开统一面板");
     assert!(!h.app.palette_open, "执行后命令面板应收起");
     h.tap(Key::Escape);
-    assert!(!h.app.history_open);
+    assert!(!h.app.timeline_open && !h.app.history_open);
     let _ = std::fs::remove_dir_all(&menu_dir);
 }
 
@@ -678,7 +677,7 @@ fn history_follows_active_doc_and_project_root() {
 
     let mut h = H::new(1553.0, "");
     attach(&mut h, &dir_a, "章.md", "甲文\n");
-    h.app.history_open_panel();
+    h.app.history_open = true;
     let txt = painted_text(&h.settle(6));
     assert!(txt.contains("甲工程快照"), "{txt}");
     assert!(!txt.contains("乙工程快照") && !txt.contains("另一章标签"), "只该列当前文档的快照：{txt}");
@@ -728,7 +727,7 @@ fn history_diff_view_caps_rows_and_reports_hidden() {
 
     let mut h = H::new(1561.0, "");
     attach(&mut h, &dir, "长文.md", &new);
-    h.app.history_open_panel();
+    h.app.history_open = true;
     h.settle(6);
     assert!(h.app.history_select(0));
     let d = h.app.history.diff.as_ref().expect("diff 未计算");
@@ -768,7 +767,7 @@ fn kit_states_drive_history_rows_and_action_buttons() {
     let manual = store.create("章.md", "旧文本\n第二行\n", Some("手动")).unwrap();
     let mut h = H::new(1481.0, "");
     attach(&mut h, &dir, "章.md", current);
-    h.app.history_open_panel();
+    h.app.history_open = true;
     let _ = h.settle(8);
     let surface = theme::surface();
     let s2 = theme::surface_2();

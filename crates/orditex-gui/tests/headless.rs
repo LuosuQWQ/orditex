@@ -19,6 +19,20 @@ const DT: f64 = 1.0 / 60.0;
 /// 窗口高度固定；宽度逐用例不同（原因见 `Harness::new` 的注释）
 const WIN_H: f32 = 800.0;
 
+fn standalone_base() -> std::path::PathBuf {
+    use std::sync::OnceLock;
+    static BASE: OnceLock<std::path::PathBuf> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("headless-standalone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::create_dir_all(&base);
+        unsafe { std::env::set_var("ORDITEX_STANDALONE_ROOT", &base); }
+        base
+    }).clone()
+}
+
 // ============================================================ harness
 
 struct Harness {
@@ -41,6 +55,7 @@ impl Harness {
     /// key = (文档序号, 版本, 列宽, 档位, 光标行)，不含内容哈希；两个用例只要列宽不同，
     /// key 就不会撞，避免并行跑测试时互相污染行边界。
     fn new(width: f32, text: &str) -> Self {
+        let _ = standalone_base();
         let ctx = egui::Context::default();
         // 和正式启动一样装系统字体；装不上也能跑，只是字宽不同
         orditex_gui::fonts::install(&ctx);
@@ -1365,16 +1380,15 @@ fn session_draft_equal_to_disk_is_not_restored_as_dirty() {
     assert_eq!(h.app.restore_session(&dir), 1);
     assert!(!h.app.doc().dirty, "草稿和磁盘一样，不该标成未保存");
 
-    // 2) 草稿 != 磁盘 → 恢复草稿 + 给提示
+    // 释放 h 的文件锁，避免同进程两个实例并发打开同一文稿触发真实 lock_err
+    drop(h);
+    // 2) 草稿 != 磁盘 → 恢复草稿 + 中性提示（T06：不再是 last_error 红色错误）
     let mut h2 = Harness::new(1713.0, "x");
     orditex_gui::session::save(&dir, std::process::id(), &mk(Some("改过的内容\n")), true).unwrap();
     assert_eq!(h2.app.restore_session(&dir), 1);
     assert!(h2.app.doc().dirty, "草稿不一样就该恢复成未保存");
-    assert!(
-        h2.app.last_error.as_deref().unwrap_or("").contains("草稿"),
-        "恢复草稿要给提示：{:?}",
-        h2.app.last_error
-    );
+    assert!(h2.app.last_error.is_none(), "恢复未保存修改不是错误");
+    assert!(h2.app.toasts.iter().any(|t| !t.error && t.text.contains("未保存")), "恢复未保存修改要给中性提示：{:?}", h2.app.toasts);
 }
 
 
@@ -1594,6 +1608,7 @@ fn detached_window_geometry_is_remembered_across_sessions() {
     std::fs::create_dir_all(dir.join(".orditex").join("session")).unwrap();
     let file = dir.join("doc.md");
     std::fs::write(&file, "# x\n").unwrap();
+    let _ = orditex_store::Project::create(&dir, "detach-geom").unwrap();
 
     let mut sess = Session {
         tabs: vec![TabSnapshot {
@@ -1614,6 +1629,7 @@ fn detached_window_geometry_is_remembered_across_sessions() {
 
     // 新实例恢复会话 → 几何跟着回来
     let mut h = Harness::new(1761.0, "x");
+    h.app.project = Some(orditex_store::Project::open(&dir).unwrap());
     assert_eq!(h.app.restore_session(&dir), 1);
     assert_eq!(
         h.app.detached_geom,
@@ -1633,15 +1649,17 @@ fn detached_window_geometry_is_remembered_across_sessions() {
 /// ST-01：拿不到锁必须**真的**把文档降为只读（以前 lock_err 被写死成 None，整条保护是死代码）。
 #[test]
 fn lock_conflict_makes_the_document_readonly() {
+    let _ = standalone_base();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..").join("..").join("work").join("gui-logic").join("lock-conflict");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("doc.md");
     std::fs::write(&file, "内容\n").unwrap();
+    let standalone_root = orditex_store::standalone::state_root_for(&file);
 
     // 先由"别人"（就是本进程，但用另一个文档键拿锁）占住这个文件的锁
-    let lm = orditex_store::locks::LockManager::new(&dir);
+    let lm = orditex_store::locks::LockManager::new(&standalone_root);
     let held = lm.try_lock("doc.md").expect("第一次拿锁");
 
     // 再从 app 的路径打开同一文件：应当只读 + 有明确报错
@@ -1669,6 +1687,7 @@ fn replay_failure_is_reported_and_keeps_the_wal() {
         .join("..").join("..").join("work").join("gui-logic").join("replay-fail");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".orditex").join("wal")).unwrap();
+    std::fs::write(dir.join(".orditex").join("project.json"), r#"{"name":"t","version":1}"#).unwrap();
     let file = dir.join("doc.md");
     std::fs::write(&file, "磁盘上的旧内容\n").unwrap();
     // 把 WAL 的**路径做成目录**：读它必定失败 → 模拟"恢复读不了"
@@ -1697,6 +1716,7 @@ fn startup_recovery_replays_leftover_wal() {
 
     // 造一条"崩溃前没落盘"的编辑：在 0 处插入 "X"
     let wal = orditex_store::Wal::new(&root);
+    wal.record_base_hash("a.md", orditex_store::fnv1a64("原文\n".as_bytes())).unwrap();
     wal.append_at("a.md", 0, 0, "X", "2026-12-14T00:00:00Z").unwrap();
     assert_eq!(wal.pending("a.md").unwrap(), 1, "先要有待重放的记录");
 
@@ -2075,6 +2095,7 @@ fn ds02_save_that_cannot_delete_wal_does_not_replay_twice() {
 
     // 崩溃前的一条编辑：在 0 处插 X（正文还没落盘）
     let wal = orditex_store::Wal::new(&dir);
+    wal.record_base_hash("d.md", orditex_store::fnv1a64("HEAD\n".as_bytes())).unwrap();
     wal.append_at("d.md", 0, 0, "X", "2026-12-14T00:00:00Z").unwrap();
 
     let (text, mut io) = orditex_gui::io::DocIo::load_text_anchored(&file, Some(&dir));
@@ -2317,6 +2338,7 @@ fn st08_large_paste_is_flushed_to_disk() {
 /// GBK 文档保存成项目文件时会被悄悄转码，下次打开就是另一份字节了。
 #[test]
 fn st12_save_as_project_keeps_the_source_encoding() {
+    let _ = standalone_base();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..").join("..").join("work").join("gui-logic").join("st12");
     let _ = std::fs::remove_dir_all(&dir);
@@ -2574,6 +2596,7 @@ fn st26_merge_detached_clears_viewport_state() {
 /// 那条编辑可以无限期只躺在系统缓存里 ——「断电最多丢 200ms」只在持续打字时成立。
 #[test]
 fn ds13_wal_syncs_when_typing_pauses() {
+    let _ = standalone_base();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..").join("..").join("work").join("gui-logic").join("ds13");
     let _ = std::fs::remove_dir_all(&dir);
@@ -3246,16 +3269,15 @@ fn ui29_about_panel_uses_the_same_self_drawn_card_as_prefs() {
         card_is(&out, about, theme::surface()),
         "关于面板不是 surface()+RADIUS_CARD 的自绘卡片（about = {about:?}）"
     );
-    assert!((about.width() - 420.0).abs() < 2.0, "关于面板宽 {}pt，应为 420", about.width());
+    assert!((about.width() - 400.0).abs() < 2.0 && about.width() <= 401.0, "关于面板宽 {}pt，应为 400", about.width());
     assert!(
         about.top() > 60.0 && about.bottom() < 800.0,
         "关于面板位置不对：{about:?}"
     );
 
-    // 内容保留
+    // 内容保留：品牌与版本号改为同基线两段文字（不再拼成单段 "Orditex x.y.z"），其余文案保留。
     let txt = painted_text(&out);
-    let version_label = format!("Orditex {}", env!("CARGO_PKG_VERSION"));
-    for want in [version_label.as_str(), "本地优先的 Markdown 写作工作台", "构建"] {
+    for want in ["Orditex", env!("CARGO_PKG_VERSION"), "本地优先的 Markdown 写作工作台", "构建"] {
         assert!(txt.contains(want), "关于浮层少了「{want}」：{txt}");
     }
     // 自绘按钮：不再有系统默认「好」按钮的灰底（那是 widgets 默认色）

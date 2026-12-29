@@ -97,8 +97,8 @@ pub fn run(args: &Args) -> Res<Outcome> {
         include_subheadings,
         formats,
         docx: Default::default(),
-        // 与既有 `export` 一致：图片按工程根解析（单章 md 里保持原相对路径不重写；多级目录
-        // 里的相对图片路径暂以工程根为基准，见 help 的已知限制）。
+        // 工程根优先；compile_book 在工程根没有该图片时用 CompileChapter.path 的章节目录回退解析，
+        // 源 md 与合成后的整书 Markdown 都保持原相对路径不重写。
         images: Some(ImageExport::new(&root)),
     };
     let book = compile_book(&collected.chapters, &opts)?;
@@ -889,10 +889,9 @@ pub fn help() -> String {
         "            --out <文件前缀>.md|.docx|.html → 去掉该扩展名当目录+前缀（如 --out D:\\交付\\终稿.docx）。",
         "            --out 相对路径相对当前目录（不是 --dir）。",
         "  docx/html 合成后的整本 md 走既有导出管线：docx 用 DocxOptions::default()（reference None，正文图片真内嵌）；",
-        "            html 自包含（独占行图片 base64 data URI）。图片以工程根为基准目录解析（与 export 一致），",
-        "            宽度覆盖未读 .orditex/images.json（上限默认 640）；docx 缺图等降级进 warnings。",
-        "            已知限制：相对图片路径统一按工程根解析，不按各章所在目录重定位，也不重写 md 里的路径；",
-        "            子目录章节若写的是相对自身目录的图片路径会解析不到（进 warnings / html 降级占位）。",
+        "            html 自包含（独占行图片 base64 data URI）。相对图片先按工程根解析，根目录没有时回退章节所在目录；",
+        "            绝对路径、远程地址与 data: 语义不变；md 里的原相对路径不重写。宽度覆盖仍读 .orditex/images.json",
+        "            （上限默认 640）；docx 缺图等降级进 warnings。",
         "  安全      out/ 里同名旧产物可覆盖；绝不写进 .orditex/，绝不覆盖工程源文档或 manifest：",
         "            输出路径撞上清单节点 / 产物目录之外的工程内已有文件 → 拒绝（退出码 7），一个文件都不写。",
         "            --out 指到工程外：显式目标，允许写/覆盖已有文件（已存在目录除外），不登记。",

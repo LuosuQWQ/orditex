@@ -624,6 +624,10 @@ fn doc_save_keeps_the_wal_when_some_records_were_skipped() {
     let (dir, _) = project("save-skip", "正文\n");
     let wal_path = dir.join(".orditex").join("wal").join("第一章.wal");
     std::fs::create_dir_all(wal_path.parent().unwrap()).unwrap();
+    // 新版恢复要求 WAL 带所基于磁盘版本的基准元数据；本夹具手工写旧式行，仍先落 .base。
+    orditex_store::Wal::new(&dir)
+        .record_base_hash("第一章.md", orditex_store::fnv1a64("正文\n".as_bytes()))
+        .unwrap();
     let line = |seq: u64, start: usize, end: usize, text: &str| {
         format!(
             "{{\"seq\":{seq},\"doc\":\"第一章.md\",\"start\":{start},\"end\":{end},\"text\":\"{text}\",\"ts\":\"2026-12-14T00:00:00Z\"}}"

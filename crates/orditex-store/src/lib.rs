@@ -39,6 +39,7 @@ pub mod onedrive;
 pub mod project;
 pub mod replace;
 pub mod snapshot;
+pub mod standalone;
 pub mod stats;
 pub mod timeline;
 pub mod trash;

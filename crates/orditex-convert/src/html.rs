@@ -143,7 +143,7 @@ fn render_block_image(alt: &str, raw_src: &str, ctx: &ImageExport) -> String {
                 images::format_px(width_px),
             )
         }
-        Err(issue) => render_missing_image(alt, &path, issue),
+        Err(issue) => { let label = ctx.source_label(&path); render_missing_image(alt, &label, issue) },
     }
 }
 

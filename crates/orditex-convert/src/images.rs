@@ -26,11 +26,13 @@ pub struct ImageExport {
     pub widths: HashMap<String, f32>,
     /// 正文列宽上限（逻辑 px/pt）：自然宽和覆盖宽都不会超过它；<=0 或非有限值回退到 640。
     pub max_width: f32,
+    /// 导出中间解析路径 → 源 md 里的原始路径，只用于降级文案/warning 显示；为空时原样显示。
+    pub source_names: HashMap<String, String>,
 }
 
 impl Default for ImageExport {
     fn default() -> Self {
-        Self { base_dir: PathBuf::new(), widths: HashMap::new(), max_width: DEFAULT_MAX_WIDTH }
+        Self { base_dir: PathBuf::new(), widths: HashMap::new(), max_width: DEFAULT_MAX_WIDTH, source_names: HashMap::new() }
     }
 }
 
@@ -59,6 +61,11 @@ impl ImageExport {
         } else {
             DEFAULT_MAX_WIDTH
         }
+    }
+
+    /// 降级显示/warning 用的原始 src 路径；没有别名时就是当前路径。
+    pub(crate) fn source_label(&self, path: &str) -> String {
+        self.source_names.get(path).cloned().unwrap_or_else(|| path.to_string())
     }
 
     /// 最终显示尺寸（逻辑 px/pt）：先取宽度覆盖（key 依次尝试规范 src、md 里的原始 src），
@@ -224,6 +231,17 @@ pub(crate) fn load_image(base_dir: &Path, path: &str) -> Result<LoadedImage, Ima
         return Err(ImageIssue::BadImage);
     }
     Ok(LoadedImage { bytes, format, pixel_w: w, pixel_h: h })
+}
+
+/// 是否是可由目录基准解析的本地相对路径（绝对路径 / 远程 / data / 其它 scheme 均不参与章节前缀解析）。
+pub(crate) fn is_local_relative_dest(path: &str) -> bool {
+    let s = path.trim();
+    if s.is_empty() { return false; }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:") || has_url_scheme(&lower) {
+        return false;
+    }
+    !Path::new(s).is_absolute()
 }
 
 /// 形如 `scheme://` 的其它协议（ftp / file 等）；Windows 盘符 `C:\` / `C:/` 不会命中。

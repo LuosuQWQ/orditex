@@ -102,6 +102,16 @@ struct Applied {
     seq: u64,
 }
 
+/// WAL 所属草稿基于哪一版磁盘正文（解码后文本的 FNV-1a）。
+///
+/// 只有补丁不够判断它能否安全应用到当前磁盘：外部程序改过正文后，旧补丁可能偏移、
+/// 也可能把旧版内容混进新版。独立 `.base` 旁路文件不改变任何 WAL 行格式；缺失它的
+/// 旧 WAL 按旧行为尝试应用。
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+struct BaseMark {
+    hash: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalRecovery {
     /// 该文档里被跳过的记录数（>0 表示有编辑没能重放，调用方必须提示用户）
@@ -174,9 +184,92 @@ impl Wal {
         }
     }
 
+    /// 已确认属于 `doc` 的 WAL 路径。slug 撞名时主文件可能属于另一篇文档；
+    /// 清理、写水印、读水印前必须核对记录内嵌的 `doc`，不能只看某个备用文件在不在。
+    /// 空文件（刚创建、尚未写入第一条）视为可归属；损坏/读不了的文件返回 None（保留证据）。
+    fn owned_path(&self, doc: &str) -> Option<PathBuf> {
+        let doc = normalize_rel(doc);
+        let alt = self.conflict_path_for(&doc);
+        let primary = self.path_for(&doc);
+        let path = if alt.exists() {
+            alt
+        } else if primary.exists() {
+            primary
+        } else {
+            return None;
+        };
+        let parsed = read_records(&path).ok()?;
+        if parsed.records.iter().all(|r| normalize_rel(&r.doc) == doc) {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
     /// 水印文件路径（跟当前 WAL 文件同名，只换扩展名）。
     pub fn applied_path(&self, doc: &str) -> PathBuf {
         self.active_path(doc).with_extension("applied")
+    }
+
+    fn base_path_for(file: &Path) -> PathBuf {
+        file.with_extension("base")
+    }
+
+    /// 这篇文档的 WAL 所基于的磁盘文本哈希（没有元数据或 WAL 不存在时 None）。
+    pub fn read_base_hash(&self, doc: &str) -> Result<Option<u64>> {
+        let Some(path) = self.owned_path(doc) else { return Ok(None); };
+        let base = Self::base_path_for(&path);
+        if !base.exists() {
+            return Ok(None);
+        }
+        let bytes = read_bytes(&base)?;
+        let mark: BaseMark = serde_json::from_slice(&bytes)
+            .map_err(|e| OrditexError::general(format!("WAL 基准元数据损坏（{}）: {e}", base.display())))?;
+        Ok(Some(mark.hash))
+    }
+
+    /// 第一次为某篇文档写 WAL 前记录它所基于的磁盘文本哈希。
+    /// 已存在且相同是幂等的；已存在但不同返回 Conflict，绝不覆盖。
+    pub fn record_base_hash(&self, doc: &str, hash: u64) -> Result<bool> {
+        let doc = normalize_rel(doc);
+        let path = if let Some(p) = self.owned_path(&doc) {
+            p
+        } else {
+            let primary = self.path_for(&doc);
+            if primary.exists() {
+                // 主文件存在但不属于本文档（slug 撞名）：之后 append 会走备用文件。
+                self.conflict_path_for(&doc)
+            } else {
+                primary
+            }
+        };
+        let base = Self::base_path_for(&path);
+        if base.exists() {
+            let bytes = read_bytes(&base)?;
+            let mark: BaseMark = serde_json::from_slice(&bytes)
+                .map_err(|e| OrditexError::general(format!("WAL 基准元数据损坏（{}）: {e}", base.display())))?;
+            if mark.hash == hash {
+                return Ok(false);
+            }
+            return Err(OrditexError::conflict(format!(
+                "WAL 基准与当前磁盘版本不一致（{}）：旧记录已保留，不能继续向它追加",
+                path.display()
+            )));
+        }
+        // 已有非空 WAL 却没有基准元数据：属于旧版本记录。作者确认不再兼容旧版，
+        // 不能靠追加时补写当前基准把它伪装成新版可继续追加的日志。
+        if path.exists() && std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+            return Err(OrditexError::conflict(format!(
+                "WAL 缺少所基于的磁盘版本基准（{}）：旧版 WAL 不再兼容，原文件已保留",
+                path.display()
+            )));
+        }
+        ensure_dir(&self.dir())?;
+        let mut line = serde_json::to_string(&BaseMark { hash })
+            .map_err(|e| OrditexError::general(format!("WAL 基准序列化失败: {e}")))?;
+        line.push('\n');
+        write_atomic(&base, line.as_bytes())?;
+        Ok(true)
     }
 
     /// 记下「正文已经落盘到 `hash`、覆盖到 `seq`」。必须在删 WAL **之前**调用。
@@ -186,16 +279,19 @@ impl Wal {
         if seq == 0 {
             return Ok(());
         }
+        // 只给确认属于这篇文档的 WAL 写水印；slug 撞名时主文件可能属于另一篇文档。
+        let Some(wal_path) = self.owned_path(doc) else { return Ok(()); };
         ensure_dir(&self.dir())?;
         let mark = Applied { hash, seq };
         let mut line = serde_json::to_string(&mark)
             .map_err(|e| OrditexError::general(format!("WAL 水印序列化失败: {e}")))?;
         line.push('\n');
-        write_atomic(&self.applied_path(doc), line.as_bytes())
+        write_atomic(&wal_path.with_extension("applied"), line.as_bytes())
     }
     
     fn read_applied(&self, doc: &str) -> Option<Applied> {
-        let bytes = read_bytes(&self.applied_path(doc)).ok()?;
+        let path = self.owned_path(doc)?.with_extension("applied");
+        let bytes = read_bytes(&path).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 
@@ -220,7 +316,8 @@ impl Wal {
                 }
             }
         }
-        read_records(&self.active_path(doc))
+        let Some(path) = self.owned_path(doc) else { return 0; };
+        read_records(&path)
             .map(|p| p.records.iter().map(|r| r.seq).max().unwrap_or(0))
             .unwrap_or(0)
     }
@@ -324,12 +421,41 @@ impl Wal {
     /// 读取某文档的 WAL 记录（按 seq 升序）。损坏/撕裂/校验失败返回明确错误且不修改原文件。
     pub fn read(&self, doc: &str) -> Result<Vec<WalRecord>> {
         self.sync(doc)?;
-        let path = self.active_path(doc);
-        Ok(read_records(&path)?.records)
+        let doc = normalize_rel(doc);
+        let path = self.active_path(&doc);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let parsed = read_records(&path)?;
+        if let Some(foreign) = parsed.records.iter().find(|r| normalize_rel(&r.doc) != doc) {
+            return Err(OrditexError::conflict(format!(
+                "WAL 归属不符：{} 中的记录属于 {:?}，不是 {:?}；已保留原文件",
+                path.display(), foreign.doc, doc
+            )));
+        }
+        Ok(parsed.records)
     }
 
     pub fn pending(&self, doc: &str) -> Result<usize> {
         Ok(self.read(doc)?.len())
+    }
+
+    /// 生产恢复入口：必须已有 `.base` 基准且与当前磁盘文本一致，才允许重放。
+    /// 低层 `replay` 仍供存储算法单测直接使用；旧版缺基准 WAL 不再自动兼容。
+    pub fn replay_checked(&self, doc: &str, base_text: &str) -> Result<Replay> {
+        let Some(want) = self.read_base_hash(doc)? else {
+            return Err(OrditexError::conflict(format!(
+                "WAL 缺少所基于的磁盘版本基准（{}）：旧版 WAL 不再兼容，原文件已保留",
+                doc
+            )));
+        };
+        if fnv1a64(base_text.as_bytes()) != want {
+            return Err(OrditexError::conflict(format!(
+                "WAL 所基于的磁盘版本已变化（{}）：旧补丁未重放，WAL 与当前磁盘均保留",
+                doc
+            )));
+        }
+        self.replay(doc, base_text)
     }
 
     /// 在 `base_text` 上按 seq 重放；不做落盘。
@@ -385,11 +511,14 @@ impl Wal {
 
     /// 打开（必要时新建）这篇文档的写通道。slug 撞名时退到带哈希的备用文件（ST-10）。
     fn open_channel_for(&self, doc: &str) -> Result<(std::fs::File, u64)> {
+        // 备用文件已经存在（slug 撞名后该文档的主通道）就优先续写它；
+        // 否则主文件即使恰好消失，也会新建另一个主 WAL，和现有基准/记录分裂成两份。
+        let alt = self.conflict_path_for(doc);
+        if alt.exists() {
+            return open_channel(&alt, doc);
+        }
         match open_channel(&self.path_for(doc), doc) {
-            Err(e) if e.code == ErrCode::Conflict => {
-                let alt = self.conflict_path_for(doc);
-                open_channel(&alt, doc)
-            }
+            Err(e) if e.code == ErrCode::Conflict => open_channel(&alt, doc),
             other => other,
         }
     }
@@ -429,12 +558,115 @@ impl Wal {
                 }
             }
         }
-        let path = self.active_path(doc);
+        // 只清理确认属于当前文档的 WAL；slug 撞名且主文件属于另一篇时不动它。
+        let Some(path) = self.owned_path(doc) else { return Ok(false); };
         let existed = path.exists();
         remove_file(&path)?;
-        // 水印跟着 WAL 一起清：留着它，下一份新 WAL 的 seq 从 1 重新开始，会被旧水印误判成「已应用」
-        let _ = remove_file(&self.applied_path(doc));
+        // 水印跟着 WAL 一起清：留着它，下一份新 WAL 的 seq 从 1 重新开始，会被旧水印误判成「已应用」。
+        // 基准元数据也一起清，下一份 WAL 会重新记录它基于的磁盘版本。
+        let _ = remove_file(&path.with_extension("applied"));
+        let _ = remove_file(&Self::base_path_for(&path));
         Ok(existed)
+    }
+
+    /// 只移除 `seq > keep_through` 的记录（本次会话追加的后缀），保留更早的恢复记录与文件格式。
+    ///
+    /// 用于用户明确「不保存」或已撤销回磁盘一致状态的关闭收尾：不能因一篇文档放弃，
+    /// 就连之前崩溃留下、仍有恢复价值的记录一起删掉。任何解析/归属不确定都返回 Err 且不改文件。
+    /// 返回是否真的改动/删除了 WAL。
+    pub fn discard_since(&self, doc: &str, keep_through: u64) -> Result<bool> {
+        let doc = normalize_rel(doc);
+        let key: ChannelKey = (self.root.clone(), doc.clone());
+        let Some(path) = self.owned_path(&doc) else { return Ok(false); };
+        let parsed = read_records(&path)?;
+        let (keep, removed): (Vec<_>, Vec<_>) = parsed.records.into_iter().partition(|r| r.seq <= keep_through);
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        {
+            let mut guard = CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = guard.as_mut() {
+                if let Some(ch) = map.remove(&key) {
+                    let _ = ch.file.sync_data();
+                }
+            }
+        }
+        if keep.is_empty() {
+            remove_file(&path)?;
+            let _ = remove_file(&path.with_extension("applied"));
+            let _ = remove_file(&Self::base_path_for(&path));
+            return Ok(true);
+        }
+        let mut bytes = Vec::new();
+        for r in &keep {
+            bytes.extend_from_slice(&encode_wal_line(r)?);
+        }
+        write_atomic(&path, &bytes)?;
+        // 水印若指向已被裁掉的更高 seq，继续留着会让下一批从较小 seq 开始的新记录被误判成已应用。
+        let max_kept = keep.iter().map(|r| r.seq).max().unwrap_or(0);
+        let applied = path.with_extension("applied");
+        if let Ok(raw) = read_bytes(&applied) {
+            if let Ok(mark) = serde_json::from_slice::<Applied>(&raw) {
+                if mark.seq > max_kept {
+                    let _ = remove_file(&applied);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Move a legacy standalone WAL for `doc` (and its matching `.base` / `.applied` sidecars)
+    /// from `legacy_root/.orditex/wal` into this root. The new root wins when it already has a
+    /// WAL for this document; copy failures keep the legacy files intact and return Err.
+    pub fn adopt_legacy(&self, legacy_root: &Path, doc: &str) -> Result<bool> {
+        let doc = normalize_rel(doc);
+        if self.owned_path(&doc).is_some() {
+            return Ok(false);
+        }
+        let legacy = Wal::new(legacy_root);
+        legacy.close_channel(&doc);
+        let Some(src_wal) = legacy.owned_path(&doc) else {
+            return Ok(false);
+        };
+        let dest_wal = self.path_for(&doc);
+        let dest_base = Self::base_path_for(&dest_wal);
+        let dest_applied = dest_wal.with_extension("applied");
+        if dest_wal.exists() || dest_base.exists() || dest_applied.exists() {
+            return Err(OrditexError::conflict(format!(
+                "新状态根已有未确认的 WAL 文件，保留旧恢复记录不覆盖：{}",
+                dest_wal.display()
+            )));
+        }
+        ensure_dir(&self.dir())?;
+        let src_base = Self::base_path_for(&src_wal);
+        let src_applied = src_wal.with_extension("applied");
+        let mut written: Vec<PathBuf> = Vec::new();
+        let copy_result: Result<()> = (|| {
+            let bytes = read_bytes(&src_wal)?;
+            write_atomic(&dest_wal, &bytes)?;
+            written.push(dest_wal.clone());
+            if src_base.exists() {
+                let bytes = read_bytes(&src_base)?;
+                write_atomic(&dest_base, &bytes)?;
+                written.push(dest_base.clone());
+            }
+            if src_applied.exists() {
+                let bytes = read_bytes(&src_applied)?;
+                write_atomic(&dest_applied, &bytes)?;
+                written.push(dest_applied.clone());
+            }
+            Ok(())
+        })();
+        if let Err(e) = copy_result {
+            for p in &written {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
+        }
+        if src_wal.exists() { remove_file(&src_wal)?; }
+        if src_base.exists() { remove_file(&src_base)?; }
+        if src_applied.exists() { remove_file(&src_applied)?; }
+        Ok(true)
     }
 
     /// 列出所有 `.wal` 文件。
@@ -465,8 +697,19 @@ impl Wal {
             let parsed = read_records(&file)?;
             if parsed.records.is_empty() {
                 remove_file(&file)?;
+                let _ = remove_file(&Self::base_path_for(&file));
                 continue;
             }
+            let base_path = Self::base_path_for(&file);
+            let marked_base = if base_path.exists() {
+                let raw = read_bytes(&base_path)?;
+                Some(serde_json::from_slice::<BaseMark>(&raw).map_err(|e| OrditexError::general(format!("WAL 基准元数据损坏（{}）: {e}", base_path.display())))? .hash)
+            } else {
+                return Err(OrditexError::conflict(format!(
+                    "WAL 缺少所基于的磁盘版本基准（{}）：旧版 WAL 不再兼容，原文件已保留",
+                    file.display()
+                )));
+            };
             // 正常一个文件只对应一个 doc；仍按 doc 分组处理。
             let mut by_doc: BTreeMap<String, Vec<WalRecord>> = BTreeMap::new();
             for r in parsed.records {
@@ -496,6 +739,15 @@ impl Wal {
                 } else {
                     (String::new(), encoding::TextEncoding::Utf8, false)
                 };
+                if let Some(want) = marked_base {
+                    let now = fnv1a64(text.as_bytes());
+                    if now != want {
+                        return Err(OrditexError::conflict(format!(
+                            "WAL 恢复被阻止：{} 的磁盘正文已不是该 WAL 所基于的版本（WAL 与当前磁盘均保留）",
+                            doc
+                        )));
+                    }
+                }
                 let mut applied = 0usize;
                 let mut skipped = 0usize;
                 // 同上：已经落盘的记录不再重放（DS-02）
@@ -570,6 +822,7 @@ impl Wal {
                 recoveries.push(recovery);
             }
             remove_file(&file)?;
+            let _ = remove_file(&Self::base_path_for(&file));
         }
         Ok(recoveries)
     }
@@ -921,6 +1174,7 @@ mod tests {
         assert_eq!(none.outcome, ReplayOutcome::NoRecords);
         assert_eq!(none.text, "abc");
         assert!(!none.recovered() && !none.recovered_empty());
+        wal.record_base_hash("doc.md", fnv1a64(b"abc")).unwrap();
         wal.append_at("doc.md", 0, 3, "", "clear-all").unwrap();
         wal.close_channel("doc.md");
         let rep = wal.replay("doc.md", "abc").unwrap();
@@ -938,4 +1192,91 @@ mod tests {
         assert_eq!(std::fs::read(&abs).unwrap(), b"");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn discard_since_keeps_earlier_recovery_records_and_removes_only_session_suffix() {
+        let dir = tmpdir("discard-suffix");
+        let wal = Wal::new(&dir);
+        wal.append_at("a.md", 0, 0, "旧", "t1").unwrap();
+        let base = wal.last_seq("a.md");
+        wal.append_at("a.md", 1, 1, "新", "t2").unwrap();
+        wal.append_at("a.md", 2, 2, "废", "t3").unwrap();
+        assert!(wal.discard_since("a.md", base).unwrap());
+        let left = wal.read("a.md").unwrap();
+        assert_eq!(left.len(), 1, "只保留会话开始前的恢复记录");
+        assert_eq!(left[0].text, "旧");
+        // 再追加一条新记录必须排在保留的前缀之后；重放只得到「旧」+ 新编辑。
+        let appended = wal.append_at("a.md", "旧".len(), "旧".len(), "续", "t4").unwrap();
+        assert!(matches!(appended, WalAppend::Recorded(r) if r.seq > base));
+        assert_eq!(wal.replay("a.md", "").unwrap().text, "旧续");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_and_mark_applied_never_touch_a_colliding_docs_primary_wal() {
+        let dir = tmpdir("slug-owner");
+        let wal = Wal::new(&dir);
+        // a/b.md 与 a-b.md 的 doc_slug 相同；先让前者占据主 WAL。
+        wal.append_at("a/b.md", 0, 0, "甲", "t1").unwrap();
+        let primary = wal.path_for("a/b.md");
+        assert_eq!(primary, wal.path_for("a-b.md"));
+        let before = std::fs::read(&primary).unwrap();
+        assert_eq!(wal.last_seq("a-b.md"), 0, "不能把另一篇文档的 seq 算成自己的");
+        assert!(!wal.cleanup("a-b.md").unwrap(), "没有自己的 WAL 时 cleanup 不得删主文件");
+        wal.mark_applied("a-b.md", 123, 99).unwrap();
+        assert_eq!(std::fs::read(&primary).unwrap(), before, "主 WAL 逐字节不变");
+        assert!(!primary.with_extension("applied").exists(), "不得给另一篇写水印");
+        // 后者真正编辑时走备用文件，两者互不覆盖。
+        wal.append_at("a-b.md", 0, 0, "乙", "t2").unwrap();
+        assert!(wal.conflict_path_for("a-b.md").exists());
+        assert_eq!(wal.replay("a/b.md", "").unwrap().text, "甲");
+        assert_eq!(wal.replay("a-b.md", "").unwrap().text, "乙");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_hash_blocks_automatic_replay_after_external_disk_change() {
+        let dir = tmpdir("wal-base-conflict");
+        let wal = Wal::new(&dir);
+        let abs = dir.join("a.md");
+        std::fs::write(&abs, "甲甲").unwrap();
+        wal.record_base_hash("a.md", fnv1a64("甲甲".as_bytes())).unwrap();
+        wal.append_at("a.md", "甲甲".len(), "甲甲".len(), "乙", "t1").unwrap();
+        wal.close_channel("a.md");
+        // 外部程序把磁盘改成等长但不同的版本。
+        std::fs::write(&abs, "外部").unwrap();
+        let err = wal.replay_all().unwrap_err();
+        assert_eq!(err.code, ErrCode::Conflict, "基准不符必须拒绝套用旧补丁: {err}");
+        assert_eq!(std::fs::read_to_string(&abs).unwrap(), "外部", "外部新版本逐字节不变");
+        assert!(wal.path_for("a.md").exists(), "WAL 原样保留供人工恢复");
+        assert_eq!(wal.pending("a.md").unwrap(), 1);
+        // 基准一致时仍正常自动重放并清掉 WAL 与基准旁路文件。
+        std::fs::write(&abs, "甲甲").unwrap();
+        let rec = wal.replay_all().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(std::fs::read_to_string(&abs).unwrap(), "甲甲乙");
+        assert!(!wal.path_for("a.md").exists());
+        assert!(!wal.path_for("a.md").with_extension("base").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_wal_without_base_is_rejected_by_checked_recovery_paths() {
+        let dir = tmpdir("legacy-no-base");
+        let a = dir.join("a.md");
+        std::fs::write(&a, "甲").unwrap();
+        let wal = Wal::new(&dir);
+        wal.append_at("a.md", "甲".len(), "甲".len(), "乙", "t1").unwrap();
+        wal.close_channel("a.md");
+        let err = wal.replay_checked("a.md", "甲").unwrap_err();
+        assert_eq!(err.code, ErrCode::Conflict, "旧版无基准 WAL 不再自动兼容: {err}");
+        assert!(err.message.contains("旧版 WAL 不再兼容"));
+        let err2 = wal.replay_all().unwrap_err();
+        assert_eq!(err2.code, ErrCode::Conflict);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "甲", "拒绝恢复不能改正文");
+        assert_eq!(wal.pending("a.md").unwrap(), 1, "旧 WAL 原样保留");
+        // 低层算法测试接口仍可纯内存重放；生产检查入口已经挡住。
+        assert_eq!(wal.replay("a.md", "甲").unwrap().text, "甲乙");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

@@ -104,6 +104,28 @@ fn tab_with_bar_progress(p: &egui::Painter, rect: Rect, round_left: bool, fill: 
 ///
 /// 这是拖拽排序的唯一真相：`from`/`to` 一律夹进 `0..len`，越界不 panic。
 /// `len == 0` 返回空；`from == to` 返回恒等排列。
+/// 会话内标签配色槽位：新出现的文档按顺序领最小空闲槽位，之后关闭、拆出、重排都不改变其余文档的颜色。
+/// 纯函数，不写入配置或工程数据。
+pub fn tab_palette_slots(serials: &[u64], assigned: &mut Vec<(u64, usize)>) -> Vec<usize> {
+    assigned.retain(|(s, _)| serials.contains(s));
+    let mut out = Vec::with_capacity(serials.len());
+    for &serial in serials {
+        let slot = match assigned.iter().find(|(s, _)| *s == serial) {
+            Some((_, slot)) => *slot,
+            None => {
+                let mut candidate = 0usize;
+                while assigned.iter().any(|(_, used)| *used == candidate) {
+                    candidate += 1;
+                }
+                assigned.push((serial, candidate));
+                candidate
+            }
+        };
+        out.push(slot);
+    }
+    out
+}
+
 pub fn reorder(len: usize, from: usize, to: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..len).collect();
     if len == 0 {
@@ -743,6 +765,15 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     // 这一帧**真正画出来**的标签矩形（拖动跟手位 + 挤让插值位之后的）。
     // `+` 的落点只认它（UI-43）：拖动重排时标签还在插值，静态推算会让 `+` 钉在原地。
     let mut drawn: Vec<Rect> = Vec::with_capacity(vis);
+    let color_map_id = egui::Id::new(("orditex_tab_palette_slots", ui.ctx().viewport_id()));
+    let serials: Vec<u64> = app.docs.iter().map(|d| d.serial).collect();
+    let palette_slots = ui.ctx().data_mut(|d| {
+        let mut assigned: Vec<(u64, usize)> = d.get_temp(color_map_id).unwrap_or_default();
+        let slots = tab_palette_slots(&serials, &mut assigned);
+        d.insert_temp(color_map_id, assigned);
+        slots
+    });
+    let tab_color = |idx: usize| theme::morandi(palette_slots.get(idx).copied().unwrap_or(idx));
 
     for (k, (i, tab, round_left)) in geoms.iter().enumerate() {
         let i = *i;
@@ -786,11 +817,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             fill_tab(&painter, draw_rect.expand(2.0), *round_left, R_TOP, theme::tab_strip());
             let lift = Rect::from_center_size(draw_rect.center(), draw_rect.size() + Vec2::splat(2.0));
             crate::ui::kit::paint_shadow(&painter, lift, R_TOP, true);
-            tab_with_bar(&painter, lift, *round_left, theme::surface(), theme::morandi(i));
+            tab_with_bar(&painter, lift, *round_left, theme::surface(), tab_color(i));
         } else if active {
             // 120ms quicksettle：新活动标签的墨条在自身顶部从中心生长；Off/Reduced 直接原形状。（不移动文字/宽度）
             let bar_p = crate::ui::motion::enter(ui.ctx(), bar_mark, true, crate::ui::motion::QUICK);
-            tab_with_bar_progress(&painter, draw_rect, *round_left, theme::paper(), theme::morandi(i), bar_p);
+            tab_with_bar_progress(&painter, draw_rect, *round_left, theme::paper(), tab_color(i), bar_p);
         } else if resp.hovered() {
             fill_tab(&painter, draw_rect, *round_left, R_TOP, theme::tab_hover());
         }
@@ -798,11 +829,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         // 标签识别点（莫兰迪色，按序轮换）。连续预览换路径：拼接预览是空心环 + 中间短横，普通稿仍是实心点。
         let dot_c = Pos2::new(draw_rect.left() + TAB_DOT_INSET, rect.center().y);
         if app.docs[i].stitch.is_some() {
-            let col = theme::morandi(i);
+            let col = tab_color(i);
             painter.circle_stroke(dot_c, TAB_DOT_RADIUS + 0.6, egui::Stroke::new(1.2_f32, col));
             painter.line_segment([Pos2::new(dot_c.x - 1.6, dot_c.y), Pos2::new(dot_c.x + 1.6, dot_c.y)], egui::Stroke::new(1.2_f32, col));
         } else {
-            painter.circle_filled(dot_c, TAB_DOT_RADIUS, theme::morandi(i));
+            painter.circle_filled(dot_c, TAB_DOT_RADIUS, tab_color(i));
         }
 
         // 圆点右缘到文字起点留 10.5pt 呼吸（原 8.5pt 太挤）；文字裁剪起点随之前移，右缘/关闭键/标签宽完全不变。
@@ -842,7 +873,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             painter.circle_filled(mark_draw.center(), 8.0, theme::hover());
             crate::ui::kit::paint_close_x(&painter, mark_draw.center(), 4.4, egui::Stroke::new(1.4_f32, theme::ink_dim()));
         } else if dirty {
-            painter.circle_filled(mark_draw.center(), 2.5, theme::morandi(i));
+            painter.circle_filled(mark_draw.center(), 2.5, tab_color(i));
         }
 
         if mark_resp.clicked() {
@@ -957,8 +988,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         match cmd {
             // 复用"关当前标签"那条路：脏文档先落盘的策略只写在一处
             MenuCmd::Close => {
-                app.active = i;
-                app.close_active();
+                app.close_tab_indices(&[i]);
             }
             MenuCmd::CloseOthers => app.close_tabs_except(i),
             // 关掉几个不弹提示：菜单上已经写明"右侧"，用户预期就是右边全没，
@@ -982,8 +1012,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     }
 
     if let Some(i) = close_req {
-        app.activate_doc(i);
-        app.close_active();
+        app.close_tab_indices(&[i]);
     } else if let Some(i) = activate {
         if !dragged_now {
             // 走 `activate_doc`：它会丢掉正在进行的输入法组合（IX-10）

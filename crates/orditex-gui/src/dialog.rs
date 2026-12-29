@@ -10,10 +10,10 @@
 //! 自绘的，既不是 `egui::Window`，也不是原生框。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use crate::app::{CloseIntent, Document, OrditexApp};
+use crate::app::{CloseIntent, OrditexApp};
 use crate::i18n::Lang;
 use crate::theme;
 
@@ -42,7 +42,17 @@ pub enum Kind {
     OpenProjectFolder { zh: bool },
 }
 
-static SLOT: Mutex<Option<(Kind, Option<PathBuf>)>> = Mutex::new(None);
+/// one dialog result carrying its request ticket.
+#[derive(Clone, Debug)]
+pub struct DialogResult {
+    pub ticket: u64,
+    pub kind: Kind,
+    pub picked: Option<PathBuf>,
+}
+
+static SLOT: Mutex<Option<DialogResult>> = Mutex::new(None);
+static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_SAVE_TICKET: AtomicU64 = AtomicU64::new(0);
 /// 「另存为」的默认文件名（新建的临时文档没有名字，得给它一个 `.md` 的默认名）
 static SAVE_AS_NAME: Mutex<Option<String>> = Mutex::new(None);
 /// 另存为的默认起始目录（当前文件所在目录 / 工程根）。只影响起始位置，不限制用户改选别处。
@@ -123,22 +133,45 @@ pub fn set_save_as_dir(dir: Option<PathBuf>) {
 
 /// 「另存为」并指定默认文件名（不含路径）。`name` 为空则用 "未命名.md"。
 pub fn spawn_save_as(ctx: egui::Context, name: Option<String>) {
-    if let Ok(mut n) = SAVE_AS_NAME.lock() {
-        *n = name;
-    }
-    spawn(Kind::SaveAs, ctx);
+    let _ = spawn_save_as_tracked(ctx, name);
 }
 
-/// 无头测试注入：把一个已经决定的结果（Some 选中路径 / None 取消）放进同一结果槽，让 app 走与真实原生框完全相同的 poll 路径。
+/// 启动另存为并把本次请求的票据交回给调用方；没有真正启动（已有对话框）时返回 None。
+pub fn spawn_save_as_tracked(ctx: egui::Context, name: Option<String>) -> Option<u64> {
+    if busy() { return None; }
+    if let Ok(mut n) = SAVE_AS_NAME.lock() { *n = name; }
+    let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+    ACTIVE_SAVE_TICKET.store(ticket, Ordering::Relaxed);
+    if spawn_inner(Kind::SaveAs, ctx, ticket) { Some(ticket) } else { None }
+}
+
+/// 无头测试注入（不启动原生线程）：为 SaveAs 分配当前票据并写入同一结果槽。
+pub fn inject_save_as_tracked(picked: Option<PathBuf>, ctx: &egui::Context) -> u64 {
+    let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+    ACTIVE_SAVE_TICKET.store(ticket, Ordering::Relaxed);
+    inject_result_for(ticket, Kind::SaveAs, picked, ctx);
+    ticket
+}
+
+/// 把一个已经决定的结果放进结果槽，走与后台原生框完全相同的 poll 路径。
 pub fn inject_result(kind: Kind, picked: Option<PathBuf>, ctx: &egui::Context) {
-    *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some((kind, picked));
+    let ticket = if kind == Kind::SaveAs { ACTIVE_SAVE_TICKET.load(Ordering::Relaxed) } else { 0 };
+    inject_result_for(ticket, kind, picked, ctx);
+}
+
+pub fn inject_result_for(ticket: u64, kind: Kind, picked: Option<PathBuf>, ctx: &egui::Context) {
+    *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(DialogResult { ticket, kind, picked });
     ctx.request_repaint();
 }
 
 /// 弹一个对话框（不阻塞）。`ctx` 用来在结果回来时唤醒重绘。
 pub fn spawn(kind: Kind, ctx: egui::Context) {
+    let _ = spawn_inner(kind, ctx, 0);
+}
+
+fn spawn_inner(kind: Kind, ctx: egui::Context, ticket: u64) -> bool {
     if busy() {
-        return;
+        return false;
     }
     set_busy(true);
     // 测试钩子：在**调用线程**读一次环境变量，避免「线程起来时变量已经被删掉」的竞态
@@ -194,9 +227,10 @@ pub fn spawn(kind: Kind, ctx: egui::Context) {
                 d.save_file()
             }
         };
-        *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some((kind, picked));
+        *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(DialogResult { ticket, kind, picked });
         ctx.request_repaint();
     });
+    true
 }
 
 /// 「要不要保存」的确认浮层：**只有两个动作**（保存 / 不保存）。
@@ -415,24 +449,8 @@ pub fn draw_close_confirm(ctx: &egui::Context, app: &mut OrditexApp) {
             let victims = app.close_victims.clone();
             app.close_confirm = None;
             app.close_victims.clear();
-            for &i in victims.iter().rev() {
-                if i < app.docs.len() {
-                    app.docs.remove(i);
-                }
-            }
-            app.active = app.active.min(app.docs.len().saturating_sub(1));
-            if app.docs.is_empty() {
-                if app.project.is_some() {
-                    app.reset_project_empty();
-                    if app.hot_exit { app.save_session(); }
-                } else {
-                    app.docs.push(Document::untitled(app.lang));
-                    app.active = 0;
-                }
-            }
-            if intent == CloseIntent::Quit {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            // 统一经由可校验的放弃入口：只清本次会话 WAL，失败则保留文档，成功后同步会话草稿。
+            app.discard_tabs_after_confirm(&victims, intent == CloseIntent::Quit, ctx);
         }
         Some(3) => {
             app.close_confirm = None;
@@ -443,7 +461,12 @@ pub fn draw_close_confirm(ctx: &egui::Context, app: &mut OrditexApp) {
 }
 
 
-/// 主线程每帧取一次结果；没有就返回 None。
-pub fn poll() -> Option<(Kind, Option<PathBuf>)> {
+/// 主线程每帧取一次带请求票据的结果；没有就返回 None。
+pub fn poll_ticket() -> Option<DialogResult> {
     SLOT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// 兼容不带票据的调用方。
+pub fn poll() -> Option<(Kind, Option<PathBuf>)> {
+    poll_ticket().map(|r| (r.kind, r.picked))
 }

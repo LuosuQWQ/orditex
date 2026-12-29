@@ -67,8 +67,12 @@ pub readonly: bool,
     pub spell_hits: Vec<(usize, usize)>,
     /// 目录只扫了文件的前一段（大文件）。侧栏会说明，免得用户以为"标题丢了"
     pub toc_truncated: bool,
-    /// 保存时发现"磁盘已被外部改过"——需要用户选：覆盖 / 另存为 / 放弃
+    /// 保存时发现"磁盘已被外部改过"——需要用户选：覆盖 / 另存为 / 放弃。
+    /// 这是**冲突窗口是否显示**的状态；真正的写保护见 `write_conflict`。
     pub conflict: bool,
+    /// 未解决冲突的持久写保护：一旦恢复草稿发现磁盘已变、或保存时戳冲突，就锁住一切普通/自动写入。
+    /// 只有显式「覆盖保存」成功或另存到新目标成功才解除；「放弃本次保存」/取消另存只隐藏窗口，不解除它。
+    pub write_conflict: bool,
     /// 连续预览换路径：Some = 这个标签是可编辑的拼接预览（来源快照/区间/基线，见 `stitch.rs`）。
     pub stitch: Option<crate::stitch::StitchMeta>,
 }
@@ -84,6 +88,29 @@ pub struct DetachedWin {
     /// 它原来在主窗口标签栏里的位置（收回时放回原位，UI-41）。
     /// `docs.len()` = 追加到末尾（外部双击文件开出来的窗口本来就不在标签栏里）。
     pub origin: usize,
+}
+/// 异步另存为在对话框返回后的动作。请求只认发起时的文档身份，不认返回时的 active。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveRequestPurpose {
+    /// 普通另存为：成功后文档留在原来的标签或拆窗。
+    Ordinary,
+    /// 主窗关闭队列：成功后推进队列；取消/失败撤销关闭。
+    CloseMainQueue,
+    /// 拆窗关闭时保存：成功后只关闭原视口。
+    CloseDetached(egui::ViewportId),
+}
+
+#[derive(Clone, Debug)]
+pub struct SaveRequest {
+    pub serial: u64,
+    pub purpose: SaveRequestPurpose,
+    pub default_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct InflightSave {
+    pub ticket: u64,
+    pub request: SaveRequest,
 }
 
 /// 画哪一档外壳：主窗口有标签栏/侧栏，拆出去的窗口只有标题栏+工具栏+正文+状态栏
@@ -173,13 +200,17 @@ impl Document {
             toc_truncated: false,
         spell_hits: Vec::new(),
             conflict: false,
+            write_conflict: false,
             stitch: None,
         }
     }
 
     pub fn from_path(path: std::path::PathBuf) -> Option<Self> {
+        // S01：目录/不可读/非普通文件在进入锁、WAL、DocBuffer 之前拒绝；读取失败不能伪装成空稿。
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || std::fs::File::open(&path).is_err() { return None; }
         // 小文件：带 WAL 重放与文件锁；大文件：交给分片自愈
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let size = meta.len();
         if size <= orditex_core::CHUNK_THRESHOLD {
             // 先认工程根：工程里的文档 WAL 在工程根，不先定根就重放不到（真机踩过）
             let proj_root = find_project_root(&path);
@@ -190,7 +221,11 @@ impl Document {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "untitled".into());
             let replayed = io.replayed;
-            let text_for_hash = text.clone();
+            // 真实磁盘基线（重放前）与重放后的当前正文分开：净效果回到磁盘一致时不能虚报未保存/已恢复。
+            let disk_hash = io.disk_base_hash.unwrap_or_else(|| fnv1a64(""));
+            let current_hash = fnv1a64(&text);
+            let dirty = current_hash != disk_hash;
+            let recovered = replayed > 0 && dirty;
             let doc_buf = DocBuffer::from_text(text);
             let (toc_v, toc_tr) = scan_headings_capped(&doc_buf, TOC_MAX_BYTES, TOC_MAX_ITEMS);
             return Some(Self {
@@ -199,26 +234,27 @@ impl Document {
                 toc_truncated: toc_tr,
         spell_hits: Vec::new(),
                 conflict: false,
+                write_conflict: false,
                 stitch: None,
                 title,
                 path: Some(path),
                 buffer: doc_buf,
-                dirty: replayed > 0,
-                // 加载时的内容指纹：撤销回到这个状态就不算脏（UI-15）
-                disk_hash: orditex_store::fnv1a64(text_for_hash.as_bytes()),
+                dirty,
+                // 加载时的真实磁盘内容指纹：撤销回到这个状态就不算脏（UI-15）
+                disk_hash,
                 cursor: 0,
                 anchor: None,
                 scroll: 0.0,
                 undo: UndoStack::default(),
                 readonly: false,
                 locked: false,
-                recovered: replayed > 0,
+                recovered,
                 io,
                 save_error: None,
                 show_welcome: false,
             project_empty: false,
-                // 打开时算好（PF-03：别每 2 秒整篇重读）
-                disk_text_hash: Some(fnv1a64(&text_for_hash)),
+                // 打开时算好（PF-03：别每 2 秒整篇重读）；冲突恢复时它仍是旧草稿的基准
+                disk_text_hash: Some(disk_hash),
                 browse: None,
                 pages: Vec::new(),
                 page: 0,
@@ -242,6 +278,7 @@ impl Document {
             toc_truncated: toc_tr,
         spell_hits: Vec::new(),
             conflict: false,
+            write_conflict: false,
             stitch: None,
             title,
             path: Some(path),
@@ -286,8 +323,31 @@ impl Document {
             });
             return false;
         }
+        // 未解决冲突的持久闸门：恢复草稿/外部修改后，后台自动保存、强制刷新、手动保存都不能静默覆盖。
+        // 出口只有显式覆盖保存成功或另存到新目标成功（后两者由各自调用方解除此状态）。
+        if self.write_conflict {
+            self.conflict = true;
+            self.save_error = Some("磁盘上的版本已被外部修改，尚未明确选择覆盖；本次没有写入。".to_string());
+            return false;
+        }
+        // 恢复日志有错时正文可能只是部分重放结果：绝不能写回去，更不能清掉唯一证据。
+        if let Some(reason) = &self.io.replay_err {
+            self.save_error = Some(format!("恢复日志有错误，未保存：{reason}"));
+            return false;
+        }
         // 从 docx 导入的文档：保存 = 导出回 docx（markdown 只是编辑时的中间态）
         if let Some(src) = self.docx_source.clone() {
+            // Word 来源不是普通文件缓冲；保存前也必须发现外部应用已经改过原 docx，不能静默覆盖。
+            if let Some(prev) = self.io.disk_stamp {
+                let mut probe = crate::io::DocIo::scratch();
+                probe.refresh_stamp(&src);
+                if probe.disk_stamp != Some(prev) {
+                    // Word 的覆盖必须整篇重编码 docx，不能走普通文本冲突条的 force_save；这里走明确错误拒绝静默写。
+                    self.conflict = false;
+                    self.save_error = Some(format!("磁盘上的 {} 已被外部修改，未保存", src.display()));
+                    return false;
+                }
+            }
             let md = self.buffer.slice(0..self.buffer.len_bytes()).to_string();
             // **拿原 docx 当模板**：转换器会复用它的 styles.xml（字体/字号/颜色）与
             // sectPr（纸张/页边距）。所以"打开 Word → 改字 → 存回 Word"之后，
@@ -306,6 +366,10 @@ impl Document {
                             self.disk_hash = orditex_store::fnv1a64(
                                 self.buffer.slice(0..self.buffer.len_bytes()).as_bytes(),
                             );
+                            self.disk_text_hash = Some(self.disk_hash);
+                            self.io.refresh_stamp(&src);
+                            self.conflict = false;
+                            self.write_conflict = false;
                             self.save_error = None;
                             true
                         }
@@ -335,6 +399,8 @@ impl Document {
                     // 大文件崩过一次之后，下次打开会把 WAL 里早就落盘的编辑又重放一遍，
                     // 内容重复（静态审读 ST-04）。
                     self.io.mark_saved(&path);
+                    self.conflict = false;
+                    self.write_conflict = false;
                     true
                 }
                 Err(e) => {
@@ -358,14 +424,17 @@ impl Document {
                 Ok(_) => {
                     self.dirty = false;
                     self.disk_hash = orditex_store::fnv1a64(text.as_bytes());
+                    self.disk_text_hash = Some(self.disk_hash);
                     self.save_error = None;
                     self.conflict = false;
+                    self.write_conflict = false;
                     true
                 }
                 Err(e) => {
-                    // 外部改过 → 弹三选一，而不是只报个错
+                    // 外部改过 → 弹三选一，而不是只报个错；同时锁住后台写入直到明确覆盖/另存成功。
                     if e.code == orditex_core::ErrCode::Conflict {
                         self.conflict = true;
+                        self.write_conflict = true;
                     }
                     self.save_error = Some(format!("保存失败（{}）：{e}", path.display()));
                     false
@@ -374,18 +443,69 @@ impl Document {
         }
     }
 
+    /// 对**明确文档**提交另存为：先安全写目标，成功后才整体换绑。
+    /// 编码/BOM/换行沿用源策略；scratch 与 Word 导入稿固定 UTF-8 无 BOM、LF。
+    fn save_as_commit(&mut self, path: &std::path::Path) -> orditex_core::Result<()> {
+        let same = self.path.as_deref().map(|p| {
+            p == path || (p.exists() && path.exists() && std::fs::canonicalize(p).ok() == std::fs::canonicalize(path).ok())
+        }).unwrap_or(false);
+        if same {
+            if self.save() { return Ok(()); }
+            let msg = self.save_error.clone().unwrap_or_else(|| "保存失败".to_string());
+            return Err(orditex_core::OrditexError::general(msg));
+        }
+        let scratch = self.path.is_none() || self.docx_source.is_some();
+        let encoding = if scratch { orditex_store::TextEncoding::Utf8 } else { self.io.encoding };
+        let had_bom = if scratch { false } else { self.io.had_bom };
+        let newline = if scratch { orditex_store::NewlineStyle::Lf } else if self.eol_crlf { orditex_store::NewlineStyle::Crlf } else { orditex_store::NewlineStyle::Lf };
+        let source_err = self.io.encoding_err.clone();
+        let source_had_errors = if scratch { false } else { self.io.had_errors };
+        let text = self.buffer.slice(0..self.buffer.len_bytes()).to_string();
+        let root = find_project_root(path);
+        let mut target_io = crate::io::DocIo::open_at(path, root.as_deref());
+        if target_io.lock_path().is_none() {
+            let why = target_io.lock_err.clone().unwrap_or_else(|| "无法取得目标文件锁".to_string());
+            return Err(orditex_core::OrditexError::general(format!("另存为失败（{}）：{why}", path.display())));
+        }
+        target_io.encoding = encoding;
+        target_io.had_bom = had_bom;
+        target_io.newline = newline;
+        target_io.had_errors = source_had_errors;
+        target_io.encoding_err = source_err.clone();
+        target_io.lock_err = source_err;
+        target_io.save(path, &text)?;
+        // 目标已安全替换。旧目标尚未提交的日志只按旧磁盘状态收尾，之后不能再给新目标使用。
+        if let Some(old_path) = self.path.clone() {
+            if old_path != path { self.io.mark_saved(&old_path); }
+        }
+        let title = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| self.title.clone());
+        let hash = orditex_store::fnv1a64(text.as_bytes());
+        self.path = Some(path.to_path_buf());
+        self.title = title;
+        self.docx_source = None;
+        self.io = target_io;
+        self.disk_hash = hash;
+        self.disk_text_hash = Some(hash);
+        self.eol_crlf = newline == orditex_store::NewlineStyle::Crlf;
+        self.dirty = false;
+        self.conflict = false;
+        self.write_conflict = false;
+        self.save_error = None;
+        self.locked = false;
+        self.readonly = false;
+        self.recovered = false;
+        self.show_welcome = false;
+        Ok(())
+    }
+
     pub fn word_count(&self) -> usize {
-        // 大文件不逐字统计（状态栏另有开关）
+        // 大文件不逐字统计（状态栏/检查器另有未知显示）；与 manifest、侧栏、CLI、统计共用同一算法：
+        // CJK 逐字 + 连续字母数字串按词。旧实现漏数字/扩展汉字，导致同一保存版本状态栏与清单不一致。
         if self.buffer.len_bytes() > (2 << 20) {
             return 0;
         }
         let s = self.buffer.slice(0..self.buffer.len_bytes());
-        let cjk = s.chars().filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).count();
-        let latin = s
-            .split(|c: char| !c.is_alphabetic() || ('\u{4e00}'..='\u{9fff}').contains(&c))
-            .filter(|w| !w.is_empty())
-            .count();
-        cjk + latin
+        orditex_store::count_words(&s) as usize
     }
 
     pub fn line_col(&self) -> (usize, usize) {
@@ -541,6 +661,11 @@ impl Document {
     /// - 引用内回车 → 续 `> `
     /// - 光标不在行尾时按普通换行（不猜用户想干什么）
     pub fn enter(&mut self) {
+        // 回车同样走唯一编辑权限闸门：空列表项/空引用的结束标记以前直接 replace + 记 WAL，
+        // 绕过了只读/锁定保护，会把锁定稿改脏。先挡住，再沿用原有列表/引用按键行为。
+        if !self.editable() {
+            return;
+        }
         let line_no = self.line_col().0;
         let line_start = self.buffer.line_to_byte(line_no).unwrap_or(0);
         let line_end = self
@@ -945,8 +1070,10 @@ impl Document {
         if !self.editable() {
             return;
         }
-        if let Ok(Some(at)) = self.undo.undo(&mut self.buffer) {
-            self.cursor = at.min(self.buffer.len_bytes());
+        if let Ok(Some(applied)) = self.undo.undo_with_edit(&mut self.buffer) {
+            // 撤销也是一次真实的状态变更：把逆补丁写进 WAL，否则崩溃/重开会复活已撤销的文字。
+            self.io.append_wal(applied.byte, applied.removed_len, &applied.text);
+            self.cursor = applied.byte.min(self.buffer.len_bytes());
             self.anchor = None;
             self.dirty = true;
             self.refresh_dirty();
@@ -957,8 +1084,9 @@ impl Document {
         if !self.editable() {
             return;
         }
-        if let Ok(Some(at)) = self.undo.redo(&mut self.buffer) {
-            self.cursor = at.min(self.buffer.len_bytes());
+        if let Ok(Some(applied)) = self.undo.redo_with_edit(&mut self.buffer) {
+            self.io.append_wal(applied.byte, applied.removed_len, &applied.text);
+            self.cursor = applied.byte.min(self.buffer.len_bytes());
             self.anchor = None;
             self.dirty = true;
             self.refresh_dirty();
@@ -1127,6 +1255,60 @@ pub fn size_gate(path: &std::path::Path, zh: bool) -> SizeGate {
         });
     }
     SizeGate::Ok
+}
+
+/// S01：位置参数/已有实例转发路径在进入文档加载前的分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathArgKind {
+    /// 已存在且能由既有安全路径打开的工程根（有有效 project.json）。
+    ProjectRoot,
+    /// 有 project.json 但读取/解析失败的工程目录：走既有失败路径，不新建、不修复。
+    BrokenProject,
+    /// 可读的现有普通文件（不含 .orditex 元数据路径）。
+    File,
+    /// 普通目录、工程子目录、名为 *.md 的文件夹：不是文稿，也不自动建工程。
+    Directory,
+    /// 路径含 .orditex 元数据分量：不算文稿或工程根。
+    Metadata,
+    /// 不存在、不可读或不是普通文件/目录。
+    Unavailable,
+}
+
+/// 判断两个路径是否指向同一对象（存在时 canonicalize；Windows 大小写不敏感）。
+fn same_path_for_args(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let key = |p: &std::path::Path| {
+        let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        c.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+    };
+    key(a) == key(b)
+}
+
+/// S01：分类一个位置参数/转发路径；只读元数据/清单/可读性，不做加载、锁、WAL、会话、最近列表写入。
+pub fn classify_path_arg(path: &std::path::Path) -> PathArgKind {
+    if has_orditex_metadata_component(path) {
+        return PathArgKind::Metadata;
+    }
+    let Ok(meta) = std::fs::metadata(path) else { return PathArgKind::Unavailable; };
+    if meta.is_dir() {
+        let manifest = orditex_store::project::manifest_path(path);
+        if manifest.exists() {
+            return if orditex_store::Project::open(path).is_ok() { PathArgKind::ProjectRoot } else { PathArgKind::BrokenProject };
+        }
+        return PathArgKind::Directory;
+    }
+    if !meta.is_file() || std::fs::File::open(path).is_err() {
+        return PathArgKind::Unavailable;
+    }
+    PathArgKind::File
+}
+
+/// 一次冷启动路径请求处理的结果（供测试与 new 决定是否套用欢迎/最近工程启动模式）。
+#[derive(Clone, Debug, Default)]
+pub struct StartupPathOutcome {
+    pub opened: usize,
+    pub explicit_start: bool,
+    pub deferred: Vec<std::path::PathBuf>,
+    pub last_valid_file: Option<std::path::PathBuf>,
 }
 
 /// 段落级标记的种类（UI-32/33）：编号要按行递增，标记要**替换**不要叠加。
@@ -1407,6 +1589,14 @@ pub struct OrditexApp {
     pub about_open: bool,
     pub update_check: crate::ui::update_check::UpdateCheckState,
     pub toc_sync_key: (u64, u64),
+    /// PERF-01 诊断计数：目录实际扫描次数与复制/扫描字节（仅用于无头基线/验收，不参与业务逻辑）。
+    pub toc_scan_count: u64,
+    pub toc_scan_bytes: u64,
+    /// 正在等待防抖重扫的 (serial, buffer.version) 与到期时刻（egui 秒）。
+    pub toc_pending_key: Option<(u64, u64)>,
+    pub toc_refresh_due: f64,
+    /// 上一次成功做历史清理维护的 egui 时刻；清理不随每次保存同步做（默认每 60s 最多一次）。
+    pub last_timeline_prune: f64,
     /// F-20：版本历史（快照）浮层开着没
     pub history_open: bool,
     /// 工程级内容寻址时间轴弹窗。
@@ -1719,8 +1909,10 @@ pub struct OrditexApp {
     pub main_hwnd: isize,
     /// 已经认领到原生窗口的子视口：(视口, hwnd)。圆角按 hwnd 补，不按标题猜。
     pub child_hwnd: Vec<(egui::ViewportId, isize)>,
-    /// 拆窗关闭时选了「保存」、正在等「另存为」结果的那个视口（UI-27）。
-    pub detached_save_wait: Option<egui::ViewportId>,
+    /// 等待在主线程真正启动的另存为请求（已经捕获发起文档的稳定身份）。
+    pub pending_save: Option<SaveRequest>,
+    /// 已启动、等待后台对话框返回的那一个保存请求；票据必须与返回结果相等。
+    pub inflight_save: Option<InflightSave>,
     /// 下一帧要把哪个子窗口提到前台（外部双击文件、重复打开同一个文件时用）
     pub pending_focus: Option<egui::ViewportId>,
     /// 上次自动保存的时刻（秒，egui 时钟）。`config.autosave_secs > 0` 才用。
@@ -2054,7 +2246,10 @@ pub fn fnv1a64(text: &str) -> u64 {
 /// 开着的那篇这次没被打开（用户从别处进），它的 WAL 就一直躺着——`replay_all` 本来就是
 /// 为这个场景写的，但一直没有调用点（静态审读 ST-07）。
 pub fn startup_recover(root: &std::path::Path) -> Option<String> {
-    let list = orditex_store::Wal::new(root).replay_all().ok()?;
+    let list = match orditex_store::Wal::new(root).replay_all() {
+        Ok(list) => list,
+        Err(e) => return Some(format!("启动恢复被阻止：{e}（未写回正文，WAL 已保留）")),
+    };
     let applied: usize = list.iter().map(|r| r.applied).sum();
     let dropped: usize = list.iter().map(|r| r.dropped).sum();
     if applied == 0 && dropped == 0 {
@@ -2110,6 +2305,7 @@ pub fn startup_shell_of(args: &[String]) -> Shell {
         return Shell::Full; // 无参：欢迎页 + 最近工程，给大窗
     };
     let path = std::path::PathBuf::from(f);
+    if path.is_dir() { return Shell::Full; } // S01：目录（含名为 .md 的文件夹）不是文稿
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -2189,6 +2385,221 @@ pub fn startup_shell() -> Shell {
 }
 
 impl OrditexApp {
+    /// S01：为无法当作文稿的路径走既有可见错误通道；不加载、不写盘。
+    fn report_path_arg_ignored(&mut self, path: &std::path::Path, kind: PathArgKind) {
+        let zh = self.lang == Lang::Zh;
+        self.last_error = Some(match kind {
+            PathArgKind::Directory => if zh {
+                format!("{} 是个目录，不是文件", path.display())
+            } else {
+                format!("{} is a folder, not a file", path.display())
+            },
+            PathArgKind::Metadata => if zh {
+                format!("这是 .orditex 元数据目录或其中的路径，不是工程根：{}。没有改动任何文件。", path.display())
+            } else {
+                format!("That is a .orditex metadata folder or a path inside it, not a project root: {}. Nothing was changed.", path.display())
+            },
+            PathArgKind::Unavailable => if !path.exists() {
+                if zh { format!("文件不存在：{}", path.display()) } else { format!("File not found: {}", path.display()) }
+            } else if zh {
+                format!("打不开 {}（可能是编码/权限/占用问题）", path.display())
+            } else {
+                format!("Cannot open {}", path.display())
+            },
+            _ => if zh { format!("无法打开路径：{}", path.display()) } else { format!("Cannot open path: {}", path.display()) },
+        });
+    }
+
+    /// S01：冷启动位置参数的唯一入口。先分类全部参数，再恢复/加载；普通位置工程根只走已存在工程安全打开，
+    /// 只有显式 --project 保留「无清单时创建工程」的旧行为。
+    pub fn apply_startup_path_requests(
+        &mut self,
+        arg_files: &[std::path::PathBuf],
+        explicit_project: Option<&std::path::Path>,
+    ) -> StartupPathOutcome {
+        use std::path::PathBuf;
+        let zh = self.lang == Lang::Zh;
+        // ---- 先分类：不进入锁/WAL/会话/最近列表/文档加载 ----
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut valid_roots: Vec<PathBuf> = Vec::new();
+        let mut broken_roots: Vec<PathBuf> = Vec::new();
+        let mut invalid: Vec<(PathBuf, PathArgKind)> = Vec::new();
+        for raw in arg_files {
+            match classify_path_arg(raw) {
+                PathArgKind::File => {
+                    if !files.iter().any(|q| same_path_for_args(q, raw)) { files.push(raw.clone()); }
+                }
+                PathArgKind::ProjectRoot => {
+                    if !valid_roots.iter().any(|q| same_path_for_args(q, raw)) { valid_roots.push(raw.clone()); }
+                }
+                PathArgKind::BrokenProject => {
+                    if !broken_roots.iter().any(|q| same_path_for_args(q, raw)) { broken_roots.push(raw.clone()); }
+                }
+                kind => invalid.push((raw.clone(), kind)),
+            }
+        }
+        let explicit = explicit_project.map(|p| p.to_path_buf());
+        let mut effective_project = explicit.clone();
+        let mut positional_project = false;
+        let mut multiple_positional_roots = false;
+        let mut conflict_error: Option<String> = None;
+        if explicit.is_none() {
+            if valid_roots.len() == 1 {
+                effective_project = Some(valid_roots[0].clone());
+                positional_project = true;
+            } else if valid_roots.len() > 1 {
+                multiple_positional_roots = true;
+                conflict_error = Some(if zh {
+                    format!("同时传入了多个工程目录，无法自动选择要打开哪一个；没有打开或切换任何工程：{}", valid_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("、"))
+                } else {
+                    format!("Multiple project folders were given; cannot choose one automatically. Nothing was opened or switched: {}", valid_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))
+                });
+            }
+        } else if let Some(exp) = explicit.as_ref() {
+            let diff: Vec<String> = valid_roots.iter().filter(|r| !same_path_for_args(r, exp)).map(|p| p.display().to_string()).collect();
+            if !diff.is_empty() {
+                conflict_error = Some(if zh {
+                    format!("显式工程参数与位置参数中的工程目录不一致；保留显式工程，未打开或切换位置工程：{}", diff.join("、"))
+                } else {
+                    format!("The explicit project argument conflicts with positional project folder(s); keeping the explicit project and not opening/switching: {}", diff.join(", "))
+                });
+            }
+        }
+
+        // ---- 启动恢复只针对已确认的有效工程/有效文件所属工程；显式坏清单/元数据/普通目录不进入 WAL ----
+        let recover_root = if let Some(exp) = explicit.as_ref() {
+            if classify_path_arg(exp) == PathArgKind::ProjectRoot { Some(exp.clone()) } else { None }
+        } else {
+            effective_project.clone().or_else(|| files.first().and_then(|p| find_project_root(p)))
+        };
+        if let Some(root) = recover_root {
+            if let Some(msg) = startup_recover(&root) { self.last_error = Some(msg); }
+        }
+
+        // ---- 只加载分类为 File 的参数 ----
+        let mut opened = 0usize;
+        let mut deferred: Vec<PathBuf> = Vec::new();
+        for path in &files {
+            let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+            if matches!(ext.as_str(), "epub" | "mobi" | "docx") {
+                deferred.push(path.clone());
+                continue;
+            }
+            let gate = size_gate(path, zh);
+            if let SizeGate::Refuse(msg) = &gate {
+                self.last_error = Some(msg.clone());
+                continue;
+            }
+            if let Some(mut doc) = Document::from_path(path.clone()) {
+                self.anchor_doc_to_project(&mut doc);
+                if let SizeGate::ReadOnly(msg) = &gate { doc.readonly = true; self.last_error = Some(msg.clone()); }
+                if let Some(msg) = doc.io.lock_err.clone() { doc.readonly = true; self.last_error = Some(msg); }
+                if let Some(msg) = doc.io.replay_err.clone() { doc.readonly = true; self.last_error = Some(msg); }
+                let (toc, truncated) = scan_headings_capped(&doc.buffer, TOC_MAX_BYTES, TOC_MAX_ITEMS);
+                doc.toc = toc;
+                doc.toc_truncated = truncated;
+                let replace_placeholder = opened == 0 && self.docs.len() == 1 && self.docs[0].path.is_none()
+                    && !self.docs[0].dirty && !self.docs[0].readonly && !self.docs[0].locked;
+                if replace_placeholder { self.docs[0] = doc; } else { self.docs.push(doc); }
+                opened += 1;
+            }
+        }
+        if opened > 0 { self.active = self.docs.len().saturating_sub(1); }
+
+        // 无显式/位置工程根时，沿用旧规则：由第一个有效文件向上认工程。
+        if effective_project.is_none() && !multiple_positional_roots {
+            if let Some(root) = files.first().and_then(|p| find_project_root(p)) { effective_project = Some(root); }
+        }
+        // ---- 有有效工程才恢复会话；请求列表只含分类为 File 的有效项 ----
+        let mut restored_from_session = 0usize;
+        if self.hot_exit {
+            if let Some(root) = effective_project.as_ref() {
+                let n = self.restore_startup_session_with_requests(root, &files);
+                restored_from_session = n; // 正常恢复标签是用户预期行为，不弹提示条
+            }
+        }
+        let had_effective_project = effective_project.is_some();
+        if let Some(root) = effective_project {
+            if has_orditex_metadata_component(&root) {
+                self.last_error = Some(if zh { format!("这是 .orditex 元数据目录或其中的路径，不是工程根：{}。没有改动任何文件。", root.display()) } else { format!("That is a .orditex metadata folder or a path inside it, not a project root: {}. Nothing was changed.", root.display()) });
+                self.project = None;
+            } else {
+                let mut p = crate::sidebar::build::open_project(&root);
+                // 只有显式 --project 保留旧行为：没有清单的目录可新建工程；位置参数工程根绝不建。
+                if p.is_none() && explicit.is_some() && root.is_dir() {
+                    let title = root.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "未命名工程".into());
+                    if orditex_store::Project::create(&root, &title).is_ok() { p = crate::sidebar::build::open_project(&root); }
+                }
+                if p.is_none() && explicit.is_none() {
+                    self.last_error = Some(if zh { format!("打开工程失败：{}（未创建或修改任何文件）", root.display()) } else { format!("Could not open project: {} (nothing was created or changed)", root.display()) });
+                }
+                self.project = p;
+                self.refresh_project_lock_bindings();
+                self.sidebar.mode = Some(if self.project.is_some() { crate::sidebar::Mode::Binder } else { crate::sidebar::Mode::Files });
+                let had_workspace = self.hot_exit && crate::session::load_workspace(&root).is_some();
+                if restored_from_session == 0 && !had_workspace { self.sidebar.expanded = Default::default(); }
+                self.sidebar.invalidate();
+                if self.project.is_some() {
+                    self.purge_empty_untitled_placeholders();
+                    if self.docs.is_empty() {
+                        if had_workspace {
+                            self.reset_project_empty();
+                        } else {
+                            self.sidebar_open = true; self.sidebar.expanded.clear(); self.sidebar.scroll = 0.0;
+                            let root_dir = self.project.as_ref().unwrap().root().to_path_buf();
+                            let first_doc = self.project.as_ref().unwrap().docs().into_iter().find(|rel| !orditex_store::project::is_archived_path(rel) && root_dir.join(rel).is_file());
+                            if let Some(rel) = first_doc { self.open_file_tab_raw(root_dir.join(rel)); } else { self.ensure_blank_editing_doc(); }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = positional_project;
+
+        // 损坏清单工程：走既有安全失败路径（只报错，不创建/修复/改当前状态）。
+        for b in &broken_roots { let _ = self.open_existing_project_at(b); }
+        // 无效路径：在有效打开之后记录可见错误，不覆盖已打开的文件/工程。
+        for (path, kind) in &invalid { self.report_path_arg_ignored(path, *kind); }
+        if let Some(msg) = conflict_error { self.last_error = Some(msg); }
+
+        // 命令行明确给了有效文件，停在最后一个有效文件上（无效尾项不抢焦点）。
+        if let Some(last) = files.last() {
+            if let Some(i) = self.docs.iter().position(|d| d.path.as_deref().map(|p| same_path_for_args(p, last)).unwrap_or(false)) {
+                self.active = i;
+            }
+        }
+        StartupPathOutcome {
+            opened,
+            explicit_start: explicit.is_some() || had_effective_project || opened > 0 || !arg_files.is_empty(),
+            deferred,
+            last_valid_file: files.last().cloned(),
+        }
+    }
+
+    /// S01：已有实例转发（WM_COPYDATA 收件箱取出的路径）在这里分类后再打开；绝不把目录当文稿。
+    pub fn handle_forwarded_path(&mut self, path: std::path::PathBuf) {
+        match classify_path_arg(&path) {
+            PathArgKind::ProjectRoot => {
+                // 同一工程已经打开：不重开/不扰动当前未保存内容。
+                if let Some(p) = self.project.as_ref() {
+                    if same_path_for_args(p.root(), &path) { return; }
+                }
+                let _ = self.open_existing_project_at(&path);
+            }
+            PathArgKind::BrokenProject => {
+                // 不新建/不修复清单；既有失败路径会给出可见错误并保持当前工作区。
+                let _ = self.open_existing_project_at(&path);
+            }
+            PathArgKind::File => self.open_any(path),
+            kind => self.report_path_arg_ignored(&path, kind),
+        }
+    }
+
+    /// 批量处理转发路径（保持收件顺序；测试可直接喂合成路径验证接收路由）。
+    pub fn handle_forwarded_paths<I: IntoIterator<Item = std::path::PathBuf>>(&mut self, paths: I) {
+        for p in paths { self.handle_forwarded_path(p); }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // `--render=hidden|cursorline|all` 便于脚本化验收
         let mut arg_files: Vec<std::path::PathBuf> = Vec::new();
@@ -2398,6 +2809,11 @@ impl OrditexApp {
             about_open: false,
             update_check: crate::ui::update_check::UpdateCheckState::default(),
             toc_sync_key: (0, u64::MAX),
+        toc_scan_count: 0,
+        toc_scan_bytes: 0,
+        toc_pending_key: None,
+        toc_refresh_due: 0.0,
+        last_timeline_prune: f64::NEG_INFINITY,
             history_open: false,
             timeline_open: false,
             history: crate::ui::history::HistoryState::default(),
@@ -2523,7 +2939,8 @@ impl OrditexApp {
             polished_children: Vec::new(),
             main_hwnd: 0,
             child_hwnd: Vec::new(),
-            detached_save_wait: None,
+            pending_save: None,
+            inflight_save: None,
             pending_focus: None,
             last_line_h: 26.0,
             lines_rebuilds: 0,
@@ -2553,78 +2970,12 @@ impl OrditexApp {
         };
         // 主窗口 hwnd 从 `polish` 拿到就记住（拆窗补圆角要靠它排除主窗口）
         app.main_hwnd = main_hwnd;
-        // **启动恢复**（ST-07）：`Wal::replay_all` 以前没有任何调用点，等于整条
-        // "上次崩溃留下的 WAL → 落盘 → 删 WAL" 的路径是死代码。
-        // 放在打开文档**之前**：先把磁盘上的内容修好，再按正常流程打开，
-        // 避免"打开拿到旧内容 + 保存把 WAL 删掉"这种半吊子恢复。
-        {
-            let root = project_arg
-                .clone()
-                .or_else(|| arg_files.first().and_then(|p| find_project_root(p)));
-            if let Some(root) = root {
-                if let Some(msg) = startup_recover(&root) {
-                    app.last_error = Some(msg);
-                }
-            }
-        }
-
-        let mut opened = 0usize;
-        let arg_files_first = arg_files.first().cloned();
-        let arg_files_last = arg_files.last().cloned();
-        let arg_files_requested: Vec<std::path::PathBuf> = arg_files.clone();
-        // 非文本格式（epub/mobi/docx）不在这里内联构造，交给 open_any 的专门路径
-        let mut deferred: Vec<std::path::PathBuf> = Vec::new();
-        for path in arg_files {
-            let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
-            if matches!(ext.as_str(), "epub" | "mobi" | "docx") {
-                deferred.push(path);
-                continue;
-            }
-            // 体积闸门（PF-02）：>200MB 只读、>2GB 拒绝。和 `open_file_at` 共用一套。
-            let gate = size_gate(&path, app.lang == Lang::Zh);
-            if let SizeGate::Refuse(msg) = &gate {
-                app.last_error = Some(msg.clone());
-                continue;
-            }
-            if let Some(mut doc) = Document::from_path(path) {
-                app.anchor_doc_to_project(&mut doc);
-                if let SizeGate::ReadOnly(msg) = &gate {
-                    doc.readonly = true;
-                    app.last_error = Some(msg.clone());
-                }
-                if let Some(msg) = doc.io.lock_err.clone() {
-                    doc.readonly = true;
-                    app.last_error = Some(msg);
-                }
-                // 崩溃恢复出问题（WAL 读不了 / 有记录没能重放）：降只读 + 明说，
-                // 因为它意味着"磁盘上的内容不是你最后看到的样子"（ST-03）。
-                if let Some(msg) = doc.io.replay_err.clone() {
-                    doc.readonly = true;
-                    app.last_error = Some(msg);
-                }
-                // 目录数据要在打开时就填好（CLI 打开的文件不走 open_file_at）
-                {
-                    let (toc, truncated) =
-                        scan_headings_capped(&doc.buffer, TOC_MAX_BYTES, TOC_MAX_ITEMS);
-                    doc.toc = toc;
-                    doc.toc_truncated = truncated;
-                }
-                if opened == 0 {
-                    app.docs[0] = doc;
-                } else {
-                    app.docs.push(doc);
-                }
-                opened += 1;
-            }
-        }
-        if opened > 0 {
-            app.active = opened - 1;
-        }
         // 配置生效：字号 + 会话恢复三态
         app.zoom = app.config.zoom;
         app.hot_exit = app.config.hot_exit != crate::config::HotExit::Off
             && std::env::var("ORDITEX_NO_HOT_EXIT").is_err();
-
+        // S01：冷启动位置参数先分类，再按工程/文件/失败路径处理；不把目录当文稿。
+        let startup_paths = app.apply_startup_path_requests(&arg_files, project_arg.as_deref());
         if prefs_arg {
             app.prefs_open = true;
         }
@@ -2644,64 +2995,10 @@ impl OrditexApp {
             app.find_refresh();
         }
 
-        // 打开工程目录里的 md（无 --project）时自动加载所属工程，开成工程主窗口。
-        if project_arg.is_none() {
-            if let Some(root) = arg_files_first.as_ref().and_then(|p| find_project_root(p)) {
-                project_arg = Some(root);
-            }
-        }
-        // 有工程就尝试恢复上次会话（hot exit）
-        let mut restored_from_session = 0usize;
-        if app.hot_exit {
-            if let Some(root) = project_arg.as_ref() {
-                let n = app.restore_startup_session_with_requests(root, &arg_files_requested);
-                restored_from_session = n;
-                if n > 0 {
-                    app.last_error = Some(format!("恢复了上次的 {n} 个标签"));
-                }
-            }
-        }
-        let _ = restored_from_session;
-
-        let explicit_start = project_arg.is_some() || opened > 0 || demo_arg.is_some();
-        if let Some(root) = project_arg {
-            if has_orditex_metadata_component(&root) {
-                // 批 B：绝不能把 .orditex 元数据目录/其中路径当 --project 根（曾在用户桌面误建 .orditex/.gitignore）。
-                app.last_error = Some(if app.lang == Lang::Zh { format!("这是 .orditex 元数据目录或其中的路径，不是工程根：{}。没有改动任何文件。", root.display()) } else { format!("That is a .orditex metadata folder or a path inside it, not a project root: {}. Nothing was changed.", root.display()) });
-                app.project = None;
-            } else {
-                // 和「打开文件夹」保持一致：没有 project.json 就建一个（空目录也能当工程）
-                let mut p = crate::sidebar::build::open_project(&root);
-                if p.is_none() && root.is_dir() {
-                    let title = root.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "未命名工程".into());
-                    if orditex_store::Project::create(&root, &title).is_ok() { p = crate::sidebar::build::open_project(&root); }
-                }
-                app.project = p;
-                // 启动时先开了显式文件/恢复会话，工程挂上后统一回填持久锁（PROJ-M02）。
-                app.refresh_project_lock_bindings();
-                app.sidebar.mode = Some(if app.project.is_some() { crate::sidebar::Mode::Binder } else { crate::sidebar::Mode::Files });
-                let had_workspace = app.hot_exit && crate::session::load_workspace(&root).is_some();
-                if restored_from_session == 0 && !had_workspace { app.sidebar.expanded = Default::default(); }
-                app.sidebar.invalidate();
-                if app.project.is_some() {
-                    // Restore project-owned tabs; if there are none, keep an empty workspace (no implicit file/first-doc auto-open).
-                    app.purge_empty_untitled_placeholders();
-                    if app.docs.is_empty() {
-                        if had_workspace {
-                            app.reset_project_empty();
-                        } else {
-                            app.sidebar_open = true; app.sidebar.expanded.clear(); app.sidebar.scroll = 0.0;
-                            let root_dir = app.project.as_ref().unwrap().root().to_path_buf();
-                            let first_doc = app.project.as_ref().unwrap().docs().into_iter().find(|rel| !orditex_store::project::is_archived_path(rel) && root_dir.join(rel).is_file());
-                            if let Some(rel) = first_doc { app.open_file_tab_raw(root_dir.join(rel)); } else { app.ensure_blank_editing_doc(); }
-                        }
-                    }
-                }
-            }
-        }
-        // 启动行为按配置（欢迎页 / 文件模式 / 工程模式）；命令行显式给文件或工程时以命令行优先。
+        // 启动行为按配置（欢迎页 / 文件模式 / 工程模式）；命令行显式给文件/工程（含无效路径请求）时以命令行优先。
         app.recent = crate::session::load_recent();
         app.recent_files = crate::recent_files::load_recent();
+        let explicit_start = startup_paths.explicit_start || demo_arg.is_some();
         if !explicit_start {
             app.apply_startup_mode_with_ctx(&cc.egui_ctx);
         }
@@ -2714,7 +3011,7 @@ impl OrditexApp {
             app.project_focus_pending = false;
             app.project_search_refresh();
         }
-        for p in deferred {
+        for p in startup_paths.deferred {
             app.open_any(p);
         }
         if let Some(n) = detach_arg {
@@ -2725,12 +3022,8 @@ impl OrditexApp {
         if let Some(name) = demo_arg {
             app.demo_setup(&name);
         }
-        // 命令行明确给了文件，就**停在那个文件上**。
-        //
-        // 之前会被后面追加的空白草稿（热退出恢复 / 欢迎页）抢走焦点：
-        // `orditex a.md` 打开后看到的是"未命名"空白页，文件躺在第二个标签里，
-        // 用户以为没打开。所有启动期动作（args / restore / 草稿恢复）都跑完之后再定一次。
-        if let Some(last) = arg_files_last.as_ref() {
+        // 命令行明确给了有效文件，就停在最后一个有效文件上；无效尾项不抢焦点。
+        if let Some(last) = startup_paths.last_valid_file.as_ref() {
             let want = std::fs::canonicalize(last).unwrap_or_else(|_| last.clone());
             if let Some(i) = app.docs.iter().position(|d| {
                 d.path
@@ -2895,6 +3188,11 @@ impl OrditexApp {
             about_open: false,
             update_check: crate::ui::update_check::UpdateCheckState::default(),
             toc_sync_key: (0, u64::MAX),
+        toc_scan_count: 0,
+        toc_scan_bytes: 0,
+        toc_pending_key: None,
+        toc_refresh_due: 0.0,
+        last_timeline_prune: f64::NEG_INFINITY,
             history_open: false,
             timeline_open: false,
             history: crate::ui::history::HistoryState::default(),
@@ -3025,7 +3323,8 @@ impl OrditexApp {
             polished_children: Vec::new(),
             main_hwnd: 0,
             child_hwnd: Vec::new(),
-            detached_save_wait: None,
+            pending_save: None,
+            inflight_save: None,
             pending_focus: None,
             last_line_h: 26.0,
             lines_rebuilds: 0,
@@ -3323,6 +3622,7 @@ pub fn default_save_name(doc: &Document) -> String {
             d.show_welcome = false;
             d.save_error = None;
             d.conflict = false;
+            d.write_conflict = false;
         } else {
             self.new_doc();
         }
@@ -3442,6 +3742,7 @@ pub fn default_save_name(doc: &Document) -> String {
             d.dirty = false;
             d.save_error = None;
             d.conflict = false;
+            d.write_conflict = false;
             d.spell_hits.clear();
             if kind != TemplateKind::Blank {
                 d.buffer = DocBuffer::from_text(body.to_string());
@@ -3544,36 +3845,77 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 真正把标签摘掉（关闭流程的最后一步，也可能是"不保存"的路径）
     fn remove_tabs(&mut self, victims: &[usize]) {
         let mut remove: Vec<usize> = Vec::new();
+        let mut settle_err: Option<String> = None;
         for &i in victims {
             let Some(d) = self.docs.get_mut(i) else { continue };
             let unsaved = d.dirty && !d.save();
-            if !unsaved {
-                remove.push(i);
+            if unsaved { continue; }
+            // 正常关闭（含撤销回磁盘一致状态）也要收掉本次会话的 WAL 后缀；显式放弃走同一个入口。
+            match d.io.discard_wal_session() {
+                Ok(_) => remove.push(i),
+                Err(e) => settle_err = Some(e),
             }
         }
         for &i in remove.iter().rev() {
-            if i >= self.docs.len() {
-                continue;
-            }
+            if i >= self.docs.len() { continue; }
             self.docs.remove(i);
-            if self.active > i {
-                self.active -= 1;
-            } else if self.active == i {
-                self.active = self.active.min(self.docs.len().saturating_sub(1));
-            }
+            if self.active > i { self.active -= 1; }
+            else if self.active == i { self.active = self.active.min(self.docs.len().saturating_sub(1)); }
         }
         if self.docs.is_empty() {
-            if self.project.is_some() {
-                self.reset_project_empty();
-                self.save_session();
-            } else {
-                self.docs.push(Document::untitled(self.lang));
-                self.active = 0;
-            }
-        } else if self.project.is_some() {
-            self.save_session();
-        }
+            if self.project.is_some() { self.reset_project_empty(); self.save_session(); }
+            else { self.docs.push(Document::untitled(self.lang)); self.active = 0; }
+        } else if self.project.is_some() { self.save_session(); }
+        if let Some(e) = settle_err { self.last_error = Some(format!("有标签未关闭：{e}")); }
         self.sidebar_nav_swap = None;
+    }
+
+    /// 用户在关闭确认里明确选「不保存」：按文档收尾本次会话 WAL，成功才丢对象。
+    /// 失败时保留该标签并走既有错误通道，不能把仍有恢复价值的记录删掉。
+    pub fn discard_tabs_after_confirm(&mut self, victims: &[usize], quitting: bool, ctx: &egui::Context) -> bool {
+        let mut remove: Vec<usize> = Vec::new();
+        let mut settle_err: Option<String> = None;
+        for &i in victims {
+            let Some(d) = self.docs.get_mut(i) else { continue };
+            match d.io.discard_wal_session() {
+                Ok(_) => remove.push(i),
+                Err(e) => settle_err = Some(e),
+            }
+        }
+        for &i in remove.iter().rev() {
+            if i >= self.docs.len() { continue; }
+            self.docs.remove(i);
+            if self.active > i { self.active -= 1; }
+            else if self.active == i { self.active = self.active.min(self.docs.len().saturating_sub(1)); }
+        }
+        if self.docs.is_empty() {
+            if self.project.is_some() { self.reset_project_empty(); }
+            else { self.docs.push(Document::untitled(self.lang)); self.active = 0; }
+        }
+        // 明确放弃的标签不能继续躺在 workspace/session 的草稿里复活（即使还有其它标签保留）。
+        if self.project.is_some() && self.hot_exit && !self.clear_writes_disabled { self.save_session(); }
+        if let Some(e) = settle_err {
+            self.last_error = Some(format!("有标签没有关闭：{e}"));
+            return false;
+        }
+        if quitting { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+        true
+    }
+
+    /// 退出前收尾所有不脏的文档：撤销回磁盘一致后的净零 WAL 不该留到下次启动。
+    fn settle_clean_docs_for_quit(&mut self) -> bool {
+        let mut err: Option<String> = None;
+        for d in self.docs.iter_mut() {
+            if !d.dirty { if let Err(e) = d.io.discard_wal_session() { err = Some(e); } }
+        }
+        for w in self.detached.iter_mut() {
+            if !w.doc.dirty { if let Err(e) = w.doc.io.discard_wal_session() { err = Some(e); } }
+        }
+        if let Some(e) = err {
+            self.last_error = Some(format!("退出前整理草稿日志失败：{e}"));
+            return false;
+        }
+        true
     }
 
     /// 「要不要保存」的确认窗：保存 / 不保存（UI-28 删掉了「取消」）。
@@ -3628,7 +3970,10 @@ pub fn default_save_name(doc: &Document) -> String {
                 }
             }
         } else if self.docs[i].path.is_some() {
+            let serial = self.docs[i].serial;
             if self.docs[i].save() {
+                // 关闭队列里的保存也是正式保存入口：正文落盘后同步清单/侧栏字数，不能漏掉再关标签。
+                self.sync_saved_doc_word_count_for(serial);
                 self.save_queue.pop();
             } else {
                 // 存不下来就别再往下走（否则用户以为保住了）
@@ -3643,14 +3988,45 @@ pub fn default_save_name(doc: &Document) -> String {
         } else {
             // 临时稿：工程模式直接落盘到工程根的唯一未命名.md（不弹另存为）；文件模式仍让用户选保存位置。
             self.active = i;
-            self.awaiting_save = Some(i);
+            let serial = self.docs[i].serial;
             if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
+                self.awaiting_save = Some(i);
                 let path = self.untitled_project_path(&root);
-                self.save_as_to(path);
+                if self.save_serial_as(serial, path) {
+                    self.finish_main_queue_save(serial);
+                } else {
+                    self.cancel_main_close_queue();
+                    if self.last_error.is_none() { self.last_error = Some("保存失败，已取消关闭".to_string()); }
+                }
             } else {
                 let name = Self::default_save_name(&self.docs[i]);
-                crate::dialog::spawn_save_as(ctx.clone(), Some(name));
+                if self.request_save_as(serial, SaveRequestPurpose::CloseMainQueue, name) {
+                    self.awaiting_save = Some(i);
+                    self.pending_dialog = Some(crate::dialog::Kind::SaveAs);
+                }
             }
+        }
+    }
+
+    /// 原生窗口标题：有工程时带上工程名，方便任务栏 / Alt+Tab 区分；始终以 `Orditex` 结尾以兼容单实例查找。
+    pub fn window_title_for(&self, doc: &Document) -> String {
+        let proj = self
+            .project
+            .as_ref()
+            .map(|p| p.manifest().title.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let doc_part = doc
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| if doc.stitch.is_some() { Some(doc.title.clone()) } else { None });
+        match (doc_part, proj) {
+            (Some(d), Some(pr)) => format!("{d} — {pr} — Orditex"),
+            (None, Some(pr)) => format!("{pr} — Orditex"),
+            (Some(d), None) => format!("{d} — Orditex"),
+            (None, None) => "Orditex".to_string(),
         }
     }
 
@@ -3780,11 +4156,7 @@ pub fn default_save_name(doc: &Document) -> String {
                 self.sidebar.browse = None;
                 self.open_folder_path(dir);
                 self.open_file_at(path);
-                self.last_error = Some(if self.lang == Lang::Zh {
-                    format!("已保存为项目：{}", dir.display())
-                } else {
-                    format!("Saved as project: {}", dir.display())
-                });
+                // 已打开到工程侧栏，结果直接可见，不再弹提示条。
             }
             Err(e) => self.last_error = Some(format!("{}", e)),
         }
@@ -3806,6 +4178,7 @@ pub fn default_save_name(doc: &Document) -> String {
                 // 编辑的仍是 markdown（格式子集由转换器决定，超出的进降级报告）。
                 doc.path = Some(path.clone());
                 doc.docx_source = Some(path.clone());
+                doc.io.refresh_stamp(&path);
                 self.docs.push(doc);
                 self.active = self.docs.len() - 1;
                 // 导入降级报告：一行摘要进提示条，全文进"导入报告"窗口。
@@ -3973,7 +4346,19 @@ pub fn default_save_name(doc: &Document) -> String {
             return false;
         }
         match orditex_store::Project::open(dir) {
-            Ok(p) => self.attach_opened_project(p),
+            Ok(mut p) => {
+                // 重开工程是明确的同步点：外部/CLI 已改过正文时，manifest 里的旧字数不能继续冒充当前值。
+                // 只从磁盘重算元数据，不写正文、不建快照；缺失/超大文件保留未知旧值。
+                let mut words_err: Option<String> = None;
+                if p.refresh_word_counts() > 0 {
+                    if let Err(e) = p.save_if_dirty() {
+                        words_err = Some(if zh { format!("工程已打开，但刷新字数索引失败：{e}") } else { format!("Project opened, but refreshing word-count metadata failed: {e}") });
+                    }
+                }
+                let ok = self.attach_opened_project(p);
+                if ok { if let Some(e) = words_err { self.last_error = Some(e); } }
+                ok
+            }
             Err(e) => {
                 self.last_error = Some(if zh { format!("打开工程失败：{e}") } else { format!("Could not open project: {e}") });
                 false
@@ -4430,12 +4815,9 @@ pub fn default_save_name(doc: &Document) -> String {
 
     // ---------------------------------------------------------------- 会话恢复
 
-    /// 会话根目录：有工程用工程，没有就用当前文档所在目录
+    /// 会话根目录：只有有效工程才写会话/工作区；纯文件模式不写会话（窗口几何在 config.json）。
     pub fn session_root(&self) -> Option<std::path::PathBuf> {
-        if let Some(p) = &self.project {
-            return Some(p.root().to_path_buf());
-        }
-        self.doc().path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        self.project.as_ref().map(|p| p.root().to_path_buf())
     }
 
     /// Per-project window geometry. When a project becomes the active one, restore the geometry
@@ -4674,6 +5056,15 @@ pub fn default_save_name(doc: &Document) -> String {
                     None => continue,
                 }
             };
+            // 会话恢复也必须继承文件打开路径的只读保护；否则锁冲突/重放错误会被自动保存覆盖。
+            if let Some(msg) = doc.io.lock_err.clone() {
+                doc.readonly = true;
+                self.last_error = Some(msg);
+            }
+            if let Some(msg) = doc.io.replay_err.clone() {
+                doc.readonly = true;
+                self.last_error = Some(msg);
+            }
             doc.title = t.title.clone();
             // **夹到字符边界**：只 min 长度的话，光标可能落在中文/emoji 中间，
             // 之后所有输入都会被 replace 拒绝并静默吞掉（"打字没反应"，ST-18）。
@@ -4701,15 +5092,18 @@ pub fn default_save_name(doc: &Document) -> String {
                         .unwrap_or(false)
                 });
                 match disk_still_same {
-                    Some(false) => {
-                        // 磁盘变了：保留草稿但标记冲突（保存时会弹三选一）
+                    Some(true) => {
+                        doc.buffer = DocBuffer::from_text(draft.clone());
+                        doc.dirty = true;
+                    }
+                    _ => {
+                        // 磁盘变了，或旧会话没有基准哈希（无法证明没变）：保留草稿，但锁住写入直到明确选择。
                         doc.buffer = DocBuffer::from_text(draft.clone());
                         doc.dirty = true;
                         doc.conflict = true;
-                    }
-                    _ => {
-                        doc.buffer = DocBuffer::from_text(draft.clone());
-                        doc.dirty = true;
+                        doc.write_conflict = true;
+                        // 二次保存会话时仍必须拿**旧草稿的基准**作 base_hash，不能写成当前外部版本。
+                        doc.disk_text_hash = t.base_hash;
                     }
                 }
                 restored_drafts += 1;
@@ -4725,10 +5119,10 @@ pub fn default_save_name(doc: &Document) -> String {
         let mapped = if active_was_ghost { sess.active.saturating_sub(ghosts_up_to) } else { sess.active.saturating_sub(ghosts_before) };
         self.active = mapped.min(n - 1);
         if restored_drafts > 0 {
-            self.last_error = Some(if self.lang == crate::i18n::Lang::Zh {
-                format!("已恢复 {restored_drafts} 个标签的未保存草稿（Ctrl+Z 可撤销、Ctrl+S 覆盖磁盘）")
+            self.notify_info(if self.lang == crate::i18n::Lang::Zh {
+                format!("已恢复 {restored_drafts} 份未保存的修改")
             } else {
-                format!("Restored unsaved drafts for {restored_drafts} tab(s) (Ctrl+Z to undo, Ctrl+S to overwrite)")
+                format!("Restored unsaved changes in {restored_drafts} tab(s)")
             });
         }
         self.refresh_project_lock_bindings();
@@ -5255,14 +5649,14 @@ pub fn default_save_name(doc: &Document) -> String {
         let zh = self.lang == Lang::Zh;
         match self.doc_mut().normalize_cjk() {
             Some(0) => {
-                self.last_error = Some(if zh {
-                    "排版已经很整齐，没有需要改的地方".into()
+                self.notify_info(if zh {
+                    "排版已经很整齐，没有需要改的地方".to_string()
                 } else {
                     "Nothing to tidy".to_string()
                 })
             }
             Some(n) => {
-                self.last_error = Some(if zh {
+                self.notify_info(if zh {
                     format!("已整理排版（{n} 处），Ctrl+Z 可撤销")
                 } else {
                     format!("Tidied typography ({n} changes), Ctrl+Z to undo")
@@ -5346,7 +5740,6 @@ pub fn default_save_name(doc: &Document) -> String {
         }
         md.push_str(&format!("![{alt}]({rel})\n"));
         self.doc_mut().insert_text(&md);
-        self.last_error = Some(if zh { format!("已插入图片：{rel}") } else { format!("Inserted image: {rel}") });
         true
     }
 
@@ -5510,7 +5903,6 @@ pub fn default_save_name(doc: &Document) -> String {
         self.image_widths.remove(&rel);
         self.image_epoch = self.image_epoch.wrapping_add(1);
         self.typewriter_seen = None;
-        self.last_error = Some(format!("已重新选择图片：{rel}"));
         true
     }
 
@@ -5578,32 +5970,48 @@ pub fn default_save_name(doc: &Document) -> String {
     /// Saving the .md alone used to leave `meta.words` at the value from the last project scan (often 0 for a new
     /// file), so the sidebar showed no count until restart/rescan.
     pub fn sync_saved_doc_word_count(&mut self) {
+        let serial = self.doc().serial;
+        self.sync_saved_doc_word_count_for(serial);
+    }
+
+    fn sync_saved_doc_word_count_for(&mut self, serial: u64) {
         let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else { return };
-        let Some(path) = self.doc().path.clone() else { return };
+        let Some((in_main, idx)) = self.locate_doc_serial(serial) else { return };
+        let path = if in_main { self.docs[idx].path.clone() } else { self.detached[idx].doc.path.clone() };
+        let Some(path) = path else { return };
         let Some(rel) = Self::rel_in_project(&root, &path) else { return };
+        let zh = self.lang == Lang::Zh;
+        let mut aux_errors: Vec<String> = Vec::new();
         let words = {
             use orditex_core::TextBuffer;
-            let d = self.doc();
+            let d = if in_main { &self.docs[idx] } else { &self.detached[idx].doc };
             orditex_store::count_words(&d.buffer.slice(0..d.buffer.len_bytes()))
         };
         let changed = self.project.as_mut().map(|p| p.set_word_count(&rel, words)).unwrap_or(false);
         if changed {
             if let Err(e) = self.project.as_mut().expect("project").save_if_dirty() {
-                self.last_error = Some(if self.lang == Lang::Zh {
-                    format!("正文已保存，但字数索引写入工程清单失败：{e}")
-                } else { format!("Document saved, but the word-count index could not be written to the project manifest: {e}") });
+                aux_errors.push(if zh {
+                    format!("字数索引写入工程清单失败：{e}")
+                } else { format!("word-count manifest update failed: {e}") });
             }
             self.sidebar.invalidate();
         }
         // Project timeline: every successful real save appends a logical revision. Content is
         // SHA-256 addressed and chunked; unchanged paragraphs are shared across revisions.
+        // 正文此时已经成功落盘；快照/清理失败必须各自报告，既不回滚正文，也不假称历史成功。
         if self.config.timeline_enabled {
             let history = orditex_store::timeline::HistoryStore::new(&root);
-            // Per-file snapshot: only this saved document; unchanged content is a no-op. No major checkpoints.
-            if let Some(abs) = self.doc().path.as_deref() {
-                if let Ok(bytes) = std::fs::read(abs) {
-                    let _ = history.create_file_snapshot(&rel, &bytes, false, None);
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    if let Err(e) = history.create_file_snapshot(&rel, &bytes, false, None) {
+                        aux_errors.push(if zh {
+                            format!("自动快照创建失败：{e}")
+                        } else { format!("automatic snapshot failed: {e}") });
+                    }
                 }
+                Err(e) => aux_errors.push(if zh {
+                    format!("自动快照读取已保存正文失败：{e}")
+                } else { format!("could not read saved document for automatic snapshot: {e}") }),
             }
             let policy = orditex_store::TimelinePolicy {
                 max_bytes: u64::from(self.config.timeline_max_mb.clamp(16, 8192)) * 1024 * 1024,
@@ -5611,10 +6019,236 @@ pub fn default_save_name(doc: &Document) -> String {
                 keep_recent: self.config.timeline_keep_recent.clamp(1, 1000) as usize,
                 protect_manual: true,
             };
-            let _ = history.prune(&policy);
+            // 清理只是维护，不是正文/快照可靠性的一部分：不随每次保存同步跑，最多每 60s 触发一次。
+            // 失败不更新时间戳，下一次保存仍会重试并通过同一错误通道报告；首次保存必做一次。
+            if self.ui_now - self.last_timeline_prune >= 60.0 {
+                match history.prune(&policy) {
+                    Ok(_) => self.last_timeline_prune = self.ui_now,
+                    Err(e) => aux_errors.push(if zh {
+                        format!("历史清理失败：{e}")
+                    } else { format!("history cleanup failed: {e}") }),
+                }
+            }
+        }
+        if !aux_errors.is_empty() {
+            let prefix = if zh { "正文已保存，但" } else { "Document saved, but " };
+            self.last_error = Some(format!("{prefix}{}", aux_errors.join(if zh { "；" } else { "; " })));
         }
     }
 
+    fn locate_doc_serial(&self, serial: u64) -> Option<(bool, usize)> {
+        if let Some(i) = self.docs.iter().position(|d| d.serial == serial) { return Some((true, i)); }
+        if let Some(i) = self.detached.iter().position(|w| w.doc.serial == serial) { return Some((false, i)); }
+        None
+    }
+
+    /// 大段编辑（>64KiB）强制落盘只保护已命名、可写、无冲突、无重放错误的文档，
+    /// 覆盖主窗后台标签与拆窗，不依赖 active；定时自动保存仍只作用于主窗当前活动稿。
+    /// 只处理 ST-08 已承诺的立即落盘，不扩大普通定时自动保存范围。
+    fn flush_large_edits_all_docs(&mut self) {
+        if self.close_confirm.is_some() || self.pending_intent.is_some() || self.awaiting_save.is_some()
+            || self.pending_save.is_some() || self.inflight_save.is_some() {
+            return;
+        }
+        let mut serials: Vec<u64> = Vec::new();
+        for d in &self.docs {
+            if d.io.flush_required && d.dirty && d.path.is_some() && !d.readonly && !d.locked
+                && !d.write_conflict && d.stitch.is_none() && d.io.replay_err.is_none() {
+                serials.push(d.serial);
+            }
+        }
+        for w in &self.detached {
+            let d = &w.doc;
+            if d.io.flush_required && d.dirty && d.path.is_some() && !d.readonly && !d.locked
+                && !d.write_conflict && d.stitch.is_none() && d.io.replay_err.is_none() {
+                serials.push(d.serial);
+            }
+        }
+        let mut errors: Vec<String> = Vec::new();
+        for serial in serials {
+            let Some((in_main, idx)) = self.locate_doc_serial(serial) else { continue };
+            let res = {
+                let d = if in_main { &mut self.docs[idx] } else { &mut self.detached[idx].doc };
+                if !d.io.flush_required { None } else if d.save() {
+                    d.io.flush_required = false;
+                    Some(Ok(d.title.clone()))
+                } else {
+                    Some(Err(format!("{}：{}", d.title, d.save_error.clone().unwrap_or_else(|| "未知原因".to_string()))))
+                }
+            };
+            match res {
+                Some(Ok(_)) => self.sync_saved_doc_word_count_for(serial),
+                Some(Err(e)) => errors.push(e),
+                None => {}
+            }
+        }
+        if !errors.is_empty() {
+            self.last_error = Some(format!("大段编辑落盘失败：{}", errors.join("；")));
+        }
+    }
+
+    fn save_busy_message(&mut self) {
+        self.last_error = Some(if self.lang == Lang::Zh {
+            "另一个对话框正在处理，请完成后再另存为。".to_string()
+        } else { "Another dialog is already open; finish it before saving as.".to_string() });
+    }
+
+    /// 捕获另存为发起者；已有待启动/在途请求时拒绝后来者，不能覆盖第一请求。
+    fn request_save_as(&mut self, serial: u64, purpose: SaveRequestPurpose, default_name: String) -> bool {
+        if self.pending_save.is_some() || self.inflight_save.is_some() || crate::dialog::busy() {
+            self.save_busy_message();
+            return false;
+        }
+        self.pending_save = Some(SaveRequest { serial, purpose, default_name });
+        true
+    }
+
+    fn save_dialog_dir_for(&self, serial: u64) -> Option<std::path::PathBuf> {
+        let (is_main, idx) = self.locate_doc_serial(serial)?;
+        let d = if is_main { &self.docs[idx] } else { &self.detached[idx].doc };
+        d.path.as_ref().and_then(|p| p.parent().map(|x| x.to_path_buf())).filter(|x| x.is_dir())
+            .or_else(|| self.project.as_ref().map(|p| p.root().to_path_buf()).filter(|x| x.is_dir()))
+    }
+    fn save_request_target_exists(&self, req: &SaveRequest) -> bool {
+        match req.purpose {
+            SaveRequestPurpose::Ordinary => self.locate_doc_serial(req.serial).is_some(),
+            SaveRequestPurpose::CloseMainQueue => matches!(self.locate_doc_serial(req.serial), Some((true, _))),
+            SaveRequestPurpose::CloseDetached(vid) => self.detached.iter().any(|w| w.id == vid && w.doc.serial == req.serial),
+        }
+    }
+
+    fn invalidate_save_request(&mut self, req: &SaveRequest) {
+        match req.purpose {
+            SaveRequestPurpose::CloseMainQueue => {
+                self.awaiting_save = None;
+                self.pending_intent = None;
+                self.save_queue.clear();
+                self.close_victims.clear();
+                self.last_error = Some("要保存的文档已关闭，已取消关闭".to_string());
+            }
+            SaveRequestPurpose::CloseDetached(_) => {
+                self.last_error = Some("保存目标窗口已关闭，未保存".to_string());
+            }
+            SaveRequestPurpose::Ordinary => {
+                self.last_error = Some("要保存的文档已关闭，未保存".to_string());
+            }
+        }
+    }
+
+    fn start_pending_save(&mut self, ctx: &egui::Context) {
+        if self.inflight_save.is_some() { return; }
+        let Some(req) = self.pending_save.as_ref() else { return; };
+        if !self.save_request_target_exists(req) {
+            let req = self.pending_save.take().unwrap();
+            self.invalidate_save_request(&req);
+            return;
+        }
+        if crate::dialog::busy() { ctx.request_repaint_after(std::time::Duration::from_millis(20)); return; }
+        let req = self.pending_save.take().unwrap();
+        let dir = self.save_dialog_dir_for(req.serial);
+        crate::dialog::set_save_as_dir(dir);
+        if let Some((k, picked)) = self.native_dialog_test.take() {
+            if k == crate::dialog::Kind::SaveAs {
+                let ticket = crate::dialog::inject_save_as_tracked(picked, ctx);
+                self.inflight_save = Some(InflightSave { ticket, request: req });
+                return;
+            }
+            self.native_dialog_test = Some((k, picked));
+        }
+        match crate::dialog::spawn_save_as_tracked(ctx.clone(), Some(req.default_name.clone())) {
+            Some(ticket) => self.inflight_save = Some(InflightSave { ticket, request: req }),
+            None => { self.save_busy_message(); self.pending_save = Some(req); ctx.request_repaint_after(std::time::Duration::from_millis(20)); }
+        }
+    }
+    /// 对稳定文档身份执行另存为；成功后才做工程元数据/最近文件等外围工作。
+    fn save_serial_as(&mut self, serial: u64, path: std::path::PathBuf) -> bool {
+        let Some((is_main, idx)) = self.locate_doc_serial(serial) else {
+            self.last_error = Some("要保存的文档已关闭，未保存".to_string());
+            return false;
+        };
+        let err = {
+            let doc = if is_main { &mut self.docs[idx] } else { &mut self.detached[idx].doc };
+            if doc.stitch.is_some() {
+                self.last_error = Some("拼接预览不能另存为新文件；Ctrl+S 会写回来源文档。".to_string());
+                return false;
+            }
+            doc.save_as_commit(&path).err().map(|e| (e.to_string(), e.code))
+        };
+        if let Some((msg, code)) = err {
+            let hint = if code == orditex_core::ErrCode::PermissionDenied {
+                if self.lang == Lang::Zh { "\n没有权限写入这个位置：请改存到「文档」或工程目录（菜单：另存为…），或检查文件是否只读。" } else { "\nNo permission to write here. Choose Documents or the project folder via Save As, or check whether the file is read-only." }
+            } else { "" };
+            if let Some((m, i)) = self.locate_doc_serial(serial) {
+                let d = if m { &mut self.docs[i] } else { &mut self.detached[i].doc };
+                d.save_error = Some(msg.clone());
+            }
+            self.last_error = Some(format!("{}保存失败（{}）：{msg}{hint}", if self.lang == Lang::Zh { "" } else { "Save failed: " }, path.display()));
+            return false;
+        }
+        if self.project.is_none() { self.touch_recent_file(&path); }
+        else { crate::sidebar::actions::rescan_project(self); self.sync_saved_doc_word_count_for(serial); }
+        self.last_error = None;
+        true
+    }
+    fn cancel_close_save_for_detached(&mut self, vid: egui::ViewportId) {
+        let matches = |r: &SaveRequest| matches!(r.purpose, SaveRequestPurpose::CloseDetached(v) if v == vid);
+        if self.pending_save.as_ref().map(&matches).unwrap_or(false) { self.pending_save = None; }
+        if self.inflight_save.as_ref().map(|x| matches(&x.request)).unwrap_or(false) { self.inflight_save = None; }
+    }
+
+    fn cancel_main_close_queue(&mut self) {
+        self.awaiting_save = None;
+        self.pending_intent = None;
+        self.save_queue.clear();
+        self.close_victims.clear();
+    }
+
+    fn finish_main_queue_save(&mut self, serial: u64) {
+        let old = self.awaiting_save.take();
+        if let Some((true, idx)) = self.locate_doc_serial(serial) {
+            if let Some(old) = old {
+                if self.save_queue.last() == Some(&old) {
+                    if let Some(last) = self.save_queue.last_mut() { *last = idx; }
+                }
+            }
+            if self.save_queue.last() == Some(&idx) { self.save_queue.pop(); }
+        } else {
+            self.pending_intent = None;
+            self.save_queue.clear();
+            self.close_victims.clear();
+        }
+    }
+
+    fn handle_save_as_result(&mut self, req: SaveRequest, picked: Option<std::path::PathBuf>, ctx: &egui::Context) {
+        match req.purpose {
+            SaveRequestPurpose::Ordinary => {
+                if let Some(path) = picked { let _ = self.save_serial_as(req.serial, path); }
+            }
+            SaveRequestPurpose::CloseMainQueue => {
+                match picked {
+                    Some(path) => {
+                        if matches!(self.locate_doc_serial(req.serial), Some((true, _))) {
+                            if self.save_serial_as(req.serial, path) { self.finish_main_queue_save(req.serial); }
+                            else { self.cancel_main_close_queue(); }
+                        } else { self.invalidate_save_request(&req); }
+                    }
+                    None => { self.cancel_main_close_queue(); self.notify_info(if self.lang == Lang::Zh { "未选择保存位置，已取消关闭".to_string() } else { "Save location not chosen; close cancelled".to_string() }); }
+                }
+            }
+            SaveRequestPurpose::CloseDetached(vid) => {
+                let still = self.detached.iter().any(|w| w.id == vid && w.doc.serial == req.serial);
+                match picked {
+                    Some(path) => {
+                        if still {
+                            if self.save_serial_as(req.serial, path) { self.close_detached_windows(ctx, &[vid]); }
+                            else if self.last_error.is_none() { self.last_error = Some("保存失败，窗口没有关".to_string()); }
+                        } else { self.last_error = Some("保存目标窗口已关闭，未保存".to_string()); }
+                    }
+                    None => { if still { self.notify_info(if self.lang == Lang::Zh { "未选择保存位置，窗口保留打开".to_string() } else { "Save location not chosen; window kept open".to_string() }); } }
+                }
+            }
+        }
+    }
     pub fn run_command(&mut self, id: CommandId) {
         match id {
             CommandId::DocSave => {
@@ -5628,10 +6262,15 @@ pub fn default_save_name(doc: &Document) -> String {
                     // （用户实机反馈：另存为默认落在运行账户目录，选别处还报没权限）。
                     if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
                         let path = self.untitled_project_path(&root);
-                        self.save_as_to(path);
+                        let serial = self.doc().serial;
+                        let _ = self.save_serial_as(serial, path);
                     } else {
-                        self.arm_save_as();
-                        self.pending_dialog = Some(crate::dialog::Kind::SaveAs);
+                        let serial = self.doc().serial;
+                        let name = Self::default_save_name(self.doc());
+                        if self.request_save_as(serial, SaveRequestPurpose::Ordinary, name) {
+                            self.arm_save_as();
+                            self.pending_dialog = Some(crate::dialog::Kind::SaveAs);
+                        }
                     }
                 } else if !self.doc_mut().save() {
                     // 已有路径写失败（只读/被占用/磁盘等）：保留原文件并显示带路径的错误，
@@ -5666,8 +6305,12 @@ pub fn default_save_name(doc: &Document) -> String {
                     self.last_error = Some(msg);
                     return;
                 }
-                self.arm_save_as();
-                self.pending_dialog = Some(crate::dialog::Kind::SaveAs);
+                let serial = self.doc().serial;
+                let name = Self::default_save_name(self.doc());
+                if self.request_save_as(serial, SaveRequestPurpose::Ordinary, name) {
+                    self.arm_save_as();
+                    self.pending_dialog = Some(crate::dialog::Kind::SaveAs);
+                }
             }
             CommandId::DocClose => self.close_active(),
             CommandId::FmtBold => {
@@ -5720,8 +6363,12 @@ pub fn default_save_name(doc: &Document) -> String {
         // STITCH-M03：任何普通另存为入口都先拒绝拼接预览，不弹另存对话框、不改路径、不写文件、不清脏。
         if self.stitch_refuse_foreign_save("另存为") { return; }
         let name = Self::default_save_name(self.doc());
-        self.arm_save_as();
-        crate::dialog::spawn_save_as(ctx.clone(), Some(name));
+        let serial = self.doc().serial;
+        if self.request_save_as(serial, SaveRequestPurpose::Ordinary, name) {
+            self.arm_save_as();
+            self.pending_dialog = Some(crate::dialog::Kind::SaveAs);
+        }
+        let _ = ctx;
     }
 
     /// 工程内未落盘草稿的默认保存路径：工程根 + 文档标题（.md），重名自动加 -2/-3，绝不覆盖。
@@ -5748,81 +6395,6 @@ pub fn default_save_name(doc: &Document) -> String {
         root.join(format!("{stem}-new.{ext}"))
     }
 
-    fn save_as_to(&mut self, path: std::path::PathBuf) {
-        if self.doc().stitch.is_some() {
-            let zh = self.lang == Lang::Zh;
-            let msg = if zh { "拼接预览不能另存为新文件；Ctrl+S 会写回来源文档。" } else { "A stitched preview cannot be saved as a new file; Ctrl+S writes back to its sources." };
-            self.last_error = Some(msg.into());
-            return;
-        }
-        let was_awaiting = self.awaiting_save.take();
-        let mut saved_ok = false;
-        {
-            let doc = self.doc_mut();
-            match doc.buffer.save_to(&path) {
-                Ok(_) => {
-                    doc.path = Some(path.clone());
-                    doc.title = path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| doc.title.clone());
-                    doc.dirty = false;
-                    doc.conflict = false;
-                    doc.io.refresh_stamp(&path);
-                    saved_ok = true;
-                }
-                Err(e) => {
-                    let hint = if e.code == orditex_core::ErrCode::PermissionDenied {
-                        if self.lang == Lang::Zh {
-                            "\n没有权限写入这个位置：请改存到「文档」或工程目录（菜单：另存为…），或检查文件是否只读。"
-                        } else {
-                            "\nNo permission to write here. Choose Documents or the project folder via Save As, or check whether the file is read-only."
-                        }
-                    } else {
-                        ""
-                    };
-                    self.last_error = Some(format!(
-                        "{}保存失败（{}）：{e}{hint}",
-                        if self.lang == Lang::Zh { "" } else { "Save failed: " },
-                        path.display()
-                    ));
-                }
-            }
-        }
-        if saved_ok && self.project.is_none() { self.touch_recent_file(&path); }
-        if saved_ok {
-            if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
-                // Newly materialised project document: register it in the sidebar and bind its project lock/WAL.
-                crate::sidebar::actions::rescan_project(self);
-                let idx = self.active;
-                let text_hash = {
-                    use orditex_core::TextBuffer;
-                    let d = &self.docs[idx];
-                    orditex_store::fnv1a64(d.buffer.slice(0..d.buffer.len_bytes()).as_bytes())
-                };
-                if let Some(d) = self.docs.get_mut(idx) {
-                    if d.path.as_deref() == Some(path.as_path()) {
-                        let io = crate::io::DocIo::open_at(&path, Some(&root));
-                        d.io = io;
-                        d.disk_text_hash = Some(text_hash);
-                        d.show_welcome = false;
-                    }
-                }
-            }
-        }
-        // 这是「关闭确认」里排队的保存：成功了就把队列推进一格，
-        // 关标签/关窗口的动作在队列空了以后由 `process_save_queue` 执行。
-        if let Some(i) = was_awaiting {
-            if saved_ok && self.save_queue.last() == Some(&i) {
-                self.save_queue.pop();
-            } else if !saved_ok {
-                self.pending_intent = None;
-                self.save_queue.clear();
-                self.close_victims.clear();
-            }
-        }
-    }
-
     pub fn open_file_public(&mut self, ctx: &egui::Context) {
         self.open_file(ctx);
     }
@@ -5835,17 +6407,48 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 扫 Markdown 标题填 `toc`（侧栏「目录」模式用）。
     /// 只认 ATX 标题（`#` 开头），跳过代码块里的 `#`。
     pub fn refresh_toc(&mut self) {
+        let scanned = self.doc().buffer.len_bytes().min(TOC_MAX_BYTES) as u64;
+        self.toc_scan_count = self.toc_scan_count.saturating_add(1);
+        self.toc_scan_bytes = self.toc_scan_bytes.saturating_add(scanned);
+        let key = (self.doc().serial, self.doc().buffer.version());
         let d = self.doc_mut();
         let (toc, truncated) = scan_headings_capped(&d.buffer, TOC_MAX_BYTES, TOC_MAX_ITEMS);
         d.toc = toc;
         d.toc_truncated = truncated;
+        self.toc_sync_key = key;
+        self.toc_pending_key = None;
+        self.toc_refresh_due = 0.0;
     }
 
-    /// Keep active document TOC synced on tab switches and live heading edits (O(1) buffer version check).
+    /// 普通连续输入不再每个按键都复制并扫描整段正文：
+    /// 切文档（serial 变化）立即扫；同一文档的普通编辑只记脏，停手 200ms 后扫一次（尾随防抖）。
+    /// 标题/代码围栏/撤销/切标签后仍由同一扫描函数得到正确结果；跳转前可调 ensure_toc_fresh 立即校准。
     pub fn sync_active_toc(&mut self) {
         let key = (self.doc().serial, self.doc().buffer.version());
+        if self.toc_sync_key == key {
+            self.toc_pending_key = None;
+            return;
+        }
+        if self.toc_sync_key.0 != key.0 {
+            self.refresh_toc();
+            self.sidebar.invalidate();
+            return;
+        }
+        if self.toc_pending_key != Some(key) {
+            self.toc_pending_key = Some(key);
+            self.toc_refresh_due = self.ui_now + 0.20;
+            return;
+        }
+        if self.ui_now >= self.toc_refresh_due {
+            self.refresh_toc();
+            self.sidebar.invalidate();
+        }
+    }
+
+    /// 目录消费者（跳转等）在读取 `doc.toc` 前强制校准；平时仍走 200ms 尾随防抖。
+    pub fn ensure_toc_fresh(&mut self) {
+        let key = (self.doc().serial, self.doc().buffer.version());
         if self.toc_sync_key != key {
-            self.toc_sync_key = key;
             self.refresh_toc();
             self.sidebar.invalidate();
         }
@@ -5867,6 +6470,7 @@ pub fn default_save_name(doc: &Document) -> String {
         // 视口相关的状态要跟着一起清（ST-26）：不清的话，下次拆出窗口会以为
         // 「这个视口已经补过 DWM 边」「还在等它首帧」，或者拖拽状态永远挂着一个不存在的视口。
         let ids: Vec<egui::ViewportId> = self.detached.iter().map(|w| w.id).collect();
+        for id in &ids { self.cancel_close_save_for_detached(*id); }
         for w in self.detached.drain(..) {
             // 记下"这几份是从拆窗收回来的"：关窗确认列表要给它们加标记（UI-42）
             self.merged_serials.push(w.doc.serial);
@@ -5980,9 +6584,7 @@ pub fn default_save_name(doc: &Document) -> String {
         if self.pending_focus == Some(vid) {
             self.pending_focus = None;
         }
-        if self.detached_save_wait == Some(vid) {
-            self.detached_save_wait = None;
-        }
+        self.cancel_close_save_for_detached(vid);
         if self.drag_out.map(|(v, _, _)| v == vid).unwrap_or(false) {
             self.drag_out = None;
         }
@@ -5993,13 +6595,7 @@ pub fn default_save_name(doc: &Document) -> String {
         // 真把原生窗口关掉：`detached` 里没它了，下一帧不会再 `show_viewport_immediate`
         // 画它，但窗口本身得收到 Close 才走。
         ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Close);
-        let now = ctx.input(|i| i.time);
-        let msg = if self.lang == Lang::Zh {
-            format!("已收回标签栏{}：{title}", if dirty { "（有未保存的修改）" } else { "" })
-        } else {
-            format!("Back to tabs{}: {title}", if dirty { " (unsaved changes)" } else { "" })
-        };
-        self.toasts.push(crate::ui::toast::Toast::info(msg, now));
+        let _ = (title, dirty);
         true
     }
 
@@ -6053,17 +6649,11 @@ pub fn default_save_name(doc: &Document) -> String {
         };
         self.detach_seq += 1;
         let id = egui::ViewportId::from_hash_of(("orditex-detach", self.detach_seq));
-        let title = doc.title.clone();
         // 外部开出来的窗口本来就不在标签栏里 → 收回时追加到末尾
         let origin = self.docs.len();
         self.detached.push(DetachedWin { id, doc, origin });
         // 让新窗口一出现就在前台（下一帧在 draw_detached_windows 里发）
         self.pending_focus = Some(id);
-        self.last_error = Some(if self.lang == Lang::Zh {
-            format!("已在新窗口打开：{title}")
-        } else {
-            format!("Opened in a new window: {title}")
-        });
         true
     }
 
@@ -6114,22 +6704,23 @@ pub fn default_save_name(doc: &Document) -> String {
             self.detach_tab_as_process(i);
             return None;
         }
+        let prev_active_serial = self.docs.get(self.active).map(|d| d.serial);
         let doc = self.docs.remove(i);
+        let removed_serial = doc.serial;
         self.detach_seq += 1;
         let id = egui::ViewportId::from_hash_of(("orditex-detach", self.detach_seq));
-        let title = doc.title.clone();
         self.detached.push(DetachedWin { id, doc, origin: i });
-        // 主窗口至少要留一个标签，并且别让 active 越界
+        // 主窗口至少要留一个标签，并且别让 active 越界；拆的是后台标签时保持原活动文档不变。
         if self.docs.is_empty() {
             self.docs.push(Document::untitled(self.lang));
-        }
-        self.active = i.min(self.docs.len() - 1);
-        self.last_active = usize::MAX;
-        self.last_error = Some(if self.lang == Lang::Zh {
-            format!("已在新窗口打开（同一进程）：{title}")
+            self.active = 0;
         } else {
-            format!("Opened in a new window (same process): {title}")
-        });
+            self.active = prev_active_serial
+                .filter(|s| *s != removed_serial)
+                .and_then(|s| self.docs.iter().position(|d| d.serial == s))
+                .unwrap_or_else(|| i.min(self.docs.len() - 1));
+        }
+        self.last_active = usize::MAX;
         Some(id)
     }
 
@@ -6144,7 +6735,9 @@ pub fn default_save_name(doc: &Document) -> String {
         if !self.docs[i].dirty {
             return true;
         }
+        let serial = self.docs[i].serial;
         if self.docs[i].save() {
+            self.sync_saved_doc_word_count_for(serial);
             return true;
         }
         let detail = self.docs[i].save_error.clone().unwrap_or_else(|| "未知原因".to_string());
@@ -6192,11 +6785,6 @@ pub fn default_save_name(doc: &Document) -> String {
                 .spawn();
         }
         self.remove_tabs(&[i]);
-        self.last_error = Some(if self.lang == Lang::Zh {
-            format!("已在新窗口打开：{}", target.display())
-        } else {
-            format!("Opened in a new window: {}", target.display())
-        });
     }
 
 
@@ -6898,6 +7486,24 @@ pub fn default_save_name(doc: &Document) -> String {
     }
 
     /// 当前开着的所有层，从低到高（诊断 / 回归用）。
+    /// 非错误的轻量回执：走中性 info 提示，绝不进入 `last_error`（避免画成红色错误告警）。
+    pub fn notify_info(&mut self, text: impl Into<String>) {
+        self.toasts.push(crate::ui::toast::Toast::info_deferred(text));
+    }
+
+    /// 有带主体/底栏的模态对话框在前台时，提示条需要避让（普通 info 延后，错误移到右上角）。
+    pub fn toast_modal_open(&self) -> bool {
+        self.about_open
+            || self.prefs_open
+            || self.history_open
+            || self.timeline_open
+            || self.update_check.open
+            || self.shortcuts_open
+            || self.crash_open
+            || self.clear_confirm_open
+            || (self.close_confirm.is_some() && self.pending_intent.is_none())
+    }
+
     pub fn modal_stack(&self) -> Vec<ModalLayer> {
         let mut v = Vec::new();
         let mut add = |on: bool, l: ModalLayer| {
@@ -7029,7 +7635,7 @@ pub fn default_save_name(doc: &Document) -> String {
             // 较老浮层：保留各自的开 ↔ 关快捷键（开着时再按一次收起）。
             ModalLayer::History => {
                 if ctx.input_mut(|i| i.consume_key(cmd_shift, egui::Key::H)) {
-                    self.history_toggle();
+                    self.toggle_version_history();
                 }
                 // docs/44 §4 版本历史：「恢复后可 Ctrl+Z」——这是历史层**自己的**快捷键
                 // （撤销/重做刚发生的快照恢复），由层分发器结算，不是把键漏给编辑器。
@@ -7205,7 +7811,7 @@ pub fn default_save_name(doc: &Document) -> String {
             i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::H)
         });
         if history_key && !self.palette_open {
-            self.history_toggle();
+            self.toggle_version_history();
         }
         // F-22：Ctrl+Shift+I 检查器（文档元数据）。和版本历史同一节奏：先于更宽的组合消费。
         let inspector_key = ctx.input_mut(|i| {
@@ -7555,7 +8161,16 @@ impl OrditexApp {
             crate::ui::new_project::draw_parent_confirm(ctx, self);
             let now = ctx.input(|i| i.time);
             let lang = self.lang;
-            crate::ui::toast::draw(ctx, &mut self.toasts, now, lang);
+            if self.toast_modal_open() {
+                // 模态打开期间普通 info 不抢画面也不悄悄过期；错误移到右上角，不压模态底栏。
+                let dt = ctx.input(|i| i.stable_dt).max(1.0 / 60.0) as f64;
+                for t in self.toasts.iter_mut().filter(|t| !t.error) {
+                    t.until += dt;
+                }
+                crate::ui::toast::draw_errors_top_right(ctx, &mut self.toasts, now, lang);
+            } else {
+                crate::ui::toast::draw(ctx, &mut self.toasts, now, lang);
+            }
         }
             });
         if overlays && self.palette_open {
@@ -7628,7 +8243,7 @@ impl OrditexApp {
             if k >= self.detached.len() {
                 break;
             }
-            let title = format!("{} — Orditex", self.detached[k].doc.title);
+            let title = self.window_title_for(&self.detached[k].doc);
             let (want_w, want_h) = match self.detached_geom {
                 Some([_, _, w, h]) => (w.max(420.0), h.max(300.0)),
                 None => (820.0, 560.0),
@@ -7777,13 +8392,20 @@ impl OrditexApp {
     /// 按 **id** 找，不按下标：一次可能关多个，下标在删除过程中会漂（ST-15）。
     pub fn close_detached_windows(&mut self, ctx: &egui::Context, ids: &[egui::ViewportId]) {
         let now = ctx.input(|i| i.time);
+        let mut closed_any = false;
         for vid in ids {
             let Some(pos) = self.detached.iter().position(|w| w.id == *vid) else {
                 continue;
             };
+            // 关闭窗口（含用户明确不保存）必须收尾本次会话 WAL；失败就保留这个窗口与记录。
+            if let Err(e) = self.detached[pos].doc.io.discard_wal_session() {
+                self.last_error = Some(format!("窗口没有关闭：{e}"));
+                continue;
+            }
             // **不合并回标签栏**（UI-27）：用户关掉一个窗口，就是关掉那个窗口。
             // 以前这里把文档 push 回 docs，等于「关不掉」—— 窗口没了，标签栏里又冒出来一个。
             let _dropped = self.detached.remove(pos);
+            closed_any = true;
             self.polished_children.retain(|v| v != vid);
             self.child_hwnd.retain(|(v, _)| v != vid);
             self.child_boot.retain(|(v, _)| v != vid);
@@ -7793,17 +8415,14 @@ impl OrditexApp {
             if self.pending_focus == Some(*vid) {
                 self.pending_focus = None;
             }
-            if self.detached_save_wait == Some(*vid) {
-                self.detached_save_wait = None;
-            }
+            self.cancel_close_save_for_detached(*vid);
             // 真把原生窗口关掉（关确认那一路先发了 CancelClose，这里补一刀）
             ctx.send_viewport_cmd_to(*vid, egui::ViewportCommand::Close);
-            let msg = if self.lang == Lang::Zh {
-                "窗口已关闭".to_string()
-            } else {
-                "Window closed".to_string()
-            };
-            self.toasts.push(crate::ui::toast::Toast::info(msg, now));
+            let _ = now;
+        }
+        if closed_any && self.project.is_some() && self.hot_exit && !self.clear_writes_disabled {
+            // 拆窗草稿也在会话里；关掉或放弃后必须重写会话，不能留给下次启动复活。
+            self.save_session();
         }
     }
 
@@ -7838,20 +8457,19 @@ impl OrditexApp {
     ///
     /// 保存失败 / 用户取消另存为 → **窗口留着**，绝不静默丢内容。
     pub fn save_then_close_detached(&mut self, ctx: &egui::Context, vid: egui::ViewportId) {
-        let Some(k) = self.detached.iter().position(|w| w.id == vid) else {
-            return;
-        };
+        let Some(k) = self.detached.iter().position(|w| w.id == vid) else { return; };
         if self.detached[k].doc.path.is_none() {
-            // 没落过盘：先让用户选位置。结果回来时由 `detached_save_wait` 那条路收尾。
-            self.detached_save_wait = Some(vid);
+            let serial = self.detached[k].doc.serial;
             let name = Self::default_save_name(&self.detached[k].doc);
-            crate::dialog::spawn_save_as(ctx.clone(), Some(name));
+            let _ = self.request_save_as(serial, SaveRequestPurpose::CloseDetached(vid), name);
             return;
         }
+        let serial = self.detached[k].doc.serial;
         if self.detached[k].doc.save() {
+            // 拆窗已有路径直接保存后马上关窗；在移除对象前用稳定 serial 同步清单字数。
+            self.sync_saved_doc_word_count_for(serial);
             self.close_detached_windows(ctx, &[vid]);
         } else {
-            self.detached_save_wait = None;
             self.last_error = Some(if self.lang == Lang::Zh {
                 "保存失败，窗口没有关".to_string()
             } else {
@@ -7860,29 +8478,13 @@ impl OrditexApp {
         }
     }
 
-    /// 把拆出去窗口里的文档另存到 `path`（`save_as_to` 的拆窗版：不碰主窗口的 active 文档）。
+    /// 把拆出去窗口里的文档另存到 `path`：与主窗共用完整换绑逻辑，只作用于该视口的文档。
     pub fn save_detached_to(&mut self, vid: egui::ViewportId, path: std::path::PathBuf) -> bool {
-        let Some(k) = self.detached.iter().position(|w| w.id == vid) else {
+        let Some(serial) = self.detached.iter().find(|w| w.id == vid).map(|w| w.doc.serial) else {
+            self.last_error = Some("保存目标窗口已关闭，未保存".to_string());
             return false;
         };
-        let doc = &mut self.detached[k].doc;
-        match doc.buffer.save_to(&path) {
-            Ok(_) => {
-                doc.title = path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| doc.title.clone());
-                doc.path = Some(path.clone());
-                doc.dirty = false;
-                doc.conflict = false;
-                doc.io.refresh_stamp(&path);
-                true
-            }
-            Err(e) => {
-                self.last_error = Some(e.to_string());
-                false
-            }
-        }
+        self.save_serial_as(serial, path)
     }
 
     /// 给这个拆出去的视口补 DWM 圆角，返回是否补上了。
@@ -8303,10 +8905,9 @@ impl OrditexApp {
         // 塞成标签的话，人双击完看到的是原来那个文档，"文件没打开"的错觉；而且同进程
         // 多视口已经很便宜（第二个窗口 +6 MB），没必要省这一下。
         // `ORDITEX_OPEN_AS_TAB=1` 可以退回"当标签打开"的老行为。
-        for path in crate::ipc::pump() {
-            // 外部请求打开：由 open_any 统一按模式隔离路由。
-            self.open_any(path);
-        }
+        // S01：已有实例转发的每个路径先分类：有效工程根走安全工程打开、有效文件照旧、目录/元数据/不可读只报错不造稿。
+        let forwarded = crate::ipc::pump();
+        self.handle_forwarded_paths(forwarded);
         self.refresh_spell();
         self.handle_resize(ctx);
         // 显式允许 IME：只靠 output.ime 的副作用在 winit 上不可靠
@@ -8328,7 +8929,7 @@ impl OrditexApp {
             let due = self.config.autosave_secs as f64;
             if now - self.last_autosave >= due {
                 self.last_autosave = now;
-                if self.doc().dirty && self.doc().path.is_some() && !self.doc().readonly {
+                if self.doc().dirty && self.doc().path.is_some() && !self.doc().readonly && !self.doc().write_conflict {
                     let ok = self.doc_mut().save();
                     if !ok {
                         if let Some(e) = self.doc().save_error.clone() {
@@ -8341,15 +8942,8 @@ impl OrditexApp {
 
         // 大段编辑（>64KiB）：WAL 明确不收（`FullFlushRequired`），必须当场整篇落盘，
         // 否则这段内容在崩溃前没有任何保护（ST-08：以前连标记都被丢掉）。
-        if self.doc().io.flush_required && self.doc().path.is_some() && !self.doc().readonly {
-            self.doc_mut().io.flush_required = false;
-            let ok = self.doc_mut().save();
-            if !ok {
-                if let Some(e) = self.doc().save_error.clone() {
-                    self.last_error = Some(format!("大段编辑落盘失败：{e}"));
-                }
-            } else { self.sync_saved_doc_word_count(); }
-        }
+        // 主窗后台/拆窗也属于该保护承诺；按稳定 serial 遍历并逐文档报错。
+        self.flush_large_edits_all_docs();
         // 打字停下来 250ms：把 WAL 补一次 fsync（DS-13）。
         // 否则「断电最多丢 200ms」只在**持续打字**时成立，停手后的最后一条可能无限期不落盘。
         self.doc_mut().io.idle_sync();
@@ -8379,77 +8973,41 @@ impl OrditexApp {
             }
             self.doc_mut().save_error = None;
         }
-        // ---- 原生对话框：全部在后台线程弹，这里只取结果（不然 UI 线程会被冻住）----
+        // 普通原生对话框照旧；SaveAs 必须由带文档身份的请求启动，不能再默认落到返回时的 active。
         if let Some(kind) = self.pending_dialog.take() {
-            if kind == crate::dialog::Kind::SaveAs && !crate::dialog::busy() {
-                // 直接塞 pending_dialog 的路径（菜单另存为/冲突三选）也应有正确起始目录。
-                // 已经 busy 时 spawn 会忽略，不动静态目录以免覆盖后台那次。
-                if self.awaiting_save.is_none() && self.detached_save_wait.is_none() {
-                    self.arm_save_as();
+            if kind == crate::dialog::Kind::SaveAs {
+                if self.pending_save.is_none() && self.inflight_save.is_none() && !crate::dialog::busy() {
+                    let serial = self.doc().serial;
+                    let name = Self::default_save_name(self.doc());
+                    let _ = self.request_save_as(serial, SaveRequestPurpose::Ordinary, name);
                 }
+            } else {
+                crate::dialog::spawn(kind, ctx.clone());
             }
-            crate::dialog::spawn(kind, ctx.clone());
         }
-        if let Some((kind, picked)) = crate::dialog::poll() {
-            // 拆窗「保存后关闭」时用户取消了另存为：窗口留着，别把内容悄悄丢掉
-            if picked.is_none()
-                && kind == crate::dialog::Kind::SaveAs
-                && self.detached_save_wait.take().is_some()
-            {
-                self.last_error = Some(if self.lang == Lang::Zh {
-                    "没有选择保存位置，窗口没关".into()
-                } else {
-                    "No save location chosen; window kept open".to_string()
-                });
-            }
-            if picked.is_none()
-                && kind == crate::dialog::Kind::SaveAs
-                && self.awaiting_save.take().is_some()
-            {
-                // 用户取消了「另存为」：放弃这次关闭，别把内容悄悄丢掉
-                self.pending_intent = None;
-                self.save_queue.clear();
-                self.close_victims.clear();
-                self.last_error = Some(if self.lang == Lang::Zh {
-                    "没有选择保存位置，已取消关闭".into()
-                } else {
-                    "No save location chosen; close cancelled".to_string()
-                });
-            }
-            if let Some(path) = picked {
-                match kind {
+        self.start_pending_save(ctx);
+        if let Some(res) = crate::dialog::poll_ticket() {
+            if res.kind == crate::dialog::Kind::SaveAs {
+                let mine = self.inflight_save.as_ref().map(|x| x.ticket) == Some(res.ticket);
+                if mine {
+                    let inf = self.inflight_save.take().unwrap();
+                    self.handle_save_as_result(inf.request, res.picked, ctx);
+                }
+                // 过期/迟到的保存结果只丢弃：绝不能改写成对当前 active 的保存。
+            } else if let Some(path) = res.picked {
+                match res.kind {
                     crate::dialog::Kind::OpenFile => self.open_any(path),
                     crate::dialog::Kind::OpenFolder => self.open_folder_path(&path),
                     crate::dialog::Kind::ImportDocx => self.import_docx_at(&path),
-                    crate::dialog::Kind::InsertImage => {
-                        self.insert_image_file(&path);
-                    }
-                    crate::dialog::Kind::ReselectImage { line, old_src } => {
-                        self.reselect_image_at(line, &old_src, &path);
-                    }
-                    crate::dialog::Kind::SaveAs => {
-                        // 拆窗「保存后关闭」：另存为的结果落到**那个子窗口的文档**上，
-                        // 不能落到主窗口当前标签（UI-27）。
-                        if let Some(vid) = self.detached_save_wait.take() {
-                            if self.save_detached_to(vid, path) {
-                                self.close_detached_windows(ctx, &[vid]);
-                            }
-                        } else {
-                            self.save_as_to(path)
-                        }
-                    }
+                    crate::dialog::Kind::InsertImage => { self.insert_image_file(&path); }
+                    crate::dialog::Kind::ReselectImage { line, old_src } => { self.reselect_image_at(line, &old_src, &path); }
+                    crate::dialog::Kind::SaveAs => {}
                     crate::dialog::Kind::SaveProjectFolder => self.save_into_project(&path),
                     crate::dialog::Kind::NewProjectParent { .. } => self.begin_new_project_in_parent(&path),
                     crate::dialog::Kind::OpenProjectFolder { .. } => { self.open_existing_project_at(&path); }
-                    crate::dialog::Kind::ExportWord => {
-                        self.export_to(orditex_convert::Target::Docx, &path)
-                    }
-                    crate::dialog::Kind::ExportHtml => {
-                        self.export_to(orditex_convert::Target::Html, &path)
-                    }
-                    crate::dialog::Kind::ExportPlain => {
-                        self.export_to(orditex_convert::Target::Plain, &path)
-                    }
+                    crate::dialog::Kind::ExportWord => self.export_to(orditex_convert::Target::Docx, &path),
+                    crate::dialog::Kind::ExportHtml => self.export_to(orditex_convert::Target::Html, &path),
+                    crate::dialog::Kind::ExportPlain => self.export_to(orditex_convert::Target::Plain, &path),
                 }
             }
         }
@@ -8586,24 +9144,34 @@ impl OrditexApp {
                         let r = self.doc_mut().io.force_save(&path, &text);
                         match r {
                             Ok(_) => {
+                                let h = orditex_store::fnv1a64(text.as_bytes());
                                 self.doc_mut().dirty = false;
+                                self.doc_mut().disk_hash = h;
+                                self.doc_mut().disk_text_hash = Some(h);
                                 self.doc_mut().conflict = false;
+                                self.doc_mut().write_conflict = false;
                                 self.doc_mut().save_error = None;
                             }
                             Err(e) => {
+                                // 用户已明确选择覆盖，但写失败：dirty 保留，且保护 latch 必须留着；
+                                // force_save 自己已恢复原磁盘戳，之后不能无确认重试覆盖。
                                 self.doc_mut().conflict = false;
-                                self.doc_mut().save_error = Some(format!("{e}"));
+                                self.doc_mut().save_error = Some(format!("覆盖保存失败，磁盘原版本保留：{e}"));
                             }
                         }
                     }
                 }
                 Some(2) => {
+                    // 只收掉窗口；另存成功前 write_conflict 仍锁住自动/普通写入，取消也不会丢保护。
                     self.doc_mut().conflict = false;
-                    crate::dialog::spawn(crate::dialog::Kind::SaveAs, ctx.clone());
+                    let serial = self.doc().serial;
+                    let name = Self::default_save_name(self.doc());
+                    let _ = self.request_save_as(serial, SaveRequestPurpose::Ordinary, name);
                 }
                 Some(3) => {
+                    // 「放弃本次保存」不是同意覆盖：保留草稿与 dirty，write_conflict 继续阻止后台落盘。
                     self.doc_mut().conflict = false;
-                    self.doc_mut().save_error = Some("已放弃保存（磁盘上的版本保留）".into());
+                    self.doc_mut().save_error = Some("已放弃本次保存（磁盘上的版本保留，草稿仍在）".into());
                 }
                 _ => {}
             }
@@ -8617,13 +9185,7 @@ impl OrditexApp {
         crate::ui::update_check::draw(ctx, self);
         // 窗口标题跟着当前文档走，便于多窗口时在任务栏区分
         {
-            let want = {
-                let d = self.doc();
-                match d.path.as_ref().and_then(|p| p.file_name()) {
-                    Some(n) => format!("{} — Orditex", n.to_string_lossy()),
-                    None => "Orditex".to_string(),
-                }
-            };
+            let want = self.window_title_for(self.doc());
             if want != self.title_cache {
                 self.title_cache = want.clone();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(want));
@@ -8651,6 +9213,9 @@ impl OrditexApp {
             if self.project.is_some() && self.hot_exit && !self.clear_writes_disabled { self.save_session(); }
             if self.close_approved_for_quit {
                 self.close_approved_for_quit = false; // 一次性令牌交还 eframe 真正关闭；后续若仍存活必须重新获准
+                if !self.settle_clean_docs_for_quit() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
             } else if self.close_confirm.is_some() || self.pending_intent.is_some() || self.awaiting_save.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else {
@@ -8666,6 +9231,9 @@ impl OrditexApp {
                         self.close_victims = dirty;
                         self.close_confirm = Some(CloseIntent::Quit);
                     }
+                } else if !self.settle_clean_docs_for_quit() {
+                    // 没有脏稿但净零 WAL 收尾失败：停下并保留记录，不能静默退出。
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
             }
         }
@@ -8756,8 +9324,6 @@ impl OrditexApp {
         self.key_frame_end();
     }
 }
-
-
 
 
 

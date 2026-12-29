@@ -458,7 +458,10 @@ pub fn refresh_sidebar_from_disk(app: &mut OrditexApp) {
     let protected: Vec<String> = app.docs.iter().filter(|d| d.dirty).filter_map(|d| d.path.as_ref().and_then(|p| OrditexApp::rel_in_project(project.root(), p))).collect();
     let added = !project.report().added.is_empty();
     let removed = project.forget_missing_folders_except(&protected);
-    if removed > 0 || added {
+    // 明确刷新是同步点：rescan 为保留用户元数据不会重算既有节点字数；这里只对磁盘现值重算元数据，
+    // 不读入/覆盖未保存缓冲、不建快照、不逐帧扫描。缺失/超过计字上限的文件保留旧值。
+    let words_changed = project.refresh_word_counts();
+    if removed > 0 || added || words_changed > 0 {
         if let Err(e) = project.save_if_dirty() { app.last_error = Some(format!("清单落盘失败：{e}")); }
     }
     app.sidebar.invalidate();

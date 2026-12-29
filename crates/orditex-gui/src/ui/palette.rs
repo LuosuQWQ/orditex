@@ -129,7 +129,6 @@ fn items() -> Vec<Item> {
         Item { id: "edit.tidy_typography", zh: "整理中文排版", en: "Tidy typography", action: Action::TidyTypography },
         Item { id: "edit.insert_image", zh: "插入图片…", en: "Insert image…", action: Action::InsertImage },
         Item { id: "view.history", zh: "版本历史", en: "Version history", action: Action::ShowHistory },
-        Item { id: "view.timeline", zh: "快照时间轴", en: "Snapshot timeline", action: Action::ShowTimeline },
         Item { id: "edit.create_snapshot", zh: "为当前文件建立快照", en: "Create snapshot for this file", action: Action::CreateSnapshot },
             Item { id: "edit.project_replace", zh: "项目内替换", en: "Replace in project", action: Action::ShowReplace },
         Item { id: "view.stats", zh: "写作统计", en: "Writing stats", action: Action::ShowStats },
@@ -350,8 +349,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
             Action::ToggleFocus => app.toggle_focus_mode(),
             Action::TidyTypography => app.tidy_typography(),
             Action::InsertImage => app.pending_dialog = Some(crate::dialog::Kind::InsertImage),
-            Action::ShowHistory => app.history_open_panel(),
-        Action::ShowTimeline => { if app.project.is_some() { app.timeline_open = true; } else { app.last_error = Some(if app.lang == crate::i18n::Lang::Zh { "快照时间轴只在工程模式可用。".into() } else { "Snapshot timeline is available in project mode only.".into() }); } }
+            Action::ShowHistory | Action::ShowTimeline => app.open_version_history(),
         Action::CreateSnapshot => app.timeline_create_major(ctx),
             Action::ShowTrash => app.open_trash(),
             Action::ShowInspector => app.inspector_open_panel(),
@@ -374,7 +372,6 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
         app.palette_index = 0;
     }
 }
-
 
 
 

@@ -2,6 +2,7 @@
 name = "orditex-index"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "索引与搜索：增量索引 / 全文搜索 / 搜索面板数据源"
 
 [dependencies]

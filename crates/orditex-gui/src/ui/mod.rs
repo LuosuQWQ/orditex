@@ -34,4 +34,13 @@ pub mod trash;
 pub mod timeline;
 pub mod welcome;
 
+/// 历史占用大小的简短可读格式（小于 1 MB 用 KB，其余用 MB）。
+pub fn format_kb_or_mb(bytes: u64) -> String {
+    if bytes < 1024 * 1024 {
+        format!("{:.0} KB", (bytes as f64 / 1024.0).max(if bytes > 0 { 1.0 } else { 0.0 }))
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    }
+}
+
 

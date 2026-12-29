@@ -106,7 +106,16 @@ pub fn stat(id: CommandId, args: &Args) -> Res<Outcome> {
     let md = std::fs::metadata(&d.abs)?;
     let modified = md.modified().ok().map(orditex_store::rfc3339);
     let snapshots = SnapshotStore::new(&s.root).list(&d.rel).map(|v| v.len()).unwrap_or(0);
-    let locked = LockManager::new(&s.root).is_held(&d.rel).unwrap_or(false);
+    // Pure standalone files are locked by the GUI in the per-file appdata state root;
+    // project files keep their project-root lock. Read-only query: never creates state dirs.
+    let project_has_manifest = s.root.join(".orditex").join("project.json").is_file();
+    let locked = if project_has_manifest {
+        LockManager::new(&s.root).is_held(&d.rel).unwrap_or(false)
+    } else {
+        let key = d.abs.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| d.rel.clone());
+        let state_root = orditex_store::standalone::state_root_for(&d.abs);
+        LockManager::new(&state_root).is_held(&key).unwrap_or(false)
+    };
     let data = json!({
         "path": d.label(),
         "rel": d.rel,
@@ -242,7 +251,8 @@ pub fn save(id: CommandId, args: &Args) -> Res<Outcome> {
             .human(format!("{}  无待落盘改动\n", d.label())));
     }
     let base = s.read_for_write(&d)?;
-    let replay = wal.replay(&d.rel, &base)?;
+    // 生产恢复同样要求 .base 基准；旧版缺基准 WAL 不再自动重放。
+    let replay = wal.replay_checked(&d.rel, &base)?;
     let report = s.apply(&d, &replay.text, Some("wal-replay"))?;
     let skipped: Vec<u64> = replay.skipped.iter().map(|r| r.seq).collect();
     if skipped.is_empty() {

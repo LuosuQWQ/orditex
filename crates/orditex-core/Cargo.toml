@@ -2,6 +2,7 @@
 name = "orditex-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "orditex 契约层：缓冲区接口 / 文档模型 / 命令表 / 磁盘格式 / 错误码"
 
 [dependencies]

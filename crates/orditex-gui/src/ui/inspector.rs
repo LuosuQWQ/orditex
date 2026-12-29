@@ -645,7 +645,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                     match &gate {
                         HistoryGate::Ready { doc: rel, .. } => {
                             // 文档名牌：标题（最大的字）+ 相对路径 + 一行小统计
-                            let (doc_title, words, chars, modified, lock_msg) = {
+                            let (doc_title, words, chars, doc_len_bytes, modified, lock_msg) = {
                                 let doc = app.doc();
                                 let modified = doc
                                     .path
@@ -658,6 +658,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                                     doc.title.clone(),
                                     doc.word_count(),
                                     doc.buffer.len_chars(),
+                                    doc.buffer.len_bytes(),
                                     modified,
                                     app.inspector_lock_message(rel, zh),
                                 )
@@ -669,7 +670,9 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                stat(ui, if zh { "字数" } else { "Words" }, &words.to_string());
+                                // 超过 2MiB 的正文为了性能不逐字统计：显示未知，不能把"未计算"伪装成 0 字。
+                                let words_text = if words == 0 && doc_len_bytes > (2 << 20) { "—".to_string() } else { words.to_string() };
+                                stat(ui, if zh { "字数" } else { "Words" }, &words_text);
                                 ui.add_space(8.0);
                                 stat(ui, if zh { "字符" } else { "Characters" }, &chars.to_string());
                                 ui.add_space(8.0);

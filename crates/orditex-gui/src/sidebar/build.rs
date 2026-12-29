@@ -230,12 +230,12 @@ pub fn stamp(app: &OrditexApp) -> u64 {
 /// 没建好就先画上一版行，下一帧再来取。
 ///
 /// 返回 `None` = 还在建，调用方保留旧行。
-pub fn rows_async(app: &mut OrditexApp) -> Option<Vec<Row>> {
+pub fn rows_async(app: &mut OrditexApp, ctx: &egui::Context) -> Option<Vec<Row>> {
     match app.sidebar.mode() {
         // Binder / Toc 只是内存里的列表，同步建（几十行，不值得起线程）
         Mode::Binder => Some(binder_rows(app)),
         Mode::Toc => Some(toc_rows(app)),
-        Mode::Files => file_rows_async(app),
+        Mode::Files => file_rows_async(app, ctx),
     }
 }
 
@@ -251,33 +251,38 @@ fn browse_root(app: &mut OrditexApp) -> PathBuf {
     r
 }
 
-fn file_rows_async(app: &mut OrditexApp) -> Option<Vec<Row>> {
-    use std::sync::mpsc::RecvTimeoutError;
+fn file_rows_async(app: &mut OrditexApp, ctx: &egui::Context) -> Option<Vec<Row>> {
+    use std::sync::mpsc::TryRecvError;
     let root = browse_root(app);
     let expanded = app.sidebar.expanded.clone();
     let want = stamp(app);
 
-    // 已在建：等 20ms；小目录这一步就够建完，用户体验和同步没差别。
-    //
-    // 接收端挂在 `SidebarState` 上，不是进程级 static：一个进程里可以有多个 app
-    // （无头用例并行跑就是），共用一个槽位时后动帧的那个会把前一个的扫描结果顶掉，
-    // 于是 `rows` 迟迟不出现（ui51 的删除用例偶发红，2026-12-15 抓到）。
+    // 已有同目标扫描：只非阻塞取一次；结果未到就交给后台线程的完成重绘唤醒。
+    // 不再每帧 recv_timeout(20ms)：慢目录时 UI 线程不会连续被卡 20ms。
     if let Some((s, rx)) = app.sidebar.pending_rows.take() {
         if s == want {
-            match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            match rx.try_recv() {
                 Ok(rows) => return Some(rows),
-                Err(RecvTimeoutError::Timeout) => {
+                Err(TryRecvError::Empty) => {
                     app.sidebar.pending_rows = Some((s, rx));
                     return None;
                 }
-                Err(RecvTimeoutError::Disconnected) => {} // 线程挂了：下一帧重来
+                Err(TryRecvError::Disconnected) => {} // 线程挂了：重新派发
             }
         }
-        // 戳变了：旧扫描作废（rx 在这里 drop，线程发送时发现断开会自己结束）
+        // 戳变了（切根/换模式/展开变化）：旧扫描结果作废，rx 在这里 drop，线程发送失败自然结束。
+    }
+
+    // 根/模式变了且旧行属于旧目标：先清掉旧行，避免加载新目录期间对旧根的行做文件操作。
+    if want != app.sidebar.rows_stamp {
+        app.sidebar.rows.clear();
+        app.sidebar.row_hits.clear();
+        app.sidebar.tail_hits.clear();
     }
 
     let (tx, rx) = std::sync::mpsc::channel();
     let (root2, exp2) = (root.clone(), expanded.clone());
+    let ctx2 = ctx.clone();
     std::thread::spawn(move || {
         let mut out = Vec::new();
         let mut seen = 0usize;
@@ -289,16 +294,11 @@ fn file_rows_async(app: &mut OrditexApp) -> Option<Vec<Row>> {
             if r.kind == RowKind::Folder { r.has_children = false; r.expanded = false; }
         }
         let _ = tx.send(out);
+        // 完成即唤醒 UI；不轮询、不忙等。结果由下一帧 rows_async 的 try_recv 取走。
+        ctx2.request_repaint();
     });
-    // 再等 20ms：小目录（测试夹具、普通工程）这一帧就能拿到
-    match rx.recv_timeout(std::time::Duration::from_millis(20)) {
-        Ok(rows) => Some(rows),
-        Err(RecvTimeoutError::Timeout) => {
-            app.sidebar.pending_rows = Some((want, rx));
-            None
-        }
-        Err(RecvTimeoutError::Disconnected) => None,
-    }
+    app.sidebar.pending_rows = Some((want, rx));
+    None
 }
 
 /// 文件目录树：从当前文档所在目录或工程根扫起

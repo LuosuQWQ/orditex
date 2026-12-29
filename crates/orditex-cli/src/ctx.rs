@@ -398,8 +398,13 @@ impl Session {
     /// 落盘：工程内走 `Project::save_doc`（保持编码/BOM/换行），工程外走 `atomic`。
     pub fn write_text(&self, doc: &Doc, text: &str) -> Res<()> {
         if doc.in_root {
-            let project = Project::open(&self.root)?;
-            project.save_doc(&doc.rel, text)?;
+            let mut project = Project::open(&self.root)?;
+            let saved = project.save_doc(&doc.rel, text)?;
+            // CLI 是另一个真实保存入口：正文落盘后同步 manifest 字数，避免侧栏/统计读到旧缓存。
+            let words = orditex_store::count_words(&saved.text);
+            if project.set_word_count(&doc.rel, words) {
+                project.save_if_dirty()?;
+            }
             return Ok(());
         }
         let (enc, bom, nl) = if doc.abs.is_file() {

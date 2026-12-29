@@ -28,17 +28,17 @@ const HITS_ID: &str = "f43_appearance_hits";
 
 /// 设置窗外壳的最大宽度（A2 外壳与外观页共用口径）。
 pub const MAX_W: f32 = 820.0;
-const TRAY_PAD: f32 = 12.0;
-const GRID_GAP: f32 = 12.0;
-const CARD_H: f32 = 88.0;
+const TRAY_PAD: f32 = 10.0;
+const GRID_GAP: f32 = 10.0;
+const CARD_H: f32 = 80.0;
 const SHEET_INSET: f32 = 4.0;
-const CARD_PAD: f32 = 12.0;
+const CARD_PAD: f32 = 10.0;
 pub const PREVIEW_W: f32 = 232.0;
 const PREVIEW_H: f32 = 284.0;
 const PREVIEW_INSET: f32 = 8.0;
 const CELL_H: f32 = 36.0;
 const CELL_COL_GAP: f32 = 16.0;
-const CELL_ROW_GAP: f32 = 12.0;
+const CELL_ROW_GAP: f32 = 8.0;
 const SWATCH: f32 = 28.0;
 const HEX_W: f32 = 96.0;
 const HEX_H: f32 = 30.0;
@@ -404,13 +404,13 @@ fn paint_card_sheet(p: &egui::Painter, sheet: Rect, name: &str, pal: &Pal, zh: b
     draw_elided(p, name, name_font, ink, inner.min, name_max);
     let _ = dim;
     // 底部一行：左小窗（104×28），右四色托盘（86×26）；中间不再有描述文字。
-    let bottom_y = inner.bottom() - 28.0;
-    let sample = Rect::from_min_size(Pos2::new(inner.left(), bottom_y), Vec2::new(104.0, 28.0));
+    let bottom_y = inner.bottom() - 26.0;
+    let sample = Rect::from_min_size(Pos2::new(inner.left(), bottom_y), Vec2::new(96.0, 26.0));
     p.rect_filled(sample, egui::Rounding::same(theme::RADIUS_SMALL), pal.sidebar);
     let page = Rect::from_min_max(Pos2::new(sample.left() + 12.0, sample.top()), sample.max);
     p.rect_filled(page, egui::Rounding::same(theme::RADIUS_SMALL), paper);
     let body = if zh { "正文" } else { "Body" };
-    let g = p.layout_no_wrap(body.to_string(), font_prop(10.5), ink);
+    let g = p.layout_no_wrap(body.to_string(), font_prop(10.0), ink);
     let tx = page.left() + 5.0;
     let ty = page.center().y - g.size().y * 0.5;
     p.galley(Pos2::new(tx, ty), g.clone(), ink);
@@ -420,7 +420,7 @@ fn paint_card_sheet(p: &egui::Painter, sheet: Rect, name: &str, pal: &Pal, zh: b
         pal.caret,
     );
 
-    let chips_tray = Rect::from_min_size(Pos2::new(inner.right() - 86.0, bottom_y + 1.0), Vec2::new(86.0, 26.0));
+    let chips_tray = Rect::from_min_size(Pos2::new(inner.right() - 86.0, bottom_y + 1.0), Vec2::new(86.0, 24.0));
     p.rect_filled(chips_tray, egui::Rounding::same(theme::RADIUS_SMALL), pal.surface_2);
     let colors = [pal.paper, pal.ink, pal.accent, pal.danger];
     for (i, c) in colors.iter().enumerate() {
@@ -469,10 +469,14 @@ fn paint_tray(ui: &egui::Ui, tray: Rect, mode: Mode, zh: bool, hits: &mut Appear
         let del_rect = Rect::from_center_size(Pos2::new(sheet.right() - CARD_PAD - 8.0, sheet.top() + CARD_PAD + 9.0), Vec2::splat(20.0));
         let del_name = if zh { format!("删除预设：{name}") } else { format!("Delete preset: {name}") };
         let dresp = a11y::interact_with(ui, del_rect, Id::new(("f43_appearance_delete_preset", id.as_str())), Sense::click(), Role::Button, del_name.as_str(), |_| {});
-        if dresp.hovered() || dresp.has_focus() { p.rect_filled(del_rect, egui::Rounding::same(theme::RADIUS_SMALL), pal.hover); }
-        if dresp.has_focus() { p.rect_stroke(del_rect, egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.0_f32, pal.accent)); }
-        let xcol = if dresp.hovered() || dresp.has_focus() { pal.ink } else { pal.ink_dim };
-        kit::paint_close_x(&p, del_rect.center(), 3.6, egui::Stroke::new(1.35_f32, xcol));
+        // 静止时不画常显 ×，避免一排叉号噪声与误触；悬停/键盘聚焦或选中卡片聚焦时显示（热区始终在）。
+        let show_del = dresp.hovered() || dresp.has_focus() || resp.has_focus();
+        if show_del {
+            if dresp.hovered() || dresp.has_focus() { p.rect_filled(del_rect, egui::Rounding::same(theme::RADIUS_SMALL), pal.hover); }
+            if dresp.has_focus() { p.rect_stroke(del_rect, egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.0_f32, pal.accent)); }
+            let xcol = if dresp.hovered() || dresp.has_focus() { pal.ink } else { pal.ink_dim };
+            kit::paint_close_x(&p, del_rect.center(), 3.6, egui::Stroke::new(1.35_f32, xcol));
+        }
         hits.delete_presets.push((id.clone(), del_rect));
         if dresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         if dresp.clicked() || dresp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
@@ -732,7 +736,7 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut OrditexApp, ctx: &egui::Context, z
         }
         mx += cw + 8.0;
     }
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 
     // ---------------- 主区：纸样盘（左/上） + 实时小样张（右/下） ----------------
     let eval0 = evaluate_draft(&draft.hex, mode_now, draft.last_good);
@@ -779,17 +783,14 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut OrditexApp, ctx: &egui::Context, z
     }
 
     // ---------------- 自定四色（装帧台） ----------------
-    ui.add_space(24.0);
+    ui.add_space(14.0);
     let custom_active = theme::preset_id() == "custom";
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(if zh { "自定四色" } else { "Custom colors" }).size(13.5).color(theme::ink()));
-        if custom_active {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(if zh { "● 使用中" } else { "● In use" }).size(11.5).color(theme::accent()));
-            });
-        }
-    });
-    ui.add_space(10.0);
+    let (ch_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 20.0), egui::Sense::hover());
+    p.text(Pos2::new(ch_rect.left(), ch_rect.center().y), Align2::LEFT_CENTER, if zh { "自定四色" } else { "Custom colors" }, font_prop(13.5), theme::ink());
+    if custom_active {
+        p.text(Pos2::new(ch_rect.right(), ch_rect.center().y), Align2::RIGHT_CENTER, if zh { "● 使用中" } else { "● In use" }, font_prop(11.5), theme::accent());
+    }
+    ui.add_space(6.0);
 
     let cols = if inner_w >= 560.0 { 2usize } else { 1usize };
     let cell_w = ((inner_w - CELL_COL_GAP * (cols as f32 - 1.0)) / cols as f32).max(120.0);
@@ -831,6 +832,7 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut OrditexApp, ctx: &egui::Context, z
             _ => {}
         }
         p.rect_filled(swatch, egui::Rounding::same(theme::RADIUS_SMALL), color);
+        p.rect_stroke(swatch, egui::Rounding::same(theme::RADIUS_SMALL), egui::Stroke::new(1.0_f32, theme::line_soft()));
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -883,8 +885,8 @@ pub fn draw_page(ui: &mut egui::Ui, app: &mut OrditexApp, ctx: &egui::Context, z
     }
 
     // ---------------- 应用 / 保存为预设 + 内联命名表单 ----------------
-    ui.add_space(12.0);
-    let (_, apply_row) = ui.allocate_space(Vec2::new(inner_w, 30.0));
+    ui.add_space(8.0);
+    let (_, apply_row) = ui.allocate_space(Vec2::new(inner_w, 28.0));
     let apply_label = if zh { "应用" } else { "Apply" };
     let apply_font = font_prop(12.5);
     let atw = p.layout_no_wrap(apply_label.to_string(), apply_font.clone(), theme::paper()).size().x;

@@ -609,6 +609,31 @@ impl Project {
         true
     }
 
+    /// 从磁盘重算并刷新所有已登记正文节点的字数缓存（显式刷新/重开工程时用，不在逐帧路径调用）。
+    ///
+    /// 只改元数据、不写正文、不建快照；缺失文件与超过计字上限的文件保留原值，表示未知而非零。
+    /// 返回字数实际发生变化的节点数；调用方按需 `save_if_dirty()` 落盘清单。
+    pub fn refresh_word_counts(&mut self) -> usize {
+        let mut all = HashMap::new();
+        flatten(&self.manifest.roots, &mut all);
+        let mut paths: Vec<String> = all.values()
+            .filter(|n| n.kind == NodeKind::Doc)
+            .map(|n| n.path.clone())
+            .collect();
+        paths.sort();
+        let mut changed = 0usize;
+        for rel in paths {
+            let Ok(abs) = self.doc_path(&rel) else { continue };
+            let Ok(md) = std::fs::metadata(&abs) else { continue };
+            if !md.is_file() || md.len() > COUNT_WORDS_LIMIT { continue; }
+            let Ok(bytes) = read_bytes(&abs) else { continue };
+            let text = encoding::decode(&bytes).text;
+            let words = count_words(&text);
+            if self.set_word_count(&rel, words) { changed += 1; }
+        }
+        changed
+    }
+
     /// 锁 / 解锁一份文档（写进 manifest，重开工程仍然有效）。
     pub fn set_locked(&mut self, rel: &str, locked: bool) -> Result<()> {
         let rel = normalize_rel(rel);

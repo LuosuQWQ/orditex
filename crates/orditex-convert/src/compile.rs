@@ -33,6 +33,8 @@
 //! [`CompiledBook::warnings`]）。`DocxOptions` 的 `reference` 保持调用方给的值（默认 None）；
 //! 书名/作者在 `title` / `creator` 未显式指定时补上。
 
+use std::path::{Component, Path};
+
 use orditex_core::{OrditexError, Result};
 use serde::Serialize;
 
@@ -58,7 +60,7 @@ pub struct CompileChapter {
     pub markdown: String,
     /// 卷名。连续同卷的章节只出一次卷标题；`None` / 空白表示不属于任何卷（不出卷标题）。
     pub volume: Option<String>,
-    /// 工程相对路径（只用于字数表 / 诊断，不参与合成）。
+    /// 工程相对路径：用于字数表 / 诊断，也供 `compile_book` 导出 docx/html 时定位章节目录。
     pub path: Option<String>,
 }
 
@@ -74,7 +76,7 @@ impl CompileChapter {
         self
     }
 
-    /// 设置工程相对路径（只进字数表）。
+    /// 设置工程相对路径（字数表，以及整书导出时的章节目录图片解析）。
     pub fn with_path(mut self, path: impl Into<String>) -> Self {
         self.path = Some(path.into());
         self
@@ -140,7 +142,8 @@ pub struct CompileOptions {
     /// 透传给 docx 导出（默认 `DocxOptions::default()`：reference None）。
     /// `title` / `creator` 未给时用书名 / 作者补上。
     pub docx: DocxOptions,
-    /// 图片上下文（base_dir / 宽度覆盖 / 列宽上限），docx 与 html 共用；None 时图片按旧行为降级。
+    /// 图片上下文（工程根/回退目录、宽度覆盖、列宽上限），docx 与 html 共用；None 时图片按旧行为降级。
+    /// `base_dir` 是回退根目录；有 `CompileChapter.path` 的章节先按章节目录解析本地相对图片。
     pub images: Option<ImageExport>,
 }
 
@@ -457,34 +460,101 @@ pub fn compile_markdown(chapters: &[CompileChapter], opts: &CompileOptions) -> R
     Ok((markdown, stats))
 }
 
+/// 整书导出图片解析：工程根优先，根目录没有时回退章节目录；仍按原始 src 查宽度覆盖。
+fn chapter_dir_rel(ch: &CompileChapter) -> Option<String> {
+    let raw = ch.path.as_deref()?.trim();
+    if raw.is_empty() { return None; }
+    let normalized = raw.replace('\\', "/");
+    let p = Path::new(&normalized);
+    if p.is_absolute() { return None; }
+    if p.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))) {
+        return None;
+    }
+    let parent = p.parent()?;
+    let rel = parent.to_string_lossy().replace('\\', "/");
+    if rel.is_empty() || rel == "." { None } else { Some(rel) }
+}
+
+/// 返回导出中间 Markdown 中应使用的、仍相对工程根的路径；找不到或不应改写时为 None。
+///
+/// 作者确认的契约是**工程根优先**：根目录若已有该相对路径文件，就保持原样由工程根解析；
+/// 只有根目录没有时才回退到章节目录（用于只把图片放在章节旁的稿件）。
+fn chapter_image_path(root: &Path, dir_rel: &str, path: &str) -> Option<String> {
+    let path = path.trim();
+    if !crate::images::is_local_relative_dest(path) { return None; }
+    let root_candidate = root.join(path);
+    if std::fs::metadata(&root_candidate).map(|m| m.is_file()).unwrap_or(false) {
+        return None;
+    }
+    let chapter_dir = root.join(dir_rel);
+    let candidate = chapter_dir.join(path);
+    if std::fs::metadata(&candidate).map(|m| m.is_file()).unwrap_or(false) {
+        return Some(format!("{dir_rel}/{path}"));
+    }
+    None
+}
+// __CHAPTER_IMAGES__
+
 /// 合成整本书：md 恒生成；`opts.formats.docx` / `opts.formats.html` 为 true 时再走既有导出管线。
 ///
 /// 错误：`heading_level` 不在 1..=3，或 docx 打包失败等底层错误。
 pub fn compile_book(chapters: &[CompileChapter], opts: &CompileOptions) -> Result<CompiledBook> {
     validate_heading_level(opts.heading_level)?;
     let (markdown, stats) = compile_markdown(chapters, opts)?;
+    let mut export_images = opts.images.clone();
+    let export_markdown;
+    let export_md: &str = if export_images.is_some()
+        && (opts.formats.docx || opts.formats.html)
+        && chapters.iter().any(|c| chapter_dir_rel(c).is_some())
+    {
+        let img = export_images.as_ref().unwrap();
+        let root = img.base_dir.clone();
+        let original_widths = img.widths.clone();
+        let mut widths = original_widths.clone();
+        let mut source_names = std::collections::HashMap::new();
+        let mut rewritten = Vec::with_capacity(chapters.len());
+        for ch in chapters {
+            let mut copy = ch.clone();
+            if let Some(dir_rel) = chapter_dir_rel(ch) {
+                copy.markdown = crate::md::rewrite_image_destinations(&ch.markdown, |raw, path| {
+                    let new_path = chapter_image_path(&root, &dir_rel, path)?;
+                    if let Some(w) = original_widths.get(path)
+                        .or_else(|| original_widths.get(raw.trim())).copied()
+                    {
+                        widths.insert(new_path.clone(), w);
+                    }
+                    source_names.insert(new_path.clone(), path.to_string());
+                    Some(new_path)
+                });
+            }
+            rewritten.push(copy);
+        }
+        export_images.as_mut().unwrap().widths = widths;
+        export_images.as_mut().unwrap().source_names = source_names;
+        let (md, _) = compile_markdown(&rewritten, opts)?;
+        export_markdown = md;
+        &export_markdown
+    } else {
+        &markdown
+    };
     let mut warnings: Vec<String> = Vec::new();
     let mut docx: Option<Vec<u8>> = None;
     if opts.formats.docx {
         let mut dopts = opts.docx.clone();
         if dopts.title.is_none() {
             let t = one_line(&opts.book_title);
-            if !t.is_empty() {
-                dopts.title = Some(t);
-            }
+            if !t.is_empty() { dopts.title = Some(t); }
         }
         if dopts.creator.is_none() {
             let a = one_line(&opts.author);
-            if !a.is_empty() {
-                dopts.creator = Some(a);
-            }
+            if !a.is_empty() { dopts.creator = Some(a); }
         }
-        let export = md_to_docx_with_images(&markdown, &dopts, opts.images.as_ref())?;
+        let export = md_to_docx_with_images(export_md, &dopts, export_images.as_ref())?;
         warnings.extend(export.warnings.iter().cloned());
         docx = Some(export.bytes);
     }
     let html = if opts.formats.html {
-        Some(md_to_html_with_images(&markdown, opts.images.as_ref()))
+        Some(md_to_html_with_images(export_md, export_images.as_ref()))
     } else {
         None
     };

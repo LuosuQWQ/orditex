@@ -572,7 +572,7 @@ fn per_file_timeline_lists_only_that_files_snapshots_and_lives_in_project_menu()
     h.app.timeline_open = true;
     let out = h.settle(10);
     let txt = all_text(&out);
-    for want in ["快照时间轴", "甲.md", "乙.md", "自动快照", "工程文档", "快照"] {
+    for want in ["版本历史", "甲.md", "乙.md", "自动快照", "工程文档", "快照"] {
         assert!(txt.contains(want), "timeline missing {want:?}:\n{txt}");
     }
     for gone in ["工程级内容寻址历史", "大版本", "修订点", "修改内容 · 旧 → 当前稿", "还原到工程", "打开预览", "按文件保存的快照", "快照（最新在上）", "单击展开改动"] {
@@ -587,7 +587,7 @@ fn per_file_timeline_lists_only_that_files_snapshots_and_lives_in_project_menu()
     let edit_menu: Vec<String> = orditex_gui::ui::titlebar::menu_items(&h.app, 2).into_iter().map(|i| i.0.to_string()).collect();
     let proj_menu: Vec<String> = orditex_gui::ui::titlebar::menu_items(&h.app, 4).into_iter().map(|i| i.0.to_string()).collect();
     assert!(!file_menu.iter().any(|x| x.contains("快照")) && !edit_menu.iter().any(|x| x.contains("快照")), "File/Edit must not carry snapshot entries: file={file_menu:?} edit={edit_menu:?}");
-    assert!(proj_menu.iter().any(|x| x == "快照时间轴…") && proj_menu.iter().any(|x| x == "为当前文件建立快照"), "Project menu carries both snapshot entries: {proj_menu:?}");
+    assert!(proj_menu.iter().any(|x| x == "版本历史…") && !proj_menu.iter().any(|x| x == "快照时间轴…") && proj_menu.iter().any(|x| x == "为当前文件建立快照"), "Project menu carries version history and create snapshot: {proj_menu:?}");
 
     // Select 乙.md on the left: right column must show only 乙's one snapshot.
     let area = timeline_window_rect(&h);
@@ -626,7 +626,7 @@ fn timeline_single_click_expands_truncated_blocks_and_double_click_opens_full_de
     h.click(row.center());
     let out = h.settle(3);
     let txt = all_text(&out);
-    assert!(txt.contains("块 1 · 原第 1–") && txt.contains("→ 当前第 1–"), "inline diff names the block and its old/current line range:\n{txt}");
+    assert!(txt.contains("块 1 · 原第 1–") && txt.contains("→ 本版第 1–"), "inline diff names the block and its old/current line range:\n{txt}");
     assert!(txt.contains("│ oneONE") && txt.contains("│ twoTWO"), "inline diff pairs each replaced line into one row with old/new line numbers:\n{txt}");
     assert!(txt.contains("⋯ 未改动 7 行 ⋯"), "inline diff labels the gap between non-contiguous blocks:\n{txt}");
     assert!(txt.contains("… 双击查看全部"), "inline output truncates with … when too much:\n{txt}");
@@ -641,7 +641,7 @@ fn timeline_single_click_expands_truncated_blocks_and_double_click_opens_full_de
     let modal = h.ctx.memory(|m| m.area_rect(egui::Id::new("orditex_timeline_detail"))).expect("detail modal area");
     let modal_txt: String = collect_text(&out).into_iter().filter(|p| p.rect().intersects(modal)).map(|p| p.text).collect::<Vec<_>>().join("\n");
     assert!(modal_txt.contains("│ last-oldnew"), "detail modal shows the trailing replacement as one inline-diff row:\n{modal_txt}");
-    assert!(modal_txt.contains("块 2 · 原第 10 行 → 当前第 10 行") && modal_txt.contains("块 1 · 原第 1–"), "detail modal shows every block with its line ranges:\n{modal_txt}");
+    assert!(modal_txt.contains("块 2 · 原第 10 行 → 本版第 10 行") && modal_txt.contains("块 1 · 原第 1–"), "detail modal shows every block with its line ranges:\n{modal_txt}");
     assert!(modal_txt.contains("│ keep5") && modal_txt.contains("│ keep4"), "detail modal shows unchanged context lines around each block:\n{modal_txt}");
     assert!(modal_txt.contains("⋯ 未改动 7 行 ⋯"), "detail modal also marks non-contiguous gaps:\n{modal_txt}");
     // Esc closes the detail modal only; the timeline stays open.
@@ -1039,16 +1039,18 @@ fn font_dropdown_filters_by_typed_query_and_enter_selects_the_match() {
     assert_eq!(h.ctx.read_response(egui::Id::new(("prefs_block_default", "fonts-typography"))).map(|r| r.rect.width()).unwrap_or(0.0) > 0.0, true, "typography block keeps its own default");
     assert!(h.ctx.read_response(egui::Id::new(("prefs_block_default", "fonts-family"))).is_none(), "font selectors are plain page content, not a block");
     let anchor = h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).expect("CJK font control").rect;
-    // Single click only opens the list. Typing at this stage must NOT filter (the user asked for double-click to type).
+    // T08：单击打开即可直接输入筛选，不再有隐藏的「双击输入」手势。
     h.click(anchor.center());
     let out = h.settle(3);
-    let txt = all_text(&out);
-    assert!(txt.contains("双击输入"), "opened dropdown should hint the double-click input affordance:\n{txt}");
-    h.frame(vec![Event::Text("zzzz".into())]);
+    assert!(orditex_gui::ui::prefs::font_menu_is_open(&h.ctx), "单击应打开字体下拉");
+    assert!(h.ctx.wants_keyboard_input(), "单击后应直接把键盘焦点交给筛选框");
+    h.frame(vec![Event::Text("zzzzqqq".into())]);
     let out = h.settle(2);
     let txt = all_text(&out);
-    assert!(!txt.contains("zzzz"), "single-open list ignores typing until the field is double-clicked:\n{txt}");
-    assert!(txt.contains("Arial"), "full list is still shown:\n{txt}");
+    assert!(txt.contains("zzzzqqq"), "单击后立即输入应进入筛选词:\n{txt}");
+    assert!(!txt.contains("Arial") || txt.contains("没有") || txt.contains("匹配"), "不匹配字体的完整列表应被筛掉:\n{txt}");
+    h.tap(Key::Escape);
+    let _ = h.settle(2);
     drop(h);
 
     // Fresh session: double-click the field → it becomes a filter input and keeps the dropdown open.
@@ -1061,8 +1063,8 @@ fn font_dropdown_filters_by_typed_query_and_enter_selects_the_match() {
     h.click(anchor.center());
     let out = h.settle(3);
     let txt = all_text(&out);
-    assert!(txt.contains("输入字体名或拼音"), "double-click should enter filter mode with a visible input placeholder:\n{txt}");
-    assert!(h.ctx.wants_keyboard_input(), "double-click must hand real keyboard focus to the filter TextEdit (so winit/IME deliver text)");
+    assert!(txt.contains("字体名"), "single-click opens filter mode with a visible input placeholder:\n{txt}");
+    assert!(h.ctx.wants_keyboard_input(), "single-click must hand real keyboard focus to the filter TextEdit (so winit/IME deliver text)");
     assert!(h.ctx.memory(|m| m.focused()).is_some(), "an egui widget owns focus");
     // Pinyin full spelling WITHOUT tones filters Chinese-named fonts (华文... → huawen...).
     h.frame(vec![Event::Text("huawen".into())]);
@@ -1197,7 +1199,7 @@ fn block_defaults_restore_only_their_block_or_current_page() {
     h.app.hot_exit = false;
     let out = open_prefs_at(&mut h, 3);
     let txt = all_text(&out);
-    for want in ["快照时间轴 · 仅工程", "恢复本页默认", "默认", "关闭时", "自动保存"] { assert!(txt.contains(want), "save page missing {want}:\n{txt}"); }
+    for want in ["版本历史 · 仅工程", "恢复本页默认", "默认", "关闭时", "自动保存"] { assert!(txt.contains(want), "save page missing {want}:\n{txt}"); }
     for gone in ["会话与自动保存", "期间的每次实际保存记为内部修订点", "手动快照永久保护，不参与自动清理", "恢复入口：编辑 → 建立快照"] { assert!(!txt.contains(gone), "unnecessary block/long explanation visible: {gone}"); }
     assert!(h.ctx.read_response(egui::Id::new(("prefs_block_default", "save-session"))).is_none(), "session/autosave section must not be a block");
     // timeline block default
@@ -1260,7 +1262,7 @@ fn help_bubbles_open_at_feature_tail_and_close_on_outside_click_or_escape() {
     h.click(r.center());
     let out = h.settle(4);
     let txt = all_text(&out);
-    assert!(txt.contains("仅工程模式") && txt.contains("手动快照") && txt.contains("快照时间轴"), "timeline help bubble text:\n{txt}");
+    assert!(txt.contains("仅工程模式") && txt.contains("手动快照") && txt.contains("版本历史"), "timeline help bubble text:\n{txt}");
     // English UI renders the English explanation (no leaked Chinese).
     h.tap(Key::Escape);
     h.app.lang = orditex_gui::i18n::Lang::En;
@@ -1291,7 +1293,7 @@ fn font_dropdown_popup_is_topmost_and_filters_live_in_the_real_layer_order() {
     let popup_id = egui::Id::new(("font_menu_popup", "font_cjk"));
     let prefs_id = egui::Id::new("prefs");
     let txt = all_text(&out);
-    assert!(txt.contains("输入字体名或拼音"), "double-click enters filter mode:\n{txt}");
+    assert!(txt.contains("字体名"), "double-click enters filter mode:\n{txt}");
     let row = text_rect(&out, "Arial").expect("unfiltered list shows Arial");
     let top = h.ctx.layer_id_at(row.center()).expect("a layer under the Arial row");
     assert_eq!(top.id, popup_id, "the dropdown must sit above the settings panel (top layer at row: {top:?})");
@@ -1323,7 +1325,7 @@ fn square_sliders_paint_with_the_switch_palette() {
     // No default egui slider (round handle / blue accent) survives on the page.
     for (r, c) in rect_fills(&out) {
         if r.intersects(h.ctx.screen_rect()) && c == theme::accent() && r.height() <= 8.0 {
-            assert!(r.width() <= 148.01, "accent rail segments are bounded by the slider width: {r:?}");
+            assert!(r.width() <= 256.01, "accent rail segments are bounded by the widened slider width (max 256): {r:?}");
         }
     }
 }
@@ -1361,7 +1363,16 @@ fn ime_enter_commit_in_prefs_filter_does_not_select_font_and_keeps_focus() {
     assert!(txt.contains("华文"), "committed Chinese text lands in the filter TextEdit:\n{txt}");
     assert!(txt.contains("华文中宋") || txt.contains("华文楷体") || txt.contains("华文仿宋"), "live filtered list remains visible:\n{txt}");
     assert!(h.app.config.font_cjk.is_empty(), "the IME commit Enter must NOT adopt the active font");
-    assert!(h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).is_none(), "field stays in filter mode");
+    // 筛选态仍保留只悬停的锚点响应（供无障碍/测试查询），因此用真实的筛选输入框焦点 + 弹层仍在来证明仍处筛选态。
+    let filter_id = egui::Id::new(("font_filter_input", "font_cjk"));
+    assert!(
+        h.ctx.read_response(filter_id).is_some() && h.ctx.memory(|m| m.has_focus(filter_id)),
+        "field stays in filter mode with the filter TextEdit focused"
+    );
+    assert!(
+        h.ctx.memory(|m| m.area_rect(egui::Id::new(("font_menu_popup", "font_cjk")))).map(|r| r.width() > 100.0).unwrap_or(false),
+        "font dropdown remains open in filter mode"
+    );
     assert!(h.ctx.wants_keyboard_input(), "filter TextEdit keeps keyboard focus after the IME commit");
     // After the short commit guard expires, a separate real Enter still confirms/adopts the match.
     let _ = h.settle(8);
@@ -1397,7 +1408,16 @@ fn sogou_tsf_text_commit_without_ime_commit_event_does_not_trigger_enter() {
     let txt = all_text(&out);
     assert!(txt.contains("yahei"), "committed text enters the filter box:\n{txt}");
     assert!(h.app.config.font_cjk.is_empty(), "Enter bundled with IME text commit must not select a font");
-    assert!(h.ctx.read_response(egui::Id::new(("font_select", "font_cjk"))).is_none(), "still in filter mode");
+    // 锚点响应在筛选态也存在（Sense::hover）；以筛选输入框仍聚焦 + 弹层仍开着证明仍处筛选态。
+    let filter_id = egui::Id::new(("font_filter_input", "font_cjk"));
+    assert!(
+        h.ctx.read_response(filter_id).is_some() && h.ctx.memory(|m| m.has_focus(filter_id)),
+        "still in filter mode with the filter TextEdit focused"
+    );
+    assert!(
+        h.ctx.memory(|m| m.area_rect(egui::Id::new(("font_menu_popup", "font_cjk")))).map(|r| r.width() > 100.0).unwrap_or(false),
+        "font dropdown remains open in filter mode"
+    );
     assert!(h.ctx.wants_keyboard_input(), "filter keeps focus");
 }
 

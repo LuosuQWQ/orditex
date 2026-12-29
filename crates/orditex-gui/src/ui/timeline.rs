@@ -12,7 +12,7 @@
 use crate::app::{ModalLayer, OrditexApp};
 use crate::theme;
 use crate::ui::kit::{self, ButtonKind};
-use eframe::egui::{self, Align, Color32, FontFamily, FontId, Layout, RichText, Vec2};
+use eframe::egui::{self, Align, Color32, FontFamily, FontId, Layout, Rect, RichText, Vec2};
 use orditex_core::TextBuffer;
 use orditex_store::timeline::{HistoryStore, VersionMeta};
 
@@ -33,6 +33,8 @@ struct State {
     /// Search query: file name, folder, snapshot time or changed content.
     query: String,
     search_cache: Option<SearchCache>,
+    /// Inline diff baseline: false = previous snapshot, true = current draft (including unsaved edits).
+    compare_current: bool,
 }
 fn state(ctx: &egui::Context) -> State {
     ctx.data(|d| d.get_temp::<State>(egui::Id::new("orditex_timeline_ui_v3")).unwrap_or_default())
@@ -72,6 +74,28 @@ fn format_bytes(n: u64) -> String {
 
 fn rel_under(root: &std::path::Path, path: &std::path::Path) -> Option<String> {
     path.strip_prefix(root).ok().map(|p| p.to_string_lossy().replace('\\', "/"))
+}
+
+/// Current text of a project file as seen by the user: the open tab's buffer (including unsaved
+/// edits) when a matching document is open in main or detached windows, otherwise the decoded disk
+/// contents. Returns None if no tab matches and the file cannot be read.
+pub fn current_draft_text_for(app: &OrditexApp, root: &std::path::Path, rel: &str) -> Option<String> {
+    let rel_norm = rel.replace('\\', "/");
+    for d in app.docs.iter().chain(app.detached.iter().map(|w| &w.doc)) {
+        let Some(p) = d.path.as_deref() else { continue };
+        if rel_under(root, p).as_deref() == Some(rel_norm.as_str()) {
+            return Some(d.buffer.slice(0..d.buffer.len_bytes()).to_string());
+        }
+    }
+    let bytes = std::fs::read(root.join(&rel_norm)).ok()?;
+    Some(orditex_store::encoding::decode(&bytes).text)
+}
+
+fn current_draft_is_dirty(app: &OrditexApp, root: &std::path::Path, rel: &str) -> bool {
+    let rel_norm = rel.replace('\\', "/");
+    app.docs.iter().chain(app.detached.iter().map(|w| &w.doc)).any(|d| {
+        d.path.as_deref().and_then(|p| rel_under(root, p)).as_deref() == Some(rel_norm.as_str()) && d.dirty
+    })
 }
 fn managed_text(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
@@ -128,6 +152,29 @@ fn kit_btn(ui: &mut egui::Ui, key: &str, label: &str, kind: ButtonKind, enabled:
     kit::activated(ui, &resp)
 }
 
+/// Small two-state capsule used for the inline-diff baseline switch (previous version vs current draft).
+/// Width is measured with the same font kit::capsule actually paints with, so text never overhangs the hit rect.
+fn compare_capsule_width(ui: &egui::Ui, label: &str) -> f32 {
+    let font = FontId::new(kit::CAPSULE_FONT_PX, FontFamily::Proportional);
+    let tw = ui.painter().layout_no_wrap(label.to_string(), font, theme::ink()).size().x;
+    (tw + kit::CAPSULE_DOT + kit::CAPSULE_DOT_GAP + 22.0).max(72.0)
+}
+
+fn compare_capsule(ui: &mut egui::Ui, rect: Rect, label: &str, selected: bool, key: u8) -> bool {
+    let resp = kit::capsule(
+        ui,
+        rect,
+        egui::Id::new(("tl_compare_cap", key)),
+        label,
+        selected,
+        theme::surface(),
+        true,
+        eframe::egui::accesskit::Role::RadioButton,
+        label,
+    );
+    kit::activated(ui, &resp)
+}
+
 fn close_x(ui: &mut egui::Ui, on: Color32, zh: bool) -> bool {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), egui::Sense::hover());
     let resp = kit::icon_button(
@@ -138,7 +185,7 @@ fn close_x(ui: &mut egui::Ui, on: Color32, zh: bool) -> bool {
         FontId::new(17.0, FontFamily::Proportional),
         on,
         true,
-        ui_text(zh, "关闭快照时间轴", "Close snapshot timeline"),
+        ui_text(zh, "关闭版本历史", "Close version history"),
     );
     kit::activated(ui, &resp)
 }
@@ -269,21 +316,30 @@ fn range_label(a: usize, b: usize) -> String {
     if a == b { format!("{a}") } else { format!("{a}–{b}") }
 }
 
-fn block_header(zh: bool, n: usize, b: &DiffBlock) -> String {
+fn block_header(zh: bool, n: usize, b: &DiffBlock, old_label: &str, new_label: &str) -> String {
     if zh {
         if b.old_count == 0 {
-            format!("块 {n} · 当前第 {} 行新增", range_label(b.new_start, b.new_end))
+            format!("块 {n} · {new_label}第 {} 行新增", range_label(b.new_start, b.new_end))
         } else if b.new_count == 0 {
-            format!("块 {n} · 原第 {} 行删除", range_label(b.old_start, b.old_end))
+            format!("块 {n} · {old_label}第 {} 行删除", range_label(b.old_start, b.old_end))
         } else {
-            format!("块 {n} · 原第 {} 行 → 当前第 {} 行", range_label(b.old_start, b.old_end), range_label(b.new_start, b.new_end))
+            format!("块 {n} · {old_label}第 {} 行 → {new_label}第 {} 行", range_label(b.old_start, b.old_end), range_label(b.new_start, b.new_end))
         }
     } else if b.old_count == 0 {
-        format!("Block {n} · added at current line {}", range_label(b.new_start, b.new_end))
+        format!("Block {n} · added at {new_label} line {}", range_label(b.new_start, b.new_end))
     } else if b.new_count == 0 {
-        format!("Block {n} · deleted from old line {}", range_label(b.old_start, b.old_end))
+        format!("Block {n} · deleted from {old_label} line {}", range_label(b.old_start, b.old_end))
     } else {
-        format!("Block {n} · old line {} → current line {}", range_label(b.old_start, b.old_end), range_label(b.new_start, b.new_end))
+        format!("Block {n} · {old_label} line {} → {new_label} line {}", range_label(b.old_start, b.old_end), range_label(b.new_start, b.new_end))
+    }
+}
+
+fn compare_labels(zh: bool, compare_current: bool) -> (&'static str, &'static str) {
+    match (zh, compare_current) {
+        (true, false) => ("原", "本版"),
+        (true, true) => ("版本", "当前稿"),
+        (false, false) => ("old", "this version"),
+        (false, true) => ("ver.", "draft"),
     }
 }
 
@@ -308,6 +364,34 @@ fn paint_diff_line(ui: &mut egui::Ui, row: &DiffLine, width: f32, font_size: f32
 // ============================================================ app actions
 
 impl OrditexApp {
+    /// Open the unified version history panel; legacy snapshots are migrated into the unified history store.
+    pub fn open_version_history(&mut self) {
+        self.history_open = false;
+        if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
+            let _ = orditex_store::SnapshotStore::new(&root).migrate_legacy();
+            self.timeline_open = true;
+        } else {
+            self.last_error = Some(if self.lang == crate::i18n::Lang::Zh {
+                "版本历史在工程中可用，请先打开工程。".into()
+            } else {
+                "Version history is available in a project. Open a project first.".into()
+            });
+        }
+    }
+
+    pub fn close_version_history(&mut self) {
+        self.timeline_open = false;
+        self.history_open = false;
+    }
+
+    pub fn toggle_version_history(&mut self) {
+        if self.timeline_open || self.history_open {
+            self.close_version_history();
+        } else {
+            self.open_version_history();
+        }
+    }
+
     /// 为指定工程文件建立一个手动快照。如果它是当前打开的活动文档，使用内存里的正文
     /// （因此包含尚未保存的修改）；否则读取磁盘上的文件。只影响这一篇文档。
     pub fn timeline_create_file_snapshot(&mut self, root: &std::path::Path, rel: &str) -> (String, bool, Option<String>) {
@@ -361,8 +445,8 @@ impl OrditexApp {
             self.last_error = Some(ui_text(zh, "当前文档不在工程内。", "This document is outside the project.").into());
             return;
         };
-        let (msg, _err, _id) = self.timeline_create_file_snapshot(&root, &rel);
-        self.last_error = Some(msg);
+        let (msg, err, _id) = self.timeline_create_file_snapshot(&root, &rel);
+        if err { self.last_error = Some(msg); } else { self.notify_info(msg); }
     }
 
     /// 将指定文件恢复到快照 `id`：有未保存修改的打开标签会阻止恢复；恢复前自动给当前磁盘内容
@@ -726,7 +810,8 @@ fn detail_modal(ctx: &egui::Context, zh: bool, file: &str, snap: &VersionMeta, s
                                         ui.label(RichText::new(gap_label(zh, b.gap_before)).size(10.5).color(theme::ink_faint()));
                                     }
                                     if show_cb { for c in &b.context_before { paint_diff_line(ui, c, inner_w, 12.5); } }
-                                    ui.label(RichText::new(block_header(zh, bi + 1, b)).size(11.0).strong().color(theme::ink_dim()));
+                                    let (old_label, new_label) = compare_labels(zh, false);
+                                    ui.label(RichText::new(block_header(zh, bi + 1, b, old_label, new_label)).size(11.0).strong().color(theme::ink_dim()));
                                     for cl in &build_change_lines(b) { paint_change_line(ui, cl, inner_w, 12.5); }
                                     if show_ca { for c in &b.context_after { paint_diff_line(ui, c, inner_w, 12.5); } }
                                     ui.add_space(6.0);
@@ -860,15 +945,43 @@ fn run_search(store: &HistoryStore, raw_query: &str, zh: bool) -> Vec<SearchHit>
 }
 
 /// Inline change details for one snapshot (used by both the per-file list and global search hits).
-fn inline_diff_ui(ui: &mut egui::Ui, store: &HistoryStore, snaps: &[VersionMeta], idx: usize, rel: &str, zh: bool, outer_w: f32) {
-    let summary = diff_for(store, snaps, idx, rel);
+fn inline_diff_ui(ui: &mut egui::Ui, app: &OrditexApp, root: &std::path::Path, store: &HistoryStore, snaps: &[VersionMeta], idx: usize, rel: &str, zh: bool, outer_w: f32, compare_current: bool) {
+    let current = if compare_current { current_draft_text_for(app, root, rel) } else { None };
+    let current_missing = compare_current && current.is_none();
+    let dirty = compare_current && current.is_some() && current_draft_is_dirty(app, root, rel);
+    let summary = if compare_current {
+        match &current {
+            Some(new) => snapshot_text(store, &snaps[idx].id, rel).map(|old| build_blocks(&old, new)),
+            None => Ok(DiffSummary::default()),
+        }
+    } else {
+        diff_for(store, snaps, idx, rel)
+    };
+    let (old_label, new_label) = compare_labels(zh, compare_current);
     egui::Frame::none().fill(theme::surface_2()).rounding(egui::Rounding::same(theme::RADIUS_SMALL)).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
         let dw = (outer_w - 24.0).max(120.0);
         ui.set_width(dw);
+        if current_missing {
+            ui.label(RichText::new(ui_text(zh, "当前文稿不存在，无法对比", "Current draft not found; cannot compare.")).size(11.5).color(theme::ink_dim()));
+            return;
+        }
+        if compare_current {
+            let tip_text = if dirty {
+                ui_text(zh, "对比当前稿（含未保存修改）", "Comparing with current draft (unsaved edits)")
+            } else {
+                ui_text(zh, "对比当前稿（与磁盘一致）", "Comparing with current draft (saved)")
+            };
+            ui.label(RichText::new(tip_text).size(11.0).color(theme::ink_dim()));
+        }
         match summary {
             Ok(s) => {
                 if s.blocks.is_empty() {
-                    ui.label(RichText::new(ui_text(zh, "与上一快照相同。", "Identical to the previous snapshot.")).size(11.5).color(theme::ink_faint()));
+                    let empty_text = if compare_current {
+                        ui_text(zh, "与当前稿一致。", "Identical to the current draft.")
+                    } else {
+                        ui_text(zh, "与上一快照相同。", "Identical to the previous snapshot.")
+                    };
+                    ui.label(RichText::new(empty_text).size(11.5).color(theme::ink_faint()));
                 } else {
                     let mut budget = 6usize;
                     let mut truncated = false;
@@ -885,7 +998,7 @@ fn inline_diff_ui(ui: &mut egui::Ui, store: &HistoryStore, snaps: &[VersionMeta]
                             budget -= 1;
                             if budget == 0 { truncated = true; break; }
                         }
-                        ui.label(RichText::new(block_header(zh, bi + 1, b)).size(10.5).strong().color(theme::ink_dim()));
+                        ui.label(RichText::new(block_header(zh, bi + 1, b, old_label, new_label)).size(10.5).strong().color(theme::ink_dim()));
                         budget = budget.saturating_sub(1);
                         if budget == 0 { truncated = true; break; }
                         for cl in &build_change_lines(b) {
@@ -935,7 +1048,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
     let all_docs = all_project_docs(&store, active_rel.as_deref());
     if st.file.as_ref().map(|f| !all_docs.iter().any(|d| d == f)).unwrap_or(true) {
         st.file = active_rel.clone().filter(|a| all_docs.iter().any(|d| d == a)).or_else(|| all_docs.first().cloned());
-        st.selected = None; st.expanded = None; st.detail = None;
+        st.selected = None; st.expanded = None; st.detail = None; st.compare_current = false;
     }
     let file_opt = st.file.clone();
     let snaps: Vec<VersionMeta> = file_opt.as_deref().map(|f| store.file_snapshots(f).unwrap_or_default()).unwrap_or_default();
@@ -968,11 +1081,17 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                     ui.set_max_height(inner_h);
                     // Header: title only, usage on the right.
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(ui_text(zh, "快照时间轴", "Snapshot timeline")).size(14.5).strong().color(theme::ink()));
+                        ui.label(RichText::new(ui_text(zh, "版本历史", "Version history")).size(14.5).strong().color(theme::ink()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if close_x(ui, surface, zh) { act = Some("close"); }
                             if let Ok(u) = store.usage() {
-                                ui.label(RichText::new(format!("{} 个快照 · {} 个存储块 · {}", u.versions, u.chunks, format_bytes(u.total_bytes))).size(11.5).color(theme::ink_dim()));
+                                let usage_text = if zh {
+                                    format!("{} 个版本 · 已用 {}", u.versions, format_bytes(u.total_bytes))
+                                } else {
+                                    format!("{} versions · {} used", u.versions, format_bytes(u.total_bytes))
+                                };
+                                let usage_tip = if zh { format!("{} 个内容块", u.chunks) } else { format!("{} content chunks", u.chunks) };
+                                ui.label(RichText::new(usage_text).size(11.5).color(theme::ink_dim())).on_hover_text(usage_tip);
                             }
                         });
                     });
@@ -1082,12 +1201,14 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                                             if st.file.as_deref() != Some(rel.as_str()) {
                                                 st.file = Some(rel.clone());
                                                 st.selected = None; st.expanded = None; st.detail = None; st.status = None;
+                                                st.compare_current = false;
                                             }
                                             if !st.query.is_empty() { st.query.clear(); st.search_cache = None; }
                                         }
                                         let latest = store.file_snapshots(&rel).ok().and_then(|v| v.last().map(|e| e.id.clone()));
                                         resp.context_menu(|ui| {
                                             st.file = Some(rel.clone());
+                                            st.compare_current = false;
                                             st.selected = latest.clone();
                                             if ui.button(ui_text(zh, "建立快照", "New snapshot")).clicked() { act = Some("create"); ui.close_menu(); }
                                             if ui.add_enabled(latest.is_some(), egui::Button::new(ui_text(zh, "恢复最新快照…", "Restore latest…"))).clicked() {
@@ -1167,24 +1288,27 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                                             if resp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
                                             if resp.double_clicked() {
                                                 st.file = Some(h.rel.clone());
+                                                st.compare_current = false;
                                                 st.selected = Some(id.clone());
                                                 st.expanded = Some(id.clone());
                                                 st.detail = Some(id.clone());
                                             } else if resp.clicked() {
                                                 st.file = Some(h.rel.clone());
+                                                st.compare_current = false;
                                                 st.selected = Some(id.clone());
                                                 if expanded { st.expanded = None; } else { st.expanded = Some(id.clone()); }
                                             }
                                             if expanded {
                                                 let hs = store.file_snapshots(&h.rel).unwrap_or_default();
                                                 if let Some(idx) = hs.iter().position(|e| e.id == id) {
-                                                    inline_diff_ui(ui, &store, &hs, idx, &h.rel, zh, row_w);
+                                                    inline_diff_ui(ui, app, &root, &store, &hs, idx, &h.rel, zh, row_w, false);
                                                     ui.add_space(4.0);
                                                 }
                                             }
                                             let rel = h.rel.clone();
                                             resp.context_menu(|ui| {
                                                 st.file = Some(rel.clone());
+                                                st.compare_current = false;
                                                 st.selected = Some(id.clone());
                                                 if ui.button(ui_text(zh, "恢复为新文件", "Restore as new file")).clicked() { act = Some("restore_new"); ui.close_menu(); }
                                                 if ui.button(ui_text(zh, "覆盖原文件…", "Overwrite original…")).clicked() { st.pending_overwrite = Some(id.clone()); ui.close_menu(); }
@@ -1195,7 +1319,39 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                                     });
                                 }
                             } else {
-                                ui.label(RichText::new(ui_text(zh, "快照", "Snapshots")).size(12.0).color(theme::ink_dim()));
+                                let show_compare_caps = file_opt.is_some() && !snaps.is_empty();
+                                // Fixed-height row placed with explicit rects on the full-width right pane, so
+                                // both capsules keep the pane's full clip rect and the right half stays clickable.
+                                let (heading_row, _) = ui.allocate_exact_size(Vec2::new(right_w, 24.0), egui::Sense::hover());
+                                ui.painter().text(
+                                    egui::pos2(heading_row.left(), heading_row.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    ui_text(zh, "快照", "Snapshots"),
+                                    FontId::new(12.0, FontFamily::Proportional),
+                                    theme::ink_dim(),
+                                );
+                                if show_compare_caps {
+                                    let cur_label = ui_text(zh, "当前稿", "Current draft");
+                                    let prev_label = ui_text(zh, "上一版本", "Previous");
+                                    let cur_w = compare_capsule_width(ui, cur_label);
+                                    let prev_w = compare_capsule_width(ui, prev_label);
+                                    let cap_h = 22.0;
+                                    let cap_gap = 6.0;
+                                    let cur_rect = Rect::from_min_size(
+                                        egui::pos2(heading_row.right() - cur_w, heading_row.center().y - cap_h * 0.5),
+                                        Vec2::new(cur_w, cap_h),
+                                    );
+                                    let prev_rect = Rect::from_min_size(
+                                        egui::pos2(cur_rect.left() - cap_gap - prev_w, cur_rect.top()),
+                                        Vec2::new(prev_w, cap_h),
+                                    );
+                                    if compare_capsule(ui, cur_rect, cur_label, st.compare_current, 1) {
+                                        st.compare_current = true;
+                                    }
+                                    if compare_capsule(ui, prev_rect, prev_label, !st.compare_current, 0) {
+                                        st.compare_current = false;
+                                    }
+                                }
                                 ui.add_space(4.0);
                                 let Some(file) = file_opt.clone() else {
                                     ui.add_space(20.0);
@@ -1207,7 +1363,8 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                                     ui.label(RichText::new(ui_text(zh, "暂无快照，保存时自动记录。", "No snapshots yet; saving records one.")).size(12.0).color(theme::ink_faint()));
                                     return;
                                 }
-                                egui::ScrollArea::vertical().id_salt(("tl_snaps_v3", file.clone())).auto_shrink([false, false]).max_height((col_h - 24.0).max(60.0)).show(ui, |ui| {
+                                let list_h = (col_h - if show_compare_caps { 28.0 } else { 24.0 }).max(60.0);
+                                egui::ScrollArea::vertical().id_salt(("tl_snaps_v3", file.clone())).auto_shrink([false, false]).max_height(list_h).show(ui, |ui| {
                                     ui.set_width(row_w);
                                     for i in (0..snaps.len()).rev() {
                                         let e = &snaps[i];
@@ -1244,7 +1401,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                                             if expanded { st.expanded = None; } else { st.expanded = Some(id.clone()); }
                                         }
                                         if expanded {
-                                            inline_diff_ui(ui, &store, &snaps, i, &file, zh, row_w);
+                                            inline_diff_ui(ui, app, &root, &store, &snaps, i, &file, zh, row_w, st.compare_current);
                                             ui.add_space(4.0);
                                         }
                                         resp.context_menu(|ui| {
@@ -1299,6 +1456,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                 st.status = Some((msg, err));
                 if let Some(nr) = new_rel {
                     st.file = Some(nr);
+                    st.compare_current = false;
                     st.selected = None; st.expanded = None; st.detail = None; st.search_cache = None;
                 }
             }
@@ -1317,6 +1475,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                 st.status = Some((msg, err));
                 if let Some(nr) = new_rel {
                     st.file = Some(nr);
+                    st.compare_current = false;
                     st.selected = None; st.expanded = None; st.detail = None; st.search_cache = None;
                 }
             }

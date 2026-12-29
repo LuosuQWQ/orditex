@@ -74,6 +74,7 @@ fn c01_wal_crash_recovery() {
     if let Some(dir) = std::env::var_os(CHILD_DIR_ENV) {
         let dir = PathBuf::from(dir);
         let wal = Wal::new(&dir);
+        wal.record_base_hash("第一卷/第一章.md", orditex_store::fnv1a64("海风很咸".as_bytes())).unwrap();
         let appended = wal
             .append("第一卷/第一章.md", 12, 12, "，海风停了")
             .expect("写 WAL 失败");
@@ -127,6 +128,7 @@ fn c02_wal_replay_is_idempotent() {
 
     let wal = Wal::new(&dir);
     let doc = "第一卷/第一章.md";
+    wal.record_base_hash(doc, orditex_store::fnv1a64("一二三".as_bytes())).unwrap();
     assert!(matches!(wal.append(doc, 3, 3, "四").unwrap(), WalAppend::Recorded(_)));
     assert!(matches!(wal.append(doc, 0, 0, "零").unwrap(), WalAppend::Recorded(_)));
 
@@ -213,6 +215,7 @@ fn c04_wal_non_char_boundary_is_not_silent() {
     std::fs::write(&path, base).unwrap();
 
     let wal = Wal::new(&dir);
+    wal.record_base_hash("a.md", orditex_store::fnv1a64(base.as_bytes())).unwrap();
     // end = 1 落在「你」的字节中间
     let appended = wal.append("a.md", 0, 1, "改");
     assert!(appended.is_ok(), "append 只校验 end>=start，字边界交给重放阶段");

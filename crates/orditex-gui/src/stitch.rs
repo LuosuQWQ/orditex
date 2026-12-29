@@ -296,28 +296,35 @@ const DIFF_TRACE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 /// 单次 Myers 最多走这么多编辑步（再大就时间也不划算；退化同上）。
 const DIFF_MAX_D: usize = 4096;
 
+/// `diff_chars` 的结果：`degraded=true` 表示触到 [`DIFF_TRACE_BUDGET_BYTES`] 或 [`DIFF_MAX_D`]，
+/// `edits` 是覆盖整段不同中区的保守替换，调用方不得把它当作可细粒度归属的最短编辑脚本。
+struct CharDiff {
+    edits: Vec<(usize, usize, String)>,
+    degraded: bool,
+}
+
 /// 字符级最短编辑脚本（Myers O((N+M)D)），**有界内存/有界步数**：
 /// trace 总字节不超过 [`DIFF_TRACE_BUDGET_BYTES`]、D 不超过 [`DIFF_MAX_D`]；超限时返回整段替换
-/// `(0, n, new)`（不分配无界 trace）。小输入与旧实现逐步一致（同 tie-break）。
+/// `(0, n, new)` 并把 `degraded` 置真（不分配无界 trace）。小输入与旧实现逐步一致（同 tie-break）。
 /// 返回按旧文本位置升序排列、互不重叠的替换区间。
-fn diff_chars(old: &[char], new: &[char]) -> Vec<(usize, usize, String)> {
+fn diff_chars(old: &[char], new: &[char]) -> CharDiff {
     let n = old.len();
     let m = new.len();
     if n == 0 && m == 0 {
-        return Vec::new();
+        return CharDiff { edits: Vec::new(), degraded: false };
     }
     if n == 0 {
-        return vec![(0, 0, new.iter().collect())];
+        return CharDiff { edits: vec![(0, 0, new.iter().collect())], degraded: false };
     }
     if m == 0 {
-        return vec![(0, n, String::new())];
+        return CharDiff { edits: vec![(0, n, String::new())], degraded: false };
     }
     let max = n + m;
     let row_len = 2 * max + 1;
     let row_bytes = row_len.saturating_mul(std::mem::size_of::<isize>());
     // 连一行 v 都超过预算：直接保守退化，绝不先分配再失败。
     if row_bytes > DIFF_TRACE_BUDGET_BYTES {
-        return vec![(0, n, new.iter().collect())];
+        return CharDiff { edits: vec![(0, n, new.iter().collect())], degraded: true };
     }
     let offset = max as isize;
     let mut v = vec![0isize; row_len];
@@ -326,8 +333,8 @@ fn diff_chars(old: &[char], new: &[char]) -> Vec<(usize, usize, String)> {
     let mut final_d: Option<usize> = None;
     'outer: for d in 0..=max {
         if d > DIFF_MAX_D || trace_bytes.saturating_add(row_bytes) > DIFF_TRACE_BUDGET_BYTES {
-            // 限额取消：不记录更多 trace，退化为整段替换（仍能精确得到 new）。
-            return vec![(0, n, new.iter().collect())];
+            // 限额取消：不记录更多 trace，退化为整段替换（仍能精确得到 new），并显式报告退化。
+            return CharDiff { edits: vec![(0, n, new.iter().collect())], degraded: true };
         }
         trace.push(v.clone());
         trace_bytes += row_bytes;
@@ -354,7 +361,7 @@ fn diff_chars(old: &[char], new: &[char]) -> Vec<(usize, usize, String)> {
         }
     }
     let Some(final_d) = final_d else {
-        return vec![(0, n, new.iter().collect())];
+        return CharDiff { edits: vec![(0, n, new.iter().collect())], degraded: true };
     };
     // 回溯出编辑序列（反向），只记 Equal/Del/Ins 的类型。
     let mut ops_rev: Vec<Op> = Vec::new();
@@ -417,20 +424,30 @@ fn diff_chars(old: &[char], new: &[char]) -> Vec<(usize, usize, String)> {
     if let Some((os, ns, ne)) = cur {
         raw.push((os, oi, ns, ne));
     }
-    raw.into_iter()
+    let edits = raw
+        .into_iter()
         .map(|(os, oe, ns, ne)| (os, oe, new[ns..ne].iter().collect::<String>()))
-        .collect()
+        .collect();
+    CharDiff { edits, degraded: false }
 }
 
-/// 旧/新拼接文本 → 带字节区间的编辑列表。
+/// [`diff_edits_checked`] 的结果：`degraded=true` 时 `edits` 只是能精确重建 new 的保守整段替换，
+/// 不能用来证明多来源之间的细粒度归属。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffOutcome {
+    pub edits: Vec<Edit>,
+    pub degraded: bool,
+}
+
+/// 旧/新拼接文本 → 带字节区间的编辑列表，并显式报告预算/步数耗尽后的退化。
 ///
 /// 先裁掉公共前缀/后缀（按字节比较，只保留字符边界），只对中间真正不同的片段做有界 Myers：
 /// - 在固定基线末尾/一处连续键入 k 个字：中段旧侧为空，O(k) 直接得到一条插入（不再 O(N·k)）；
-/// - 大段全选替换/相距很远的多次修改超过预算：退化为一整段替换，内存有界、时间有界；
+/// - 大段全选替换/相距很远的多次修改超过预算：退化为一整段替换，内存有界、时间有界，`degraded=true`；
 /// - 任意情况下编辑应用回 old 都精确等于 new（正确性不因限额而丢失）。
-pub fn diff_edits(old: &str, new: &str) -> Vec<Edit> {
+pub fn diff_edits_checked(old: &str, new: &str) -> DiffOutcome {
     if old == new {
-        return Vec::new();
+        return DiffOutcome { edits: Vec::new(), degraded: false };
     }
     // 字节级公共前缀（回退到 char 边界）
     let ob = old.as_bytes();
@@ -457,20 +474,28 @@ pub fn diff_edits(old: &str, new: &str) -> Vec<Edit> {
     let old_mid = &old[pre..old.len() - suf];
     let new_mid = &new[pre..new.len() - suf];
     if old_mid.is_empty() && new_mid.is_empty() {
-        return Vec::new();
+        return DiffOutcome { edits: Vec::new(), degraded: false };
     }
     let oc: Vec<char> = old_mid.chars().collect();
     let nc: Vec<char> = new_mid.chars().collect();
     let mut mid_offsets: Vec<usize> = old_mid.char_indices().map(|(i, _)| i).collect();
     mid_offsets.push(old_mid.len());
-    diff_chars(&oc, &nc)
+    let diff = diff_chars(&oc, &nc);
+    let edits = diff
+        .edits
         .into_iter()
         .map(|(os, oe, insert)| Edit {
             start: pre + mid_offsets[os],
             end: pre + mid_offsets[oe],
             insert,
         })
-        .collect()
+        .collect();
+    DiffOutcome { edits, degraded: diff.degraded }
+}
+
+/// 兼容只需要编辑列表的调用方；需要判断预算退化时使用 [`diff_edits_checked`]。
+pub fn diff_edits(old: &str, new: &str) -> Vec<Edit> {
+    diff_edits_checked(old, new).edits
 }
 
 // ============================================================ 分摊：基线拼接 → 各来源新正文
@@ -501,26 +526,42 @@ fn edit_is_separator_only(e: &Edit, sources: &[StitchSource]) -> bool {
     !sources.iter().any(|s| e.start < s.end && e.end > s.start)
 }
 
-/// 一次分摊的完整结果：各来源新正文 + 是否动了合成区区段。
+/// 预算退化后的整段替换只有在旧区间完整落在某一个来源内时，才能确定归属；
+/// 越过来源边界（触及合成分隔或其他来源）则不能证明插入文字属于谁。
+fn edit_fits_one_source(e: &Edit, sources: &[StitchSource]) -> bool {
+    sources.iter().any(|s| e.start >= s.start && e.end <= s.end)
+}
+
+/// 一次分摊的完整结果：各来源新正文 + 是否动了合成区区段 + 归属是否不可证。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StitchDistribution {
-    /// 与 `meta.sources` 同序的新正文。
+    /// 与 `meta.sources` 同序的新正文。归属不可证的编辑不写入任何来源，对应来源保持原文本。
     pub texts: Vec<String>,
     /// 编辑里出现了只动合成分隔符的改动（插在分隔内部 / 改/删分隔换行等）。
     /// 这些改动**不会**归给任何来源；保存入口据此拒绝整次保存并给出可见提示，保持来源与预览不变。
     pub separator_touched: bool,
+    /// diff 触到 32 MiB/4096 步上限而退化为整段替换，且该替换不能完整落在单一来源内。
+    /// 此时无法证明细粒度归属；保存入口必须在任何规范化、预检、写入前整批拒绝。
+    pub attribution_uncertain: bool,
 }
 
-/// 同 [`distribute_text`]，但额外报告是否动了合成分隔符（保存入口用于拒绝静默挪字）。
+/// 同 [`distribute_text`]，但额外报告是否动了合成分隔符以及预算退化后的跨来源归属是否不可证。
 pub fn plan_distribution(meta: &StitchMeta, current: &str) -> StitchDistribution {
-    let edits = diff_edits(&meta.baseline, current);
+    let diff = diff_edits_checked(&meta.baseline, current);
     let n = meta.sources.len();
     let mut ops: Vec<Vec<(usize, usize, String)>> = vec![Vec::new(); n];
     let mut separator_touched = false;
-    for e in &edits {
+    let mut attribution_uncertain = false;
+    for e in &diff.edits {
         if edit_is_separator_only(e, &meta.sources) {
             separator_touched = true;
             // 合成区不属于任何来源：整条编辑忽略，两篇来源都不写。
+            continue;
+        }
+        if diff.degraded && !edit_fits_one_source(e, &meta.sources) {
+            attribution_uncertain = true;
+            // 退化后的整段替换越过了来源边界：不能证明文字属于哪一篇，不归给任何来源；
+            // 保存入口看到 attribution_uncertain 会整批拒绝，预览正文仍由调用方保留。
             continue;
         }
         if e.start == e.end {
@@ -586,12 +627,12 @@ pub fn plan_distribution(meta: &StitchMeta, current: &str) -> StitchDistribution
         result.push_str(&orig[cursor..]);
         out.push(result);
     }
-    StitchDistribution { texts: out, separator_touched }
+    StitchDistribution { texts: out, separator_touched, attribution_uncertain }
 }
 
 /// 把 `current` 相对 `meta.baseline` 的改动分摊回各来源，返回与 `meta.sources` 同序的新正文。
-/// 未涉及改动的来源返回原快照（逐字节不变）。只动合成分隔符的编辑不归任何来源（返回原文本）；
-/// 保存入口请用 [`plan_distribution`] 检查 `separator_touched` 并拒绝保存。
+/// 未涉及改动的来源返回原快照（逐字节不变）。只动合成分隔符或预算退化后归属不可证的编辑不归任何来源；
+/// 保存入口请用 [`plan_distribution`] 检查 `separator_touched` 与 `attribution_uncertain` 并拒绝保存。
 pub fn distribute_text(meta: &StitchMeta, current: &str) -> Vec<String> {
     plan_distribution(meta, current).texts
 }
@@ -764,6 +805,7 @@ impl OrditexApp {
             d.spell_hits.clear();
             d.save_error = None;
             d.conflict = false;
+            d.write_conflict = false;
             d.stitch = Some(meta);
             self.active = idx;
         } else {
@@ -1163,6 +1205,16 @@ impl OrditexApp {
             (d.stitch.clone().expect("stitch meta"), d.buffer.slice(0..d.buffer.len_bytes()).to_string())
         };
         let plan = plan_distribution(&meta, &current);
+        if plan.attribution_uncertain {
+            // P0-01：预算/步数耗尽后退化为跨来源整段替换，无法证明各段文字应写回哪一篇；
+            // 在任何规范化、预检、写入前整批拒绝，保留预览正文、撤销栈与脏态。
+            self.stitch_warn(if zh {
+                "保存拼接预览失败：这次修改范围过大，无法确认各段文字应写回哪一篇文章；没有写入任何来源，预览仍是未保存状态。请分批修改（每次只改一篇或较小范围）后再保存，或选择「不保存」丢弃本次编辑。".into()
+            } else {
+                "Could not save stitched preview: this change is too broad to tell which text belongs to which source. Nothing was written and the preview remains unsaved. Edit one document or a smaller range at a time, then save again, or discard this edit.".into()
+            });
+            return false;
+        }
         if plan.separator_touched {
             // STITCH-M02：合成分隔符内部换行被改/删/插——不归任何来源；拒绝保存，保持合成与来源不变并明说。
             self.stitch_warn(if zh {
@@ -1483,6 +1535,7 @@ impl OrditexApp {
             d.spell_hits.clear();
             d.save_error = None;
             d.conflict = false;
+            d.write_conflict = false;
         }
         // 更新预览基线：original / baseline / 已打开标签全部使用规范化文本（M01：第二次保存不再误报外部修改）。
         let d = &mut self.docs[idx];
@@ -1524,6 +1577,7 @@ impl OrditexApp {
         d.disk_hash = orditex_store::fnv1a64(baseline.as_bytes());
         d.save_error = None;
         d.conflict = false;
+            d.write_conflict = false;
         self.sidebar.stitch_notice = None;
         true
     }

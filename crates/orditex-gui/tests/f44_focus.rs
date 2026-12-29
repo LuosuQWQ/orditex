@@ -187,7 +187,8 @@ impl H {
             ModalLayer::ImportReport => {
                 self.app.import_report = Some(("导入降级报告".into(), "降级 1 处".into(), "细节".into()))
             }
-            ModalLayer::History => self.app.history_open_panel(),
+            // 历史浮层已整合进统一版本历史，但老的 ModalLayer::History 仍兼容保留；这里直接打开旧层验证其按键隔离。
+            ModalLayer::History => self.app.history_open = true,
             ModalLayer::Trash => self.app.open_trash(),
             ModalLayer::Inspector => self.app.inspector_open_panel(),
             ModalLayer::Corkboard => self.app.board_open_panel(),

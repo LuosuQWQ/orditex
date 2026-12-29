@@ -1571,9 +1571,11 @@ fn audit_m02_separator_edit_rejects_save_with_visible_notice_and_no_source_write
 
 /// STITCH-M05：大稿（两篇共 ~100000 字符）+ 连续 1000 字未保存键入，分摊/diff 内存有界、没有卡死；
 /// 全选替换（整篇不同）走有界退化仍快速返回且编辑应用回旧文本精确等于新文本。
+/// P0-01 合同变更：跨两章的全选替换不再允许全归起点来源 A 作为保存分摊；
+/// 它必须显式报告 attribution_uncertain，由保存入口整批拒绝，只有单来源内的退化才可继续归属。
 #[test]
 fn audit_m05_large_unsaved_run_and_full_replace_are_bounded_and_correct() {
-    use orditex_gui::stitch::{diff_edits, distribute_text, Edit};
+    use orditex_gui::stitch::{diff_edits, diff_edits_checked, distribute_text, plan_distribution, Edit};
     fn apply(old: &str, edits: &[Edit]) -> String {
         let mut out = String::with_capacity(old.len() + 4096);
         let mut pos = 0usize;
@@ -1631,11 +1633,16 @@ fn audit_m05_large_unsaved_run_and_full_replace_are_bounded_and_correct() {
     // 全选替换：新文本与旧文本几乎每个字符都不同（旧实现会克隆 O(N) 行 trace → 数 GB / 卡死）。
     let z = "Z".repeat(baseline.len());
     let t1 = std::time::Instant::now();
-    let edits = diff_edits(&baseline, &z);
+    let outcome = diff_edits_checked(&baseline, &z);
+    assert!(outcome.degraded, "跨两章全量替换应显式报告预算/步数退化");
+    let edits = outcome.edits;
     assert_eq!(apply(&baseline, &edits), z, "有界退化后编辑应用回旧文本仍精确等于新文本");
-    let texts = distribute_text(&meta, &z);
-    assert_eq!(texts.len(), 2);
-    assert!(!texts[0].is_empty() && texts[0].chars().all(|c| c == 'Z'), "全选替换的插入文字按合同归起点来源 A");
+    // P0-01 合同变更：跨两章的退化不再把全部新文字归给 A；plan 必须标成不可证，保存入口拒绝。
+    let plan = plan_distribution(&meta, &z);
+    assert!(plan.attribution_uncertain, "跨两章全量替换不再允许全归 A，必须报告归属不可证");
+    assert!(!plan.separator_touched);
+    assert_eq!(plan.texts, vec![a.clone(), b.clone()], "不可证时不把新文字塞进任何来源；保存入口必须整批拒绝");
+    assert_eq!(distribute_text(&meta, &z), vec![a.clone(), b.clone()]);
     let replace_elapsed = t1.elapsed();
     assert!(
         replace_elapsed < std::time::Duration::from_secs(10),
@@ -1761,5 +1768,204 @@ fn audit_m03_real_foreign_save_entries_and_document_save_fallback_refuse_stitch(
     assert!(!h.app.doc().dirty, "专用写回仍正常工作");
     assert_eq!(read_bytes(&dir, "a.md"), format!("接线改{A_TEXT}").into_bytes());
     assert_eq!(read_bytes(&dir, "b.md"), b_before);
+    rm(&dir);
+}
+
+
+// ============================================================ P0-01：预算退化后的跨来源归属不可证
+
+/// P0-01 纯函数：最小用例（甲尾/乙尾，甲后 5000 x + 乙后 y）退化为跨两章的大替换，
+/// plan 必须报告 attribution_uncertain 且不向任何来源分摊；正常小改、预算内明确跨来源替换、
+/// 完全落在单一来源内的大替换仍保持既有合同。
+#[test]
+fn p0_01_degraded_cross_source_attribution_uncertain_but_normal_and_single_source_remain() {
+    use orditex_gui::stitch::{diff_edits_checked, plan_distribution};
+    let a = "甲尾";
+    let b = "乙尾";
+    let m = meta_of(&[a, b]);
+    let cur = format!("甲{}尾\n\n\n乙y尾", "x".repeat(5000));
+    let outcome = diff_edits_checked(&m.baseline, &cur);
+    assert!(outcome.degraded, "最小用例应显式报告退化");
+    assert_eq!(outcome.edits.len(), 1);
+    assert_eq!((outcome.edits[0].start, outcome.edits[0].end), (3, 12), "退化编辑跨 A/B 边界：{:?}", outcome.edits);
+    assert!(outcome.edits[0].insert.contains("\n\n\n") && outcome.edits[0].insert.contains("乙y"));
+    let plan = plan_distribution(&m, &cur);
+    assert!(plan.attribution_uncertain, "跨来源退化必须报告归属不可证");
+    assert!(!plan.separator_touched, "起点在 A 正文内，不属于单纯分隔符修改");
+    assert_eq!(plan.texts, vec![a.to_string(), b.to_string()], "不可证时两篇来源保持原快照，不归给 A");
+
+    // 正常小改：预算内 A/B 各自改字，仍逐章正确。
+    let small = plan_distribution(&m, "甲改尾\n\n\n乙改尾");
+    assert!(!small.attribution_uncertain);
+    assert!(!small.separator_touched);
+    assert_eq!(small.texts, vec!["甲改尾".to_string(), "乙改尾".to_string()]);
+
+    // 预算内明确跨来源替换：既有合同仍归编辑起点 A，B 只少被覆盖前缀，不报不可证。
+    let m2 = meta_of(&["甲乙丙\n", "子丑寅\n"]);
+    let p2 = plan_distribution(&m2, "甲乙REPL丑寅\n");
+    assert!(!p2.attribution_uncertain);
+    assert_eq!(p2.texts, vec!["甲乙REPL".to_string(), "丑寅\n".to_string()]);
+
+    // 完全落在单一来源 A 内的大替换：触发退化，但 edit 完整落在 A 的区间内，应继续归属 A。
+    let a2 = format!("甲{}尾", "a".repeat(10000));
+    let b2 = "乙尾".to_string();
+    let m3 = meta_of(&[&a2, &b2]);
+    let cur3 = format!("甲{}尾\n\n\n乙尾", "Z".repeat(10000));
+    let outcome3 = diff_edits_checked(&m3.baseline, &cur3);
+    assert!(outcome3.degraded, "A 内 10000 字替换应触达预算/步数上限而退化");
+    let p3 = plan_distribution(&m3, &cur3);
+    assert!(!p3.attribution_uncertain, "退化但完整落在单一来源 A 内，不能误拒");
+    assert_eq!(p3.texts, vec![format!("甲{}尾", "Z".repeat(10000)), b2]);
+}
+
+/// P0-01 纯函数边界：三章、空章、CRLF、重复段落、跨来源边界删除在退化后都不能错分给起点章节。
+#[test]
+fn p0_01_attribution_uncertain_covers_three_empty_crlf_repeat_and_boundary_delete() {
+    use orditex_gui::stitch::plan_distribution;
+    // 三章：A/B/C 都改，5000 x 插入使整体退化；不能把 B/C 的内容塞进 A。
+    let m3 = meta_of(&["甲尾", "乙尾", "丙尾"]);
+    let cur3 = format!("甲{}尾\n\n\n乙y尾\n\n\n丙z尾", "x".repeat(5000));
+    let p3 = plan_distribution(&m3, &cur3);
+    assert!(p3.attribution_uncertain, "三章跨来源退化应不可证");
+    assert_eq!(p3.texts, vec!["甲尾".to_string(), "乙尾".to_string(), "丙尾".to_string()]);
+
+    // 空章：中间来源为空，两段合成分隔相邻；退化替换仍不得向空章或起点章分摊。
+    let m_empty = meta_of(&["甲尾", "", "丙尾"]);
+    let cur_empty = format!("甲{}尾\n\n\n\n\n\n丙z尾", "x".repeat(5000));
+    let p_empty = plan_distribution(&m_empty, &cur_empty);
+    assert!(p_empty.attribution_uncertain, "含空章的跨来源退化应不可证");
+    assert_eq!(p_empty.texts, vec!["甲尾".to_string(), String::new(), "丙尾".to_string()]);
+
+    // CRLF 来源：退化不得把 B 的「乙y」或 CRLF/LF 合成分隔写进 A。
+    let m_crlf = meta_of(&["甲\r\n", "乙\r\n"]);
+    let cur_crlf = format!("甲{}\r\n\n\n乙y\r\n", "x".repeat(5000));
+    let p_crlf = plan_distribution(&m_crlf, &cur_crlf);
+    assert!(p_crlf.attribution_uncertain, "CRLF 来源退化应不可证");
+    assert_eq!(p_crlf.texts, vec!["甲\r\n".to_string(), "乙\r\n".to_string()]);
+
+    // 重复段落：A/B 都有重复「尾尾尾」，退化后仍不得靠字符串重定位猜归属。
+    let m_repeat = meta_of(&["甲尾尾尾", "乙尾尾尾"]);
+    let cur_repeat = format!("甲{}尾尾尾\n\n\n乙y尾尾尾", "x".repeat(5000));
+    let p_repeat = plan_distribution(&m_repeat, &cur_repeat);
+    assert!(p_repeat.attribution_uncertain, "重复段落跨来源退化仍应不可证");
+    assert_eq!(p_repeat.texts, vec!["甲尾尾尾".to_string(), "乙尾尾尾".to_string()]);
+
+    // 边界删除：在 A 后插入 5000 x，同时删掉跨边界的 B 前缀「乙」；退化后不得把 B 余下内容挪到 A。
+    let m_boundary = meta_of(&["甲尾", "乙尾"]);
+    let cur_boundary = format!("甲{}尾\n\n\n尾", "x".repeat(5000));
+    let p_boundary = plan_distribution(&m_boundary, &cur_boundary);
+    assert!(p_boundary.attribution_uncertain, "跨来源边界删除 + 大插入退化应不可证");
+    assert_eq!(p_boundary.texts, vec!["甲尾".to_string(), "乙尾".to_string()]);
+}
+
+/// P0-01 纯函数超内存：验证 32 MiB 的两种退化路径（单行 v 就超预算、累计 trace 超预算）都显式报告 degraded，
+/// 且跨来源时 plan 报告 attribution_uncertain；不修改生产常量、不提高预算。
+#[test]
+fn p0_01_attribution_uncertain_for_single_row_and_accumulated_trace_budgets() {
+    use orditex_gui::stitch::{diff_edits_checked, plan_distribution};
+    // 单行超预算：各约 60 万 ASCII 字符，改 A 首字符和 B 末字符（D 很小，但 old_mid+new_mid 的 row_bytes > 32 MiB）。
+    let a = format!("A{}", "a".repeat(600_000));
+    let b = format!("{}B", "b".repeat(600_000));
+    let m = meta_of(&[&a, &b]);
+    let cur = format!("X{}\n\n\n{}Y", "a".repeat(600_000), "b".repeat(600_000));
+    let outcome = diff_edits_checked(&m.baseline, &cur);
+    assert!(outcome.degraded, "单行 trace 超过 32 MiB 应显式报告退化");
+    assert_eq!(outcome.edits.len(), 1);
+    let plan = plan_distribution(&m, &cur);
+    assert!(plan.attribution_uncertain, "单行超内存退化跨来源应不可证");
+    assert_eq!(plan.texts, vec![a.clone(), b.clone()]);
+
+    // 累计 trace 超预算：各 11 万 ASCII 字符、只做首尾 2+2 字符插入（D=4、row_bytes 约 7 MB，5 行 > 32 MiB）。
+    let a2 = "a".repeat(110_000);
+    let b2 = "b".repeat(110_000);
+    let m2 = meta_of(&[&a2, &b2]);
+    let cur2 = format!("QQ{}RR", m2.baseline);
+    let outcome2 = diff_edits_checked(&m2.baseline, &cur2);
+    assert!(outcome2.degraded, "累计 trace 超过 32 MiB 应显式报告退化");
+    let plan2 = plan_distribution(&m2, &cur2);
+    assert!(plan2.attribution_uncertain, "累计超内存退化跨来源应不可证");
+    assert_eq!(plan2.texts, vec![a2.clone(), b2.clone()]);
+}
+
+/// P0-01 无头真实 Ctrl+S：最小用例必须整批拒绝，A/B 原字节不变，预览正文、dirty、撤销栈保留并可用。
+#[test]
+fn p0_01_degraded_cross_source_ctrl_s_rejects_all_sources_and_preserves_edit_and_undo() {
+    let dir = tmpdir("p0-01-degraded");
+    write_bytes(&dir, "a.md", "甲尾".as_bytes());
+    write_bytes(&dir, "b.md", "乙尾".as_bytes());
+    let p = Project::create(&dir, "Stitch").unwrap();
+    let mut h = H::new(1280.0, 800.0);
+    attach(&mut h, p);
+    let _ = ctrl_click_row(&mut h, "a.md");
+    let _ = ctrl_click_row(&mut h, "b.md");
+    assert!(preview_idx(&h).is_some());
+    let a_before = read_bytes(&dir, "a.md");
+    let b_before = read_bytes(&dir, "b.md");
+    let baseline = active_text(&h);
+    assert_eq!(baseline, "甲尾\n\n\n乙尾");
+    // 真实编辑路径：在「甲」后插入 5000 个 x。
+    h.app.doc_mut().cursor = "甲".len();
+    h.app.doc_mut().anchor = None;
+    let _ = h.idle();
+    h.type_text(&"x".repeat(5000));
+    // 再在「乙」后插入 y。
+    let y_pos = active_text(&h).find("乙").unwrap() + "乙".len();
+    h.app.doc_mut().cursor = y_pos;
+    h.app.doc_mut().anchor = None;
+    let _ = h.idle();
+    h.type_text("y");
+    let edited = active_text(&h);
+    assert_eq!(edited, format!("甲{}尾\n\n\n乙y尾", "x".repeat(5000)));
+    assert!(h.app.doc().dirty);
+
+    h.chord(ctrl(), Key::S);
+    assert!(preview_idx(&h).is_some(), "拒绝保存后预览仍在");
+    assert!(h.app.doc().dirty, "拒绝保存后仍为未保存");
+    assert_eq!(active_text(&h), edited, "拒绝保存后预览正文一字不丢");
+    assert_eq!(read_bytes(&dir, "a.md"), a_before, "拒绝保存：A 原字节不变");
+    assert_eq!(read_bytes(&dir, "b.md"), b_before, "拒绝保存：B 原字节不变");
+    let notice = h.app.sidebar.stitch_notice.clone().unwrap_or_default();
+    assert!(notice.contains("保存拼接预览失败") && notice.contains("无法确认") && notice.contains("没有写入"), "应有可见错误：{notice}");
+
+    // 撤销栈仍可用，且撤销期间来源字节仍不变。
+    h.chord(ctrl(), Key::Z);
+    assert_eq!(active_text(&h), format!("甲{}尾\n\n\n乙尾", "x".repeat(5000)), "先撤销 y");
+    h.chord(ctrl(), Key::Z);
+    assert_eq!(active_text(&h), baseline, "再撤销 5000 x 回到基线");
+    assert_eq!(read_bytes(&dir, "a.md"), a_before);
+    assert_eq!(read_bytes(&dir, "b.md"), b_before);
+    rm(&dir);
+}
+
+/// P0-01 无头真实 Ctrl+S：完全落在单一来源 A 内的大替换虽然触发退化，但归属明确，仍应正常写回 A，
+/// 未改的 B 字节保持不变。
+#[test]
+fn p0_01_single_source_large_replacement_still_saves_on_ctrl_s() {
+    let dir = tmpdir("p0-01-single-source");
+    let gui_a = format!("甲{}尾", "a".repeat(10000));
+    let gui_b = "乙尾";
+    write_bytes(&dir, "a.md", gui_a.as_bytes());
+    write_bytes(&dir, "b.md", gui_b.as_bytes());
+    let p = Project::create(&dir, "Stitch").unwrap();
+    let mut h = H::new(1280.0, 800.0);
+    attach(&mut h, p);
+    let _ = ctrl_click_row(&mut h, "a.md");
+    let _ = ctrl_click_row(&mut h, "b.md");
+    assert!(preview_idx(&h).is_some());
+    let b_before = read_bytes(&dir, "b.md");
+    // 选中 A 中的 10000 个 a，替换成 10000 个 Z。
+    let a_start = "甲".len();
+    let a_end = a_start + 10000;
+    h.app.doc_mut().anchor = Some(a_start);
+    h.app.doc_mut().cursor = a_end;
+    let _ = h.idle();
+    h.type_text(&"Z".repeat(10000));
+    let edited = active_text(&h);
+    assert_eq!(edited, format!("甲{}尾\n\n\n乙尾", "Z".repeat(10000)));
+    assert!(h.app.doc().dirty);
+    h.chord(ctrl(), Key::S);
+    assert!(!h.app.doc().dirty, "单来源大替换应正常保存：{:?}", h.app.sidebar.stitch_notice);
+    assert_eq!(read_bytes(&dir, "a.md"), format!("甲{}尾", "Z".repeat(10000)).as_bytes(), "A 写回替换后的正文");
+    assert_eq!(read_bytes(&dir, "b.md"), b_before, "未改的 B 逐字节不变");
     rm(&dir);
 }

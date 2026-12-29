@@ -25,7 +25,7 @@ fn main() {
         res.set_icon(ico.to_str().unwrap());
         res.set("ProductName", "Orditex");
         res.set("FileDescription", "Orditex - local-first Markdown writing studio");
-        res.set("LegalCopyright", "MIT");
+        res.set("LegalCopyright", "Copyright (c) 2026 LuosuQWQ");
         res.set("OriginalFilename", "orditex.exe");
         if let Err(e) = res.compile() {
             println!("cargo:warning=嵌入图标失败：{e}");

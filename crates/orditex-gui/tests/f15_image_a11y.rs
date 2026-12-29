@@ -417,8 +417,7 @@ fn reselect_rewrites_the_line_to_a_real_image() {
     let stored_bytes = std::fs::read(&stored[0]).unwrap();
     assert_eq!(stored_bytes, picked_bytes, "复制过去的字节应与源文件一致");
     assert!(picked.exists(), "源文件不该被移走");
-    let expected_msg = format!("已重新选择图片：{rel}");
-    assert_eq!(h.app.last_error.as_deref(), Some(expected_msg.as_str()), "成功后应给出提示文案");
+    assert!(h.app.last_error.is_none(), "图片替换结果直接在正文中可见，不再弹成功提示（T06 去噪）");
     assert!(h.app.doc().dirty, "替换后应标记为未保存");
     assert!(h.app.image_epoch > before_epoch, "版本应 +1 让行表/纹理重算");
     assert!(h.app.doc().undo.can_undo(), "应记入撤销栈");

@@ -47,6 +47,7 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut OrditexApp) {
     // 面板最多吃到窗口高度的 88%，上下居中；矮窗（640×420）内容滚动，底栏始终在窗内。
     // （留 12pt 上下呼吸，1280×800 时刚好能一眼看到「自定四色」开头，其余靠滚轮。）
     let max_h = (screen.height() * 0.88).max(160.0).min((screen.height() - 24.0).max(160.0));
+    // 1280×800 下 max_h=704：四页共用同一固定外框高度，切标签不再忽大忽小；矮屏自动收缩。
     let top = ((screen.height() - max_h) * 0.5).max(4.0);
     let inner_w = w - 32.0;
     let mut page: u8 = ctx.data(|d| d.get_temp::<u8>(page_id).unwrap_or(0)).min(3);
@@ -94,7 +95,7 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut OrditexApp) {
                             }
                         });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
                     // ---- 分类胶囊：外观 / 字体与字号 / 语言与启动 / 保存与恢复；窄窗自动折两行 ----
                     let labels: [&str; 4] = if zh {
@@ -139,52 +140,68 @@ pub fn draw_prefs(ctx: &egui::Context, app: &mut OrditexApp) {
                             page = i as u8;
                         }
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
                     if page != 1 { clear_font_menu(ctx); }
                     if page != page_before { clear_help(ctx); }
-                    // ---- 内容区：只滚当前页；标题/分类/底栏固定 ----
-                    let frame_inner_max = max_h - 32.0;
-                    let content_max_h = (frame_inner_max - 24.0 - 8.0 - tabs_h - 8.0 - 8.0 - 50.0).max(60.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("f43_prefs_content")
-                        .auto_shrink([false, true])
-                        .max_height(content_max_h)
-                        .show(ui, |ui| {
-                            ui.set_width(inner_w);
-                            match page {
-                                0 => crate::ui::appearance::draw_page(ui, app, ctx, zh, inner_w),
-                                1 => prefs_page_fonts(ui, app, zh, &mut changed),
-                                2 => prefs_page_language_startup(ui, app, zh, &mut changed),
-                                _ => prefs_page_save_recover(ui, app, zh, &mut changed),
-                            }
-                        });
+                    // ---- 内容区：固定高度（四页切换外框高度恒定）；超高时仅当前页滚动 ----
+                    // 底栏 = 间距 8 + 单行 28；外框内边距上下共 32，标题行 24 + 上距 6，分类行 tabs_h + 上距 6。
+                    let footer_block_h = 36.0;
+                    let content_max_h = (max_h - 32.0 - 30.0 - (tabs_h + 6.0) - footer_block_h).max(48.0);
+                    ui.allocate_ui_with_layout(egui::vec2(inner_w, content_max_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(inner_w);
+                        ui.set_min_height(content_max_h);
+                        ui.set_max_height(content_max_h);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("f43_prefs_content", page))
+                            .auto_shrink([false, false])
+                            .max_height(content_max_h)
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                match page {
+                                    0 => crate::ui::appearance::draw_page(ui, app, ctx, zh, inner_w),
+                                    1 => prefs_page_fonts(ui, app, zh, &mut changed),
+                                    2 => prefs_page_language_startup(ui, app, zh, &mut changed),
+                                    _ => prefs_page_save_recover(ui, app, zh, &mut changed),
+                                }
+                            });
+                    });
                     ui.add_space(8.0);
 
-                    // ---- 底栏：保存 / 恢复本页默认（只复位当前页参数）；配置路径单独一行 ----
-                    ui.horizontal(|ui| {
-                        if ui.button(if zh { "保存" } else { "Save" }).clicked() {
-                            app.persist_config();
-                        }
-                        if ui.button(if zh { "恢复本页默认" } else { "Reset page" }).clicked() {
-                            reset_prefs_page(app, ctx, page);
-                            clear_help(ctx);
-                            changed = true;
-                        }
+                    // ---- 底栏：恢复本页默认 + 「更改已自动保存」说明（配置路径收进悬停，不占一整行）----
+                    // 各页改动均在变更或提交时直接落盘（外观点「应用」/失焦提交），不再有重复的原生灰「保存」按钮。
+                    let (footer_rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, 28.0), egui::Sense::hover());
+                    let reset_label = if zh { "恢复本页默认" } else { "Reset page" };
+                    let rw = (p.layout_no_wrap(reset_label.to_string(), egui::FontId::new(12.5, egui::FontFamily::Proportional), theme::ink()).size().x + 28.0).max(104.0);
+                    let reset_rect = egui::Rect::from_min_size(footer_rect.min, egui::vec2(rw, 28.0));
+                    let rresp = crate::ui::kit::button(ui, reset_rect, crate::ui::kit::Button {
+                        id: egui::Id::new("prefs_footer_reset_page"),
+                        label: reset_label,
+                        kind: crate::ui::kit::ButtonKind::Ghost,
+                        on: theme::surface(),
+                        enabled: true,
+                        busy: None,
+                        a11y: reset_label,
+                        font: egui::FontId::new(12.5, egui::FontFamily::Proportional),
                     });
-                    ui.add_space(3.0);
+                    if crate::ui::kit::activated(ui, &rresp) {
+                        reset_prefs_page(app, ctx, page);
+                        clear_help(ctx);
+                        changed = true;
+                    }
                     let full_path = crate::config::Config::path().map(|p| p.display().to_string()).unwrap_or_default();
+                    let note = if page == 0 {
+                        if zh { "更改已自动保存" } else { "Save: automatic when applied" }
+                    } else {
+                        if zh { "更改已自动保存" } else { "Save: automatic" }
+                    };
+                    let note_g = p.layout_no_wrap(note.to_string(), egui::FontId::new(11.5, egui::FontFamily::Proportional), theme::ink_faint());
+                    let note_pos = egui::pos2(reset_rect.right() + 14.0, footer_rect.center().y - note_g.size().y * 0.5);
+                    p.galley(note_pos, note_g, theme::ink_faint());
                     if !full_path.is_empty() {
-                        ui.allocate_ui_with_layout(egui::vec2(inner_w, 16.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.set_width(inner_w);
-                            ui.set_max_width(inner_w);
-                            let resp = ui.add(
-                                egui::Label::new(egui::RichText::new(&full_path).size(10.5).color(theme::ink_faint()))
-                                    .truncate()
-                                    .selectable(true),
-                            );
-                            resp.on_hover_text(full_path.clone());
-                        });
+                        let hover_r = egui::Rect::from_min_size(note_pos, egui::vec2(inner_w - rw - 14.0, 28.0));
+                        ui.interact(hover_r, egui::Id::new("prefs_footer_config_tip"), egui::Sense::hover())
+                            .on_hover_text(if zh { format!("配置文件：{full_path}") } else { format!("Config file: {full_path}") });
                     }
                 });
         });
@@ -225,7 +242,7 @@ const FONT_FIELD_H: f32 = 32.0;
 #[derive(Clone, Debug)]
 struct FontMenuState {
     open: Option<&'static str>,
-    /// 双击字段后进入输入筛选态；单开列表时普通按键不拦截。
+    /// 单击打开即进入输入筛选态（可直接打字/拼音筛选，无需双击）。
     filter_active: bool,
     /// 刚进入筛选态：下一帧把真实的 egui 焦点交给筛选 TextEdit（只有它拿到焦点，系统才会送字符/输入法事件）。
     focus_pending: bool,
@@ -387,6 +404,10 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
     let arrow_x = rect.right() - 16.0;
     let tw = (arrow_x - 10.0 - tx).max(40.0);
     let access_name = if zh { format!("{field_label}：{}", label_at(if selected_pos.is_some() { selected_pos.unwrap_or(0) } else { 0 })) } else { format!("{field_label}: {}", label_at(if selected_pos.is_some() { selected_pos.unwrap_or(0) } else { 0 })) };
+    // 筛选态也登记同名只悬停区域（不接管点击/焦点），保证锚点矩形与无障碍展开状态在打开前后始终可查询。
+    if filtering_before {
+        let _ = crate::ui::a11y::interact_with(ui, rect, egui::Id::new(("font_select", id)), egui::Sense::hover(), eframe::egui::accesskit::Role::ComboBox, access_name.as_str(), |b| { b.set_expanded(was_open); });
+    }
     let resp_opt = if filtering_before {
         None
     } else {
@@ -394,22 +415,16 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
     };
     let mut picked: Option<Option<std::path::PathBuf>> = None;
     if let Some(resp) = &resp_opt {
-        if resp.double_clicked() {
-            // 双击（第一击可能刚打开列表）→ 真正的输入态：下拉保持打开，内部 TextEdit 拿焦点。
-            if !was_open { st.anchor = rect; }
-            st.open = Some(id);
+        // 单击（或键盘 Enter/Space 激活）直接打开即可筛选：复用字段内部的 TextEdit，不额外加搜索框。
+        if resp.clicked() || crate::ui::kit::activated(ui, resp) {
+            st.query.clear();
             st.filter_active = true;
             st.focus_pending = true;
-            st.query.clear();
+            st.open = Some(id);
+            st.active = selected_idx;
             st.scroll = 0.0;
-            st.active = if !all_options.is_empty() { 1 } else { 0 };
-            font_scroll_to_active(&mut st, all_options.len() + 1);
-            if resp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::Text); }
-        } else if resp.clicked() {
-            if was_open { close_font_menu(ctx, &mut st); }
-            else { st.query.clear(); st.filter_active = false; st.focus_pending = false; st.open = Some(id); st.active = selected_idx; st.scroll = 0.0; font_scroll_to_active(&mut st, rows); st.anchor = rect; }
-        } else if !was_open && crate::ui::kit::activated(ui, resp) {
-            st.query.clear(); st.filter_active = false; st.focus_pending = false; st.open = Some(id); st.active = selected_idx; st.scroll = 0.0; font_scroll_to_active(&mut st, rows); st.anchor = rect;
+            font_scroll_to_active(&mut st, rows);
+            st.anchor = rect;
         }
     }
     let now_open = st.open == Some(id);
@@ -481,10 +496,11 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
         st.anchor = rect;
         if was_open {
             // 键盘：Esc 收下拉；Up/Down 移动活动项；Enter 采用。筛选态下文字由上面的 TextEdit 真正接收。
+            // 中文输入法组合/上屏期的 Esc/Enter 已由 app 层统一拦截（ime_enter_blocked / ime_esc_blocked）。
             let (esc, up, down, enter) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::Enter)));
             if esc { close_font_menu(ctx, &mut st); }
             else {
-                if up && !filtering_now { st.active = if st.active == 0 || st.active == usize::MAX { rows - 1 } else { st.active - 1 }; font_scroll_to_active(&mut st, rows); }
+                if up { st.active = if st.active == 0 || st.active == usize::MAX { rows - 1 } else { st.active - 1 }; font_scroll_to_active(&mut st, rows); }
                 if down { st.active = if st.active == usize::MAX || st.active + 1 >= rows { 0 } else { st.active + 1 }; font_scroll_to_active(&mut st, rows); }
                 if enter {
                     let idx = st.active.min(rows - 1);
@@ -496,7 +512,7 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
         if st.open == Some(id) {
             let visible_rows = rows.min(FONT_MAX_ROWS).max(1);
             let pad = 4.0_f32;
-            let hint_h = if st.filter_active { 0.0 } else { 22.0 };
+            let hint_h = 0.0_f32;
             let view_h = visible_rows as f32 * FONT_ROW_H;
             let popup_h = view_h + pad * 2.0 + hint_h;
             let screen = ctx.screen_rect();
@@ -568,9 +584,7 @@ fn font_select(ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str, field_l
                         clip.galley(egui::pos2(sx, row_rect.center().y - sg.size().y * 0.5), sg, theme::ink_dim());
                     }
                 }
-                if hint_h > 0.0 {
-                    pp.text(egui::pos2(pr.center().x, pr.bottom() - pad - hint_h * 0.5), egui::Align2::CENTER_CENTER, if zh { "双击输入：名称 / 拼音 / 首字母" } else { "Double-click to type: name / pinyin / initials" }, egui::FontId::proportional(11.0), theme::ink_faint());
-                }
+
                 st.popup = pr;
                 let _ = base;
             });
@@ -740,23 +754,62 @@ fn prefs_small_label(ui: &mut egui::Ui, zh: bool, cn: &'static str, en: &'static
 /// 首选项统一滑条：方形手柄、accent/paper 主题色、无描边（颜色与开关同一套角色）。`key` 决定稳定 Id 与动效缓存；
 /// `reserve` 是同一行里滑条后面还要放的值/按钮/问号的总宽，用来把滑条宽度自适应到剩余空间。
 fn prefs_kit_slider(ui: &mut egui::Ui, key: &'static str, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32, reserve: f32, a11y: &str) -> bool {
-    let width = (ui.available_width() - reserve).clamp(72.0, 148.0);
+    let width = (ui.available_width() - reserve).clamp(72.0, 256.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
     crate::ui::kit::slider(ui, rect, egui::Id::new(("prefs_slider", key)), value, range, step, true, a11y)
 }
 /// 多档字重滑条：只在当前字体真实存在的字重档位之间切换（不产生中间值）。
 fn prefs_stepped_slider(ui: &mut egui::Ui, key: &'static str, value: &mut u16, stops: &[u16], reserve: f32, a11y: &str) -> bool {
-    let width = (ui.available_width() - reserve).clamp(72.0, 148.0);
+    let width = (ui.available_width() - reserve).clamp(72.0, 256.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
     crate::ui::kit::stepped_slider(ui, rect, egui::Id::new(("prefs_slider", key)), value, stops, true, a11y)
 }
+const PREF_LABEL_W: f32 = 84.0;
+const PREF_VALUE_W: f32 = 64.0;
+
+/// 固定宽度的参数名（让每行滑条从同一 X 起点出发，不再因标签长短错位）。
+fn prefs_grid_label(ui: &mut egui::Ui, label: &str, width: f32) {
+    let p = ui.painter().clone();
+    let (r, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
+    p.text(egui::pos2(r.left(), r.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::new(12.5, egui::FontFamily::Proportional), theme::ink());
+}
+
+/// 固定宽度、右对齐的数值读数（小数点对齐；预留槽位让后方问号位置稳定）。
+fn prefs_value_label(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Rect {
+    let p = ui.painter().clone();
+    let (r, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
+    p.text(egui::pos2(r.right(), r.center().y), egui::Align2::RIGHT_CENTER, text, egui::FontId::new(11.5, egui::FontFamily::Proportional), theme::ink_dim());
+    r
+}
+
+/// 互斥选项胶囊行（替代原生 selectable_label / radio，统一纸墨组件语言，自动折行）。
+fn prefs_choice_row<T: Copy + PartialEq>(ui: &mut egui::Ui, id_key: &'static str, options: &[(T, &str)], cur: T) -> Option<T> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        for (i, (val, label)) in options.iter().enumerate() {
+            let tw = ui.painter().layout_no_wrap((*label).to_string(), egui::FontId::new(12.5, egui::FontFamily::Proportional), theme::ink()).size().x;
+            let w = (tw + crate::ui::kit::CAPSULE_DOT + crate::ui::kit::CAPSULE_DOT_GAP + 24.0).max(64.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::hover());
+            let resp = crate::ui::kit::capsule(ui, rect, egui::Id::new((id_key, i)), label, cur == *val, theme::surface(), true, eframe::egui::accesskit::Role::RadioButton, label);
+            if crate::ui::kit::activated(ui, &resp) && cur != *val {
+                picked = Some(*val);
+            }
+        }
+    });
+    picked
+}
+
 fn prefs_slider_row(ui: &mut egui::Ui, zh: bool, key: &'static str, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32, suffix: &str, fmt: impl Fn(f32) -> String) -> bool {
     let before = *value;
     let a11y = if zh { format!("{label}{}", suffix.trim()) } else { format!("{label}{suffix}") };
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
+        ui.spacing_mut().item_spacing.x = 0.0;
+        prefs_grid_label(ui, label, PREF_LABEL_W);
         prefs_kit_slider(ui, key, value, range, step, 80.0, &a11y);
-        ui.label(egui::RichText::new(fmt(*value)).size(11.5).color(theme::ink_faint()));
+        ui.add_space(8.0);
+        let val = fmt(*value);
+        prefs_value_label(ui, &val, PREF_VALUE_W);
     });
     (*value - before).abs() > 1e-6
 }
@@ -834,24 +887,33 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
 
     // ---- 设置卡：正文排版（唯一需要成块的排版区域）----
     let (reset_typo, _) = prefs_block(ui, zh, "fonts-typography", if zh { "正文排版" } else { "Body typography" }, None, |ui| {
-        prefs_small_label(ui, zh, "正文字号", "Body text size");
         let mut zoom = app.config.zoom;
         ui.horizontal(|ui| {
-            if ui.button("A-").clicked() { zoom = (zoom - 0.1).max(0.7); *changed = true; }
+            ui.spacing_mut().item_spacing.x = 0.0;
+            prefs_grid_label(ui, if zh { "正文字号" } else { "Body text size" }, PREF_LABEL_W);
             let mut zoom_v = zoom;
-            if prefs_kit_slider(ui, "fonts_zoom", &mut zoom_v, 0.7..=2.0, 0.05, 100.0, if zh { "正文字号" } else { "Body text size" }) {
+            if prefs_kit_slider(ui, "fonts_zoom", &mut zoom_v, 0.7..=2.0, 0.05, 80.0, if zh { "正文字号" } else { "Body text size" }) {
                 zoom = (zoom_v * 100.0).round() / 100.0;
                 *changed = true;
             }
-            if ui.button("A+").clicked() { zoom = (zoom + 0.1).min(2.0); *changed = true; }
-            ui.label(egui::RichText::new(format!("{:.0}%", zoom * 100.0)).size(11.5).color(theme::ink_faint()));
+            ui.add_space(8.0);
+            prefs_value_label(ui, &format!("{:.0}%", zoom * 100.0), PREF_VALUE_W);
+            ui.add_space(6.0);
+            let minus_box = ui.allocate_exact_size(egui::vec2(28.0, 24.0), egui::Sense::hover()).0;
+            let mresp = crate::ui::kit::button(ui, minus_box, crate::ui::kit::Button { id: egui::Id::new("prefs_zoom_minus"), label: "A-", kind: crate::ui::kit::ButtonKind::Ghost, on: theme::surface_2(), enabled: true, busy: None, a11y: "A-", font: egui::FontId::new(11.5, egui::FontFamily::Proportional) });
+            if crate::ui::kit::activated(ui, &mresp) { zoom = (zoom - 0.1).max(0.7); *changed = true; }
+            ui.add_space(4.0);
+            let plus_box = ui.allocate_exact_size(egui::vec2(28.0, 24.0), egui::Sense::hover()).0;
+            let presp = crate::ui::kit::button(ui, plus_box, crate::ui::kit::Button { id: egui::Id::new("prefs_zoom_plus"), label: "A+", kind: crate::ui::kit::ButtonKind::Ghost, on: theme::surface_2(), enabled: true, busy: None, a11y: "A+", font: egui::FontId::new(11.5, egui::FontFamily::Proportional) });
+            if crate::ui::kit::activated(ui, &presp) { zoom = (zoom + 0.1).min(2.0); *changed = true; }
         });
         if (zoom - app.config.zoom).abs() > 0.001 { app.config.zoom = zoom; app.zoom = zoom; *changed = true; }
 
         // 字重：多档滑条，只列出当前字体真实存在的字重面（字体自身没有的中间值不生成、不合成）。
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(if zh { "基础字重" } else { "Base weight" }).size(12.5).color(theme::ink()));
+            ui.spacing_mut().item_spacing.x = 0.0;
+            prefs_grid_label(ui, if zh { "基础字重" } else { "Base weight" }, PREF_LABEL_W);
             let mut weight = app.config.font_weight;
             if prefs_stepped_slider(ui, "font_weight", &mut weight, &weight_stops, 104.0, if zh { "基础字重" } else { "Base weight" }) {
                 if weight != app.config.font_weight {
@@ -859,7 +921,9 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
                     *changed = true;
                 }
             }
-            ui.label(egui::RichText::new(format!("{}", app.config.font_weight)).size(11.5).color(theme::ink_faint()));
+            ui.add_space(8.0);
+            prefs_value_label(ui, &format!("{}", app.config.font_weight), PREF_VALUE_W);
+            ui.add_space(4.0);
             help_button(ui, &ctx, "prefs_weight_help", if zh { "基础字重" } else { "Base weight" },
                 "滑条的每一档都是当前字体真实存在的字重（读取字体的字重表），不合成字体没有的中间值。Markdown 粗体使用同族已有的真实粗体档；字族没有更重档位时保持当前档，不再描边或膨胀。",
                 "Each stop is a real weight present in the current font family (read from its weight table); missing intermediate weights are never synthesized. Markdown bold switches to a heavier real face in the same family, or stays at the current weight when none exists — no outline or bitmap emboldening.", zh);
@@ -878,26 +942,32 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(if zh { "英文字距" } else { "Latin tracking" }).size(12.5).color(theme::ink()));
+            ui.spacing_mut().item_spacing.x = 0.0;
+            prefs_grid_label(ui, if zh { "英文字距" } else { "Latin tracking" }, PREF_LABEL_W);
             let mut v = app.config.latin_letter_spacing;
             if prefs_kit_slider(ui, "latin_tracking", &mut v, -1.0..=8.0, 0.1, 112.0, if zh { "英文字距 pt" } else { "Latin tracking pt" }) {
                 app.config.latin_letter_spacing = (v * 10.0).round() / 10.0;
                 *changed = true;
             }
-            ui.label(egui::RichText::new(format!("{:+.1} pt", app.config.latin_letter_spacing)).size(11.5).color(theme::ink_faint()));
+            ui.add_space(8.0);
+            prefs_value_label(ui, &format!("{:+.1} pt", app.config.latin_letter_spacing), PREF_VALUE_W);
+            ui.add_space(4.0);
             help_button(ui, &ctx, "prefs_latin_tracking_help", if zh { "英文字距" } else { "Latin tracking" },
                 "只调英文单词内部字母之间的距离，不影响汉字，也不改变词间空格。",
                 "Adjusts spacing between letters inside English words only; Chinese text and word gaps are untouched.", zh);
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(if zh { "英文词距" } else { "Word spacing" }).size(12.5).color(theme::ink()));
+            ui.spacing_mut().item_spacing.x = 0.0;
+            prefs_grid_label(ui, if zh { "英文词距" } else { "Word spacing" }, PREF_LABEL_W);
             let mut v = app.config.latin_word_spacing;
             if prefs_kit_slider(ui, "word_spacing", &mut v, -2.0..=16.0, 0.1, 112.0, if zh { "英文词距 pt" } else { "Word spacing pt" }) {
                 app.config.latin_word_spacing = (v * 10.0).round() / 10.0;
                 *changed = true;
             }
-            ui.label(egui::RichText::new(format!("{:+.1} pt", app.config.latin_word_spacing)).size(11.5).color(theme::ink_faint()));
+            ui.add_space(8.0);
+            prefs_value_label(ui, &format!("{:+.1} pt", app.config.latin_word_spacing), PREF_VALUE_W);
+            ui.add_space(4.0);
             help_button(ui, &ctx, "prefs_word_spacing_help", if zh { "英文词距" } else { "Word spacing" },
                 "只增减英文单词之间空格的宽度，不拆散单词；中文没有词距概念，不受影响。",
                 "Only widens or tightens the spaces between English words; letters stay together and Chinese text is unaffected.", zh);
@@ -943,52 +1013,40 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
 /// 「语言与启动」页：普通页面排版（不加块）；整页默认由底栏「恢复本页默认」负责。
 fn prefs_page_language_startup(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: &mut bool) {
     prefs_small_label(ui, zh, "界面语言", "Language");
-    ui.horizontal(|ui| {
-        let cur = app.lang;
-        for (l, label) in [(crate::i18n::Lang::Zh, "中文"), (crate::i18n::Lang::En, "English")] {
-            if ui.selectable_label(cur == l, label).clicked() && cur != l {
-                app.lang = l;
-                app.config.lang = l.as_config().to_string();
-                *changed = true;
-            }
-        }
-    });
-    ui.add_space(16.0);
+    ui.add_space(4.0);
+    if let Some(l) = prefs_choice_row(ui, "prefs_lang_choice", &[(crate::i18n::Lang::Zh, "中文"), (crate::i18n::Lang::En, "English")], app.lang) {
+        app.lang = l;
+        app.config.lang = l.as_config().to_string();
+        *changed = true;
+    }
+    ui.add_space(20.0);
     prefs_small_label(ui, zh, "启动时", "On startup");
     use crate::config::StartupMode;
-    let cur = app.config.startup();
-    let modes = [
+    ui.add_space(4.0);
+    let modes: Vec<(StartupMode, &str)> = vec![
         (StartupMode::Welcome, if zh { "欢迎页" } else { "Welcome" }),
         (StartupMode::File, if zh { "文件模式" } else { "File" }),
         (StartupMode::Project, if zh { "工程模式" } else { "Project" }),
     ];
-    ui.horizontal_wrapped(|ui| {
-        for (mode, label) in modes {
-            if ui.selectable_label(cur == mode, label).clicked() && cur != mode {
-                app.config.set_startup(mode);
-                *changed = true;
-            }
-        }
-    });
-    ui.add_space(16.0);
+    if let Some(mode) = prefs_choice_row(ui, "prefs_startup_choice", &modes, app.config.startup()) {
+        app.config.set_startup(mode);
+        *changed = true;
+    }
+    ui.add_space(20.0);
     prefs_small_label(ui, zh, "界面动效", "Motion");
     use crate::config::MotionPref;
-    let cur_m = app.config.motion;
-    let opts = [
+    ui.add_space(4.0);
+    let opts: Vec<(MotionPref, &str)> = vec![
         (MotionPref::System, if zh { "跟随系统" } else { "Follow Windows" }),
         (MotionPref::Gentle, if zh { "轻柔" } else { "Gentle" }),
         (MotionPref::Off, if zh { "关闭" } else { "Off" }),
     ];
-    ui.horizontal_wrapped(|ui| {
-        for (m, label) in opts {
-            if ui.selectable_label(cur_m == m, label).clicked() && cur_m != m {
-                app.config.motion = m;
-                crate::ui::motion::refresh(ui.ctx(), m);
-                *changed = true;
-            }
-        }
-    });
-    ui.add_space(16.0);
+    if let Some(m) = prefs_choice_row(ui, "prefs_motion_choice", &opts, app.config.motion) {
+        app.config.motion = m;
+        crate::ui::motion::refresh(ui.ctx(), m);
+        *changed = true;
+    }
+    ui.add_space(20.0);
     prefs_small_label(ui, zh, "欢迎页", "Welcome page");
     let toggle_row = |ui: &mut egui::Ui, id: &str, label: &str, value: bool| -> bool {
         let mut v = value;
@@ -1006,24 +1064,23 @@ fn prefs_page_language_startup(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool
     if vf != app.config.show_recent_files { app.config.show_recent_files = vf; *changed = true; }
 }
 
-/// 「保存与恢复」页：会话与自动保存是普通页面内容；只有「快照时间轴」成块并带自己的「默认」，长说明收进问号气泡。
+/// 「保存与恢复」页：会话与自动保存是普通页面内容；只有「版本历史」成块并带自己的「默认」，长说明收进问号气泡。
 fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: &mut bool) {
     // ---- 会话与自动保存：普通页面内容，不加块（保持原来的紧凑排布）----
     prefs_small_label(ui, zh, "关闭时", "On exit");
-    for (mode, label) in [
+    ui.add_space(4.0);
+    let exit_modes: Vec<(HotExit, &str)> = vec![
         (HotExit::Off, if zh { "不保存" } else { "Off" }),
         (HotExit::OnExit, if zh { "保存会话" } else { "Save session" }),
         (HotExit::OnExitAndWindowClose, if zh { "保存会话和窗口布局" } else { "Save session and window layout" }),
-    ] {
-        if ui.radio(app.config.hot_exit == mode, label).clicked() {
-            app.config.hot_exit = mode;
-            app.hot_exit = mode != HotExit::Off;
-            *changed = true;
-            if mode == HotExit::Off {
-                // off 必须真的不写盘：顺手把已有的会话文件删掉
-                if let Some(root) = app.session_root() {
-                    crate::session::clear(&root, std::process::id(), true);
-                }
+    ];
+    if let Some(mode) = prefs_choice_row(ui, "prefs_hot_exit_choice", &exit_modes, app.config.hot_exit) {
+        app.config.hot_exit = mode;
+        app.hot_exit = mode != HotExit::Off;
+        *changed = true;
+        if mode == HotExit::Off {
+            if let Some(root) = app.session_root() {
+                crate::session::clear(&root, std::process::id(), true);
             }
         }
     }
@@ -1044,23 +1101,27 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, ch
     }
     ui.add_space(18.0);
 
-    // ---- 设置卡：快照时间轴（仅工程模式）——页面上唯一需要成块的保存/恢复项 ----
-    let help_zh = "仅工程模式。保存时内容有变化自动记录快照，手动「建立快照」包含未保存修改。自动快照超过保留时间、且已有保留数量的更新自动快照时清理；手动快照与保护点不自动清理。入口：工程 → 快照时间轴。";
-    let help_en = "Projects only. Saving records a snapshot when content changed; New snapshot includes unsaved edits. Automatic snapshots older than the retention time are pruned once enough newer ones remain (retention count). Manual snapshots and safety points are never pruned. Open via Project → Snapshot timeline.";
-    let (reset_timeline, _) = prefs_block(ui, zh, "save-timeline", if zh { "快照时间轴 · 仅工程" } else { "Snapshot timeline · projects" }, Some(("prefs_timeline_help", help_zh, help_en)), |ui| {
-        let mut enabled = app.config.timeline_enabled;
-        if ui.checkbox(&mut enabled, if zh { "保存时自动记录该文件快照" } else { "Record this file's snapshot on save" }).changed() {
-            app.config.timeline_enabled = enabled;
+    // ---- 设置卡：版本历史（仅工程模式）——页面上唯一需要成块的保存/恢复项 ----
+    let help_zh = "仅工程模式。保存时内容有变化自动记录快照，手动「建立快照」包含未保存修改。自动快照超过保留时间、且已有保留数量的更新自动快照时清理；手动快照与保护点不自动清理。入口：工程 → 版本历史。";
+    let help_en = "Projects only. Saving records a snapshot when content changed; New snapshot includes unsaved edits. Automatic snapshots older than the retention time are pruned once enough newer ones remain (retention count). Manual snapshots and safety points are never pruned. Open via Project → Version history.";
+    let (reset_timeline, _) = prefs_block(ui, zh, "save-timeline", if zh { "版本历史 · 仅工程" } else { "Version history · projects" }, Some(("prefs_timeline_help", help_zh, help_en)), |ui| {
+        let enabled = app.config.timeline_enabled;
+        let cb_label = if zh { "保存时自动记录该文件快照" } else { "Record this file's snapshot on save" };
+        let cb_w = ui.painter().layout_no_wrap(cb_label.to_string(), egui::FontId::new(12.5, egui::FontFamily::Proportional), theme::ink()).size().x + 34.0;
+        let (cb_rect, _) = ui.allocate_exact_size(egui::vec2(cb_w, 24.0), egui::Sense::hover());
+        if crate::ui::kit::checkbox(ui, cb_rect, egui::Id::new("prefs_timeline_enabled_cb"), cb_label, if enabled { crate::ui::kit::Check::On } else { crate::ui::kit::Check::Off }, true, cb_label) {
+            app.config.timeline_enabled = !enabled;
             *changed = true;
         }
         if app.config.timeline_enabled {
             ui.add_space(6.0);
             let mut mb = app.config.timeline_max_mb;
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 let label = if zh { "快照容量上限" } else { "Snapshot size limit" };
-                ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
+                prefs_grid_label(ui, label, 100.0);
                 let mut vf = mb as f32;
-                if prefs_kit_slider(ui, "timeline_max_mb", &mut vf, 32.0..=2048.0, 32.0, 70.0, label) {
+                if prefs_kit_slider(ui, "timeline_max_mb", &mut vf, 32.0..=2048.0, 32.0, 100.0, label) {
                     let v = vf.round().clamp(32.0, 2048.0) as u32;
                     if v != app.config.timeline_max_mb {
                         mb = v;
@@ -1068,14 +1129,16 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, ch
                         *changed = true;
                     }
                 }
-                ui.label(egui::RichText::new(format!("{mb} MB")).size(11.5).color(theme::ink_faint()));
+                ui.add_space(8.0);
+                prefs_value_label(ui, &format!("{mb} MB"), 72.0);
             });
             let mut days = app.config.timeline_keep_days;
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 let label = if zh { "快照保留时间" } else { "Snapshot retention time" };
-                ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
+                prefs_grid_label(ui, label, 100.0);
                 let mut vf = days as f32;
-                if prefs_kit_slider(ui, "timeline_keep_days", &mut vf, 1.0..=365.0, 1.0, 64.0, label) {
+                if prefs_kit_slider(ui, "timeline_keep_days", &mut vf, 1.0..=365.0, 1.0, 100.0, label) {
                     let v = vf.round().clamp(1.0, 365.0) as u32;
                     if v != app.config.timeline_keep_days {
                         days = v;
@@ -1083,14 +1146,16 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, ch
                         *changed = true;
                     }
                 }
-                ui.label(egui::RichText::new(format!("{days} {}", if zh { "天" } else { "d" })).size(11.5).color(theme::ink_faint()));
+                ui.add_space(8.0);
+                prefs_value_label(ui, &format!("{days} {}", if zh { "天" } else { "d" }), 72.0);
             });
             let mut recent = app.config.timeline_keep_recent;
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 let label = if zh { "快照保留数量" } else { "Snapshot retention count" };
-                ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
+                prefs_grid_label(ui, label, 100.0);
                 let mut vf = recent as f32;
-                if prefs_kit_slider(ui, "timeline_keep_recent", &mut vf, 4.0..=200.0, 1.0, 74.0, label) {
+                if prefs_kit_slider(ui, "timeline_keep_recent", &mut vf, 4.0..=200.0, 1.0, 100.0, label) {
                     let v = vf.round().clamp(4.0, 200.0) as u32;
                     if v != app.config.timeline_keep_recent {
                         recent = v;
@@ -1098,18 +1163,45 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, ch
                         *changed = true;
                     }
                 }
-                ui.label(egui::RichText::new(format!("{recent} {}", if zh { "个" } else { "kept" })).size(11.5).color(theme::ink_faint()));
+                ui.add_space(8.0);
+                prefs_value_label(ui, &format!("{recent} {}", if zh { "个" } else { "kept" }), 72.0);
             });
             ui.add_space(6.0);
             if let Some(root) = app.project.as_ref().map(|p| p.root().to_path_buf()) {
                 let store = orditex_store::timeline::HistoryStore::new(&root);
                 if let Ok(u) = store.usage() {
-                    ui.label(egui::RichText::new(format!("{:.1} MB · {} {} · {} {}", u.total_bytes as f64 / 1_048_576.0, if zh { "个存储块" } else { "blocks" }, u.chunks, if zh { "个版本" } else { "versions" }, u.versions)).size(11.5).color(theme::ink_dim()));
+                    let usage_text = if zh {
+                        format!("已用 {} · {} 个历史版本", crate::ui::format_kb_or_mb(u.total_bytes), u.versions)
+                    } else {
+                        format!("Using {} · {} versions", crate::ui::format_kb_or_mb(u.total_bytes), u.versions)
+                    };
+                    let ur = ui.allocate_exact_size(egui::vec2(ui.available_width().min(420.0), 20.0), egui::Sense::hover()).0;
+                    ui.painter().text(egui::pos2(ur.left(), ur.center().y), egui::Align2::LEFT_CENTER, usage_text, egui::FontId::new(11.5, egui::FontFamily::Proportional), theme::ink_dim());
+                    ui.interact(ur, egui::Id::new("prefs_timeline_usage_tip"), egui::Sense::hover())
+                        .on_hover_text(if zh { format!("内容存储块共 {} 个", u.chunks) } else { format!("{} content chunks", u.chunks) });
                 }
-                if ui.button(if zh { "立即清理" } else { "Prune now" }).clicked() {
+                ui.add_space(4.0);
+                let prune_label = if zh { "立即清理" } else { "Prune now" };
+                let pw = (ui.painter().layout_no_wrap(prune_label.to_string(), egui::FontId::new(12.5, egui::FontFamily::Proportional), theme::ink()).size().x + 28.0).max(84.0);
+                let (prect, _) = ui.allocate_exact_size(egui::vec2(pw, 28.0), egui::Sense::hover());
+                let pbtn = crate::ui::kit::button(ui, prect, crate::ui::kit::Button {
+                    id: egui::Id::new("prefs_timeline_prune_now"),
+                    label: prune_label,
+                    kind: crate::ui::kit::ButtonKind::Secondary,
+                    on: theme::surface_2(),
+                    enabled: true,
+                    busy: None,
+                    a11y: prune_label,
+                    font: egui::FontId::new(12.5, egui::FontFamily::Proportional),
+                });
+                if crate::ui::kit::activated(ui, &pbtn) {
                     let policy = orditex_store::TimelinePolicy { max_bytes: u64::from(app.config.timeline_max_mb) * 1024 * 1024, keep_days: app.config.timeline_keep_days as u64, keep_recent: app.config.timeline_keep_recent as usize, protect_manual: true };
                     match store.prune(&policy) {
-                        Ok(r) => app.last_error = Some(format!("清理完成：删除 {} 个版本、{} 个块，释放 {:.1} KB；剩余 {:.1} KB", r.removed_versions, r.removed_chunks, r.freed_bytes as f64 / 1024.0, r.remaining_bytes as f64 / 1024.0)),
+                        Ok(r) => app.notify_info(if zh {
+                            format!("已清理 {} 个旧版本，释放 {}；当前共占用 {}", r.removed_versions, crate::ui::format_kb_or_mb(r.freed_bytes), crate::ui::format_kb_or_mb(r.remaining_bytes))
+                        } else {
+                            format!("Removed {} old versions, freed {}; now using {}", r.removed_versions, crate::ui::format_kb_or_mb(r.freed_bytes), crate::ui::format_kb_or_mb(r.remaining_bytes))
+                        }),
                         Err(e) => app.last_error = Some(format!("清理失败：{e}")),
                     }
                 }

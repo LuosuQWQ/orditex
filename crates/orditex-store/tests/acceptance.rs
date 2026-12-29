@@ -43,6 +43,7 @@ fn acc1_wal_survives_process_kill() {
     if let Some(dir) = std::env::var_os(CHILD_ENV) {
         let dir = PathBuf::from(dir);
         let wal = Wal::new(&dir);
+        wal.record_base_hash("第一卷/第一章.md", fnv1a64("你好世界".as_bytes())).unwrap();
         let appended = wal.append("第一卷/第一章.md", 6, 6, "改一").expect("写 WAL 失败");
         assert!(matches!(appended, WalAppend::Recorded(_)));
         // 不落盘正文、不清理 WAL、不跑析构：等价于被 kill。

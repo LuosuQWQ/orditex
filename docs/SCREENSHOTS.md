@@ -4,9 +4,11 @@
 
 <p>不是概念稿，也不是设计模型——下面每一张都是实际运行的 Orditex 窗口。</p>
 
-[← 返回项目主页](../README.md) · [下载最新版](https://github.com/LuosuQWQ/orditex/releases/tag/v0.2.0) · [阅读使用指南](USER_GUIDE.md)
+[← 返回项目主页](../README.md) · [下载最新版](https://github.com/LuosuQWQ/orditex/releases/tag/v0.2.1) · [阅读使用指南](USER_GUIDE.md)
 
 </div>
+
+> 版本标注：本页截图采集自正式版 v0.2.0；v0.2.1 对欢迎页、首选项、提示条与版本历史入口做了精修，本页暂未重拍。
 
 ---
 

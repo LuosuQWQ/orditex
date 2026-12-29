@@ -227,7 +227,6 @@ const PROJECT_ONLY: &[Entry] = &[
     Entry { menu_zh: "在工程中查找…", menu_en: "Search in project…", pal_id: "ui.project_search", pal_zh: "在工程中查找", pal_en: "Search in project", shortcut: Some("nav.project_search"), action: titlebar::MenuAction::ProjectSearch },
     Entry { menu_zh: "项目内替换…", menu_en: "Replace in project…", pal_id: "edit.project_replace", pal_zh: "项目内替换", pal_en: "Replace in project", shortcut: Some("edit.project_replace"), action: titlebar::MenuAction::ShowReplace },
     Entry { menu_zh: "版本历史…", menu_en: "Version history…", pal_id: "view.history", pal_zh: "版本历史", pal_en: "Version history", shortcut: Some("view.history"), action: titlebar::MenuAction::ShowHistory },
-    Entry { menu_zh: "快照时间轴…", menu_en: "Snapshot timeline…", pal_id: "view.timeline", pal_zh: "快照时间轴", pal_en: "Snapshot timeline", shortcut: None, action: titlebar::MenuAction::ShowTimeline },
     Entry { menu_zh: "为当前文件建立快照", menu_en: "Create snapshot for this file", pal_id: "edit.create_snapshot", pal_zh: "为当前文件建立快照", pal_en: "Create snapshot for this file", shortcut: None, action: titlebar::MenuAction::CreateSnapshot },
     Entry { menu_zh: "写作统计…", menu_en: "Writing stats…", pal_id: "view.stats", pal_zh: "写作统计", pal_en: "Writing stats", shortcut: None, action: titlebar::MenuAction::ShowStats },
     Entry { menu_zh: "卡片", menu_en: "Corkboard", pal_id: "view.board", pal_zh: "卡片", pal_en: "Corkboard", shortcut: Some("view.board"), action: titlebar::MenuAction::ShowBoard },
@@ -343,7 +342,7 @@ fn file_mode_hides_switch_project_menu_and_scoped_palette() {
     h.app.palette_armed = true;
     let _ = h.idle();
     h.tap(Key::Enter);
-    assert!(!h.app.history_open, "无工程时搜索版本历史按 Enter 不该打开任何面板");
+    assert!(!h.app.history_open && !h.app.timeline_open, "无工程时搜索版本历史按 Enter 不该打开任何面板");
     assert!(h.app.palette_open, "无结果时面板留着等改查询");
     h.tap(Key::Escape);
     let _ = h.idle();
@@ -520,12 +519,12 @@ fn every_project_menu_item_clicks_and_reaches_its_real_action() {
                 h.app.replace_open = false;
             }
             MenuAction::ShowHistory => {
-                assert!(h.app.history_open, "版本历史… 应打开版本历史");
-                h.app.history_open = false;
+                assert!(h.app.timeline_open && !h.app.history_open, "版本历史… 应打开统一版本历史面板");
+                h.app.close_version_history();
             }
             MenuAction::ShowTimeline => {
-                assert!(h.app.timeline_open, "快照时间轴… 应打开时间轴");
-                h.app.timeline_open = false;
+                assert!(h.app.timeline_open && !h.app.history_open, "ShowTimeline 兼容枚举应打开统一版本历史面板");
+                h.app.close_version_history();
             }
             MenuAction::CreateSnapshot => {
                 let feedback: String = h.app.toasts.iter().map(|t| t.text.clone()).chain(h.app.last_error.clone()).collect::<Vec<_>>().join(" | ");

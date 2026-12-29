@@ -1,27 +1,55 @@
-//! 「关于 Orditex」浮层。
-//!
-//! 用户截图（UI-29）：它原来是个 `egui::Window` —— 系统风灰底 + 系统标题栏 + 灰色「好」
-//! 按钮，和全自绘的其余面板完全是两个画风。现在改成和 `ui/prefs.rs` /
-//! `ui/project_search.rs` / 导入降级报告**同一套**：
-//! `egui::Area` + `Order::Tooltip` + `Frame::none().fill(theme::surface()).rounding(RADIUS_CARD)`，
-//! 标题行和右上角 × 自己画，按钮也是自绘的（`surface_2` 底 / `ink` 字 / 悬停变 `surface`）。
+//! 「关于 Orditex」浮层：与首选项同一套纸墨卡片语言（surface / RADIUS_CARD / floating_shadow）。
 //!
 //! 注意：`app.about_open` 这个名字**不能改** —— `ui/editor.rs` 靠它判断
 //! "浮层压着时指针不穿透正文"（用户验收 D4，用例 `overlay_blocks_editor_pointer`）。
 
-use eframe::egui::accesskit::Role;
-use eframe::egui::{self, Align2};
+use eframe::egui::{self, Align2, FontFamily, FontId, Pos2, Rect, Sense, Vec2};
 use crate::app::OrditexApp;
 use crate::theme;
-use crate::ui::a11y;
+use crate::ui::{kit, motion};
 
-/// 面板宽（pt）。首选项 400 / 导入报告 520 / 崩溃日志 620 之间取一档。
-const W: f32 = 420.0;
-/// 面板左右内边距
-const PAD: f32 = 14.0;
+/// 面板宽（pt）
+const W: f32 = 400.0;
+/// 面板内边距
+const PAD: f32 = 20.0;
+
+// 各行高与间距：Area 的卡片总高由这些常量精确相加，居中使用同一个 CARD_H。
+const TITLE_ROW_H: f32 = 24.0;
+const GAP_AFTER_TITLE: f32 = 14.0;
+const BRAND_ROW_H: f32 = 28.0;
+const GAP_BRAND_SUB: f32 = 6.0;
+const SUB_ROW_H: f32 = 18.0;
+const GAP_SUB_TAGLINE: f32 = 4.0;
+const TAGLINE_ROW_H: f32 = 18.0;
+const GAP_TAGLINE_BUILD: f32 = 14.0;
+const BUILD_ROW_H: f32 = 16.0;
+const GAP_BUILD_ACTION: f32 = 18.0;
+const ACTION_ROW_H: f32 = 28.0;
+const CONTENT_H: f32 = TITLE_ROW_H
+    + GAP_AFTER_TITLE
+    + BRAND_ROW_H
+    + GAP_BRAND_SUB
+    + SUB_ROW_H
+    + GAP_SUB_TAGLINE
+    + TAGLINE_ROW_H
+    + GAP_TAGLINE_BUILD
+    + BUILD_ROW_H
+    + GAP_BUILD_ACTION
+    + ACTION_ROW_H;
+const CARD_H: f32 = CONTENT_H + PAD * 2.0;
+
+fn baseline_off(g: &egui::Galley) -> f32 {
+    g.rows
+        .first()
+        .and_then(|r| r.glyphs.first())
+        .map(|gl| gl.pos.y)
+        .unwrap_or(g.size().y * 0.8)
+}
 
 pub fn draw_about(ctx: &egui::Context, app: &mut OrditexApp) {
+    let enter_id = egui::Id::new("about_dialog_enter");
     if !app.about_open {
+        motion::reset_enter(ctx, enter_id);
         return;
     }
     // docs/44 I1：本帧键盘事件只交给最上层；关于打开时就是它。
@@ -33,105 +61,123 @@ pub fn draw_about(ctx: &egui::Context, app: &mut OrditexApp) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty() {
         open = false;
     }
-    // 模态遮罩：挡住下面正文的指针事件（点外面不关，L4 只走 Esc / ×）
-    let _ = crate::ui::kit::modal_scrim(ctx, "about_scrim", 1.0);
+    let dlg_alpha = motion::enter(ctx, enter_id, true, motion::CALM);
+    // 模态遮罩：挡住下面正文的指针事件（点外面不关，L4 只走 Esc / × / 好）
+    let _ = kit::modal_scrim(ctx, "about_scrim", dlg_alpha);
+    let top = (screen.top() + (screen.height() - CARD_H) * 0.44).max(screen.top() + 16.0);
     egui::Area::new(egui::Id::new("about"))
         .order(egui::Order::Tooltip)
-        .fixed_pos(egui::pos2(screen.center().x - W * 0.5, screen.top() + 90.0))
+        .fixed_pos(egui::pos2(screen.center().x - W * 0.5, top))
         .show(ctx, |ui| {
+            ui.set_opacity(dlg_alpha);
             egui::Frame::none()
                 .fill(theme::surface())
                 .rounding(egui::Rounding::same(theme::RADIUS_CARD))
                 .shadow(theme::floating_shadow())
                 .inner_margin(egui::Margin::same(PAD))
                 .show(ui, |ui| {
-                    ui.set_width(W - PAD * 2.0);
-                    // 标题行 + 右上角 ×（自绘，不用 ui.button：默认按钮自带系统底框）
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(if zh { "关于 Orditex" } else { "About Orditex" })
-                                .size(14.0)
-                                .color(theme::ink()),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if x_button(ui, if zh { "关闭关于" } else { "Close about" }) {
-                                open = false;
-                            }
-                        });
-                    });
-                    ui.add_space(12.0);
+                    let content_w = W - PAD * 2.0;
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.set_width(content_w);
+                    let p = ui.painter().clone();
+                    let surface = theme::surface();
+                    let prop = |px: f32| FontId::new(px, FontFamily::Proportional);
 
-                    ui.label(egui::RichText::new(format!("Orditex {}", env!("CARGO_PKG_VERSION"))).size(20.0).color(theme::ink()));
-                    ui.add_space(5.0);
-                    ui.label(
-                        egui::RichText::new(if zh {
-                            "本地优先的 Markdown 写作工作台。"
-                        } else {
-                            "Local-first Markdown writing studio."
-                        })
-                        .size(12.5)
-                        .color(theme::ink_dim()),
+                    // ---- 标题行：左标题 + 右上角关闭 ×（24×24 热区）----
+                    let (title_row, _) = ui.allocate_exact_size(Vec2::new(content_w, TITLE_ROW_H), Sense::hover());
+                    p.text(
+                        Pos2::new(title_row.left(), title_row.center().y),
+                        Align2::LEFT_CENTER,
+                        if zh { "关于 Orditex" } else { "About Orditex" },
+                        prop(14.0),
+                        theme::ink(),
                     );
-                    ui.add_space(12.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} {}",
-                            if zh { "构建" } else { "Build" },
-                            crate::app::build_stamp()
-                        ))
-                        .size(11.0)
-                        .color(theme::ink_faint()),
+                    let close_rect = Rect::from_min_size(
+                        Pos2::new(title_row.right() - 24.0, title_row.center().y - 12.0),
+                        Vec2::splat(24.0),
                     );
-                    ui.add_space(16.0);
+                    let close_name = if zh { "关闭关于" } else { "Close about" };
+                    let cresp = kit::icon_button(
+                        ui,
+                        close_rect,
+                        egui::Id::new("about_close"),
+                        "×",
+                        prop(17.0),
+                        surface,
+                        true,
+                        close_name,
+                    );
+                    if kit::activated(ui, &cresp) { open = false; }
+                    ui.add_space(GAP_AFTER_TITLE);
 
-                    // 动作行：靠右一个自绘按钮
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if pill_button(ui, if zh { "好" } else { "OK" }, 64.0) {
-                            open = false;
-                        }
-                    });
+                    // ---- 品牌与版本行：Orditex（22px ink） + 版本号（13px ink_dim），同基线 ----
+                    let (brand_row, _) = ui.allocate_exact_size(Vec2::new(content_w, BRAND_ROW_H), Sense::hover());
+                    let brand_g = p.layout_no_wrap("Orditex".to_string(), prop(22.0), theme::ink());
+                    let ver_g = p.layout_no_wrap(env!("CARGO_PKG_VERSION").to_string(), prop(13.0), theme::ink_dim());
+                    let baseline_y = brand_row.top() + 21.0;
+                    p.galley(Pos2::new(brand_row.left(), baseline_y - baseline_off(&brand_g)), brand_g.clone(), theme::ink());
+                    let ver_x = brand_row.left() + brand_g.size().x + 10.0;
+                    p.galley(Pos2::new(ver_x, baseline_y - baseline_off(&ver_g)), ver_g, theme::ink_dim());
+                    ui.add_space(GAP_BRAND_SUB);
+
+                    // ---- 副标题 ----
+                    let (sub_row, _) = ui.allocate_exact_size(Vec2::new(content_w, SUB_ROW_H), Sense::hover());
+                    p.text(
+                        Pos2::new(sub_row.left(), sub_row.center().y),
+                        Align2::LEFT_CENTER,
+                        if zh { "本地优先的 Markdown 写作工作台。" } else { "Local-first Markdown writing studio." },
+                        prop(12.5),
+                        theme::ink_dim(),
+                    );
+                    ui.add_space(GAP_SUB_TAGLINE);
+
+                    // ---- 产品标语（只出现在关于框）----
+                    let (tag_row, _) = ui.allocate_exact_size(Vec2::new(content_w, TAGLINE_ROW_H), Sense::hover());
+                    p.text(
+                        Pos2::new(tag_row.left(), tag_row.center().y),
+                        Align2::LEFT_CENTER,
+                        if zh { "把灵感写成书，把书当成工程。" } else { "Write the spark. Build the book." },
+                        prop(12.0),
+                        theme::ink_dim(),
+                    );
+                    ui.add_space(GAP_TAGLINE_BUILD);
+
+                    // ---- 构建信息 ----
+                    let (build_row, _) = ui.allocate_exact_size(Vec2::new(content_w, BUILD_ROW_H), Sense::hover());
+                    p.text(
+                        Pos2::new(build_row.left(), build_row.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("{} {}", if zh { "构建" } else { "Build" }, crate::app::build_stamp()),
+                        prop(11.0),
+                        theme::ink_faint(),
+                    );
+                    ui.add_space(GAP_BUILD_ACTION);
+
+                    // ---- 动作行：右对齐「好 / OK」kit 次按钮（64×28）----
+                    let (action_row, _) = ui.allocate_exact_size(Vec2::new(content_w, ACTION_ROW_H), Sense::hover());
+                    let ok_label = if zh { "好" } else { "OK" };
+                    let ok_rect = Rect::from_min_size(
+                        Pos2::new(action_row.right() - 64.0, action_row.top()),
+                        Vec2::new(64.0, 28.0),
+                    );
+                    let oresp = kit::button(
+                        ui,
+                        ok_rect,
+                        kit::Button {
+                            id: egui::Id::new("about_ok"),
+                            label: ok_label,
+                            kind: kit::ButtonKind::Secondary,
+                            on: surface,
+                            enabled: true,
+                            busy: None,
+                            a11y: ok_label,
+                            font: prop(12.5),
+                        },
+                    );
+                    if kit::activated(ui, &oresp) { open = false; }
                 });
         });
     if !open {
         app.about_open = false;
     }
-}
-
-/// 右上角的 ×：自绘，悬停变亮 + 手形光标。
-fn x_button(ui: &mut egui::Ui, name: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, name, a11y::clickable);
-    let color = if resp.hovered() { theme::ink() } else { theme::ink_faint() };
-    crate::ui::kit::paint_close_x(ui.painter(), rect.center(), 4.6, egui::Stroke::new(1.5_f32, color));
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.clicked()
-}
-
-/// 自绘按钮：`surface_2` 底 / `ink` 字，悬停底变 `surface()`。
-///
-/// 悬停时补一圈 `line_soft` 细描边：底色变 `surface()` 和面板同色，
-/// 没有描边的话按钮会"消失"，用户看不出指针正压在上面。
-fn pill_button(ui: &mut egui::Ui, label: &str, w: f32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::click());
-    a11y::region_with(ui, rect, resp.id, Role::Button, label, a11y::clickable);
-    let rounding = egui::Rounding::same(theme::RADIUS_SMALL);
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, rounding, theme::surface());
-        ui.painter().rect_stroke(rect, rounding, egui::Stroke::new(1.0_f32, theme::line_soft()));
-    } else {
-        ui.painter().rect_filled(rect, rounding, theme::surface_2());
-    }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        egui::FontId::new(12.5, egui::FontFamily::Proportional),
-        theme::ink(),
-    );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.clicked()
 }

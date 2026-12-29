@@ -31,6 +31,17 @@ impl Step {
     }
 }
 
+/// 一次成功撤销/重做实际应用到缓冲区的补丁。
+///
+/// `byte..byte + removed_len` 是改动前缓冲区里被替换掉的区间，`text` 是替换进去的新文字。
+/// 调用方据此把同一次状态变更同步追加到 WAL（撤销/重做不能只改内存）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoApplied {
+    pub byte: usize,
+    pub removed_len: usize,
+    pub text: String,
+}
+
 #[derive(Debug)]
 pub struct UndoStack {
     undo: Vec<Step>,
@@ -131,19 +142,31 @@ impl UndoStack {
 
     /// 撤销一步；返回改动发生的位置（供 UI 还原光标）。
     pub fn undo(&mut self, buf: &mut dyn TextBuffer) -> Result<Option<usize>> {
+        Ok(self.undo_with_edit(buf)?.map(|e| e.byte))
+    }
+
+    /// 撤销一步，并返回实际应用到缓冲区的逆补丁（供 WAL 同步）。
+    pub fn undo_with_edit(&mut self, buf: &mut dyn TextBuffer) -> Result<Option<UndoApplied>> {
         let Some(step) = self.undo.pop() else { return Ok(None) };
         buf.replace(step.span_after(), &step.removed)?;
         let at = step.byte;
+        let applied = UndoApplied { byte: at, removed_len: step.inserted.len(), text: step.removed.clone() };
         self.redo.push(step);
-        Ok(Some(at))
+        Ok(Some(applied))
     }
 
     pub fn redo(&mut self, buf: &mut dyn TextBuffer) -> Result<Option<usize>> {
+        Ok(self.redo_with_edit(buf)?.map(|e| e.byte))
+    }
+
+    /// 重做一步，并返回实际应用到缓冲区的补丁（供 WAL 同步）。
+    pub fn redo_with_edit(&mut self, buf: &mut dyn TextBuffer) -> Result<Option<UndoApplied>> {
         let Some(step) = self.redo.pop() else { return Ok(None) };
         buf.replace(step.span_before(), &step.inserted)?;
         let at = step.byte;
+        let applied = UndoApplied { byte: at, removed_len: step.removed.len(), text: step.inserted.clone() };
         self.undo.push(step);
-        Ok(Some(at))
+        Ok(Some(applied))
     }
 }
 
@@ -151,6 +174,23 @@ impl UndoStack {
 mod tests {
     use super::*;
     use crate::buffer_rope::RopeBuffer;
+
+    #[test]
+    fn undo_redo_with_edit_reports_the_applied_patch_for_wal() {
+        let mut buf = RopeBuffer::new("甲");
+        let mut st = UndoStack::default();
+        let at = "甲".len();
+        buf.replace(at..at, "乙").unwrap();
+        st.record(at, "", "乙");
+        let undone = st.undo_with_edit(&mut buf).unwrap().unwrap();
+        assert_eq!(&*buf.slice(0..buf.len_bytes()), "甲");
+        assert_eq!(undone, UndoApplied { byte: at, removed_len: "乙".len(), text: String::new() });
+        let redone = st.redo_with_edit(&mut buf).unwrap().unwrap();
+        assert_eq!(&*buf.slice(0..buf.len_bytes()), "甲乙");
+        assert_eq!(redone, UndoApplied { byte: at, removed_len: 0, text: "乙".into() });
+        assert!(st.undo_with_edit(&mut buf).unwrap().is_some());
+        assert!(st.redo_with_edit(&mut buf).unwrap().is_some());
+    }
 
     #[test]
     fn typing_merges_into_word_sized_groups() {

@@ -520,6 +520,10 @@ impl HistoryStore {
         manual: bool,
         label: Option<String>,
     ) -> Result<Option<VersionMeta>> {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("ORDITEX_TEST_TIMELINE_SNAPSHOT_FAIL").is_some() {
+            return Err(err("timeline: injected snapshot failure"));
+        }
         let rel = normalize_rel(rel);
         if rel.is_empty() {
             return Err(err("timeline: snapshot lacks a document path"));
@@ -530,7 +534,23 @@ impl HistoryStore {
         let prev_meta = idx.entries.iter().rev().find(|e| e.snapshot_doc.as_deref() == Some(rel.as_str())).cloned();
         let prev_doc = prev_meta.as_ref().and_then(|p| self.doc_blob(&p.id, &rel).ok().flatten());
         if !manual {
-            if let Some(last) = self.file_snapshots(&rel)?.last() {
+            // 常见路径：索引里已经有该文件的最近逐文件快照，直接复用它判断内容是否变化。
+            // 旧实现再调 file_snapshots()，会重新读一遍索引并逐个读历史 manifest，纯属每键保存的额外开销。
+            if let Some(pm) = prev_meta.as_ref() {
+                if let Some(blob) = prev_doc.as_ref() {
+                    if blob.hash == hash {
+                        return Ok(None);
+                    }
+                } else if let Some(last) = self.file_snapshots(&rel)?.last() {
+                    // prev_meta 存在但 doc_blob 暂不可读时保持旧的保守检查路径。
+                    if let Some(blob) = self.doc_blob(&last.id, &rel)? {
+                        if blob.hash == hash {
+                            return Ok(None);
+                        }
+                    }
+                }
+            } else if let Some(last) = self.file_snapshots(&rel)?.last() {
+                // 旧工程没有 snapshot_doc 标记时，仍按旧逻辑查找包含该文件的最近版本。
                 if let Some(blob) = self.doc_blob(&last.id, &rel)? {
                     if blob.hash == hash {
                         return Ok(None);
@@ -776,6 +796,10 @@ impl HistoryStore {
     /// fits or only one version remains. Byte/chunk counters describe the real accounted
     /// difference measured before and after the operation.
     pub fn prune(&self, policy: &TimelinePolicy) -> Result<PruneTimeline> {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("ORDITEX_TEST_TIMELINE_PRUNE_FAIL").is_some() {
+            return Err(err("timeline: injected prune failure"));
+        }
         let before = self.usage()?;
         let mut idx = self.read_index()?;
         let now = now_ms();

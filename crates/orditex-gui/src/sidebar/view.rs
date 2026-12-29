@@ -191,6 +191,8 @@ pub fn header(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         app.sidebar.invalidate();
     }
 
+    let mut nav_left = false;
+    let mut nav_right = false;
     // 目录历史按钮：**左侧 ‹ 返回上级、右侧 › 返回下级**（用户要求对称，
     // 且不占一行——单开一行太扎眼）。只有文件模式、且确实有上级/历史时才出现。
     if app.sidebar.mode() == Mode::Files {
@@ -201,6 +203,8 @@ pub fn header(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             (Some(_), None) => true,
             _ => false,
         };
+        nav_left = allow_up;
+        nav_right = !app.sidebar.forward.is_empty();
         let btn_h = h - 8.0;
         let chevron = |ui: &mut egui::Ui,
                        painter: &egui::Painter,
@@ -287,10 +291,10 @@ pub fn header(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             let on = *m == app.sidebar.mode();
             let cx = rect.left() + cell_w * (i as f32 + 0.5);
             let mut hit = Rect::from_min_size(egui::pos2(cx - cell_w * 0.5, rect.top()), Vec2::new(cell_w, h));
-            // 文件模式的左右返回箭头与模式页签共用顶栏两端：页签命中区给箭头让出两端 24px，否则 ‹/› 点了会误切模式。
+            // 文件模式的左右返回箭头与模式页签共用顶栏两端：只在箭头实际出现的那一侧给对应边缘页签让位。
             if app.sidebar.mode() == Mode::Files {
-                hit.min.x += 24.0;
-                hit.max.x -= 24.0;
+                if i == 0 && nav_left { hit.min.x += 24.0; }
+                if i + 1 == available.len() && nav_right { hit.max.x -= 24.0; }
             }
             // 模式页签（文件 / 目录 / 工程）：Tab + 名字 + 选中态
             let resp = a11y::interact_with(
@@ -654,7 +658,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             RowKind::External => theme::ink_dim(),
             _ => theme::ink(),
         };
-        let clip_right = (margin_left - 6.0).min(row_rect.right() - 40.0).max(text_x + 12.0);
+        let clip_right = (margin_left - 6.0).max(text_x + 12.0);
         // 标题放不下时**收成省略号**，不再硬裁：硬裁会把最后一个字劈成半个（「灰尘」只剩「灰」），
         // 读者看不出是名字长还是被字数压住。truncate_at_width 自带「…」收尾（卷线小签用的就是这一招）。
         let title_room = (clip_right - text_x).max(12.0);
@@ -1516,8 +1520,17 @@ fn open_row_with_policy(app: &mut OrditexApp, key: &str, force_new_tab: bool) {
     let Some(row) = row else { return };
     // 目录行：滚到对应标题（key 形如 __toc_3）
     if let Some(idx) = row.key.strip_prefix("__toc_").and_then(|s| s.parse::<usize>().ok()) {
-        let level = app.doc().toc.get(idx).map(|(l, _)| *l).unwrap_or(1);
-        let title = app.doc().toc.get(idx).map(|(_, t)| t.clone()).unwrap_or_default();
+        // 防抖期间目录可能还没追上刚编辑的缓冲：跳转前先校准，再用行标题校正可能漂移的下标。
+        app.ensure_toc_fresh();
+        let toc = app.doc().toc.clone();
+        let want_title = row.title.clone();
+        let idx = if toc.get(idx).map(|(_, t)| t == &want_title).unwrap_or(false) {
+            idx
+        } else {
+            toc.iter().position(|(_, t)| t == &want_title).unwrap_or(idx)
+        };
+        let level = toc.get(idx).map(|(l, _)| *l).unwrap_or(1);
+        let title = toc.get(idx).map(|(_, t)| t.clone()).unwrap_or_default();
         let _ = level;
         use orditex_core::TextBuffer;
         let text = {

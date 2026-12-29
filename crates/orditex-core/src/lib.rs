@@ -29,7 +29,7 @@ pub use buffer::{ChangeSet, TextBuffer};
 pub use buffer_auto::{chunks_dir_for, DocBuffer, CHUNK_THRESHOLD};
 pub use buffer_chunk::ChunkBuffer;
 pub use buffer_rope::RopeBuffer;
-pub use buffer_undo::UndoStack;
+pub use buffer_undo::{UndoApplied, UndoStack};
 pub use command::{CommandArgs, CommandId, CommandSpec, Danger};
 pub use doc::{Doc, DocFormat, DocId, Selection};
 pub use error::{ErrCode, OrditexError, Result};

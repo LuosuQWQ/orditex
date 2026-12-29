@@ -32,6 +32,10 @@ impl Toast {
     pub fn info(text: impl Into<String>, now: f64) -> Self {
         Self { text: text.into(), until: now + 3.5, error: false, born: now }
     }
+    /// 可在首帧 `ui()` 之前入队的中性提示：过期时间推迟到第一次绘制结算时再起算，避免 `ui_now` 未更新导致秒过期。
+    pub fn info_deferred(text: impl Into<String>) -> Self {
+        Self { text: text.into(), until: f64::INFINITY, error: false, born: 0.0 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,16 +97,56 @@ pub fn layout_toast(ctx: &egui::Context, text: &str, error: bool, screen: egui::
 
 /// 画在窗口底部（状态栏上方），可点矢量 × 关掉。
 pub fn draw(ctx: &egui::Context, toasts: &mut Vec<Toast>, now: f64, lang: crate::i18n::Lang) {
+    draw_mode(ctx, toasts, now, lang, false);
+}
+
+/// 模态对话框打开时调用：只画错误提示，并放到窗口右上角（标题栏下方），不遮挡模态底栏或正文。
+/// 非错误提示不在这里移除（调用方负责顺延其有效期，模态关闭后走 `draw` 正常显示）。
+pub fn draw_errors_top_right(ctx: &egui::Context, toasts: &mut Vec<Toast>, now: f64, lang: crate::i18n::Lang) {
+    draw_mode(ctx, toasts, now, lang, true);
+}
+
+fn translate_layout(lay: &mut ToastLayout, dx: f32, dy: f32) {
+    lay.rect = lay.rect.translate(egui::vec2(dx, dy));
+    lay.close_hit = lay.close_hit.translate(egui::vec2(dx, dy));
+    lay.text_pos += egui::vec2(dx, dy);
+}
+
+fn draw_mode(ctx: &egui::Context, toasts: &mut Vec<Toast>, now: f64, lang: crate::i18n::Lang, errors_top_right: bool) {
+    for t in toasts.iter_mut().filter(|t| t.until.is_infinite()) {
+        t.until = now + 3.5;
+    }
     toasts.retain(|t| t.until > now);
     if toasts.is_empty() {
         return;
     }
     let screen = ctx.screen_rect();
-    let mut y = screen.bottom() - theme::STATUS_H - 12.0;
+    let mut indices: Vec<usize> = toasts
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, t)| !errors_top_right || t.error)
+        .take(4)
+        .map(|(i, _)| i)
+        .collect();
+    if errors_top_right {
+        indices.reverse();
+    }
+    let mut y = if errors_top_right { screen.top() + theme::TITLE_BAR_H + 10.0 } else { screen.bottom() - theme::STATUS_H - 12.0 };
     let mut close: Option<usize> = None;
-    // 一次最多显示 4 条（最新在最下），超出从最老的开始不画；过期/关闭仍即时。
-    for (i, t) in toasts.iter().enumerate().rev().take(4) {
-        let lay = layout_toast(ctx, &t.text, t.error, screen, y);
+    // 一次最多显示 4 条（默认最新在最下），超出从最老的开始不画；过期/关闭仍即时。
+    for i in indices {
+        let t = &toasts[i];
+        let mut lay = layout_toast(ctx, &t.text, t.error, screen, if errors_top_right { 0.0 } else { y });
+        if errors_top_right {
+            let h = lay.rect.height();
+            let dx = (screen.right() - 14.0) - lay.rect.right();
+            let dy = y - lay.rect.top();
+            translate_layout(&mut lay, dx, dy);
+            y += h + TOAST_GAP;
+        } else {
+            y -= lay.rect.height() + TOAST_GAP;
+        }
         let final_rect = lay.rect;
         let colors = toast_colors(t.error);
         let area = egui::Area::new(egui::Id::new(("toast", i)))
@@ -145,7 +189,6 @@ pub fn draw(ctx: &egui::Context, toasts: &mut Vec<Toast>, now: f64, lang: crate:
                 close = Some(i);
             }
         });
-        y -= lay.rect.height() + TOAST_GAP;
     }
     if let Some(i) = close {
         toasts.remove(i);

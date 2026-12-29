@@ -203,6 +203,8 @@ pub struct SidebarState {
     /// 行缓存（1 万节点时不每帧重建）
     pub rows: Vec<Row>,
     pub rows_dirty: bool,
+    /// PERF-01 诊断计数：`invalidate()` 被调用次数（可核对普通输入是否触发侧栏失效）。
+    pub invalidation_count: u64,
     /// 上次重建时的节点数，用于判断是否需要重建
     pub rows_stamp: u64,
     /// 后台扫描目录的接收端（`(戳, rx)`）：属于**这个 app 自己**。
@@ -279,6 +281,7 @@ impl Default for SidebarState {
             scroll: 0.0,
             rows: Vec::new(),
             rows_dirty: false,
+        invalidation_count: 0,
             rows_stamp: 0,
             pending_rows: None,
             browse: None,
@@ -313,6 +316,7 @@ impl SidebarState {
     }
     pub fn invalidate(&mut self) {
         self.rows_dirty = true;
+        self.invalidation_count = self.invalidation_count.saturating_add(1);
     }
     pub fn toast(&mut self, msg: impl Into<String>, now: f64) {
         self.toast = Some((msg.into(), now));
@@ -346,11 +350,11 @@ pub fn draw(ui: &mut egui::Ui, app: &mut OrditexApp) {
     painter.rect_filled(rect, egui::Rounding::ZERO, theme::sidebar());
 
     // 行缓存：戳（模式/浏览根/展开集合）变了才重建。
-    // 文件模式在**后台线程**里走目录，本帧最多等 20ms——1 万个文件不再冻住首帧（PF-05）；
-    // 没建好就先画上一版行，下一帧再来取。
+    // 文件模式在后台线程里走目录，UI 线程只用 try_recv 非阻塞取结果；
+    // 完成时线程请求重绘。切根后旧行先清掉，不能把旧列表当新目录做文件操作。
     let want = build::stamp(app);
     if app.sidebar.rows_dirty || app.sidebar.rows_stamp != want {
-        if let Some(rows) = build::rows_async(app) {
+        if let Some(rows) = build::rows_async(app, ui.ctx()) {
             app.sidebar.rows = rows;
             app.sidebar.rows_stamp = want;
             app.sidebar.rows_dirty = false;

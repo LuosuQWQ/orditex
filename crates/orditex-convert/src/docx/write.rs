@@ -336,9 +336,10 @@ fn render_runs(inlines: &[Inline], fmt: RunFmt, ctx: &mut Ctx) -> String {
                 Err(issue) => {
                     // F-14 降级：缺失 / 损坏 / 远程 / 超大 → 正文占位 `[图: src]` + warning，不写坏引用。
                     let (path, _) = images::split_image_dest(src);
-                    let placeholder = format!("[图: {path}]");
+                    let label = ctx.images.source_label(&path);
+                    let placeholder = format!("[图: {label}]");
                     ctx.warnings.push(format!(
-                        "图片 {path} 未导出（{}），已降级为 {placeholder}",
+                        "图片 {label} 未导出（{}），已降级为 {placeholder}",
                         issue.reason()
                     ));
                     out.push_str(&text_runs(&placeholder, fmt));

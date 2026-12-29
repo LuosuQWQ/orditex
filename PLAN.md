@@ -2,11 +2,16 @@
 
 > 一句话：本地优先的中文长文与小说写作工作台——Markdown 原稿 + 工程化管理 + 可脚本化 CLI。
 >
-> **当前状态（2026-12-29）**：正式版 **v0.2.0**；全量测试 1739 passed / 0 failed / 42 ignored（144 组），不变量全过；源码已推送 GitHub 并发布 Release（zip + 独立 orditex.exe 更新资产）。
+> **当前正式版（v0.2.1，2026-12-30）**：在 v0.2.0 基础上完成可靠性/性能整改与 UI 精修并正式发布。全量测试 **1833 passed / 0 failed / 46 ignored**（宿主正常权限）；GitHub Release v0.2.1 含 zip 与独立 orditex.exe 更新资产，哈希与下载见 [README](README.md#下载)。发布内容详见 [CHANGELOG.md](CHANGELOG.md)、`NOTES/2026-12-30-UI精修与版本历史统一.md` 与 `NOTES/2026-12-30-文件模式临时状态隔离.md`。
 >
-> 入口：产品与下载看 [README.md](README.md)；用户看 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)；CLI/Agent 看 [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)；版本变化看 [CHANGELOG.md](CHANGELOG.md)；设计总览看 [docs/README.md](docs/README.md)。过程流水在 [NOTES/](NOTES/README.md)，旧版清单/蓝图/交接已移入 [docs/archive/](docs/archive/README.md)，不再代表当前状态。
+> **v0.2.0（2026-12-29）** 为上一正式版：1739 passed / 0 failed / 42 ignored（144 组），记录保留于 CHANGELOG。
+>
+> 入口：产品与下载看 [README.md](README.md)；用户看 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)；CLI/Agent 看 [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)；版本变化看 [CHANGELOG.md](CHANGELOG.md)；设计总览看 [docs/README.md](docs/README.md)；第三方依赖与补丁看 [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md)。过程流水在 [NOTES/](NOTES/README.md)，旧版清单/蓝图/交接已移入 [docs/archive/](docs/archive/README.md)，不再代表当前状态。
+
 
 下方里程碑与逐轮记录越靠后越新，保留为流水账。
+
+> 历史 WIP 标注（2026-12-29 补注）：里程碑表中的 WIP/待做标记是当时（主要是 2026-12-15）的状态快照，已经过时，不应当作当前待办。旧表提到的大纲入口已按作者决定撤下，当前顶栏是「正文｜卡片」；不要依据旧表恢复已撤功能。历史流水保留，不删除。
 
 ## 里程碑
 
@@ -22,14 +27,14 @@
 | **设计语言（docs/43）** | 两态归位 + 四原色换肤 + 六条公理 + 自定义主题 | 🚧 **P0 方案 ✅、P1 四原色 ✅（默认宣纸·蓝黑，6 预设）**；**P2 墨色 kit ✅**（`ui/kit.rs` + 新四面板 + 旧四浮层全部迁移）；**P5 外观页 ✅**（`c4189f3`，`f43_appearance` 12）；**P3 归位部分完成**：✅ P3a 底栏统计正中常显可点（`756c2da`，`f43_statusbar` 11）、✅ P3b 回收站左栏 Binder 文件夹节点（`41ff389`，`f24_trash_ui` 33）、✅ P3c 卡片/大纲中栏 L2 视图 + 顶栏「正文\|卡片\|大纲」可见切换（`b5c7c90`，`f23_board` 19）；⬜ 余：F-20 历史/F-22 检查器→右侧 Inspector 分页、F-29 合集→中栏通读、稿纸态调家具收尾；**P4 无线条清扫 + 接触几何 ⬜ 待做** |
 | **交互设计（docs/44）** | 焦点只有一个主人 + Esc 栈 + 三处可达 + 动作有回音 + 可撤销优先；I1 焦点与键盘门控 / I2 两态总开关 / I3 自绘面板键盘可达 / I4 反馈防错 / I5 快捷键三入口治理 | 🚧 **I1 ✅**（`ca32d02`，`KeyOwner`/`ModalLayer` 栈、帧级暂存仅主人回放、Esc 栈、IME 守卫、关闭归还焦点；`f44_focus` 10 条）；**I2–I5 ⬜ 待做**（I2 依赖 P3 余项；I3 复用 P2 kit 但面板级 Tab/方向键/焦点环未统一；I4/I5 未做） |
 
-## 当前状态（2026-12-29，v0.2.0）
+## v0.2.0 正式发布记录（2026-12-29；以下数字只对应发布基线）
 
 - `cargo test --workspace` = **1739 passed / 0 failed / 42 ignored**（144 组）；`scripts/check-invariants.ps1` exit 0。
 - release：`orditex.exe` 8,660,480 B SHA-256 `ECEC8F5683A45D4CC3F0545BBF96A45168AEC5DDEA8E757100D1586B56047691`；`orditex-cli.exe` 3,097,600 B SHA-256 `EA866446DAA3502E6BE46B5EC1066A20F37B8F6AB02EA9CCF44A64C50CD4A0AD`。
 - 交付包：`out/orditex-0.2.0-win64.zip` 5,845,787 B SHA-256 `817D4C77C1B785EF115674608220BAA7035C867D2E1DAE1AE8E1E139C894BD8E`；GitHub Release `v0.2.0` 同时上传 zip 与独立 `orditex.exe` 供应用内更新。
 - 本轮已交付：按文件快照时间轴（文件夹层级、全库搜索、行内字/词级红绿差异、非空上下文、另存新文件/覆盖两种恢复、右键菜单）；手动检查更新与独立 exe 自替换；工程级与文件模式窗口几何；关于对话框改为读取真实版本/构建信息；版本号 0.1.2 → 0.2.0。
 
-## 下一步 / 已知边界
+## v0.2.0 发布时的下一步 / 已知边界（历史记录）
 
 - 等用户真机反馈：重点看时间轴右键菜单与行内差异渲染、另存为新文件后的标签与工程树、工程/文件模式窗口大小与最大化在真实桌面、多显示器下的恢复。
 - 没有代码签名；更新为手动「检查更新…」，无静默自动更新。窗口布局只在「关闭时 → 保存会话和窗口布局」开启时恢复。
@@ -85,7 +90,7 @@
 - **滑条可见性**：根因是卡底 `surface_2` 与 egui 滑条轨道 `widgets.inactive.bg_fill` 同色。`prefs_block` 内部把静止控件底色按主题向墨色混合（bg_fill 24%、weak_bg_fill 8%、line_strong 描边），轨道/按钮/勾选框在深浅主题下均清晰；非块页面维持原主题色。
 - **问号**：改成无圆圈的普通 `?`，静止仅 ink_faint；hover/pressed 淡墨底、focus accent_wash+accent+左缘条、open accent 字色，仍保留 TICK 过渡/可点手型/a11y。字重、英文字距、英文词距的问号移到滑条及数值之后；时间轴问号仍在块标题尾部。气泡样式/点外关闭/Esc 行为不变。
 - **字体筛选真正可输入**：双击后在字段内部放真正 `egui::TextEdit`（id `font_filter_input`）并 `request_focus`，`ctx.wants_keyboard_input()` 为真，winit 才会送字符/粘贴/输入法与 IME 组合；不再手工猜 `ctx.input.events`。关闭/采用时主动归还焦点。拼音筛选仍支持全拼/首字母；另把中文输入法上屏的汉字（如「微软」）也转拼音匹配英文注册族名 Microsoft YaHei。
-- **字重渲染重做（解决糊成一坨）**：根因是旧算法叠画 4 遍亚像素字形、重复抗锯齿 alpha 累加。调研上游 [emilk/egui#9012](https://github.com/emilk/egui/issues/9012) 与 epaint 0.38 的轮廓描边方案后，将 epaint 0.29.1 本地 vendor 到 `vendor/epaint`（[vendor/epaint/ORDITEX-PATCH.md](vendor/epaint/ORDITEX-PATCH.md)）：`FontData::embolden` 控制字形覆盖位图做一次形态学圆盘膨胀（多圈 16 方向亚像素采样取 max），生成单一干净抗锯齿 mask 再写入 atlas；单次采样、无重复 overdraw，advance/行高不变；400 走原始栅格路径。`fonts.rs` 按数值插值 `weight_embolden` 登记 `body` 与 `body-bold`（基础+粗体叠加封顶），字重改变时重建字体；Markdown 粗体切 `body-bold`，正文入口只画一遍 galley。编辑器/预览/硬切/大文件均走新字重。
+- **字重渲染重做（解决糊成一坨）**：根因是旧算法叠画 4 遍亚像素字形、重复抗锯齿 alpha 累加。调研上游 [emilk/egui#9012](https://github.com/emilk/egui/issues/9012) 与 epaint 0.38 的轮廓描边方案后，将 epaint 0.29.1 本地 vendor 到 `vendor/epaint`（`vendor/epaint/ORDITEX-PATCH.md`（该本地 vendor 与补丁已在第五轮移除））：`FontData::embolden` 控制字形覆盖位图做一次形态学圆盘膨胀（多圈 16 方向亚像素采样取 max），生成单一干净抗锯齿 mask 再写入 atlas；单次采样、无重复 overdraw，advance/行高不变；400 走原始栅格路径。`fonts.rs` 按数值插值 `weight_embolden` 登记 `body` 与 `body-bold`（基础+粗体叠加封顶），字重改变时重建字体；Markdown 粗体切 `body-bold`，正文入口只画一遍 galley。编辑器/预览/硬切/大文件均走新字重。
 - **验证**：全量 workspace exit 0，143 结果合计 **1708 passed / 0 failed / 40 ignored**（`work/verify/testrun-20261229-r3-workspace.log`）；invariants 全过（`work/verify/invariants-20261229-r3.log`）。f51 新测试断言：粗体仅 1 个 Text 绘制且族为 `body-bold`；对 48px「重」字统计 atlas 覆盖量，400<437<451<600<700<900 连续增长；body-bold 墨量明显高于 body；覆盖值不超 1、边缘保留柔和抗锯齿梯度；双击后 `wants_keyboard_input()` 为真且真实 TextEdit 接收合成文本/退格。修复了 f51 测试因 help a11y 回调重入 data 锁造成的卡死。
 - **产物**：release `orditex.exe` 8,574,464 B SHA-256 `6BF635AFFDFD2263E5E328D80F868754FAA2C3547D91C4D37CA79F2236EEB553`；`orditex-cli.exe` 3,097,088 B SHA-256 `4A944AEF1CA15AE0CCC020E8B22538E6C34229CD5922DE26C9001666D2E8BFC0`。交付包 `out/orditex-20261229-r3-win64.zip` 5,800,745 B SHA-256 `DE754090F229B2929CD212468843BDDABDF5CC9EA773FDE76569AD796D4BDC9F`。
 
@@ -94,7 +99,7 @@
 - **字重改用真实粗体面（解决小字号汉字发糊）**：默认 Auto 字体在 `fonts.rs` 里把系统粗体面（Windows `msyhbd.ttc`）登记为 `orditex-bold`，`body-bold` 在基础 400 时直接首选真实粗体、无任何合成膨胀，一次 galley 绘制；基础字重 400–699 用常规面叠加极轻的平滑轮廓增量（上限 0.018em），700–900 切到真实粗体面并随数值略增轮廓；用户显式选择只有常规面的字体文件时才完全退回 vendor epaint 的单次平滑膨胀。预览、正文、硬切/大文件同源；MARKDOWN 粗体不再用旧的多遍叠画或小字号重膨胀。
 - **字体筛选下拉真实可见（关键根因）**：设置面板本身是 `Order::Tooltip` 的 Area，而字体下拉此前同样是 Tooltip 层。egui 在同一 order 内按 Area 首次创建/置顶顺序绘制，面板经常压在子浮层上：无头测试 `all_text(out)` 能看到列表文字，但真实窗口里列表被设置卡完全盖住（用户「输入后没有下拉框」的真正原因）。诊断用 `ctx.layer_id_at(row.center())` 证明点击后顶层仍是 `prefs`；将 `font_menu_popup`、帮助气泡、外观拾色盘这些嵌套于设置面板的浮层改到 `Order::Debug`（高于父面板的 Tooltip）。修复后同一诊断在双击后与输入后都返回 popup 自己的层；f51 新增回归断言 `layer_at(center)==font_menu_popup`、过滤后 `华文中宋` 仍在最上层且 `Arial`/`Bookshelf` 实时消失。真实窗口截图为 `work/verify/r4-real-font-dropdown.png`。
 - **方形滑条（kit::slider）**：自绘 6pt 高轨道 + 12×12 圆角 2 的方形手柄，**不画任何描边/阴影**；颜色与 `kit::switch` 同角色：未走过轨道取 `widgets.inactive.bg_fill`（普通页 `surface_2`，卡片内沿用向墨 24% 的可见令牌），已走过轨道 `accent`，手柄 `paper`；hover 只让空轨中性加深 7%，按下 accent 向 ink 混 12%，键盘焦点在轨道外垫 `accent_wash` 色块，禁用时轨道/强调色向纸退 55%、手柄向墨退 38%。交互支持点击轨道定位、按住拖动、步长量化、←/↓/→/↑/Home/End（指针按下即显式请求焦点），a11y `Role::Slider` 写 NumericValue/Min/Max/Step/Orientation。首选项 11 条 egui 原生滑杆全部替换：正文字号、基础字重、行距、中文字距、英文字距、英文词距、自动保存间隔、时间轴自动大版本间隔/容量上限/保留天数/最近版本数；`prefs.rs` 中不再有 `egui::Slider::new`。
-- **文档**：`docs/USER_GUIDE.md` 更新分块/问号/方形滑条/真实粗体优先说明；`vendor/epaint/ORDITEX-PATCH.md` 标注仅作为无粗体面时的退化路径。
+- **文档**：`docs/USER_GUIDE.md` 更新分块/问号/方形滑条/真实粗体优先说明；`vendor/epaint/ORDITEX-PATCH.md` 曾标注为无粗体面时的退化路径（该目录已在第五轮移除）。
 - **验证**：全量 `cargo test -q --workspace --offline --no-fail-fast` exit 0，143 个结果合计 **1711 passed / 0 failed / 40 ignored**（`work/verify/testrun-20261229-r4-workspace.log`）；`scripts/check-invariants.ps1` 全过（`work/verify/invariants-20261229-r4.log`）。f43_kit 新增 `square_slider_...`：断言静止/悬停/禁用配色、12×12 圆角 2 的 paper 方形手柄、区域内所有 RectShape stroke 宽度为 0、点击 42%→40、拖动 26%→30、方向键/Home/End、点击后确实获得键盘焦点、accesskit 数值/范围/步长；f51 新增顶层浮层回归与方形滑条外观断言，并更新字重帮助文案断言为真实粗体优先/轮廓回退的新机制。真实窗口（release exe）截图 `work/verify/r4-real-typography.png` 确认方形无描边滑条、主题 accent/纸色与清晰的真实粗体预览；`r4-real-font-dropdown.png` 确认点击后字体列表显示在设置面板上方（此前被面板遮住）。
 - **产物**：release `orditex.exe` 8,570,368 B SHA-256 `ECF56855E164587BBA82A8199F753F5049FA90C31C3EC61B44EDF4AFA40BC6A4`；`orditex-cli.exe` 3,097,088 B SHA-256 `4A944AEF1CA15AE0CCC020E8B22538E6C34229CD5922DE26C9001666D2E8BFC0`。交付包 `out/orditex-20261229-r4-win64.zip` 5,798,530 B，SHA-256 `726B7D900EDCC4773B9266F5ECBBF6A398436CC649758E45E4A7EDAEBCF7AA73`（只含两个 exe）。
 ## 2026-12-29 · 第五轮：真实字重档位与输入法回车守卫

@@ -210,7 +210,8 @@ fn file_mode_toc_sits_right_of_files_and_survives_switching_files() {
         d.buffer.replace(len..len, "\n# 新加的标题\n").unwrap();
         d.dirty = true;
     }
-    let out = h.settle(4);
+    // 目录刷新尾随防抖 200ms；等停手后刷新，再断言目录页签出现（原 4 帧改为 16 帧，断言强度不变）。
+    let out = h.settle(16);
     assert!(text_rect_in(&out, "目录", panel).is_some(), "adding a heading makes Contents tab appear live");
     h.app.sidebar.mode = Some(Mode::Toc);
     let out = h.settle(4);

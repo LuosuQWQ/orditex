@@ -136,26 +136,31 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) -> bool {
     let btn_w = 188.0_f32;
     let btn_h = 42.0_f32;
     let gap = 12.0_f32;
-    let horizontal = rect.width() >= btn_w * 2.0 + gap + 24.0;
+    // 720 宽的竖窗仍横排；更窄（如 640）竖排居中。
+    let horizontal = rect.width() >= 700.0;
     let total_btns_h = if horizontal { btn_h } else { btn_h * 2.0 + gap };
-    let heading_h = 40.0_f32;
-    // ---- 卡片网格：宽窗 3 列、中等 2 列、窄窗 1 列；自重排、不横向溢出。 ----
-    let card_gap = 12.0_f32;
-    let card_h = 56.0_f32;
-    let sec_head_h = 22.0_f32;
-    let sec_gap = 22.0_f32;
-    let max_area_w = (rect.width() - 48.0).max(200.0).min(920.0);
-    let cols = if max_area_w >= 720.0 { 3 } else if max_area_w >= 460.0 { 2 } else { 1 };
-    let card_w = ((max_area_w - card_gap * (cols as f32 - 1.0)) / cols as f32).floor().max(160.0);
-    let grid_rows = |n: usize| if n == 0 { 0 } else { (n + cols - 1) / cols };
-    let mut extra_h = 0.0_f32;
-    if !projects.is_empty() || !files.is_empty() { extra_h += 28.0; }
-    if !projects.is_empty() { extra_h += sec_head_h + grid_rows(projects.len()) as f32 * (card_h + card_gap); }
-    if !projects.is_empty() && !files.is_empty() { extra_h += sec_gap; }
-    if !files.is_empty() { extra_h += sec_head_h + grid_rows(files.len()) as f32 * (card_h + card_gap); }
-    let content_h = heading_h + 20.0 + total_btns_h + extra_h;
+    // ---- 一条共同内容栏：上方按钮组与下方最近卡共用左右两条竖向栅格线 ----
+    let col_w = if horizontal { btn_w * 2.0 + gap } else { btn_w };
+    let col_left = rect.center().x - col_w * 0.5;
+    let col_center_x = rect.center().x;
+    // ---- 纵向节奏：预算与绘制共用同一组常量，state.content_h 与 cursor_y 推进严格一致 ----
+    let heading_h = 36.0_f32;
+    let heading_gap = 26.0_f32;
+    let after_btns_gap = 30.0_f32;
+    let card_h = 54.0_f32;
+    let card_gap = 10.0_f32;
+    let sec_head_h = 20.0_f32;
+    let sec_head_gap = 8.0_f32;
+    let sec_gap = 20.0_f32;
+    let cards_h = |n: usize| if n == 0 { 0.0 } else { n as f32 * card_h + (n - 1) as f32 * card_gap };
+    let sec_h = |n: usize| if n == 0 { 0.0 } else { sec_head_h + sec_head_gap + cards_h(n) };
+    let section_count = (!projects.is_empty() as usize) + (!files.is_empty() as usize);
+    let content_h = heading_h + heading_gap + total_btns_h
+        + if section_count > 0 { after_btns_gap } else { 0.0 }
+        + sec_h(projects.len()) + sec_h(files.len())
+        + if section_count > 1 { sec_gap * (section_count as f32 - 1.0) } else { 0.0 };
     // 滚轮（仅内容超出时）：欢迎页仍只有这一块极简区域；卡片区超出可滚，不把主按钮滚丢。
-    let max_scroll = (content_h + 24.0 - rect.height()).max(0.0);
+    let max_scroll = (content_h + 32.0 - rect.height()).max(0.0);
     let pointer_in = ctx.input(|i| i.pointer.hover_pos().map(|p| rect.contains(p)).unwrap_or(false));
     if pointer_in {
         let dy = ctx.input(|i| i.smooth_scroll_delta.y);
@@ -163,15 +168,15 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) -> bool {
     }
     let scroll = app.welcome.scroll.clamp(0.0, max_scroll);
     let mut state = WelcomeState { scroll, content_h, view: rect, ..Default::default() };
-    let top = (rect.center().y - content_h * 0.5).max(rect.top() + 16.0) - scroll;
+    let top = (rect.top() + (rect.height() - content_h) * 0.38).max(rect.top() + 20.0) - scroll;
     let p = ui.painter_at(rect);
-    p.text(Pos2::new(rect.center().x, top + 18.0), Align2::CENTER_CENTER, title_text(zh), FontId::new(28.0, FontFamily::Proportional), theme::ink());
-    let row_top = top + heading_h + 20.0;
+    p.text(Pos2::new(col_center_x, top + heading_h * 0.5), Align2::CENTER_CENTER, title_text(zh), FontId::new(29.5, FontFamily::Proportional), theme::ink());
+    let row_top = top + heading_h + heading_gap;
     let (text_rect, project_rect) = if horizontal {
-        let left = rect.center().x - (btn_w * 2.0 + gap) * 0.5;
+        let left = col_left;
         (Rect::from_min_size(Pos2::new(left, row_top), Vec2::new(btn_w, btn_h)), Rect::from_min_size(Pos2::new(left + btn_w + gap, row_top), Vec2::new(btn_w, btn_h)))
     } else {
-        let left = rect.center().x - btn_w * 0.5;
+        let left = col_center_x - btn_w * 0.5;
         (Rect::from_min_size(Pos2::new(left, row_top), Vec2::new(btn_w, btn_h)), Rect::from_min_size(Pos2::new(left, row_top + btn_h + gap), Vec2::new(btn_w, btn_h)))
     };
     let font = FontId::new(14.5, FontFamily::Proportional);
@@ -184,18 +189,15 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) -> bool {
     state.new_text_hit = text_rect;
     state.new_project_hit = project_rect;
 
-    // ---- 低调纸墨卡片：无边框无阴影，仅 surface 底色；hover/pressed 色 90ms，键盘 focus accent_wash + 2pt 墨条即时。 ----
+    // ---- 低调纸墨卡片：单列通栏，宽严格等于 col_w，左右缘与上方按钮组两条竖线对齐。 ----
     let mut clicked_card: Option<(bool, String)> = None;
-    let mut cursor_y = row_top + total_btns_h + 28.0;
-    let area_left = rect.center().x - max_area_w * 0.5;
+    let mut cursor_y = row_top + total_btns_h + if section_count > 0 { after_btns_gap } else { 0.0 };
     let draw_section = |heading: &str, is_project: bool, items: &[(String, String, String)], cursor_y: &mut f32, state: &mut WelcomeState, clicked_card: &mut Option<(bool, String)>| {
         if items.is_empty() { return; }
-        p.text(Pos2::new(area_left + 2.0, *cursor_y + sec_head_h * 0.5), Align2::LEFT_CENTER, heading, FontId::new(12.0, FontFamily::Proportional), theme::ink_dim());
-        *cursor_y += sec_head_h;
+        p.text(Pos2::new(col_left + 2.0, *cursor_y + sec_head_h * 0.5), Align2::LEFT_CENTER, heading, FontId::new(12.0, FontFamily::Proportional), theme::ink_dim());
+        *cursor_y += sec_head_h + sec_head_gap;
         for (idx, (title, sub, path)) in items.iter().enumerate() {
-            let row = idx / cols;
-            let col = idx % cols;
-            let cr = Rect::from_min_size(Pos2::new(area_left + col as f32 * (card_w + card_gap), *cursor_y + row as f32 * (card_h + card_gap)), Vec2::new(card_w, card_h));
+            let cr = Rect::from_min_size(Pos2::new(col_left, *cursor_y + idx as f32 * (card_h + card_gap)), Vec2::new(col_w, card_h));
             state.cards.push(RecentCardHit { project: is_project, path: path.clone(), rect: cr });
             if cr.bottom() < rect.top() - 2.0 || cr.top() > rect.bottom() + 2.0 { continue; }
             let id = egui::Id::new(("welcome_recent_card", is_project, path.as_str()));
@@ -220,13 +222,14 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) -> bool {
             paint_elided(&p, &sub_shown, FontId::new(11.0, FontFamily::Proportional), theme::ink_faint(), Pos2::new(tx, cr.top() + 31.0), tw);
             if kit::activated(ui, &resp) { *clicked_card = Some((is_project, path.clone())); }
         }
-        *cursor_y += grid_rows(items.len()) as f32 * (card_h + card_gap);
+        *cursor_y += cards_h(items.len());
     };
     let proj_items: Vec<(String, String, String)> = projects.iter().map(|(t, p)| (t.clone(), p.clone(), p.clone())).collect();
     let file_items: Vec<(String, String, String)> = files.clone();
     draw_section(recent_projects_heading(zh), true, &proj_items, &mut cursor_y, &mut state, &mut clicked_card);
     if !proj_items.is_empty() && !file_items.is_empty() { cursor_y += sec_gap; }
     draw_section(recent_files_heading(zh), false, &file_items, &mut cursor_y, &mut state, &mut clicked_card);
+    debug_assert!(((cursor_y - top) - content_h).abs() < 0.1, "content_h {} 应与实际游标推进 {} 一致", content_h, cursor_y - top);
     state.shown_projects = projects.len();
     state.shown_files = files.len();
     app.welcome = state;

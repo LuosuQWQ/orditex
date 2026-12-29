@@ -492,6 +492,148 @@ pub fn parse_inlines(s: &str) -> Vec<Inline> {
     out
 }
 
+/// 仅改写真实图片节点的目标路径；围栏代码块与行内代码原样保留。
+/// 回调收到（圆括号内原始目标, 拆出的路径）；返回 None 保持原文。
+pub(crate) fn rewrite_image_destinations<F>(md: &str, mut map: F) -> String
+where F: FnMut(&str, &str) -> Option<String> {
+    let normalized = md.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    let mut fences: Vec<(usize, char, usize)> = Vec::new();
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut open_code: Option<String> = None;
+    for (ln, line) in lines.iter().copied().enumerate() {
+        if ln > 0 { out.push('\n'); }
+        let (depth, content) = quote_content(line);
+        fences.retain(|f| f.0 <= depth);
+        if let Some(&(fdepth, fchar, flen)) = fences.last() {
+            if fdepth == depth && is_fence_close(content, fchar, flen) { fences.pop(); }
+            out.push_str(line);
+            continue;
+        }
+        if let Some((ch, len, _)) = fence_open(content) {
+            fences.push((depth, ch, len));
+            out.push_str(line);
+            continue;
+        }
+        let lookahead = |needle: &str| -> bool {
+            for j in (ln + 1)..lines.len() {
+                let l = lines[j];
+                if l.trim().is_empty() || starts_block(&lines, j) { break; }
+                if find_unescaped(l, needle).is_some() { return true; }
+            }
+            false
+        };
+        out.push_str(&rewrite_line_images(line, &mut map, &mut open_code, &lookahead));
+    }
+    out
+}
+fn quote_content(line: &str) -> (usize, &str) {
+    let b = line.as_bytes();
+    let (mut i, mut depth) = (0usize, 0usize);
+    loop {
+        let mut j = i;
+        while j < b.len() && (b[j] == b' ' || b[j] == b'\t') { j += 1; }
+        if j < b.len() && b[j] == b'>' {
+            i = j + 1;
+            if i < b.len() && b[i] == b' ' { i += 1; }
+            depth += 1;
+        } else { break; }
+    }
+    (depth, &line[i..])
+}
+
+fn rewrite_line_images<F>(line: &str, map: &mut F, open_code: &mut Option<String>, future_close: &dyn Fn(&str) -> bool) -> String
+where F: FnMut(&str, &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    if let Some(fence) = open_code.clone() {
+        if let Some(end) = find_unescaped(line, &fence) {
+            let through = end + fence.len();
+            out.push_str(&line[..through]);
+            i = through;
+            *open_code = None;
+        } else {
+            return line.to_string();
+        }
+    }
+    while i < bytes.len() {
+        let c = line[i..].chars().next().unwrap();
+        if c == '\\' && i + 1 < bytes.len() {
+            let n = line[i + 1..].chars().next().unwrap();
+            out.push('\\'); out.push(n);
+            i += 1 + n.len_utf8();
+            continue;
+        }
+        if c == '`' {
+            let n = line[i..].chars().take_while(|x| *x == '`').count();
+            let fence = "`".repeat(n);
+            if let Some(end) = find_unescaped(&line[i + n..], &fence) {
+                let end_abs = i + n + end + n;
+                out.push_str(&line[i..end_abs]);
+                i = end_abs;
+            } else if future_close(&fence) {
+                // 软换行也属于同一个段落代码 span：余下本行与后续行到闭合反引号都原样跳过。
+                out.push_str(&line[i..]);
+                *open_code = Some(fence);
+                return out;
+            } else {
+                out.push(c);
+                i += 1;
+            }
+            continue;
+        }
+        if c == '!' && line[i + 1..].starts_with('[') {
+            if let Some((raw_start, raw_end, consumed)) = image_dest_range(&line[i + 1..]) {
+                let abs_start = i + 1 + raw_start;
+                let abs_end = i + 1 + raw_end;
+                let raw = &line[abs_start..abs_end];
+                let (path, _) = crate::images::split_image_dest(raw);
+                if let Some(new_path) = map(raw, &path) {
+                    out.push_str("![");
+                    out.push_str(&line[i + 2..abs_start]);
+                    out.push_str(&replace_dest_raw(raw, &new_path));
+                    out.push(')');
+                    i = abs_end + 1;
+                    continue;
+                }
+                out.push_str(&line[i..i + 1 + consumed]);
+                i += 1 + consumed;
+                continue;
+            }
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// `sub` 以 `[` 开头；返回（圆括号内原始目标起、止字节, 整个链接消耗字节）。
+fn image_dest_range(sub: &str) -> Option<(usize, usize, usize)> {
+    let close = find_matching_bracket(sub, 0)?;
+    let rest = &sub[close + 1..];
+    if !rest.starts_with('(') { return None; }
+    let url_close = find_matching_paren(rest, 0)?;
+    Some((close + 2, close + 1 + url_close, close + 1 + url_close + 1))
+}
+/// 只替换目标中的路径部分，保留首尾空白、title 以及原有尖括号形式。
+fn replace_dest_raw(raw: &str, new_path: &str) -> String {
+    let lead_len = raw.len() - raw.trim_start().len();
+    let s = raw.trim();
+    let lead = &raw[..lead_len];
+    let trail = &raw[raw.trim_end().len()..];
+    if let Some(rest) = s.strip_prefix('<') {
+        if let Some(end) = rest.find('>') {
+            let tail = &s[1 + end + 1..];
+            return format!("{lead}<{new_path}>{tail}{trail}");
+        }
+    }
+    let path_end = s.find(char::is_whitespace).unwrap_or(s.len());
+    let tail = &s[path_end..];
+    let rendered = if new_path.chars().any(char::is_whitespace) { format!("<{new_path}>") } else { new_path.to_string() };
+    format!("{lead}{rendered}{tail}{trail}")
+}
+
 fn flush(buf: &mut String, out: &mut Vec<Inline>) {
     if !buf.is_empty() {
         out.push(Inline::Text(std::mem::take(buf)));

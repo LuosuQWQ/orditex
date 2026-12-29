@@ -540,10 +540,7 @@ impl OrditexApp {
 
     /// 打开版本历史面板并立刻载入列表（菜单 / 命令面板 / 快捷键 / 用例都走这里）。
     pub fn history_open_panel(&mut self) {
-        self.history_open = true;
-        self.history.was_open = true;
-        self.history = HistoryState { was_open: true, ..HistoryState::default() };
-        self.history_sync();
+        self.open_version_history();
     }
 
     /// 收起面板并清掉缓存。
@@ -554,11 +551,7 @@ impl OrditexApp {
 
     /// 开 ↔ 关（Ctrl+Shift+H）。
     pub fn history_toggle(&mut self) {
-        if self.history_open {
-            self.history_close();
-        } else {
-            self.history_open_panel();
-        }
+        self.toggle_version_history();
     }
 
     fn history_current_text(&self) -> String {

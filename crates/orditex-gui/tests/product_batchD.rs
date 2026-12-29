@@ -433,8 +433,8 @@ fn font_dropdown_gentle_fades_and_settles_then_off_is_immediate() {
     use orditex_gui::ui::motion::{Policy, QUICK, SLIDE_POPOVER};
     let surface = theme::surface();
     let popup_rect = |out: &FullOutput| -> Option<(Rect, u8)> {
-        // 纸面弹层：宽 340、高 240（7×30+上下各4+22 输入提示行）；同尺寸阴影较暗，取亮度/alpha 最高的纸面。
-        rect_fills(out).into_iter().filter(|(r, _c)| (r.width() - 340.0).abs() < 1.5 && (r.height() - 240.0).abs() < 1.5).map(|(r, c)| (r, c)).max_by_key(|(_, c)| c.r() as u32 + c.g() as u32 + c.b() as u32).map(|(r, c)| (r, c.a()))
+        // 纸面弹层：宽 340、高 218（7×30+上下各4；T08 单击即筛选后已撤掉底部 22px 双击提示行）。
+        rect_fills(out).into_iter().filter(|(r, _c)| (r.width() - 340.0).abs() < 1.5 && (r.height() - 218.0).abs() < 1.5).map(|(r, c)| (r, c)).max_by_key(|(_, c)| c.r() as u32 + c.g() as u32 + c.b() as u32).map(|(r, c)| (r, c.a()))
     };
     // Gentle：实际帧输出 alpha 从低到 255、top 从 base+~4 收到 base；没有缩放文字，仅 opacity+translate。
     let mut h = H::new_editing(); h.app.motion_override = Some(Policy::Gentle);

@@ -929,3 +929,63 @@ fn cli_compile_passes_image_context_into_docx_and_html() {
     assert_eq!(html.matches("data:image/png;base64,").count(), 1, "缺图不应生成第二个 data URI");
     assert!(html.contains("<h1>图文集</h1>") && html.contains("<h1>第一章</h1>") && html.contains("<h1>第二章</h1>"));
 }
+
+#[test]
+fn cli_compile_prefers_project_root_image_then_chapter_fallback() {
+    let dir = new_project("images-chapter-dirs", "归图书");
+    let base = b64_decode(DOT_PNG_B64);
+    let mut root_png = base.clone();
+    root_png.extend_from_slice(b"-ROOT");
+    let mut vol1_png = base.clone();
+    vol1_png.extend_from_slice(b"-VOL1");
+    let mut vol2_png = base.clone();
+    vol2_png.extend_from_slice(b"-VOL2");
+    let mut local_png = base.clone();
+    local_png.extend_from_slice(b"-VOL1LOCAL");
+    std::fs::write(dir.join("img.png"), &root_png).unwrap();
+    for (rel, bytes) in [("卷一/img.png", &vol1_png), ("卷二/img.png", &vol2_png), ("卷一/local.png", &local_png)] {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+    write_file(&dir, "根章.md", "根图。\n\n![根图](img.png)\n");
+    write_file(&dir, "卷一/第一章.md", "卷一图。\n\n![卷一图](img.png)\n");
+    write_file(&dir, "卷二/第二章.md", "卷二图。\n\n![卷二图](img.png)\n");
+    write_file(&dir, "卷一/第四章.md", "章节回退图。\n\n![章节本地](local.png)\n");
+    sync(&dir);
+    let out = run_in(&dir, &["compile", "--json"]);
+    assert_eq!(code(&out), 0, "{} / {}", stdout(&out), stderr(&out));
+    let env = envelope(&out);
+    let d = &env["data"];
+
+    let md = read_rel(&dir, "out/归图书.md");
+    assert_eq!(md.matches("](img.png)").count(), 3, "三章源引用都应保留原相对路径: {md}");
+    assert_eq!(md.matches("](local.png)").count(), 1, "章节回退引用也保留原相对路径: {md}");
+    assert!(!md.contains("卷一/img.png") && !md.contains("卷二/img.png") && !md.contains("卷一/local.png"), "编译 Markdown 不写解析前缀: {md}");
+
+    let docx = std::fs::read(out_dir(&dir).join("归图书.docx")).unwrap();
+    let mut names: Vec<String> = orditex_convert::docx::pkg::entry_names(&docx).unwrap()
+        .into_iter().filter(|n| n.starts_with("word/media/")).collect();
+    names.sort();
+    assert_eq!(names.len(), 4, "三章 img.png 加一章 local.png 共四张图: {names:?}");
+    let mut got: Vec<Vec<u8>> = names.iter()
+        .map(|n| orditex_convert::docx::pkg::read_entry(&docx, n).unwrap().unwrap()).collect();
+    let mut want = vec![root_png.clone(), root_png.clone(), root_png.clone(), local_png.clone()];
+    got.sort();
+    want.sort();
+    assert_eq!(got, want, "同名 img.png 按工程根优先都取根图；只有根目录没有的 local.png 才回退卷一章节目录");
+
+    let html = read_rel(&dir, "out/归图书.html");
+    let needle = "src=\"data:image/png;base64,";
+    let mut embedded = Vec::new();
+    let mut rest = html.as_str();
+    while let Some(i) = rest.find(needle) {
+        let after = &rest[i + needle.len()..];
+        let end = after.find('"').expect("data URI 未闭合");
+        embedded.push(b64_decode(&after[..end]));
+        rest = &after[end + 1..];
+    }
+    embedded.sort();
+    assert_eq!(embedded, want, "HTML 四张块图解码后应按工程根优先 + 章节回退");
+    assert!(d["warnings"].as_array().unwrap().is_empty(), "四张图片都存在不应有缺图 warning: {}", d["warnings"]);
+}

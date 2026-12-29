@@ -8,7 +8,21 @@ use orditex_store::wal::ReplayOutcome;
 use orditex_store::{TextEncoding, Wal};
 
 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn standalone_base() -> PathBuf {
+    use std::sync::OnceLock;
+    static BASE: OnceLock<PathBuf> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("store-safety-standalone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::create_dir_all(&base);
+        unsafe { std::env::set_var("ORDITEX_STANDALONE_ROOT", &base); }
+        base
+    }).clone()
+}
 fn tmpdir(tag: &str) -> PathBuf {
+    let _ = standalone_base();
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let d = std::env::temp_dir().join(format!("orditex-gui-safe-{tag}-{stamp}-{n}"));
@@ -23,7 +37,9 @@ fn wal_valid_delete_to_empty_recovers_empty_document_and_survives_save_reopen() 
     let dir = tmpdir("wal-empty");
     let path = dir.join("doc.md");
     std::fs::write(&path, b"abc").unwrap();
-    let wal = Wal::new(&dir);
+    let state_root = orditex_store::standalone::state_root_for(&path);
+    let wal = Wal::new(&state_root);
+    wal.record_base_hash("doc.md", orditex_store::fnv1a64(b"abc")).unwrap();
     // 用户全选删除后崩溃：WAL 唯一记录把 0..3 替换为空串。
     match wal.append_at("doc.md", 0, 3, "", "2026-12-16T00:00:00Z").unwrap() {
         orditex_store::wal::WalAppend::Recorded(_) => {}
@@ -50,7 +66,7 @@ fn wal_valid_delete_to_empty_recovers_empty_document_and_survives_save_reopen() 
     assert!(doc.dirty, "恢复结果相对磁盘旧正文是未保存修改");
     assert!(doc.recovered);
     assert!(!doc.editable() == false, "合法恢复的文档可正常保存");
-    assert!(dir.join(".orditex").join("wal").exists());
+    assert!(state_root.join(".orditex").join("wal").exists());
 
     // 用户 Ctrl+S：把恢复后的空正文真实写盘；旧正文 abc 不得回写，随后 WAL 被清理。
     assert!(doc.save(), "保存失败：{:?}", doc.save_error);

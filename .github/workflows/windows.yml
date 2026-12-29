@@ -1,0 +1,92 @@
+name: Windows validation
+
+"on":
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  windows:
+    name: Windows / locked tests, invariants, release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout without persisted credentials
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain and prepare writable temp + isolated target
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $root = Join-Path $env:RUNNER_TEMP 'orditex-ci'
+          $tempDir = Join-Path $root 'temp'
+          $targetDir = Join-Path $root 'target'
+          New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+          if (Test-Path -LiteralPath $targetDir) {
+            Remove-Item -LiteralPath $targetDir -Recurse -Force
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "TEMP=$tempDir"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "TMP=$tempDir"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ORDITEX_CI_TARGET=$targetDir"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ORDITEX_CI_RELEASE=$targetDir\release"
+
+      - name: Locked workspace tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "cargo test --workspace --locked failed with exit code $LASTEXITCODE"
+            exit $LASTEXITCODE
+          }
+
+      - name: Build GUI and CLI release into isolated target
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = [IO.Path]::GetFullPath($env:ORDITEX_CI_TARGET)
+          $runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd([char[]]@('\', '/')) + [IO.Path]::DirectorySeparatorChar
+          if (-not ($target + [IO.Path]::DirectorySeparatorChar).StartsWith($runnerTemp, [StringComparison]::OrdinalIgnoreCase)) {
+            Write-Error "isolated target is not under RUNNER_TEMP: $target"
+            exit 1
+          }
+          cargo build --release --locked -p orditex-gui -p orditex-cli --target-dir $env:ORDITEX_CI_TARGET
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "release build failed with exit code $LASTEXITCODE"
+            exit $LASTEXITCODE
+          }
+          foreach ($name in @('orditex.exe', 'orditex-cli.exe')) {
+            $artifact = Join-Path $env:ORDITEX_CI_RELEASE $name
+            if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
+              Write-Error "missing release artifact from this build: $artifact"
+              exit 1
+            }
+            $item = Get-Item -LiteralPath $artifact
+            if ($item.Length -le 0) {
+              Write-Error "empty release artifact from this build: $artifact"
+              exit 1
+            }
+            Write-Host ("release artifact {0} = {1} bytes" -f $item.FullName, $item.Length)
+          }
+
+      - name: Static invariants and release size (no GUI)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $invariants = Join-Path (Get-Location) 'scripts\check-invariants.ps1'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $invariants -SkipGui -ReleaseDir $env:ORDITEX_CI_RELEASE -RequireReleaseArtifacts
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "check-invariants failed with exit code $LASTEXITCODE"
+            exit $LASTEXITCODE
+          }

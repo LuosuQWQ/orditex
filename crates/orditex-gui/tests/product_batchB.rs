@@ -54,6 +54,8 @@ impl H {
     fn button(&self, p: Pos2, pressed: bool) -> Event { Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE } }
     fn click_at(&mut self, p: Pos2) -> FullOutput {
         let _ = self.frame(vec![Event::PointerMoved(p)]);
+        // 让原生 hover tooltip 的 sizing pass 先稳定一帧，再按下点击。
+        let _ = self.idle();
         let _ = self.frame(vec![self.button(p, true)]);
         let out = self.frame(vec![self.button(p, false)]);
         self.settle(2);

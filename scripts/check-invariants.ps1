@@ -1,4 +1,12 @@
 ﻿# 只读的不变式检查（对应清单 G-12 / G-09 / J-01 / J-03）
+#   -SkipGui                 跳过 J-01 的真实 GUI 冷启动（CI 等无人值守场景用，不拉起本机 GUI）
+#   -ReleaseDir <dir>        J-03 读取的 release 产物目录；默认 target\release（保持原有行为）
+#   -RequireReleaseArtifacts J-03 要求两个 release exe 都存在；缺失即失败（CI 用，避免把跳过当通过）
+param(
+    [switch]$SkipGui,
+    [string]$ReleaseDir = "target\release",
+    [switch]$RequireReleaseArtifacts
+)
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -23,17 +31,25 @@ $cjk = $m | Where-Object { $_.Groups[1].Value -match '[\u4e00-\u9fff]' }
 if ($cjk) { $cjk | ForEach-Object { Fail "英文里有中文: $($_.Groups[1].Value)" } }
 else { Ok "$($m.Count) 条英文文案检查通过" }
 
-Write-Host "`n[J-03] exe 体积"
-foreach ($p in @("target\release\orditex.exe", "target\release\orditex-cli.exe")) {
-    if (Test-Path $p) {
-        $mb = [math]::Round((Get-Item $p).Length / 1MB, 2)
+if ([string]::IsNullOrWhiteSpace($ReleaseDir)) { $ReleaseDir = "target\release" }
+Write-Host "`n[J-03] exe 体积（$ReleaseDir）"
+foreach ($name in @("orditex.exe", "orditex-cli.exe")) {
+    $p = Join-Path $ReleaseDir $name
+    if (Test-Path -LiteralPath $p -PathType Leaf) {
+        $mb = [math]::Round((Get-Item -LiteralPath $p).Length / 1MB, 2)
         if ($mb -le 15) { Ok "$p = $mb MB（目标 ≤15）" } else { Fail "$p = $mb MB 超过 15MB" }
-    } else { Write-Host "  · $p 未构建（跳过）" -ForegroundColor DarkGray }
+    } elseif ($RequireReleaseArtifacts) {
+        Fail "$p 缺失（-RequireReleaseArtifacts：本次 release 产物不存在，不能跳过算通过）"
+    } else {
+        Write-Host "  · $p 未构建（跳过）" -ForegroundColor DarkGray
+    }
 }
 
 Write-Host "`n[J-01] 冷启动（debug 构建，release 会更小）"
 $exe = "target\debug\orditex.exe"
-if (Test-Path $exe) {
+if ($SkipGui) {
+    Write-Host "  · 跳过（-SkipGui：不拉起本机 GUI）" -ForegroundColor DarkGray
+} elseif (Test-Path $exe) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     # 单实例会让"已有 orditex 在跑"时新进程直接退出，测出来是个假数（窗口永远等不到）。
     # 冷启动这条必须允许并存。

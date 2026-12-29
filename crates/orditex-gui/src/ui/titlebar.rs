@@ -391,9 +391,9 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
             (t("整理中文排版", "Tidy typography"), "", None, MenuAction::NormalizeCjk),
             (t("插入图片…", "Insert image…"), "", None, MenuAction::InsertImage),
         ],
-        // 3 = 视图（只留通用：显示档位/工具栏/行号/侧栏/命令面板/窗口与阅读模式/主题）
+        // 3 = 视图：按任务分组（界面元素｜正文显示与校对｜写作视图模式｜命令面板｜主题），文案保持原有习惯。
         3 => vec![
-            (t("切换显示档位", "Switch display mode"), crate::shortcuts::hint("view.render_mode"), None, MenuAction::CycleMode),
+            (t("切换侧栏", "Toggle sidebar"), crate::shortcuts::hint("view.sidebar"), None, MenuAction::ToggleSidebar),
             (
                 if app.toolbar_open { t("隐藏工具栏", "Hide toolbar") } else { t("显示工具栏", "Show toolbar") },
                 "",
@@ -406,16 +406,16 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
                 None,
                 MenuAction::ToggleLineNumbers,
             ),
-            (t("切换侧栏", "Toggle sidebar"), crate::shortcuts::hint("view.sidebar"), None, MenuAction::ToggleSidebar),
-            (t("命令面板", "Command palette"), crate::shortcuts::hint("view.palette"), None, MenuAction::Palette),
-            (if app.fullscreen { t("退出全屏", "Exit full screen") } else { t("全屏", "Full screen") }, "F11", None, MenuAction::ToggleFullscreen),
+            (t("切换显示档位", "Switch display mode"), crate::shortcuts::hint("view.render_mode"), None, MenuAction::CycleMode),
+            (t("拼写检查", "Spell check"), "", None, MenuAction::ToggleSpell),
             (
                 if app.typewriter { t("关闭打字机模式", "Typewriter off") } else { t("打字机模式", "Typewriter mode") },
                 crate::shortcuts::hint("view.typewriter"),
                 None,
                 MenuAction::ToggleTypewriter,
             ),
-            (t("拼写检查", "Spell check"), "", None, MenuAction::ToggleSpell),
+            (if app.fullscreen { t("退出全屏", "Exit full screen") } else { t("全屏", "Full screen") }, "F11", None, MenuAction::ToggleFullscreen),
+            (t("命令面板", "Command palette"), crate::shortcuts::hint("view.palette"), None, MenuAction::Palette),
             (
                 if crate::theme::mode() == crate::theme::Mode::Dark {
                     t("主题：切回纸白", "Theme: light")
@@ -432,7 +432,6 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
             (t("在工程中查找…", "Search in project…"), crate::shortcuts::hint("nav.project_search"), None, MenuAction::ProjectSearch),
             (t("项目内替换…", "Replace in project…"), crate::shortcuts::hint("edit.project_replace"), None, MenuAction::ShowReplace),
             (t("版本历史…", "Version history…"), crate::shortcuts::hint("view.history"), None, MenuAction::ShowHistory),
-            (t("快照时间轴…", "Snapshot timeline…"), "", None, MenuAction::ShowTimeline),
             (t("为当前文件建立快照", "Create snapshot for this file"), "", None, MenuAction::CreateSnapshot),
             (t("写作统计…", "Writing stats…"), crate::shortcuts::hint("view.stats"), None, MenuAction::ShowStats),
             (t("卡片", "Corkboard"), crate::shortcuts::hint("view.board"), None, MenuAction::ShowBoard),
@@ -518,11 +517,45 @@ pub enum MenuAction {
     ClearUserData,
 }
 
+/// 菜单分组分隔线：返回「在哪个 item 下标之后画分隔线」（只影响绘制，不往 `menu_items` 塞伪条目）。
+pub fn menu_separators_after(app: &OrditexApp, which: usize) -> Vec<usize> {
+    let n = menu_items(app, which).len();
+    let want: &[usize] = match which {
+        0 => &[1, 3, 4, 5],
+        1 => &[1, 4, 6, 9],
+        2 => &[1, 4, 6],
+        3 => &[2, 4, 6, 7],
+        4 => &[1, 3, 5],
+        _ => &[],
+    };
+    want.iter().copied().filter(|i| *i < n.saturating_sub(1)).collect()
+}
+
+/// 切换型菜单项的当前开/关状态（用于左侧统一勾选列）；非切换命令返回 `None`。
+pub fn menu_toggle_state(app: &OrditexApp, act: MenuAction) -> Option<bool> {
+    match act {
+        MenuAction::ToggleSidebar => Some(app.sidebar_open),
+        MenuAction::ToggleToolbar => Some(app.toolbar_open),
+        MenuAction::ToggleLineNumbers => Some(app.line_numbers),
+        MenuAction::ToggleSpell => Some(app.spell_on),
+        MenuAction::ToggleTypewriter => Some(app.typewriter),
+        _ => None,
+    }
+}
+
+fn paint_menu_check(p: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    let st = Stroke::new(1.5_f32, color);
+    p.line_segment([egui::pos2(center.x - 4.2, center.y + 0.3), egui::pos2(center.x - 1.2, center.y + 3.2)], st);
+    p.line_segment([egui::pos2(center.x - 1.2, center.y + 3.2), egui::pos2(center.x + 4.6, center.y - 3.0)], st);
+}
+
 /// 下拉菜单：用 Area 承载，保证置顶且可点
 fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp, which: usize, at: egui::Pos2) {
     let items = menu_items(app, which);
+    let seps = menu_separators_after(app, which);
+    let has_checks = items.iter().any(|(_, _, _, a)| menu_toggle_state(app, *a).is_some());
     let row_h = 26.0;
-    let w = 220.0;
+    let w = 224.0;
     let mut close = false;
     let mut action: Option<(orditex_core::CommandId, MenuAction)> = None;
     // L3 顶栏下拉：120ms settle 淡入（纯绘制透明度，命中/关闭逻辑仍即时且按最终矩形）。
@@ -542,14 +575,27 @@ fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp, which: usize, at: egui::
                 .inner_margin(egui::Margin::same(4.0))
                 .show(ui, |ui| {
                     ui.set_width(w);
-                    for (label, key, cmd, act) in items.iter() {
+                    for (idx, (label, key, cmd, act)) in items.iter().enumerate() {
+                        if idx > 0 && seps.contains(&(idx - 1)) {
+                            let (sr, _) = ui.allocate_exact_size(egui::vec2(w - 8.0, 7.0), egui::Sense::hover());
+                            ui.painter().line_segment(
+                                [egui::pos2(sr.left() + 8.0, sr.center().y), egui::pos2(sr.right() - 8.0, sr.center().y)],
+                                Stroke::new(1.0_f32, theme::line_soft()),
+                            );
+                        }
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(w - 8.0, row_h), egui::Sense::click());
                         let p = ui.painter();
                         if resp.hovered() {
                             p.rect_filled(rect, egui::Rounding::same(theme::RADIUS_SMALL), theme::surface_2());
                         }
+                        if let Some(on) = menu_toggle_state(app, *act) {
+                            if on {
+                                paint_menu_check(p, egui::pos2(rect.left() + 15.0, rect.center().y), theme::ink());
+                            }
+                        }
+                        let label_x = if has_checks { rect.left() + 28.0 } else { rect.left() + 10.0 };
                         p.text(
-                            egui::pos2(rect.left() + 10.0, rect.center().y),
+                            egui::pos2(label_x, rect.center().y),
                             Align2::LEFT_CENTER,
                             *label,
                             egui::FontId::new(12.5, egui::FontFamily::Proportional),
@@ -634,8 +680,7 @@ fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp, which: usize, at: egui::
             MenuAction::ToggleTypewriter => app.toggle_typewriter(),
             MenuAction::ToggleFocus => app.toggle_focus_mode(),
             MenuAction::NormalizeCjk => app.tidy_typography(),
-            MenuAction::ShowHistory => app.history_open_panel(),
-            MenuAction::ShowTimeline => { if app.project.is_some() { app.timeline_open = true; } else { app.last_error = Some(if app.lang == crate::i18n::Lang::Zh { "快照时间轴只在工程模式可用。".into() } else { "Snapshot timeline is available in project mode only.".into() }); } }
+            MenuAction::ShowHistory | MenuAction::ShowTimeline => app.open_version_history(),
             MenuAction::CreateSnapshot => { app.timeline_create_major(ctx); }
             MenuAction::ShowTrash => app.open_trash(),
             MenuAction::ShowInspector => app.inspector_open_panel(),

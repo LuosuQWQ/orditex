@@ -2,6 +2,7 @@
 name = "orditex-convert"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "转换器：md/docx/html/plain/epub/mobi/pdf"
 
 [dependencies]

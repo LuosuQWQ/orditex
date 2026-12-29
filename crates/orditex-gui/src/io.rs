@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use orditex_store::{
-    encoding, locks, newline, wal::Wal, write_atomic, DocLock, NewlineStyle, TextEncoding,
+    encoding, locks, newline, standalone, wal::Wal, write_atomic, DocLock, NewlineStyle, TextEncoding,
 };
 
 
@@ -120,16 +120,24 @@ pub struct DocIo {
     /// 文档名（WAL 文件名）
     doc_key: String,
     lock: Option<DocLock>,
+    /// Pure file mode: per-file state root under appdata; None for project/scratch docs.
+    standalone_root: Option<PathBuf>,
     /// 拿锁失败的原因（非 None 时该文档应视为只读）
     pub lock_err: Option<String>,
     /// 打开/上次保存时的磁盘戳 `(mtime_ns, len)`。保存前比对，不一致就是"外部改过"。
     pub disk_stamp: Option<(u64, u64)>,
+    /// 这份文档绑定/最近一次成功保存的磁盘正文哈希（解码后文本 FNV-1a）。
+    /// WAL 的 `.base` 旁路文件用它判断旧补丁是否仍基于当前磁盘版本；大文件打开时可为 None。
+    pub disk_base_hash: Option<u64>,
     /// 打开时从 WAL 重放了几条
     pub replayed: usize,
     /// 崩溃恢复出的问题（非 None 时：**不许清 WAL**，并且要告诉用户）
     pub replay_err: Option<String>,
     /// WAL 写入失败的原因（磁盘满/权限），非 None 时要把"这次编辑没落盘"告诉用户
     pub wal_err: Option<String>,
+    /// 打开/上次成功保存时已经存在的最大 WAL seq。之后追加的 `seq > wal_base_seq`
+    /// 才属于本次文档会话；显式放弃/正常关闭只能裁掉这一段，保留更早的恢复记录。
+    pub wal_base_seq: u64,
     /// 这次编辑大到 WAL 不收（> 64KiB），**必须整篇落盘**才算有保护（ST-08）。
     /// 以前 `append_wal` 把 `FullFlushRequired` 直接丢掉：这么大的一段粘贴在崩溃时一点痕迹都没有。
     pub flush_required: bool,
@@ -150,11 +158,14 @@ impl DocIo {
             wal: None,
             doc_key: String::new(),
             lock: None,
+            standalone_root: None,
             lock_err: None,
             disk_stamp: None,
+            disk_base_hash: None,
             replayed: 0,
             replay_err: None,
             wal_err: None,
+            wal_base_seq: 0,
             flush_required: false,
             wal_dirty_since: None,
         }
@@ -173,11 +184,14 @@ impl DocIo {
             wal: None,
             doc_key: "test".into(),
             lock: None,
+            standalone_root: None,
             lock_err: None,
             disk_stamp: if path.is_file() { stamp_of(path) } else { None },
+            disk_base_hash: None,
             replayed: 0,
             replay_err: None,
             wal_err: None,
+            wal_base_seq: 0,
             flush_required: false,
             wal_dirty_since: None,
         }
@@ -197,27 +211,50 @@ impl DocIo {
         let big = std::fs::metadata(path)
             .map(|m| m.len() > orditex_core::CHUNK_THRESHOLD)
             .unwrap_or(false);
-        let (probed_enc, probed_bom, probed_err, probed_nl) = if big {
-            probe_large(path)
+        let (probed_enc, probed_bom, probed_err, probed_nl, disk_base_hash) = if big {
+            let (enc, bom, err, nl) = probe_large(path);
+            (enc, bom, err, nl, None)
         } else {
             let bytes = std::fs::read(path).unwrap_or_default();
             let decoded = encoding::decode(&bytes);
             let nl = newline::detect(&decoded.text);
-            (decoded.encoding, decoded.had_bom, decoded.had_errors, nl.style)
+            let hash = if path.is_file() { Some(orditex_store::fnv1a64(decoded.text.as_bytes())) } else { None };
+            (decoded.encoding, decoded.had_bom, decoded.had_errors, nl.style, hash)
         };
-        let (doc_key, root) = match root.and_then(|r| path.strip_prefix(r).ok().map(|rel| (r, rel))) {
+        let project_anchor = root.and_then(|r| path.strip_prefix(r).ok().map(|rel| (r, rel)));
+        let (doc_key, root, standalone_root, legacy_parent): (String, PathBuf, Option<PathBuf>, Option<PathBuf>) = match project_anchor {
             Some((r, rel)) => (
                 rel.to_string_lossy().replace('\\', "/"),
                 r.to_path_buf(),
+                None,
+                None,
             ),
-            None => (
-                path.file_name()
+            None => {
+                let doc_key = path.file_name()
                     .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "untitled".into()),
-                path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(".")),
-            ),
+                    .unwrap_or_else(|| "untitled".into());
+                let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+                let state_root = standalone::state_root_for(path);
+                (doc_key, state_root.clone(), Some(state_root), Some(parent))
+            }
         };
+        let mut legacy_err: Option<String> = None;
+        if let Some(parent) = &legacy_parent {
+            match standalone::handle_legacy_lock(parent, &doc_key) {
+                Ok(()) => {
+                    if let Err(e) = standalone::move_doc_wal(parent, &root, &doc_key) {
+                        legacy_err = Some(format!("旧版文件模式 WAL 迁移失败：{e}"));
+                    }
+                    standalone::prune_legacy_empty_parent(parent);
+                }
+                Err(msg) => {
+                    legacy_err = Some(msg);
+                }
+            }
+        }
         let wal = Wal::new(&root);
+        // 先记下本次会话开始前已有的最大 seq（必须在任何本次追加之前）。
+        let wal_base_seq = wal.last_seq(&doc_key);
         // 锁拿不到**不能静默**（e2e-c 实测：两个实例各写各的，互相覆盖）。
         // 记下失败原因，由上层把文档降为只读并提示用户。
         let (lock, lock_err) = match locks::LockManager::new(&root).try_lock(&doc_key) {
@@ -236,12 +273,11 @@ impl DocIo {
             None
         };
         // 现有打开层（两类入口）把非空 lock_err 统一降为 Document.readonly 并提示；这里将编码风险并入该只读原因。
-        let lock_err = match (lock_err, encoding_err.clone()) {
-            (Some(lock), Some(enc)) => Some(format!("{lock}；{enc}")),
-            (Some(lock), None) => Some(lock),
-            (None, Some(enc)) => Some(enc),
-            (None, None) => None,
-        };
+        let mut reasons: Vec<String> = Vec::new();
+        if let Some(e) = legacy_err { reasons.push(e); }
+        if let Some(e) = lock_err { reasons.push(e); }
+        if let Some(e) = encoding_err.clone() { reasons.push(e); }
+        let lock_err = if reasons.is_empty() { None } else { Some(reasons.join("；")) };
         Self {
             encoding: probed_enc,
             had_bom: probed_bom,
@@ -251,13 +287,16 @@ impl DocIo {
             wal: Some(wal),
             doc_key,
             lock,
+            standalone_root,
             // **别写死 None**：上面算出来的 `lock_err` 以前被这里覆盖掉，
             // 于是"文件正被另一个 orditex 打开"这条保护从来没生效过——两个实例
             // 各写各的、互相覆盖（静态审读 ST-01）。
             lock_err,
             replay_err: None,
             wal_err: None,
+            wal_base_seq,
             disk_stamp: if path.is_file() { stamp_of(path) } else { None },
+            disk_base_hash,
             replayed: 0,
             flush_required: false,
             wal_dirty_since: None,
@@ -277,6 +316,31 @@ impl DocIo {
         let mut text = encoding::decode(&bytes).text;
         // 有未落盘的 WAL → 重放
         if let Some(w) = &io.wal {
+            // 没有 WAL 记录是正常打开，不做基准检查；只有确实有记录要恢复时才要求新版 .base。
+            match w.read(&io.doc_key) {
+                Ok(records) if records.is_empty() => return (text, io),
+                Ok(_) => {}
+                Err(e) => {
+                    io.replay_err = Some(format!("崩溃恢复失败（WAL 读不了）：{e}"));
+                    return (text, io);
+                }
+            }
+            // 先核对 WAL 所基于的磁盘版本：外部程序改过正文后，旧补丁不能直接套到新版上。
+            // 基准不符/元数据坏了/旧版缺基准都不重放、不清理 WAL，并明确提示；当前缓冲保留磁盘版本。
+            let base_check = w.read_base_hash(&io.doc_key);
+            let base_conflict = match &base_check {
+                Ok(Some(want)) => io.disk_base_hash.map(|now| now != *want).unwrap_or(true),
+                Ok(None) => true,
+                Err(_) => true,
+            };
+            if base_conflict {
+                io.replay_err = Some(match base_check {
+                    Ok(Some(_)) => "WAL 所基于的磁盘版本已变化：旧补丁未重放，WAL 与当前磁盘均保留；请先备份，勿直接覆盖".to_string(),
+                    Ok(None) => "WAL 缺少所基于的磁盘版本基准（旧版 WAL 不再兼容）：未重放，WAL 与当前磁盘均保留".to_string(),
+                    Err(e) => format!("WAL 基准信息读不了（{e}）：旧补丁未重放，WAL 已保留"),
+                });
+                return (text, io);
+            }
             // **重放失败必须记账，不能吞**：吞掉的话界面显示的是旧内容，
             // 用户以为好了、一保存 `save()` 又把 WAL 删干净 —— 崩溃前的编辑就此消失（ST-03）。
             match w.replay(&io.doc_key, &text) {
@@ -287,7 +351,9 @@ impl DocIo {
                     io.replayed = rep.applied;
                     // 整份 WAL 都是「已经落盘、只是没删掉」的记录：直接收摊，别再留着（DS-02）
                     if rep.applied == 0 && rep.skipped.is_empty() && rep.already_applied > 0 {
-                        let _ = w.cleanup(&io.doc_key);
+                        if w.cleanup(&io.doc_key).is_ok() {
+                            io.wal_base_seq = 0;
+                        }
                     }
                     if !rep.skipped.is_empty() {
                         io.replay_err = Some(format!(
@@ -311,13 +377,22 @@ impl DocIo {
     /// —— 用户崩溃一次，agent 那边看到 `pending = 0`，恢复**根本取不到**。
     /// 现在统一：根 = 工程根，文档键 = 工程相对路径（和 CLI 的 `Doc::rel` 同一套）。
     pub fn anchor_to_project(&mut self, root: &Path, rel: &str) {
+        let had_lock = self.lock.is_some();
+        // Release the standalone lock first so its state root can be pruned after closing channels.
+        if had_lock {
+            self.lock = None;
+        }
+        if let Some(old_root) = self.standalone_root.take() {
+            if let Some(w) = &self.wal {
+                w.close_channel(&self.doc_key);
+            }
+            standalone::prune_empty(&old_root);
+        }
         self.wal = Some(Wal::new(root));
         self.doc_key = rel.to_string();
         // 锁要**跟着一起换锚**：以前只换 WAL，锁还留在「文件旁边」，
         // 而 CLI 按工程根 + 相对路径抢锁 → 两边互不排斥，GUI 开着还能被 agent 改写（DS-04）。
-        if self.lock.is_some() {
-            // 先放掉旧锁（Drop 会删锁文件），再按工程根抢同一把
-            self.lock = None;
+        if had_lock {
             match locks::LockManager::new(root).try_lock(rel) {
                 Ok(l) => {
                     self.lock = Some(l);
@@ -347,6 +422,9 @@ impl DocIo {
             .ok()
             .map(|b| orditex_store::fnv1a64(encoding::decode(&b).text.as_bytes()));
         let seq = w.last_seq(&self.doc_key);
+        if let Some(hash) = hash {
+            self.disk_base_hash = Some(hash);
+        }
         if let (Some(hash), true) = (hash, seq > 0) {
             if let Err(e) = w.mark_applied(&self.doc_key, hash, seq) {
                 if self.wal_err.is_none() {
@@ -354,12 +432,27 @@ impl DocIo {
                 }
             }
         }
-        let _ = w.cleanup(&self.doc_key);
+        match w.cleanup(&self.doc_key) {
+            Ok(_) => {
+                self.wal_base_seq = 0;
+                self.prune_standalone();
+            }
+            Err(_) => self.wal_base_seq = seq,
+        }
     }
 
     /// 每次编辑追加一条 WAL（P3 负责 fsync 策略）
     pub fn append_wal(&mut self, start: usize, removed_len: usize, text: &str) {
         use orditex_store::wal::WalAppend;
+        if let (Some(w), Some(hash)) = (&self.wal, self.disk_base_hash) {
+            if let Err(e) = w.record_base_hash(&self.doc_key, hash) {
+                let msg = format!("WAL 基准记录失败（{e}）——这次改动没能安全落盘");
+                if self.wal_err.as_deref() != Some(msg.as_str()) {
+                    self.wal_err = Some(msg);
+                }
+                return;
+            }
+        }
         if let Some(w) = &self.wal {
             match w.append(&self.doc_key, start, start + removed_len, text) {
                 Ok(WalAppend::Recorded(_)) => {
@@ -423,11 +516,14 @@ impl DocIo {
         }
         write_atomic(path, &bytes)?;
         self.disk_stamp = stamp_of(path);
+        self.disk_base_hash = Some(orditex_store::fnv1a64(normalized.as_bytes()));
         // 正文已落盘 → 先写水印，再删 WAL。删 WAL 会失败（杀毒 / OneDrive / 别的进程占着句柄），
         // 没有水印时下次打开会把已经落盘的编辑再放一遍（DS-02：XHEAD → XXHEAD）。
+        let mut wal_cleaned = false;
         if let Some(w) = &self.wal {
             let seq = w.last_seq(&self.doc_key);
-            if seq > 0 {
+            // 重放有错时，正文可能只包含部分前缀；绝不能把水印写到未真正应用的后续 seq 上。
+            if seq > 0 && self.replay_err.is_none() {
                 let hash = orditex_store::fnv1a64(normalized.as_bytes());
                 if let Err(e) = w.mark_applied(&self.doc_key, hash, seq) {
                     if self.wal_err.is_none() {
@@ -435,20 +531,49 @@ impl DocIo {
                     }
                 }
             }
-        }
-        // 重放有问题时**保留 WAL**：那是用户崩溃前唯一的一份记录，删了就真没了（ST-03）。
-        if self.replay_err.is_none() {
-            if let Some(w) = &self.wal {
-                let _ = w.cleanup(&self.doc_key);
+            // 重放有问题时**保留 WAL**：那是用户崩溃前唯一的一份记录，删了就真没了（ST-03）。
+            if self.replay_err.is_none() {
+                match w.cleanup(&self.doc_key) {
+                    Ok(_) => {
+                        self.wal_base_seq = 0;
+                        wal_cleaned = true;
+                    }
+                    Err(_) => self.wal_base_seq = seq,
+                }
+            } else {
+                // 已保存正文覆盖到 seq 之前的记录，但旧 WAL 仍未核对；之后新会话只拥有更高 seq。
+                self.wal_base_seq = seq;
             }
         }
+        if wal_cleaned { self.prune_standalone(); }
         Ok(())
+    }
+
+    /// 关闭/明确放弃时收尾：只裁掉本次会话追加的 WAL 后缀，保留此前崩溃留下的恢复记录。
+    ///
+    /// - 重放错误时不动 WAL（它仍是恢复证据）；
+    /// - 解析/归属不确定由 `discard_since` 返回 Err 且不改文件；
+    /// - 不负责丢内存稿，由调用方在成功/失败后决定是否关闭文档。
+    pub fn discard_wal_session(&mut self) -> Result<bool, String> {
+        if self.replay_err.is_some() {
+            return Err("WAL 重放过有错误，保留原记录不清理".to_string());
+        }
+        let Some(w) = self.wal.clone() else { return Ok(false) };
+        let changed = w.discard_since(&self.doc_key, self.wal_base_seq).map_err(|e| format!("清理 WAL 失败（{e}）"))?;
+        self.prune_standalone();
+        Ok(changed)
     }
 
     /// 无视"外部改过"强行写（用户在冲突提示里选了「覆盖」）。
     pub fn force_save(&mut self, path: &Path, text: &str) -> orditex_core::Result<()> {
+        // 只在这一次写入期间跳过外部戳检查；失败必须把原戳恢复，否则后续自动保存会永久失去保护。
+        let prev = self.disk_stamp;
         self.disk_stamp = None;
-        self.save(path, text)
+        let r = self.save(path, text);
+        if r.is_err() {
+            self.disk_stamp = prev;
+        }
+        r
     }
 
     /// 记录当前磁盘状态（打开时 / 另存为后调用）
@@ -486,6 +611,16 @@ impl DocIo {
     pub fn lock_path(&self) -> Option<PathBuf> {
         self.lock.as_ref().map(|l| l.path().to_path_buf())
     }
+
+    pub fn standalone_root(&self) -> Option<&Path> {
+        self.standalone_root.as_deref()
+    }
+
+    fn prune_standalone(&self) {
+        if let Some(root) = &self.standalone_root {
+            standalone::prune_empty(root);
+        }
+    }
 }
 
 impl Drop for DocIo {
@@ -495,9 +630,10 @@ impl Drop for DocIo {
     /// `File` 句柄直到进程退出，Windows 上还会挡住删目录/改名（ST-23）。
     /// 注意：这里**不删 WAL 文件**——那是保存成功后才做的事。
     fn drop(&mut self) {
+        self.lock = None;
         if let Some(w) = &self.wal {
             w.close_channel(&self.doc_key);
         }
+        self.prune_standalone();
     }
 }
-

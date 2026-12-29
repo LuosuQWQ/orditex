@@ -1,7 +1,8 @@
 //! 会话恢复（hot exit）：关掉再开，标签 / 光标 / 滚动 / 未保存内容都回来。
 //!
 //! 设计依据（`docs/22-调研-查找替换与会话恢复.md`）：
-//! - **草稿放工程内** `.orditex/session/<pid>.json`：跟着工程走，`gitignore` 已覆盖；
+//! - **仅工程模式写会话**：草稿放工程内 `.orditex/session/<pid>.json`：跟着工程走，`gitignore` 已覆盖；
+//!   纯文件模式不写 `.orditex/session`（窗口几何由 `config.json` 的 `file_window_geom` 保存），
 //!   用户目录只放"最近工程"索引（见本文件末尾，只有一份 `projects.json`）。
 //! - **一个窗口一份**，绝不共用（Helix #401 担心的并发写）。
 //! - 每份草稿记 `base_hash`：磁盘变了就不能直接覆盖，交给三方合并/提示。
@@ -68,7 +69,7 @@ pub struct Session {
     pub window_maximized: Option<bool>,
 }
 
-/// 会话文件目录：有工程就放工程里，没有就放文件旁边的 `.orditex/session`
+/// 工程会话文件目录：`<工程根>/.orditex/session`（纯文件模式不再写会话）。
 pub fn dir_for(root: &Path) -> PathBuf {
     root.join(".orditex").join("session")
 }
