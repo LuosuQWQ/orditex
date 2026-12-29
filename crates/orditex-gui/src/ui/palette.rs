@@ -38,6 +38,8 @@ enum Action {
     InsertImage,
     /// F-20 版本历史（快照）
     ShowHistory,
+    ShowTimeline,
+    CreateSnapshot,
     /// F-24 回收站（恢复 / 永久删除 / 清空）
     ShowTrash,
     /// F-22 检查器（文档元数据：摘要 / 状态 / 标签 / 关键词）
@@ -55,7 +57,7 @@ enum Action {
 impl Action {
     /// 只在工程里有意义（与顶层工程菜单同一作用域）。
     fn needs_project(self) -> bool {
-        matches!(self, Action::ProjectSearch | Action::ShowReplace | Action::ShowHistory | Action::ShowTrash | Action::ShowInspector | Action::ShowStats | Action::ShowBoard | Action::ShowHealth)
+        matches!(self, Action::ProjectSearch | Action::ShowReplace | Action::ShowHistory | Action::ShowTimeline | Action::CreateSnapshot | Action::ShowTrash | Action::ShowInspector | Action::ShowStats | Action::ShowBoard | Action::ShowHealth)
     }
 }
 
@@ -127,6 +129,8 @@ fn items() -> Vec<Item> {
         Item { id: "edit.tidy_typography", zh: "整理中文排版", en: "Tidy typography", action: Action::TidyTypography },
         Item { id: "edit.insert_image", zh: "插入图片…", en: "Insert image…", action: Action::InsertImage },
         Item { id: "view.history", zh: "版本历史", en: "Version history", action: Action::ShowHistory },
+        Item { id: "view.timeline", zh: "快照时间轴", en: "Snapshot timeline", action: Action::ShowTimeline },
+        Item { id: "edit.create_snapshot", zh: "为当前文件建立快照", en: "Create snapshot for this file", action: Action::CreateSnapshot },
             Item { id: "edit.project_replace", zh: "项目内替换", en: "Replace in project", action: Action::ShowReplace },
         Item { id: "view.stats", zh: "写作统计", en: "Writing stats", action: Action::ShowStats },
         Item { id: "view.board", zh: "卡片", en: "Corkboard", action: Action::ShowBoard },
@@ -347,6 +351,8 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
             Action::TidyTypography => app.tidy_typography(),
             Action::InsertImage => app.pending_dialog = Some(crate::dialog::Kind::InsertImage),
             Action::ShowHistory => app.history_open_panel(),
+        Action::ShowTimeline => { if app.project.is_some() { app.timeline_open = true; } else { app.last_error = Some(if app.lang == crate::i18n::Lang::Zh { "快照时间轴只在工程模式可用。".into() } else { "Snapshot timeline is available in project mode only.".into() }); } }
+        Action::CreateSnapshot => app.timeline_create_major(ctx),
             Action::ShowTrash => app.open_trash(),
             Action::ShowInspector => app.inspector_open_panel(),
             Action::ShowReplace => app.replace_open_panel(),

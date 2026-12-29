@@ -1045,31 +1045,16 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, ch
     ui.add_space(18.0);
 
     // ---- 设置卡：快照时间轴（仅工程模式）——页面上唯一需要成块的保存/恢复项 ----
-    let help_zh = "仅工程模式。保存时留下修订点；距上次手动快照或自动大版本满间隔后的首次保存，升级为自动大版本。清理只回收超出规则的自动版本，手动快照与恢复保护点始终保留。入口：编辑 → 建立快照；文件 → 快照时间轴。";
-    let help_en = "Projects only. Saves leave revisions; the first save after the interval since the last manual snapshot or automatic checkpoint becomes a new checkpoint. Pruning only removes automatic revisions outside the rules; manual snapshots and restore safety points are kept. Open via Edit → Create snapshot or File → Snapshot timeline.";
+    let help_zh = "仅工程模式。每个文件各自保存快照：保存时若内容有变化自动记录一条，手动「建立快照」可随时固定当前内容（包含未保存修改）。清理只回收超出规则的自动快照，手动快照与恢复保护点始终保留。入口：工程 → 快照时间轴。";
+    let help_en = "Projects only. Snapshots are per file: each save records one automatically when content changed; New snapshot pins the current content manually (including unsaved edits). Pruning only removes automatic snapshots outside the rules; manual snapshots and restore safety points are kept. Open via Project → Snapshot timeline.";
     let (reset_timeline, _) = prefs_block(ui, zh, "save-timeline", if zh { "快照时间轴 · 仅工程" } else { "Snapshot timeline · projects" }, Some(("prefs_timeline_help", help_zh, help_en)), |ui| {
         let mut enabled = app.config.timeline_enabled;
-        if ui.checkbox(&mut enabled, if zh { "保存时自动记录" } else { "Record on save" }).changed() {
+        if ui.checkbox(&mut enabled, if zh { "保存时自动记录该文件快照" } else { "Record this file's snapshot on save" }).changed() {
             app.config.timeline_enabled = enabled;
             *changed = true;
         }
         if app.config.timeline_enabled {
             ui.add_space(6.0);
-            let mut major_minutes = app.config.timeline_major_minutes;
-            ui.horizontal(|ui| {
-                let label = if zh { "自动大版本间隔" } else { "Checkpoint interval" };
-                ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
-                let mut vf = major_minutes as f32;
-                if prefs_kit_slider(ui, "timeline_major_minutes", &mut vf, 1.0..=120.0, 1.0, 84.0, label) {
-                    let v = vf.round().clamp(1.0, 120.0) as u32;
-                    if v != app.config.timeline_major_minutes {
-                        major_minutes = v;
-                        app.config.timeline_major_minutes = v;
-                        *changed = true;
-                    }
-                }
-                ui.label(egui::RichText::new(format!("{major_minutes} {}", if zh { "分钟" } else { "min" })).size(11.5).color(theme::ink_faint()));
-            });
             let mut mb = app.config.timeline_max_mb;
             ui.horizontal(|ui| {
                 let label = if zh { "容量上限" } else { "Size budget" };

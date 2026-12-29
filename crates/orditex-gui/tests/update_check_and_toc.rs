@@ -304,7 +304,7 @@ fn update_menu_item_exists_in_orditex_menu_and_modal_layer_registered() {
     assert!(en.iter().any(|i| i.0 == "Check for updates…"), "English menu has Check for updates…");
 
     assert!(ModalLayer::ORDER.contains(&ModalLayer::CheckUpdate));
-    assert_eq!(ModalLayer::ORDER.len(), 23);
+    assert_eq!(ModalLayer::ORDER.len(), 24);
     assert!(ModalLayer::CheckUpdate.dismissible_on_esc() && ModalLayer::CheckUpdate.blocks_editor());
 }
 

@@ -464,6 +464,142 @@ impl HistoryStore {
         Ok(m.docs.into_iter().find(|d| d.path == rel))
     }
 
+    /// Managed text documents currently on disk, relative to the project root, sorted.
+    pub fn managed_docs(&self) -> Result<Vec<String>> {
+        let mut v = self.collect_managed()?;
+        v.sort();
+        Ok(v)
+    }
+
+    /// All snapshots belonging to one document, oldest first.
+    ///
+    /// Per-file snapshots (`snapshot_doc == Some(rel)`) are included directly. Legacy project-wide
+    /// versions are projected onto this file only when its content changed relative to the previous
+    /// version (or the version was manual), so unrelated saves by other documents do not clutter it.
+    pub fn file_snapshots(&self, rel: &str) -> Result<Vec<VersionMeta>> {
+        let rel = normalize_rel(rel);
+        let idx = self.read_index()?;
+        let mut out = Vec::new();
+        let mut last_hash: Option<String> = None;
+        for e in idx.entries {
+            match e.snapshot_doc.as_deref() {
+                Some(d) if d == rel => {
+                    let m = self.read_manifest(&e.id)?;
+                    if let Some(blob) = m.docs.into_iter().find(|d| d.path == rel) {
+                        last_hash = Some(blob.hash);
+                    }
+                    out.push(e);
+                }
+                Some(_) => {}
+                None => {
+                    let m = self.read_manifest(&e.id)?;
+                    if let Some(blob) = m.docs.into_iter().find(|d| d.path == rel) {
+                        let changed = last_hash.as_deref() != Some(blob.hash.as_str());
+                        if changed || e.manual {
+                            last_hash = Some(blob.hash);
+                            out.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Create a snapshot for ONE document from the supplied bytes (current editor buffer for manual
+    /// snapshots, or bytes just written to disk for automatic captures). Content is stored in the
+    /// shared content-addressed chunk pool, so unchanged chunks cost nothing.
+    ///
+    /// Auto captures return `Ok(None)` when the content hash equals the latest snapshot of this file.
+    /// Manual captures are always recorded (minor metadata only; identical chunks are shared).
+    /// New snapshots never set the legacy `major` flag.
+    pub fn create_file_snapshot(
+        &self,
+        rel: &str,
+        data: &[u8],
+        manual: bool,
+        label: Option<String>,
+    ) -> Result<Option<VersionMeta>> {
+        let rel = normalize_rel(rel);
+        if rel.is_empty() {
+            return Err(err("timeline: snapshot lacks a document path"));
+        }
+        let _ = join_rel(&self.root, &rel)?;
+        let hash = crate::util::fnv1a64(data).to_string();
+        let mut idx = self.read_index()?;
+        let prev_meta = idx.entries.iter().rev().find(|e| e.snapshot_doc.as_deref() == Some(rel.as_str())).cloned();
+        let prev_doc = prev_meta.as_ref().and_then(|p| self.doc_blob(&p.id, &rel).ok().flatten());
+        if !manual {
+            if let Some(last) = self.file_snapshots(&rel)?.last() {
+                if let Some(blob) = self.doc_blob(&last.id, &rel)? {
+                    if blob.hash == hash {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let (mut added, mut removed) = (0u64, 0u64);
+        if let Some(pd) = &prev_doc {
+            if pd.hash != hash {
+                if let Ok(old) = self.content.read_joined(&pd.chunks) {
+                    let pre = old.iter().zip(data).take_while(|(a, b)| a == b).count();
+                    let suf = old[pre..].iter().rev().zip(data[pre..].iter().rev()).take_while(|(a, b)| a == b).count();
+                    removed = old.len().saturating_sub(pre + suf) as u64;
+                    added = data.len().saturating_sub(pre + suf) as u64;
+                }
+            }
+        } else {
+            added = data.len() as u64;
+        }
+        let mut blob = self.store_blob(data)?;
+        blob.path = rel.clone();
+        let id = format!("{:012}", idx.next);
+        idx.next += 1;
+        let meta = VersionMeta {
+            id: id.clone(),
+            ts_ms: now_ms(),
+            manual,
+            major: false,
+            label,
+            parent: prev_meta.map(|p| p.id).or_else(|| idx.entries.last().map(|e| e.id.clone())),
+            docs_changed: 1,
+            bytes_added: added,
+            bytes_removed: removed,
+            snapshot_doc: Some(rel),
+        };
+        ensure_dir(&self.versions_dir())?;
+        let json = serde_json::to_string(&VersionManifest { meta: meta.clone(), docs: vec![blob] })
+            .map_err(|e| err(format!("timeline manifest: {e}")))?;
+        write_atomic(&self.versions_dir().join(format!("{id}.json")), json.as_bytes())?;
+        idx.entries.push(meta.clone());
+        self.write_index(&idx)?;
+        Ok(Some(meta))
+    }
+
+    /// Restore ONE document from snapshot `id`: writes the historical bytes atomically to `rel`.
+    /// If the current file on disk differs, a pinned pre-restore safety snapshot of this file is
+    /// recorded first. Other files and project structure are untouched.
+    pub fn restore_file(&self, rel: &str, id: &str) -> Result<RestoreTimeline> {
+        let rel = normalize_rel(rel);
+        let target = self
+            .read_doc(id, &rel)?
+            .ok_or_else(|| err(format!("timeline: version {id} does not contain {rel}")))?;
+        let p = join_rel(&self.root, &rel)?;
+        let current = std::fs::read(&p).ok();
+        let safety = match current.as_deref() {
+            Some(cur) if cur != target.as_slice() => self
+                .create_file_snapshot(&rel, cur, true, Some(SAFETY_LABEL.into()))?
+                .map(|m| m.id),
+            _ => None,
+        };
+        write_atomic(&p, &target)?;
+        Ok(RestoreTimeline {
+            version: id.to_string(),
+            written: vec![rel],
+            removed: Vec::new(),
+            safety_version: safety,
+        })
+    }
     /// Capture the whole project from disk as a pinned, named manual major snapshot.
     pub fn create_major(&self, label: Option<String>) -> Result<VersionMeta> {
         let docs = self.scan_docs()?;

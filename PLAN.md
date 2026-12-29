@@ -123,3 +123,8 @@
 ## 2026-12-29 · 第七轮：更新 exe 独立通道
 - 检查更新三选项：更新 exe（下载 release 独立上传的 orditex.exe → PE/大小校验 → .new 暂存 → 临时助手等退出后 MoveFileExW 替换并重启）、获取完整包（ZIP 另存为）、到项目地址下载。zip-only 版本隐藏更新 exe 并提示；有未保存修改时禁用。
 - 全量 1725 passed / 0 failed / 42 ignored，invariants 全过；orditex.exe SHA-256 557CBA0B8A84B1C348518A809839DE7CB82E0ABD77B8D090CF40DAE86CBEF355；包 out/orditex-20261229-r7-win64.zip 5,833,230 B SHA-256 0FC89535DB9C7C2A3EA1DB92AF4A5E5B8BF4010AAC13903BE3C65AC0CEC1D7FD。
+
+## 2026-12-29 · 第八轮：按文件快照时间轴（双栏、无大版本、层级树、全库搜索）
+- 存储：file_snapshots/create_file_snapshot/restore_file/managed_docs；按文件内容寻址快照，自动去重，手动拍当前内存稿，新快照不再设 major；恢复只写该文件并先留保护快照。保存钩子改用按文件自动快照。
+- 界面重写：ModalLayer::Timeline、固定居中不可拖弹窗、双栏、左栏文件夹层级全部展开；单击内联改动块（截断 …、不连续标注未改动行数）、双击完整详情；全局搜索文件名/文件夹/时间/修改内容并缓存。入口移到工程菜单，命令面板登记；移除自动大版本间隔设置。
+- 全量 1732 passed / 0 failed / 42 ignored，invariants 全过；包 out/orditex-20261229-r8-win64.zip 5,832,954 B SHA-256 92BC071467F00372FC3AE13AB576726E6539C4697038C22B7D1A41B27C8A1E05；orditex.exe SHA-256 1582617EF86B47F488AAAB16AE723913A1DA1305CD5C9194F0E397257BCEBA05。

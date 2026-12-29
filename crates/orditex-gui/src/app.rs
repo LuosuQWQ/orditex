@@ -1203,6 +1203,8 @@ pub enum ModalLayer {
     Trash,
     /// 检查器（较老浮层）
     Inspector,
+    /// 快照时间轴浮层
+    Timeline,
     /// 合集连续预览（较老浮层）
     Collection,
     /// 卡片与大纲
@@ -1235,7 +1237,7 @@ pub enum ModalLayer {
 
 impl ModalLayer {
     /// 从低到高的全部层（与声明顺序一致；诊断与回归用）。
-    pub const ORDER: [ModalLayer; 23] = [
+    pub const ORDER: [ModalLayer; 24] = [
         ModalLayer::About,
         ModalLayer::SidebarRename,
         ModalLayer::Findbar,
@@ -1246,6 +1248,7 @@ impl ModalLayer {
         ModalLayer::History,
         ModalLayer::Trash,
         ModalLayer::Inspector,
+        ModalLayer::Timeline,
         ModalLayer::Collection,
         ModalLayer::Corkboard,
         ModalLayer::Replace,
@@ -5469,8 +5472,12 @@ pub fn default_save_name(doc: &Document) -> String {
         // SHA-256 addressed and chunked; unchanged paragraphs are shared across revisions.
         if self.config.timeline_enabled {
             let history = orditex_store::timeline::HistoryStore::new(&root);
-            let window_secs = u64::from(self.config.timeline_major_minutes.clamp(1, 1440)) * 60;
-            let _ = history.capture_doc_with(&rel, window_secs);
+            // Per-file snapshot: only this saved document; unchanged content is a no-op. No major checkpoints.
+            if let Some(abs) = self.doc().path.as_deref() {
+                if let Ok(bytes) = std::fs::read(abs) {
+                    let _ = history.create_file_snapshot(&rel, &bytes, false, None);
+                }
+            }
             let policy = orditex_store::TimelinePolicy {
                 max_bytes: u64::from(self.config.timeline_max_mb.clamp(16, 8192)) * 1024 * 1024,
                 keep_days: u64::from(self.config.timeline_keep_days.clamp(1, 3650)),
@@ -6791,6 +6798,7 @@ pub fn default_save_name(doc: &Document) -> String {
             ModalLayer::Trash,
         );
         add(self.inspector_open, ModalLayer::Inspector);
+        add(self.timeline_open, ModalLayer::Timeline);
         // 旧只读合集连续预览入口已退役（换为侧栏 Ctrl+多选的可编辑拼接预览）；collection 字段/模块仅兼容保留，不再入栈。
         // 卡片 L2 只属于主窗激活文档；拆出窗口始终是普通编辑器/专用拼接流，不抢键盘。
         add(self.board_open && !self.in_child, ModalLayer::Corkboard);

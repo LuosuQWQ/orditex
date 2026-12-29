@@ -227,6 +227,8 @@ const PROJECT_ONLY: &[Entry] = &[
     Entry { menu_zh: "在工程中查找…", menu_en: "Search in project…", pal_id: "ui.project_search", pal_zh: "在工程中查找", pal_en: "Search in project", shortcut: Some("nav.project_search"), action: titlebar::MenuAction::ProjectSearch },
     Entry { menu_zh: "项目内替换…", menu_en: "Replace in project…", pal_id: "edit.project_replace", pal_zh: "项目内替换", pal_en: "Replace in project", shortcut: Some("edit.project_replace"), action: titlebar::MenuAction::ShowReplace },
     Entry { menu_zh: "版本历史…", menu_en: "Version history…", pal_id: "view.history", pal_zh: "版本历史", pal_en: "Version history", shortcut: Some("view.history"), action: titlebar::MenuAction::ShowHistory },
+    Entry { menu_zh: "快照时间轴…", menu_en: "Snapshot timeline…", pal_id: "view.timeline", pal_zh: "快照时间轴", pal_en: "Snapshot timeline", shortcut: None, action: titlebar::MenuAction::ShowTimeline },
+    Entry { menu_zh: "为当前文件建立快照", menu_en: "Create snapshot for this file", pal_id: "edit.create_snapshot", pal_zh: "为当前文件建立快照", pal_en: "Create snapshot for this file", shortcut: None, action: titlebar::MenuAction::CreateSnapshot },
     Entry { menu_zh: "写作统计…", menu_en: "Writing stats…", pal_id: "view.stats", pal_zh: "写作统计", pal_en: "Writing stats", shortcut: None, action: titlebar::MenuAction::ShowStats },
     Entry { menu_zh: "卡片", menu_en: "Corkboard", pal_id: "view.board", pal_zh: "卡片", pal_en: "Corkboard", shortcut: Some("view.board"), action: titlebar::MenuAction::ShowBoard },
     Entry { menu_zh: "工程体检 / 备份…", menu_en: "Project health & backup…", pal_id: "view.health", pal_zh: "工程体检 / 备份", pal_en: "Project health & backup", shortcut: Some("view.health"), action: titlebar::MenuAction::ShowHealth },
@@ -520,6 +522,15 @@ fn every_project_menu_item_clicks_and_reaches_its_real_action() {
             MenuAction::ShowHistory => {
                 assert!(h.app.history_open, "版本历史… 应打开版本历史");
                 h.app.history_open = false;
+            }
+            MenuAction::ShowTimeline => {
+                assert!(h.app.timeline_open, "快照时间轴… 应打开时间轴");
+                h.app.timeline_open = false;
+            }
+            MenuAction::CreateSnapshot => {
+                let feedback: String = h.app.toasts.iter().map(|t| t.text.clone()).chain(h.app.last_error.clone()).collect::<Vec<_>>().join(" | ");
+                assert!(feedback.contains("快照") || feedback.to_lowercase().contains("snapshot"), "为当前文件建立快照应给出结果反馈: {feedback:?}");
+                h.app.last_error = None;
             }
             MenuAction::ShowTrash => panic!("UX-M03：已撤除的回收站不能作为可点击工程菜单项重新出现"),
             MenuAction::ShowInspector => {

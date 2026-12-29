@@ -533,270 +533,355 @@ fn typography_config_sanitizes_hostile_values() {
     assert_eq!(old.latin_word_spacing, 0.0);
 }
 
-// ============================================================ timeline UI
+// ============================================================ timeline UI (per-file snapshots, two columns)
+
+fn click_text(h: &mut H, out: &FullOutput, label: &str) {
+    let r = text_rect(out, label).unwrap_or_else(|| panic!("text {:?} not painted:\n{}", label, all_text(out)));
+    h.click(r.center());
+}
+
+fn click_text_in(h: &mut H, out: &FullOutput, label: &str, within: Rect) {
+    let p = collect_text(out).into_iter().find(|p| p.text == label && p.rect().intersects(within)).unwrap_or_else(|| panic!("text {:?} not found inside {:?}:\n{}", label, within, all_text(out)));
+    h.click(p.rect().center());
+}
+
+fn timeline_window_rect(h: &H) -> Rect {
+    h.ctx.memory(|m| m.area_rect(egui::Id::new("orditex_timeline_window"))).expect("timeline window area")
+}
 
 #[test]
-fn timeline_window_shows_three_panes_diff_and_confirms_overwrite_restore_delete() {
-    let root = work_root("timeline-ui");
-    let old = "第一行正文\n旧句子需要保留\n";
-    let new = "第一行正文\n新句子已经写下\n";
-    std::fs::write(root.join("甲.md"), old).unwrap();
+fn per_file_timeline_lists_only_that_files_snapshots_and_lives_in_project_menu() {
+    let root = work_root("timeline-per-file");
+    std::fs::write(root.join("甲.md"), "old\n").unwrap();
     std::fs::write(root.join("乙.md"), "乙文档正文\n").unwrap();
-    Project::create(&root, "时间轴验收").unwrap();
+    Project::create(&root, "按文件快照").unwrap();
     let store = HistoryStore::new(&root);
-    let manual = store.create_major(Some("手动".into())).unwrap();
-    std::fs::write(root.join("甲.md"), new).unwrap();
-    let auto = store.capture_doc_with("甲.md", 300).unwrap().unwrap();
-    assert!(manual.major && manual.manual && !auto.major && !auto.manual);
+
+    // New-style per-file snapshots: no major flag, only the target document is in each manifest.
+    let a1 = store.create_file_snapshot("甲.md", b"old\n", false, None).unwrap().unwrap();
+    assert!(a1.manual == false && a1.major == false && a1.snapshot_doc.as_deref() == Some("甲.md"));
+    assert!(store.create_file_snapshot("甲.md", b"old\n", false, None).unwrap().is_none(), "auto snapshot skips unchanged content");
+    let a2 = store.create_file_snapshot("甲.md", b"new\n", false, None).unwrap().unwrap();
+    let b1 = store.create_file_snapshot("乙.md", "乙文档正文\n".as_bytes(), false, None).unwrap().unwrap();
+    assert_eq!(store.file_snapshots("甲.md").unwrap().iter().map(|e| e.id.clone()).collect::<Vec<_>>(), vec![a1.id.clone(), a2.id.clone()]);
+    assert_eq!(store.file_snapshots("乙.md").unwrap().iter().map(|e| e.id.clone()).collect::<Vec<_>>(), vec![b1.id.clone()]);
+    assert!(store.file_snapshots("甲.md").unwrap().iter().all(|e| !e.major), "new snapshots never use the retired major flag");
+
+    let mut h = H::new(1320.0, 860.0, "new\n");
+    attach(&mut h, &root, "甲.md", "new\n");
+    h.app.timeline_open = true;
+    let out = h.settle(10);
+    let txt = all_text(&out);
+    for want in ["快照时间轴", "按文件保存的快照", "甲.md", "乙.md", "自动快照", "工程文档", "快照（最新在上）"] {
+        assert!(txt.contains(want), "timeline missing {want:?}:\n{txt}");
+    }
+    for gone in ["工程级内容寻址历史", "大版本", "修订点", "修改内容 · 旧 → 当前稿", "还原到工程", "打开预览"] {
+        assert!(!txt.contains(gone), "old timeline concept should be gone: {gone}\n{txt}");
+    }
+    let area = timeline_window_rect(&h);
+    assert!(area.width() <= 1120.5 && area.height() <= 860.0, "timeline window is clamped inside the app window: {area:?}");
+    assert!(Rect::from_min_size(Pos2::ZERO, Vec2::new(1320.0, 860.0)).contains_rect(area), "timeline fits inside app window: {area:?}");
+
+    // Both snapshot entries live in the Project menu now, not File/Edit.
+    let file_menu: Vec<String> = orditex_gui::ui::titlebar::menu_items(&h.app, 1).into_iter().map(|i| i.0.to_string()).collect();
+    let edit_menu: Vec<String> = orditex_gui::ui::titlebar::menu_items(&h.app, 2).into_iter().map(|i| i.0.to_string()).collect();
+    let proj_menu: Vec<String> = orditex_gui::ui::titlebar::menu_items(&h.app, 4).into_iter().map(|i| i.0.to_string()).collect();
+    assert!(!file_menu.iter().any(|x| x.contains("快照")) && !edit_menu.iter().any(|x| x.contains("快照")), "File/Edit must not carry snapshot entries: file={file_menu:?} edit={edit_menu:?}");
+    assert!(proj_menu.iter().any(|x| x == "快照时间轴…") && proj_menu.iter().any(|x| x == "为当前文件建立快照"), "Project menu carries both snapshot entries: {proj_menu:?}");
+
+    // Select 乙.md on the left: right column must show only 乙's one snapshot.
+    let area = timeline_window_rect(&h);
+    let left_zone = Rect::from_min_max(area.min, Pos2::new(area.left() + 250.0, area.bottom()));
+    click_text_in(&mut h, &out, "乙.md", left_zone);
+    let out = h.settle(3);
+    let right_txt: String = collect_text(&out).into_iter().filter(|p| p.rect().center().x > area.left() + 250.0).map(|p| p.text).collect::<Vec<_>>().join("\n");
+    let right_rows = right_txt.matches("自动快照").count();
+    assert!(right_rows == 1, "right column shows exactly 乙's one snapshot (got {right_rows}):\n{right_txt}");
+    assert!(!right_txt.contains("#2"), "甲's second snapshot must not be listed under 乙:\n{right_txt}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn timeline_single_click_expands_truncated_blocks_and_double_click_opens_full_detail_with_gaps() {
+    let root = work_root("timeline-diff-ui");
+    let old = "one\ntwo\nthree\nfour\nkeep1\nkeep2\nkeep3\nkeep4\nkeep5\nlast-old\n";
+    let new = "ONE\nTWO\nthree\nfour\nkeep1\nkeep2\nkeep3\nkeep4\nkeep5\nlast-new\n";
+    std::fs::write(root.join("甲.md"), old).unwrap();
+    std::fs::write(root.join("乙.md"), "other\n").unwrap();
+    Project::create(&root, "差异交互").unwrap();
+    let store = HistoryStore::new(&root);
+    let s1 = store.create_file_snapshot("甲.md", old.as_bytes(), false, None).unwrap().unwrap();
+    let s2 = store.create_file_snapshot("甲.md", new.as_bytes(), false, None).unwrap().unwrap();
+    assert_eq!(s2.bytes_added, 57, "changed bytes excluding common trailing newline");
+    assert_eq!(s2.bytes_removed, 57);
 
     let mut h = H::new(1320.0, 860.0, new);
     attach(&mut h, &root, "甲.md", new);
     h.app.timeline_open = true;
-    let out = h.settle(10);
-    let txt = all_text(&out);
-    for want in [
-        "快照时间轴",
-        "工程级内容寻址历史",
-        "甲.md",
-        "乙.md",
-        "修订点",
-        "手动快照",
-        "与当前稿一致",
-    ] {
-        assert!(txt.contains(want), "timeline missing {want:?}:\n{txt}");
-    }
-    // Select the older manual version by clicking its title in the list.
-    let row_title = collect_text(&out)
-        .into_iter()
-        .find(|p| {
-            p.text.starts_with("手动快照")
-                && p.rect()
-                    .intersects(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 860.0)))
-        })
-        .expect("manual row text");
-    h.click(row_title.rect().center());
-    let out = h.settle(4);
-    let txt = all_text(&out);
-    assert!(
-        txt.contains("旧句子需要保留") && txt.contains("新句子已经写下"),
-        "diff should show old and new lines:\n{txt}"
-    );
-    assert!(
-        txt.contains("- 旧句子需要保留") && txt.contains("+ 新句子已经写下"),
-        "diff prefixes carry add/delete semantics:\n{txt}"
-    );
-
-    // Right-click a version row opens the context menu (preview / restore / overwrite / delete).
-    let row = collect_text(&out)
-        .into_iter()
-        .find(|p| {
-            p.text.starts_with("修订点")
-                && p.rect()
-                    .intersects(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 860.0)))
-        })
-        .expect("auto row text")
-        .rect()
-        .center();
-    h.frame(vec![Event::PointerMoved(row)]);
-    let down = Event::PointerButton {
-        pos: row,
-        button: PointerButton::Secondary,
-        pressed: true,
-        modifiers: Modifiers::NONE,
-    };
-    h.frame(vec![down]);
-    let up = Event::PointerButton {
-        pos: row,
-        button: PointerButton::Secondary,
-        pressed: false,
-        modifiers: Modifiers::NONE,
-    };
-    h.frame(vec![up]);
-    let out = h.settle(3);
-    let menu_txt = all_text(&out);
-    for want in ["打开预览", "还原到工程…", "覆盖当前稿…", "删除此版本…"] {
-        assert!(
-            menu_txt.contains(want),
-            "context menu missing {want}:\n{menu_txt}"
-        );
-    }
-    h.tap(Key::Escape);
-    // Re-select manual version (right click moved selection to the auto revision).
-    let out = h.settle(3);
-    let manual_title = collect_text(&out)
-        .into_iter()
-        .find(|p| p.text.starts_with("手动快照") && p.pos.x > 180.0 && p.pos.x < 620.0)
-        .expect("manual row after menu")
-        .rect()
-        .center();
-    h.click(manual_title);
-    let out = h.settle(3);
-    assert!(all_text(&out).contains("旧句子需要保留"));
-
-    // ---- overwrite current draft: first click only asks; second confirmation applies.
-    let btn = text_rect(&out, "覆盖当前稿…").expect("overwrite button");
-    h.click(btn.center());
-    let out = h.settle(4);
-    assert!(
-        all_text(&out).contains("确认覆盖当前稿"),
-        "{}",
-        all_text(&out)
-    );
-    assert_eq!(
-        h.doc_text(),
-        new,
-        "opening confirmation must not change the draft"
-    );
-    assert_eq!(std::fs::read_to_string(root.join("甲.md")).unwrap(), new);
-    let confirm = collect_text(&out)
-        .into_iter()
-        .filter(|p| p.text == "确认覆盖当前稿")
-        .max_by(|a, b| a.pos.y.partial_cmp(&b.pos.y).unwrap())
-        .expect("confirm overwrite button");
-    h.click(confirm.rect().center());
-    let out = h.settle(4);
-    assert_eq!(
-        h.doc_text(),
-        old,
-        "confirmed overwrite replaces in-memory text"
-    );
-    assert_eq!(
-        std::fs::read_to_string(root.join("甲.md")).unwrap(),
-        new,
-        "disk is untouched until save"
-    );
-    assert!(h.app.doc().dirty, "draft is dirty after overwrite");
-    assert!(
-        all_text(&out).contains("Ctrl+Z"),
-        "status explains undo/save:\n{}",
-        all_text(&out)
-    );
-    // Ctrl+Z really undoes the overwrite.
-    h.key_chord(
-        Modifiers {
-            ctrl: true,
-            command: true,
-            ..Modifiers::NONE
-        },
-        Key::Z,
-    );
-    h.settle(2);
-    assert_eq!(h.doc_text(), new, "Ctrl+Z restores the pre-overwrite draft");
-
-    // ---- restore project: unsaved edits block; then a clean restore succeeds after confirmation.
-    h.app.doc_mut().dirty = true;
-    let out = h.settle(2);
-    let btn = text_rect(&out, "还原到工程…").expect("restore button");
-    h.click(btn.center());
-    let out = h.settle(4);
-    assert!(all_text(&out).contains("确认还原到工程"));
-    let confirm = collect_text(&out)
-        .into_iter()
-        .find(|p| p.text == "确认还原")
-        .expect("confirm restore button");
-    h.click(confirm.rect().center());
-    let out = h.settle(6);
-    let status = all_text(&out);
-    assert!(
-        status.contains("没有还原") && status.contains("未保存"),
-        "dirty draft must block project restore:\n{status}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(root.join("甲.md")).unwrap(),
-        new,
-        "disk untouched by blocked restore"
-    );
-    assert_eq!(
-        store.list().unwrap().len(),
-        2,
-        "blocked restore creates no version"
-    );
-    // Make the draft clean again (content already equals disk) and retry.
-    h.app.doc_mut().dirty = false;
-    let out = h.settle(2);
-    let btn = text_rect(&out, "还原到工程…").expect("restore button again");
-    h.click(btn.center());
-    let out = h.settle(3);
-    let confirm = collect_text(&out)
-        .into_iter()
-        .find(|p| p.text == "确认还原")
-        .expect("confirm restore button again");
-    h.click(confirm.rect().center());
     let out = h.settle(8);
-    let status = all_text(&out);
-    assert!(
-        status.contains("已还原到版本") && status.contains(&manual.id),
-        "restore success status:\n{status}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(root.join("甲.md")).unwrap(),
-        old,
-        "disk restored to manual snapshot"
-    );
-    assert_eq!(
-        std::fs::read_to_string(root.join("乙.md")).unwrap(),
-        "乙文档正文\n",
-        "other docs in target kept"
-    );
-    assert_eq!(
-        h.doc_text(),
-        old,
-        "clean open tab reloaded from restored disk"
-    );
-    assert!(!h.app.doc().dirty, "reloaded tab is clean");
-    let list = store.list().unwrap();
-    assert_eq!(list.len(), 3, "restore adds a protective safety version");
-    let safety = list.last().unwrap();
-    assert_eq!(safety.label.as_deref(), Some("恢复前自动"));
-    assert!(safety.manual && safety.major, "safety point is protected");
-    assert_eq!(
-        String::from_utf8(store.read_doc(&safety.id, "甲.md").unwrap().unwrap()).unwrap(),
-        new,
-        "safety keeps pre-restore disk text"
-    );
-
-    // ---- delete version requires confirmation; cancel keeps it, confirm removes it.
-    let out = h.settle(2);
-    let btn = text_rect(&out, "删除版本…").expect("delete button");
-    h.click(btn.center());
+    let area = timeline_window_rect(&h);
+    let right_zone = Rect::from_min_max(Pos2::new(area.left() + 250.0, area.top()), area.max);
+    // Latest snapshot row (newest first in right column), single click expands details inline.
+    let row = collect_text(&out).into_iter().find(|p| p.text.starts_with("自动快照") && p.rect().intersects(right_zone)).expect("newest snapshot row").rect();
+    h.click(row.center());
     let out = h.settle(3);
     let txt = all_text(&out);
-    assert!(txt.contains("确认删除版本") && txt.contains("不可撤销"));
-    assert_eq!(
-        store.list().unwrap().len(),
-        3,
-        "delete dialog alone removes nothing"
-    );
-    // Cancel first.
-    let cancel = collect_text(&out)
-        .into_iter()
-        .find(|p| p.text == "取消")
-        .expect("cancel button");
-    h.click(cancel.rect().center());
-    let out = h.settle(3);
-    assert_eq!(store.list().unwrap().len(), 3, "cancel keeps the version");
-    let btn = text_rect(&out, "删除版本…").expect("delete button again");
-    h.click(btn.center());
-    let out = h.settle(3);
-    // The confirm button label is exactly "删除" (the title is "确认删除版本").
-    let del = collect_text(&out)
-        .into_iter()
-        .find(|p| p.text == "删除")
-        .expect("confirm delete button");
-    let selected_before = store.list().unwrap();
-    assert_eq!(selected_before.len(), 3);
-    h.click(del.rect().center());
-    let out = h.settle(6);
-    let after = store.list().unwrap();
-    assert_eq!(
-        after.len(),
-        2,
-        "confirmed delete removes exactly one version"
-    );
-    assert!(all_text(&out).contains("已删除版本"));
+    assert!(txt.contains("- one") && txt.contains("+ ONE") && txt.contains("- two") && txt.contains("+ TWO"), "inline diff compares against previous snapshot and shows changed lines:\n{txt}");
+    assert!(txt.contains("中间 7 行未改动"), "inline diff labels the gap between non-contiguous blocks:\n{txt}");
+    assert!(txt.contains("… 共 +3 / -3 行改动，双击查看全部"), "inline output truncates with … when too much:\n{txt}");
+    assert!(!txt.contains("+ last-new"), "trailing lines beyond the inline budget are collapsed:\n{txt}");
+
+    // Double click opens the full revision modal with every changed block.
+    h.click(row.center());
+    h.click(row.center());
+    let out = h.settle(4);
+    let txt = all_text(&out);
+    assert!(txt.contains("修订内容") && txt.contains("自动快照"), "detail modal title:\n{txt}");
+    let modal = h.ctx.memory(|m| m.area_rect(egui::Id::new("orditex_timeline_detail"))).expect("detail modal area");
+    let modal_txt: String = collect_text(&out).into_iter().filter(|p| p.rect().intersects(modal)).map(|p| p.text).collect::<Vec<_>>().join("\n");
+    assert!(modal_txt.contains("- last-old") && modal_txt.contains("+ last-new"), "detail modal shows the collapsed trailing change:\n{modal_txt}");
+    assert!(modal_txt.contains("中间 7 行未改动"), "detail modal also marks non-contiguous gaps:\n{modal_txt}");
+    // Esc closes the detail modal only; the timeline stays open.
+    h.tap(Key::Escape);
+    let _ = h.settle(2);
+    assert!(h.app.timeline_open, "first Esc closes detail modal only");
+    let out = h.settle(2);
+    assert!(!all_text(&out).contains("修订内容"), "detail modal closed");
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn timeline_manual_snapshot_captures_unsaved_buffer_for_selected_file_only() {
+    let root = work_root("timeline-manual");
+    std::fs::write(root.join("甲.md"), "磁盘旧稿\n").unwrap();
+    std::fs::write(root.join("乙.md"), "乙稿\n").unwrap();
+    Project::create(&root, "手动快照").unwrap();
+    let store = HistoryStore::new(&root);
+    store.create_file_snapshot("甲.md", "磁盘旧稿\n".as_bytes(), false, None).unwrap();
+    store.create_file_snapshot("乙.md", "乙稿\n".as_bytes(), false, None).unwrap();
+
+    let mut h = H::new(1320.0, 860.0, "内存里还没保存的新段落\n");
+    attach(&mut h, &root, "甲.md", "内存里还没保存的新段落\n");
+    h.app.doc_mut().dirty = true;
+    h.app.timeline_open = true;
+    let out = h.settle(6);
+    let btn = text_rect(&out, "建立快照").expect("New snapshot button");
+    h.click(btn.center());
+    let out = h.settle(4);
+    let txt = all_text(&out);
+    assert!(txt.contains("已为 甲.md 建立手动快照"), "manual snapshot status:\n{txt}");
+    let snaps = store.file_snapshots("甲.md").unwrap();
+    assert_eq!(snaps.len(), 2, "manual snapshot appended for 甲.md only");
+    let last = snaps.last().unwrap();
+    assert!(last.manual && !last.major && last.snapshot_doc.as_deref() == Some("甲.md"));
+    let got = store.read_doc(&last.id, "甲.md").unwrap().unwrap();
+    assert_eq!(String::from_utf8(got).unwrap(), "内存里还没保存的新段落\n", "manual snapshot captures unsaved editor buffer");
+    assert_eq!(store.file_snapshots("乙.md").unwrap().len(), 1, "other files untouched by manual snapshot");
+    assert_eq!(std::fs::read_to_string(root.join("甲.md")).unwrap(), "磁盘旧稿\n", "snapshot does not silently save the file");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn timeline_restore_file_blocks_on_unsaved_edit_keeps_safety_and_delete_asks_confirmation() {
+    let root = work_root("timeline-restore");
+    std::fs::write(root.join("甲.md"), "旧稿\n").unwrap();
+    std::fs::write(root.join("乙.md"), "乙稿\n").unwrap();
+    Project::create(&root, "恢复单文件").unwrap();
+    let store = HistoryStore::new(&root);
+    let old_snap = store.create_file_snapshot("甲.md", "旧稿\n".as_bytes(), false, None).unwrap().unwrap();
+    let new_snap = store.create_file_snapshot("甲.md", "新稿\n".as_bytes(), false, None).unwrap().unwrap();
+    std::fs::write(root.join("甲.md"), "新稿\n").unwrap(); // current file on disk is the newer version
+    store.create_file_snapshot("乙.md", "乙稿\n".as_bytes(), false, None).unwrap();
+
+    let mut h = H::new(1320.0, 860.0, "新稿\n");
+    attach(&mut h, &root, "甲.md", "新稿\n");
+    h.app.timeline_open = true;
+    let out = h.settle(8);
+    // Select older snapshot (row title starts with 自动快照; there are two rows — click the lower one).
+    let area = timeline_window_rect(&h);
+    let right_x = area.left() + 250.0;
+    let rows: Vec<Rect> = collect_text(&out).into_iter().filter(|p| p.text.starts_with("自动快照") && p.pos.x > right_x).map(|p| p.rect()).collect();
+    assert_eq!(rows.len(), 2, "two snapshot rows listed");
+    let older = rows.iter().max_by(|a, b| a.top().partial_cmp(&b.top()).unwrap()).unwrap().center();
+    h.click(older);
+    let out = h.settle(2);
+    let btn = text_rect(&out, "恢复此文件…").expect("restore file button");
+    h.click(btn.center());
+    let out = h.settle(3);
+    let txt = all_text(&out);
+    assert!(txt.contains("确认恢复此文件") && txt.contains("保护"), "restore confirm dialog with scope/safety explanation:\n{txt}");
+    assert_eq!(std::fs::read_to_string(root.join("甲.md")).unwrap(), "新稿\n", "opening confirm changes nothing");
+
+    // Dirty open tab blocks restore.
+    h.app.doc_mut().dirty = true;
+    click_text(&mut h, &out, "确认恢复");
+    let out = h.settle(4);
+    let txt = all_text(&out);
+    assert!(txt.contains("没有恢复") && txt.contains("未保存"), "dirty draft blocks file restore:\n{txt}");
+    assert_eq!(std::fs::read_to_string(root.join("甲.md")).unwrap(), "新稿\n");
+    h.app.doc_mut().dirty = false;
+
+    // Confirm restore now: only 甲.md restored, safety snapshot keeps previous content, clean tab reloads.
+    let out = h.settle(2);
+    click_text(&mut h, &out, "恢复此文件…");
+    let out = h.settle(3);
+    click_text(&mut h, &out, "确认恢复");
+    let out = h.settle(6);
+    let txt = all_text(&out);
+    assert!(txt.contains("已将 甲.md 恢复到快照"), "restore status:\n{txt}");
+    assert_eq!(std::fs::read_to_string(root.join("甲.md")).unwrap(), "旧稿\n", "file restored to old snapshot");
+    assert_eq!(std::fs::read_to_string(root.join("乙.md")).unwrap(), "乙稿\n", "other file untouched");
+    assert_eq!(h.doc_text(), "旧稿\n", "clean open tab reloaded from disk");
+    assert!(!h.app.doc().dirty);
+    let snaps = store.file_snapshots("甲.md").unwrap();
+    let safety = snaps.last().unwrap();
+    assert_eq!(safety.label.as_deref(), Some("恢复前自动"));
+    assert!(safety.manual && !safety.major, "safety snapshot is pinned for this file");
+    assert_eq!(String::from_utf8(store.read_doc(&safety.id, "甲.md").unwrap().unwrap()).unwrap(), "新稿\n", "safety keeps pre-restore content");
+    let _ = new_snap;
+
+    // Delete selected snapshot: cancel keeps it, confirm removes it.
+    let out = h.settle(2);
+    click_text(&mut h, &out, "删除快照…");
+    let out = h.settle(3);
+    let txt = all_text(&out);
+    assert!(txt.contains("确认删除快照") && txt.contains("不可撤销"), "delete confirm dialog:\n{txt}");
+    let before = store.list().unwrap().len();
+    click_text(&mut h, &out, "取消");
+    let _ = h.settle(2);
+    assert_eq!(store.list().unwrap().len(), before, "cancel keeps snapshot");
+    let out = h.settle(2);
+    click_text(&mut h, &out, "删除快照…");
+    let out = h.settle(3);
+    let del_rect = collect_text(&out).into_iter().filter(|p| p.text == "删除").max_by(|a, b| a.pos.y.partial_cmp(&b.pos.y).unwrap()).expect("confirm delete button").rect();
+    h.click(del_rect.center());
+    let out = h.settle(5);
+    assert_eq!(store.list().unwrap().len(), before - 1, "confirmed delete removes exactly one snapshot");
+    assert!(all_text(&out).contains("已删除快照"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn timeline_left_column_renders_always_expanded_folder_hierarchy() {
+    let root = work_root("timeline-tree");
+    for (rel, body) in [
+        ("正文/第一卷/第一章.md", "第一章\n"),
+        ("正文/第一卷/第二章.md", "第二章\n"),
+        ("正文/第二卷/第三章.md", "第三章\n"),
+        ("设定/人物/主角.md", "主角设定\n"),
+        ("大纲.md", "总纲\n"),
+    ] {
+        std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(root.join(rel), body).unwrap();
+    }
+    Project::create(&root, "目录层级").unwrap();
+    let store = HistoryStore::new(&root);
+    for rel in ["正文/第一卷/第一章.md", "正文/第一卷/第二章.md", "正文/第二卷/第三章.md", "设定/人物/主角.md", "大纲.md"] {
+        store.create_file_snapshot(rel, std::fs::read(root.join(rel)).unwrap().as_slice(), false, None).unwrap();
+    }
+    let mut h = H::new(1320.0, 860.0, "总纲\n");
+    attach(&mut h, &root, "大纲.md", "总纲\n");
+    h.app.timeline_open = true;
+    let out = h.settle(8);
+    let area = timeline_window_rect(&h);
+    let left_zone = Rect::from_min_max(Pos2::new(area.left() + 12.0, area.top() + 118.0), Pos2::new(area.left() + 250.0, area.bottom() - 34.0));
+    let left: Vec<PaintedText> = collect_text(&out).into_iter().filter(|p| p.rect().intersects(left_zone) && left_zone.contains(p.pos)).collect();
+    let pos_x = |label: &str| -> f32 {
+        left.iter().find(|p| p.text == label).unwrap_or_else(|| panic!("left tree missing {label:?}; left texts: {:?}", left.iter().map(|p| &p.text).collect::<Vec<_>>())).pos.x
+    };
+    for want in ["正文", "第一卷", "第二卷", "第一章.md", "第二章.md", "第三章.md", "设定", "人物", "主角.md", "大纲.md"] {
+        let _ = pos_x(want);
+    }
+    assert!(pos_x("正文") < pos_x("第一卷") - 5.0, "folder nesting indents child folder: 正文={} 第一卷={}", pos_x("正文"), pos_x("第一卷"));
+    assert!(pos_x("第一卷") < pos_x("第一章.md") - 5.0, "file indented under its folder");
+    let pos_y = |label: &str| -> f32 { left.iter().find(|p| p.text == label).unwrap_or_else(|| panic!("left tree missing {label:?}")).pos.y };
+    assert!(pos_y("第一章.md") < pos_y("第二章.md"), "files in a folder sorted alphabetically top-to-bottom");
+    assert!(pos_y("第一卷") < pos_y("第二卷"), "sibling folders sorted top-to-bottom");
+    assert!(pos_x("设定") < pos_x("人物") - 5.0 && pos_x("人物") < pos_x("主角.md") - 5.0, "multi-level folder nesting");
+    assert!((pos_x("大纲.md") - pos_x("正文")).abs() < 3.0, "root file aligns with root folders, not nested");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn timeline_search_matches_names_folders_times_and_changed_content() {
+    let root = work_root("timeline-search");
+    std::fs::create_dir_all(root.join("正文")).unwrap();
+    std::fs::create_dir_all(root.join("设定")).unwrap();
+    std::fs::write(root.join("正文/第一章.md"), "开头\n苹果\n结尾\n").unwrap();
+    std::fs::write(root.join("设定/地点.md"), "城堡\n").unwrap();
+    std::fs::write(root.join("大纲.md"), "总纲\n").unwrap();
+    Project::create(&root, "快照搜索").unwrap();
+    let store = HistoryStore::new(&root);
+    let old = store.create_file_snapshot("正文/第一章.md", "开头\n苹果\n结尾\n".as_bytes(), false, None).unwrap().unwrap();
+    let new = store.create_file_snapshot("正文/第一章.md", "开头\n香蕉\n结尾\n".as_bytes(), false, None).unwrap().unwrap();
+    let place = store.create_file_snapshot("设定/地点.md", "城堡\n".as_bytes(), false, None).unwrap().unwrap();
+    store.create_file_snapshot("大纲.md", "总纲\n".as_bytes(), false, None).unwrap();
+
+    let mut h = H::new(1320.0, 860.0, "总纲\n");
+    attach(&mut h, &root, "大纲.md", "总纲\n");
+    h.app.timeline_open = true;
+    let _ = h.settle(8);
+    let search = |h: &mut H, q: &str| -> FullOutput {
+        let out = h.settle(1);
+        if let Some(r) = text_rect(&out, "清除") { h.click(r.center()); let _ = h.settle(2); }
+        let out = h.settle(1);
+        let area = timeline_window_rect(h);
+        let lbl = collect_text(&out).into_iter().find(|p| p.text == "搜索" && p.rect().intersects(area)).expect("search label");
+        h.click(Pos2::new(lbl.rect().right() + 80.0, lbl.rect().center().y));
+        let _ = h.settle(1);
+        let _ = h.frame(vec![Event::Text(q.to_string())]);
+        h.settle(4)
+    };
+    let area = timeline_window_rect(&h);
+    let right_zone = Rect::from_min_max(Pos2::new(area.left() + 250.0, area.top()), area.max);
+    let right_text = |out: &FullOutput| -> String {
+        collect_text(out).into_iter().filter(|p| p.rect().intersects(right_zone)).map(|p| p.text).collect::<Vec<_>>().join("\n")
+    };
+
+    // 1) File/folder name: "正文" matches only 正文/第一章.md and both its snapshots.
+    let out = search(&mut h, "正文");
+    assert!(h.ctx.wants_keyboard_input(), "search field owns keyboard focus while typing");
+    let rt = right_text(&out);
+    assert!(rt.contains("正文/第一章.md") && rt.contains("自动快照"), "search by folder/file name lists matching snapshots:\n{rt}");
+    assert!(!rt.contains("设定/地点.md") && !rt.contains("大纲.md"), "non-matching files are filtered out:\n{rt}");
+    let lt: String = collect_text(&out).into_iter().filter(|p| p.rect().intersects(Rect::from_min_max(area.min, Pos2::new(area.left() + 270.0, area.bottom())))).map(|p| p.text).collect::<Vec<_>>().join("\n");
+    assert!(lt.contains("正文") && lt.contains("第一章.md") && !lt.contains("设定"), "left tree keeps hierarchy and only matched docs:\n{lt}");
+
+    // 2) Folder name "设定" -> only 设定/地点.md.
+    let out = search(&mut h, "设定");
+    let rt = right_text(&out);
+    assert!(rt.contains("设定/地点.md") && !rt.contains("正文/第一章.md"), "search by another folder:\n{rt}");
+
+    // 3) Changed content "香蕉": only the newer snapshot of 正文/第一章.md, with matching line snippet.
+    let out = search(&mut h, "香蕉");
+    let rt = right_text(&out);
+    assert!(rt.contains("正文/第一章.md") && rt.contains("+ 香蕉"), "search changed content shows matching snapshot and snippet:\n{rt}");
+    assert!(!rt.contains("设定/地点.md"), "content query excludes unrelated snapshots:\n{rt}");
+    assert!(!rt.contains(&format!("#{}", old.id.trim_start_matches('0'))), "older snapshot without that changed line is not listed:\n{rt}");
+    assert!(rt.contains(&format!("#{}", new.id.trim_start_matches('0'))), "newer snapshot id present:\n{rt}");
+
+    // 4) Changed content "城堡" -> 设定/地点.md.
+    let out = search(&mut h, "城堡");
+    let rt = right_text(&out);
+    assert!(rt.contains("设定/地点.md") && rt.contains("+ 城堡") && !rt.contains("正文/第一章.md"), "search another changed content:\n{rt}");
+
+    // 5) Snapshot time: formatted date/time matches snapshots; a bogus date has no results.
+    let t = orditex_gui::ui::timeline::format_time(place.ts_ms);
+    let date = &t[..10];
+    let out = search(&mut h, date);
+    let rt = right_text(&out);
+    assert!(rt.contains("设定/地点.md") && rt.contains(date), "search by snapshot date returns matching snapshots:\n{rt}");
+    let out = search(&mut h, "1999-01-01");
+    assert!(all_text(&out).contains("没有匹配的快照"), "bogus date yields empty-state message");
+    assert!(!right_text(&out).contains("自动快照"), "no snapshot rows on empty result");
+
+    // 6) Clear returns to the normal per-file snapshot list for the selected file.
+    let out = search(&mut h, "");
+    let rt = right_text(&out);
+    assert!(rt.contains("大纲.md") == false && rt.contains("自动快照"), "cleared search shows snapshots of selected file:\n{rt}");
+    let _ = (old, new, place);
+    let _ = std::fs::remove_dir_all(&root);
+}
 fn section_spacings(p: &PaintedText) -> Vec<(String, f32)> {
     p.galley
         .job

@@ -378,7 +378,6 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
             (t("导出为 HTML…", "Export as HTML…"), "", None, MenuAction::ExportHtml),
             (t("打开 Word 文档…", "Open Word document…"), "", None, MenuAction::ImportDocx),
             (t("保存为项目…", "Save as project…"), "", None, MenuAction::SaveAsProject),
-            (t("快照时间轴…", "Snapshot timeline…"), "", None, MenuAction::ShowTimeline),
         ],
         // 2 = 编辑（只留通用：撤销重做、行内格式、单文件查找替换、排版、插图）
         2 => vec![
@@ -391,7 +390,6 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
             (t("替换…", "Replace…"), crate::shortcuts::hint("nav.replace"), None, MenuAction::Replace),
             (t("整理中文排版", "Tidy typography"), "", None, MenuAction::NormalizeCjk),
             (t("插入图片…", "Insert image…"), "", None, MenuAction::InsertImage),
-            (t("建立快照", "Create snapshot"), "", None, MenuAction::CreateSnapshot),
         ],
         // 3 = 视图（只留通用：显示档位/工具栏/行号/侧栏/命令面板/窗口与阅读模式/主题）
         3 => vec![
@@ -434,6 +432,8 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
             (t("在工程中查找…", "Search in project…"), crate::shortcuts::hint("nav.project_search"), None, MenuAction::ProjectSearch),
             (t("项目内替换…", "Replace in project…"), crate::shortcuts::hint("edit.project_replace"), None, MenuAction::ShowReplace),
             (t("版本历史…", "Version history…"), crate::shortcuts::hint("view.history"), None, MenuAction::ShowHistory),
+            (t("快照时间轴…", "Snapshot timeline…"), "", None, MenuAction::ShowTimeline),
+            (t("为当前文件建立快照", "Create snapshot for this file"), "", None, MenuAction::CreateSnapshot),
             (t("写作统计…", "Writing stats…"), crate::shortcuts::hint("view.stats"), None, MenuAction::ShowStats),
             (t("卡片", "Corkboard"), crate::shortcuts::hint("view.board"), None, MenuAction::ShowBoard),
             (t("工程体检 / 备份…", "Project health & backup…"), crate::shortcuts::hint("view.health"), None, MenuAction::ShowHealth),
