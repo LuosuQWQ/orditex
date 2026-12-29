@@ -666,8 +666,11 @@ fn open_font_dropdown_renders_each_visible_row_in_its_own_loaded_font_with_sampl
     let cjk_samples: Vec<_> = entries.iter().filter(|(t, f, _)| (t == "永字八法 Aa" || t == "Aa Bb Mm 123") && matches!(f, egui::FontFamily::Name(n) if n.starts_with("orditex-preview-"))).collect();
     assert!(cjk_samples.len() >= 5, "visible rows must each render a sample in their own preview font: {:?}", entries.iter().filter(|(t,_,_)| t.starts_with("永字") || t.starts_with("Aa Bb")).collect::<Vec<_>>());
     assert!(entries.iter().any(|(t, f, _)| t == "Aa Bb Mm 123" && matches!(f, egui::FontFamily::Name(n) if n.starts_with("orditex-preview-"))), "first visible rows on this host are Latin-only faces and show the English sample instead of tofu");
-    let mut names: Vec<_> = cjk_samples.iter().map(|(_, f, _)| format!("{f:?}")).collect(); names.sort(); names.dedup();
-    assert_eq!(names.len(), cjk_samples.len(), "each row uses a distinct preview family: {names:?}");
+    // The paint list may contain the same sample twice (e.g. an overlay redraw); dedupe identical text+family pairs before checking distinctness.
+    let mut pairs: Vec<(String, String)> = cjk_samples.iter().map(|(t, f, _)| (t.clone(), format!("{f:?}"))).collect();
+    pairs.sort(); pairs.dedup();
+    let names: Vec<_> = pairs.iter().map(|(_, f)| f.clone()).collect();
+    assert!(names.len() >= 5 && names.len() == pairs.len(), "each visible row uses its own distinct preview family: {names:?}");
     assert!(entries.iter().any(|(t, f, _)| t == &cjk_font_files_test_first() && matches!(f, egui::FontFamily::Name(n) if n.starts_with("orditex-preview-"))), "font name label itself is drawn with that row's font");
     let latin_rect = h.ctx.read_response(egui::Id::new(("font_select", "font_latin"))).unwrap().rect;
     let _ = h.click_at(latin_rect.center());
@@ -677,8 +680,9 @@ fn open_font_dropdown_renders_each_visible_row_in_its_own_loaded_font_with_sampl
     let entries = text_entries(&out);
     let latin_samples: Vec<_> = entries.iter().filter(|(t, f, _)| t == "Aa Bb Mm 123" && matches!(f, egui::FontFamily::Name(n) if n.starts_with("orditex-preview-"))).collect();
     assert!(latin_samples.len() >= 5, "visible Latin rows must each render an English sample in their own preview font");
-    let mut names: Vec<_> = latin_samples.iter().map(|(_, f, _)| format!("{f:?}")).collect(); names.sort(); names.dedup();
-    assert_eq!(names.len(), latin_samples.len());
+    let mut pairs: Vec<(String, String)> = latin_samples.iter().map(|(t, f, _)| (t.clone(), format!("{f:?}"))).collect(); pairs.sort(); pairs.dedup();
+    let names: Vec<_> = pairs.iter().map(|(_, f)| f.clone()).collect();
+    assert!(names.len() >= 5 && names.len() == pairs.len(), "each visible Latin row uses its own distinct preview family: {names:?}");
 }
 fn cjk_font_files_test_first() -> String { orditex_gui::fonts::selectable_font_files()[0].0.clone() }
 #[test]

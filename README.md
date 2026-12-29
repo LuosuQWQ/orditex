@@ -8,7 +8,7 @@
 Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 <p>
-<a href="https://github.com/LuosuQWQ/orditex/releases/tag/v0.1.2"><img src="https://img.shields.io/badge/下载-v0.1.2-2b2a28?style=for-the-badge&logo=windows&logoColor=white" alt="下载 Orditex v0.1.0"></a>
+<a href="https://github.com/LuosuQWQ/orditex/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/下载-v0.2.0-2b2a28?style=for-the-badge&logo=windows&logoColor=white" alt="下载 Orditex v0.2.0"></a>
 <a href="docs/SCREENSHOTS.md"><img src="https://img.shields.io/badge/界面画廊-实拍截图-cb815f?style=for-the-badge&logo=googlephotos&logoColor=white" alt="查看实际界面截图"></a>
 <a href="docs/USER_GUIDE.md"><img src="https://img.shields.io/badge/文档-使用指南-6f8f72?style=for-the-badge&logo=readthedocs&logoColor=white" alt="阅读使用指南"></a>
 <a href="docs/AGENT_GUIDE.md"><img src="https://img.shields.io/badge/CLI-Agent%20指南-b05a3c?style=for-the-badge&logo=gnometerminal&logoColor=white" alt="阅读 Agent 与 CLI 文档"></a>
@@ -39,7 +39,7 @@ Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 ## 下载
 
-**最新正式版：[v0.1.2 · orditex-0.1.2-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.1.2/orditex-0.1.2-win64.zip)**（约 5.21 MB）
+**最新正式版：[v0.2.0 · orditex-0.2.0-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.2.0/orditex-0.2.0-win64.zip)**（约 5.57 MB）
 
 | 平台 | 运行要求 | 包内容 |
 |---|---|---|
@@ -53,9 +53,9 @@ Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 校验（SHA-256）：
 
-- `orditex-0.1.2-win64.zip`：`74FBE19B55A2024FBFD0B9889C0D800326EBBCADCC0FFFDEE42C5899D176CF97`
-- `orditex.exe`: `38E651E47236A1239E64F89DF597B9AB1BE2AD148755ACD0CFB5DEA65605F422`
-- `orditex-cli.exe`: `E22AC144BFBBDE806EF9528CFB2E75E6920CCAA485FCA6704DE77F3C77DB23AC`
+- `orditex-0.2.0-win64.zip`：`817D4C77C1B785EF115674608220BAA7035C867D2E1DAE1AE8E1E139C894BD8E`
+- `orditex.exe`: `ECEC8F5683A45D4CC3F0545BBF96A45168AEC5DDEA8E757100D1586B56047691`
+- `orditex-cli.exe`: `EA866446DAA3502E6BE46B5EC1066A20F37B8F6AB02EA9CCF44A64C50CD4A0AD`
 
 当前构建**没有代码签名**。从网络下载后 Windows SmartScreen 可能提示未知发布者；确认来源与哈希后选择「更多信息 - 仍要运行」。仓库 Release 附件是官方来源。
 
@@ -73,13 +73,13 @@ Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 - **Binder**：卷、章、设定、资料按真实目录与 Markdown 文件落地；支持拖拽排序、重命名、移动、归档。
 - **归档**：文档与文件夹可拖入归档区；归档文档可拖回任意普通文件夹或根目录还原，可查看、搜索而不混入成稿。
-- **版本历史 / 快照时间轴**：工程保存时自动记录修订点，距上一个大版本达到可配置间隔（默认 5 分钟）后的下一次保存升级为自动大版本；手动快照总是大版本并重新计时。`文件 → 快照时间轴…` 打开三栏视图：左选文档、中看版本列表或图形、右看相对当前稿的增删差异；支持还原整个工程或覆盖当前稿，均需二次确认，也可右键预览/还原/覆盖/删除。历史内容按 SHA-256 寻址、~4–16 KiB 内容定义分块、LZ4 压缩并逐块校验，未改动的段落跨版本复用；清理上限、保留天数、最近自动版本数与自动大版本间隔都可在首选项调整。旧的快照面板、CLI `snapshot.*`、全库替换与回滚、工程体检仍兼容，新快照统一写入 `.orditex/history`，旧 `.orditex/snapshots` 在读取时按条目校验迁移。
+- **快照时间轴**：按单个文件保存快照。工程文档保存时内容有变化自动记录一条自动快照，`工程 → 为当前文件建立快照` 可随时手动固定当前内容（含未保存修改）。`工程 → 快照时间轴…` 打开固定双栏视图：左栏按文件夹层级展开工程文档，右栏列出所选文件的快照（最新在上）；顶部可跨文件搜索文件名、文件夹、快照时间与修改内容。单击快照内联查看相对上一快照的改动块，双击看完整修订：块头写明原/现行号范围；被替换的行合成一行显示，删掉的片段红底红字加删除线、新增片段绿底绿字，上下文只显示有内容的行，不连续块之间标注未改动行数。恢复可选「另存为新文件」（原文件不动）或「覆盖原文件…」（二次确认并先留保护快照；未保存标签会阻止恢复）。快照行、文档行和空白处都有右键菜单。历史内容按 SHA-256 寻址、内容定义分块、LZ4 压缩并逐块校验；首选项可调快照容量上限、快照保留时间与保留数量，自动快照超过保留时间且已有保留数量的更新自动快照时清理，手动快照与保护点永不自动清理。
 - **全库搜索与项目内替换**：跨章节定位，结果带路径、行列、上下文。
 - **导入导出**：Markdown / Word `.docx` / HTML / 纯文本；支持从 Word 导入并集成为工程文档。
 - **工程体检与备份**：检查缺失、冲突与引用问题，导出工程备份。
 - **拼接预览**：`Ctrl` 多选文稿，按点击顺序拼在一起预览或润色；只改其中一篇就只写回那一篇，原始 Markdown 不被拼接视图污染。
 - **本地优先**：无需账户、无需联网、没有遥测。
-- **工程工作现场**：自动把打开的标签、当前稿与光标/滚动位置、Binder 展开状态和侧栏宽度保存在工程自己的 `.orditex/workspace.json`，下次打开该工程恢复上次位置。右键任一标签或标签栏空白可「清空标签栏」；清空后仍是工程模式，显示带 `+` 的空白工作区，隐藏格式工具栏并在中央提示「双击创建文字」，不会退回欢迎页。工程模式的 `+`、双击空白编辑区、菜单新建等均与文件模式一致：先创建内存临时稿，关闭时询问是否保存；保存时不再选择位置，而是直接落盘到工程根目录的唯一 `未命名*.md`。只有侧栏底部的新建文件图标和右键「新建文件」仍立即在所选 Binder 位置落盘。
+- **工程工作现场**：自动把打开的标签、当前稿与光标/滚动位置、Binder 展开状态和侧栏宽度保存在工程自己的 `.orditex/workspace.json`，下次打开该工程恢复上次位置。右键任一标签或标签栏空白可「清空标签栏」；清空后仍是工程模式，显示带 `+` 的空白工作区，隐藏格式工具栏并在中央提示「双击创建文字」，不会退回欢迎页。工程模式的 `+`、双击空白编辑区、菜单新建等均与文件模式一致：先创建内存临时稿，关闭时询问是否保存；保存时不再选择位置，而是直接落盘到工程根目录的唯一 `未命名*.md`。只有侧栏底部的新建文件图标和右键「新建文件」仍立即在所选 Binder 位置落盘。窗口大小、位置与最大化状态也按工程记住；文件模式则全局记住一份自己的窗口几何，打开任意文件都按它恢复。两者只在首选项「关闭时 → 保存会话和窗口布局」开启时保存与恢复。
 
 ### 卡片工作流
 
@@ -141,10 +141,10 @@ git clone https://github.com/LuosuQWQ/orditex.git
 cd orditex
 cargo test --workspace
 cargo build --release -p orditex-gui -p orditex-cli
-.\scripts\package.ps1       # 生成 out\orditex-0.1.2-win64.zip（只含两个 exe）
+.\scripts\package.ps1       # 生成 out\orditex-0.2.0-win64.zip（只含两个 exe）
 ```
 
-当前构建配置为 release 小体积优化：`opt-level = "z"`、fat LTO、单 codegen unit、`panic = "abort"`、strip symbols。主程序约 7.80 MiB（含 wgpu/DirectX 12 图形栈），已内嵌词典。
+当前构建配置为 release 小体积优化：`opt-level = "z"`、fat LTO、单 codegen unit、`panic = "abort"`、strip symbols。主程序约 8.26 MiB（含 wgpu/DirectX 12 图形栈），已内嵌词典。
 
 ## 仓库结构
 
@@ -167,12 +167,13 @@ cargo build --release -p orditex-gui -p orditex-cli
 - **[界面画廊](docs/SCREENSHOTS.md)** - 实际运行的暖纸编辑器、卡片工作流与墨色主题原始截图。
 - **[用户使用指南](docs/USER_GUIDE.md)** - 安装、两种模式、卡片、收藏、视图记忆、清空数据、常见问题。
 - **[Agent / CLI 文档](docs/AGENT_GUIDE.md)** - 给 AI Agent 和自动化脚本的命令、风险分级、JSON、校验、锁定、工作流程。
+- **[CHANGELOG.md](CHANGELOG.md)** - 各正式版的变化、修复与升级提示。
 - **[docs/README.md](docs/README.md)** - 文档地图与设计记录说明。
 
 ## 当前边界
 
-- 仅支持 Windows 10/11 x64。项目处于 `0.1.2`，接口与工程格式仍可能演进。
-- 未提供代码签名；SmartScreen 可能提示。没有自动更新器。
+- 仅支持 Windows 10/11 x64。项目处于 `0.2.0`，接口与工程格式仍可能演进。
+- 未提供代码签名；SmartScreen 可能提示。没有静默自动更新：可在 Orditex 菜单手动「检查更新…」，有新版本时可更新 exe（下载校验后由助手在退出时替换）、获取完整包或到项目地址下载。
 - 工程模式是 Orditex 自己的原生格式；其他写作软件（如 Scrivener）的工程需要先转换为 Orditex 工程。
 - 文档卡可拖到另一张同文件夹文档卡调整顺序，也可拖到文件夹卡或侧栏文件夹移入该文件夹；跨工程移动仍请使用资源管理器。
 - 「清空用户数据」是强操作，只清理当前程序已知的位置，不扫描全盘孤立工程；执行前请备份。

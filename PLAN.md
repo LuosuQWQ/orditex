@@ -1,9 +1,12 @@
 # PLAN · orditex
 
-> 一句话：一个「打开就有感觉」的轻量写作编辑器（小说 / 文档）：纯文本 + 工程库 + agent 可驱动。
-> 接手入口：[docs/40-最终交接.md](docs/40-最终交接.md)；功能路线：[docs/41-功能蓝图.md](docs/41-功能蓝图.md)；唯一总账：[docs/25-总待办与分工.md](docs/25-总待办与分工.md)。
+> 一句话：本地优先的中文长文与小说写作工作台——Markdown 原稿 + 工程化管理 + 可脚本化 CLI。
 >
-> **当前（2026-12-15 round9 L2 发版门后）**：源码 HEAD `b5c7c90`（之后只有 NOTES 提交）；全量 1486 passed / 0 failed / 27 ignored（114 bins）；L2 发版门已过。最近流水：[NOTES/2026-12-15-第六轮-P3归位与P5外观-L2发版门.md](NOTES/2026-12-15-第六轮-P3归位与P5外观-L2发版门.md)。
+> **当前状态（2026-12-29）**：正式版 **v0.2.0**；全量测试 1739 passed / 0 failed / 42 ignored（144 组），不变量全过；源码已推送 GitHub 并发布 Release（zip + 独立 orditex.exe 更新资产）。
+>
+> 入口：产品与下载看 [README.md](README.md)；用户看 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)；CLI/Agent 看 [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)；版本变化看 [CHANGELOG.md](CHANGELOG.md)；设计总览看 [docs/README.md](docs/README.md)。过程流水在 [NOTES/](NOTES/README.md)，旧版清单/蓝图/交接已移入 [docs/archive/](docs/archive/README.md)，不再代表当前状态。
+
+下方里程碑与逐轮记录越靠后越新，保留为流水账。
 
 ## 里程碑
 
@@ -19,41 +22,25 @@
 | **设计语言（docs/43）** | 两态归位 + 四原色换肤 + 六条公理 + 自定义主题 | 🚧 **P0 方案 ✅、P1 四原色 ✅（默认宣纸·蓝黑，6 预设）**；**P2 墨色 kit ✅**（`ui/kit.rs` + 新四面板 + 旧四浮层全部迁移）；**P5 外观页 ✅**（`c4189f3`，`f43_appearance` 12）；**P3 归位部分完成**：✅ P3a 底栏统计正中常显可点（`756c2da`，`f43_statusbar` 11）、✅ P3b 回收站左栏 Binder 文件夹节点（`41ff389`，`f24_trash_ui` 33）、✅ P3c 卡片/大纲中栏 L2 视图 + 顶栏「正文\|卡片\|大纲」可见切换（`b5c7c90`，`f23_board` 19）；⬜ 余：F-20 历史/F-22 检查器→右侧 Inspector 分页、F-29 合集→中栏通读、稿纸态调家具收尾；**P4 无线条清扫 + 接触几何 ⬜ 待做** |
 | **交互设计（docs/44）** | 焦点只有一个主人 + Esc 栈 + 三处可达 + 动作有回音 + 可撤销优先；I1 焦点与键盘门控 / I2 两态总开关 / I3 自绘面板键盘可达 / I4 反馈防错 / I5 快捷键三入口治理 | 🚧 **I1 ✅**（`ca32d02`，`KeyOwner`/`ModalLayer` 栈、帧级暂存仅主人回放、Esc 栈、IME 守卫、关闭归还焦点；`f44_focus` 10 条）；**I2–I5 ⬜ 待做**（I2 依赖 P3 余项；I3 复用 P2 kit 但面板级 Tab/方向键/焦点环未统一；I4/I5 未做） |
 
-## 当前状态（2026-12-15，round9 L2 发版门快照）
+## 当前状态（2026-12-29，v0.2.0）
 
-- `cargo test --workspace` = **1486 通过 / 0 失败 / 27 忽略**（114 个测试二进制；`work/verify/testrun-20261215-round9.log`）。
-- `scripts/check-invariants.ps1` exit 0（`work/verify/invariants-round9.log`）。
-- release `orditex.exe` 13,688,320 B = **13.05 MB**、`orditex-cli.exe` 6,053,376 B = **5.77 MB**、`out/orditex-0.1.0-win64.zip` 8,201,052 B = **7.82 MB**；SHA256 前缀 orditex `95DC002CC907158F` / cli `B6C9CE47254EFDB4` / zip `FFF53355C45D3FD0`；冷启动 **110 ms**（debug）；打包日志 `work/verify/package-round9.log`。
-- 源码 HEAD `b5c7c90`（之后只有 NOTES 提交）；数字为发版门快照，中间轮次不逐轮改。
-- 证据：`work/verify/`（round5–9 测试/打包/不变式日志、phase1/phase2-real）；`work/results/`（i1-focus、f28-backend/gui、f30-backend/gui/cli、p2-kit/migrations/old-panels、p5-appearance、p3-statusbar/trash/views、f41-link-health 等）；`NOTES/`（第五轮、第六轮流水）；真机抽检 **`work/verify/p3-real.md` 在途待回填**（现有 `p3-real-evidence/scripts/work` 目录，报告未生成，不算通过）。
+- `cargo test --workspace` = **1739 passed / 0 failed / 42 ignored**（144 组）；`scripts/check-invariants.ps1` exit 0。
+- release：`orditex.exe` 8,660,480 B SHA-256 `ECEC8F5683A45D4CC3F0545BBF96A45168AEC5DDEA8E757100D1586B56047691`；`orditex-cli.exe` 3,097,600 B SHA-256 `EA866446DAA3502E6BE46B5EC1066A20F37B8F6AB02EA9CCF44A64C50CD4A0AD`。
+- 交付包：`out/orditex-0.2.0-win64.zip` 5,845,787 B SHA-256 `817D4C77C1B785EF115674608220BAA7035C867D2E1DAE1AE8E1E139C894BD8E`；GitHub Release `v0.2.0` 同时上传 zip 与独立 `orditex.exe` 供应用内更新。
+- 本轮已交付：按文件快照时间轴（文件夹层级、全库搜索、行内字/词级红绿差异、非空上下文、另存新文件/覆盖两种恢复、右键菜单）；手动检查更新与独立 exe 自替换；工程级与文件模式窗口几何；关于对话框改为读取真实版本/构建信息；版本号 0.1.2 → 0.2.0。
 
-## 下一步（按 docs/25 / docs/41）
+## 下一步 / 已知边界
 
-1. **收尾在途**：回填 `work/verify/p3-real.md` 真机抽检（P3a 底栏统计 / P3b 回收站 / P3c 三视图与中栏板式 / P5 外观页，顺带 F-28 GUI、F-30 GUI、F-41 后端断链展示），发现即修；**F-41 GUI Ctrl+点击**（i1-focus 在途）完成后配无头 + 真机。
-2. **P3 余项归位**：F-20 版本历史 / F-22 检查器 → 右侧 Inspector 分页「文档 / 历史」；F-29 合集 → 中栏「通读」；稿纸态调家具先切工作室态收尾；旧浮层退役并补 docs/45 入口矩阵测试。随后做 **I2 两态总开关**。
-3. **交互 / 设计余项**：I3 自绘面板键盘可达（Tab/↑↓/Home-End/Enter/Space/可见焦点环统一，复用 kit）→ I4 反馈与防错统一 → I5 快捷键地图与三入口表驱动测试（`tests/f44_entrypoints.rs`）；**P4 无线条清扫 + 接触几何**（去装饰描边、活动 tab 融纸、顶栏/工具栏/状态栏同块 chrome、列表面板去行线）。
-4. **功能**：F-21 GUI「成稿」入口；阶段 3 按 41 §6：F-40 脚注 → F-43 全库查找增强 → F-44 TSF（单列）；F-42/F-45 待拍板后再定；F-46 可选。
-5. **工程卫生**：复核并用无头用例销 `work/findings/controls.md` 的 ⬜（真机只留无头测不了的）；推进 F-50..F-54 / F-56；继续每批可验证提交。
+- 等用户真机反馈：重点看时间轴右键菜单与行内差异渲染、另存为新文件后的标签与工程树、工程/文件模式窗口大小与最大化在真实桌面、多显示器下的恢复。
+- 没有代码签名；更新为手动「检查更新…」，无静默自动更新。窗口布局只在「关闭时 → 保存会话和窗口布局」开启时恢复。
+- 更多用户可见规则与边界以 [README.md](README.md)、[docs/USER_GUIDE.md](docs/USER_GUIDE.md) 为准；工程缓存、旧轮次中间产物已在 2026-12-29 清理，能重建的不再入库。
 
-## 未决问题 / 待拍板
+## 验收规矩（简版）
 
-- 设计语言：功能性例外清单（光标 / 焦点色块 / 校样竖条 / 拼写波浪线 / 滚动条滑块）是否全接受？正文字体要不要试宋体稿纸感？
-- F-42：引用（`>`）/ 分隔线（`---`）是否作为纯 md 语法回归（12-14 曾按「不做引用块」删除）？
-- F-45：EPUB 导出（小说成书）与旧决策 H7 冲突，做不做？
-- 拆窗改成独立进程要不要做？（同进程视口天花板；已确认本轮不做）
-- I2 两态总开关键位；删除进回收站的 toast 是否带「撤销/恢复」动作；现有模态是否全量纳入焦点困层。
-- P5：强调≈警示等提醒目前不阻止保存（文案明示仍可使用），是否需要更强阻断？
-- F-41：是否要提供「一键修链接」？（当前体检只报告 `link.broken`，永不改稿）
-- 默认预设已拍板：**宣纸·蓝黑**（12-15）；全暖「原稿·赭石」保留为可选预设。
+- `cargo test --workspace` 必须全绿；不放宽断言掩盖回归；发版前跑全量 + `scripts/check-invariants.ps1` + `scripts/package.ps1`，并在 NOTES/CHANGELOG/README 记录哈希。
+- 纯逻辑进单元测试，UI 交互进 `tests/headless.rs` 或 harness 回归；真机只留无头测不了的。
+- 每轮写 `NOTES/YYYY-MM-DD-<主题>.md`、更新本文件与相关文档；每批可验证改动单独提交，不 reset/revert 别人改动。
 
-## 验收规矩（简版，全文见 docs/25 §C / docs/40 §四）
-
-- `cargo test --workspace` 必须全绿；**不改断言放宽**；偶发红先查根因；规格变化须在报告说明。
-- 分层验证：单点跑受影响包/相关 `--test`；合并批跑 L1 全量；发版门（交付/真机前）才跑 L2 全量 + `check-invariants.ps1` + `package.ps1` 并更新数字（中间轮不重打包）。
-- 纯逻辑进 `tests/`，UI 交互进 `tests/headless.rs` 或自带 Harness 的新测试文件；真机只留无头测不了的，真机报告在途不算通过。
-- 每轮：写 `NOTES/YYYY-MM-DD-<主题>.md`、更新本文件与 `docs/25`；控件项更新 `work/findings/controls.md`。已有 git 历史（基线 `0ba3738`），每批可验证改动单独提交，不 reset/revert 别人改动。
-
----
 
 ## 2026-12-25 · v0.1.1（前端：浮层层级）
 
@@ -136,3 +123,6 @@
 
 ## 2026-12-29 · 第十轮：行内字级差异与上下文去空行
 - 替换行合成一行：红底红字删除线显示删掉的片段、绿底绿字显示新增片段；上下文只显示非空行；单测+界面回归同步；1739 passed；交付 r10 包。
+
+## 2026-12-29 · v0.2.0：关于页、文件模式窗口几何、项目整理与发布
+- 关于页读取真实版本/rustc/target；版本升至 0.2.0；文件模式全局窗口几何写入 config.json（与工程各自 workspace.json 分离）；CHANGELOG 与文档归档重排；缓存与旧中间产物清理；全量 1739 通过；GitHub 推送与 Release v0.2.0。

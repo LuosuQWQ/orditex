@@ -1573,6 +1573,8 @@ pub struct OrditexApp {
     /// Per-project main-window geometry: saved with the project workspace when the preference is
     /// "save session and window layout"; restored when that project is opened again.
     pub win_geom_owner: Option<std::path::PathBuf>,
+    /// True once the current main-window geometry belongs to file mode (no active project).
+    pub win_geom_file_ready: bool,
     pub last_normal_geom: Option<[f32; 4]>,
     pub last_win_maximized: bool,
     pub pending_win_geom: Option<([f32; 4], bool)>,
@@ -1800,13 +1802,7 @@ pub struct OrditexApp {
 pub(crate) fn build_stamp() -> &'static str {
     use std::sync::OnceLock;
     static S: OnceLock<String> = OnceLock::new();
-    S.get_or_init(|| {
-        let d = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        format!("rust {}.{} · {}", 0, 0, d)
-    })
+    S.get_or_init(|| format!("{} · {}", env!("ORDITEX_BUILD_RUSTC"), env!("ORDITEX_BUILD_TARGET"))).as_str()
 }
 
 
@@ -2476,6 +2472,7 @@ impl OrditexApp {
             ime_report_frames: 0,
             hot_exit: std::env::var("ORDITEX_NO_HOT_EXIT").is_err(),
             win_geom_owner: None,
+            win_geom_file_ready: false,
             last_normal_geom: None,
             last_win_maximized: false,
             pending_win_geom: None,
@@ -2972,6 +2969,7 @@ impl OrditexApp {
             ime_report_frames: 0,
             hot_exit: false,
             win_geom_owner: None,
+            win_geom_file_ready: false,
             last_normal_geom: None,
             last_win_maximized: false,
             pending_win_geom: None,
@@ -4443,25 +4441,67 @@ pub fn default_save_name(doc: &Document) -> String {
     /// Per-project window geometry. When a project becomes the active one, restore the geometry
     /// stored in its workspace (only when the preference is "save session and window layout").
     /// While a project is active, remember its last normal (non-maximized) main-window geometry.
+    /// File-mode window geometry is global (any file / welcome window uses the same layout) and
+    /// lives in config.json. Persist it only when the preference is "save session and window layout".
+    pub fn persist_file_window_geometry(&mut self) {
+        if !self.win_geom_file_ready || self.win_geom_owner.is_some() { return; }
+        if !self.hot_exit || self.config.hot_exit != crate::config::HotExit::OnExitAndWindowClose { return; }
+        let Some(g) = self.last_normal_geom else { return };
+        let max = self.last_win_maximized;
+        if self.config.file_window_geom == Some(g) && self.config.file_window_maximized == max { return; }
+        self.config.file_window_geom = Some(g);
+        self.config.file_window_maximized = max;
+        self.persist_config();
+    }
+
+    /// Main-window layout: one geometry per project (stored in its workspace.json) and one global
+    /// geometry for file mode (stored in config.json). Restored on entering the mode/project, only
+    /// when the preference is "save session and window layout"; while active, its last normal
+    /// (non-maximized) geometry is remembered every frame.
     pub fn track_project_window(&mut self, ctx: &egui::Context) {
-        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
-            self.win_geom_owner = None;
-            self.pending_win_geom = None;
-            self.geom_apply_wait = 0;
-            return;
-        };
-        if self.win_geom_owner.as_deref() != Some(root.as_path()) {
-            self.win_geom_owner = Some(root.clone());
-            self.last_normal_geom = None;
-            self.last_win_maximized = false;
-            self.geom_apply_wait = 0;
-            if self.hot_exit && self.config.hot_exit == crate::config::HotExit::OnExitAndWindowClose {
-                if let Some(sess) = crate::session::load_workspace(&root) {
-                    if let Some(g) = sess.window_geom {
-                        self.last_normal_geom = Some(g);
-                        let max = sess.window_maximized.unwrap_or(false);
-                        self.pending_win_geom = Some((g, max));
-                        self.geom_apply_wait = 6;
+        let root = self.project.as_ref().map(|p| p.root().to_path_buf());
+        match root {
+            Some(root) => {
+                if self.win_geom_file_ready && self.win_geom_owner.is_none() {
+                    // Leaving file mode for a project: keep the file-mode layout in config first.
+                    self.persist_file_window_geometry();
+                }
+                if self.win_geom_owner.as_deref() != Some(root.as_path()) || self.win_geom_file_ready {
+                    self.win_geom_file_ready = false;
+                    self.win_geom_owner = Some(root.clone());
+                    self.last_normal_geom = None;
+                    self.last_win_maximized = false;
+                    self.geom_apply_wait = 0;
+                    self.pending_win_geom = None;
+                    if self.hot_exit && self.config.hot_exit == crate::config::HotExit::OnExitAndWindowClose {
+                        if let Some(sess) = crate::session::load_workspace(&root) {
+                            if let Some(g) = sess.window_geom {
+                                self.last_normal_geom = Some(g);
+                                let max = sess.window_maximized.unwrap_or(false);
+                                self.pending_win_geom = Some((g, max));
+                                self.geom_apply_wait = 6;
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                if !self.win_geom_file_ready || self.win_geom_owner.is_some() {
+                    // Leaving a project (or starting in file/welcome mode): switch to the global
+                    // file-mode geometry stored in config.
+                    self.win_geom_owner = None;
+                    self.win_geom_file_ready = true;
+                    self.last_normal_geom = None;
+                    self.last_win_maximized = false;
+                    self.geom_apply_wait = 0;
+                    self.pending_win_geom = None;
+                    if self.hot_exit && self.config.hot_exit == crate::config::HotExit::OnExitAndWindowClose {
+                        if let Some(g) = self.config.file_window_geom {
+                            self.last_normal_geom = Some(g);
+                            let max = self.config.file_window_maximized;
+                            self.pending_win_geom = Some((g, max));
+                            self.geom_apply_wait = 6;
+                        }
                     }
                 }
             }
@@ -8320,6 +8360,7 @@ impl OrditexApp {
             if now - self.session_saved_at > 2.0 {
                 self.session_saved_at = now;
                 self.save_session();
+                self.persist_file_window_geometry();
             }
         }
         // 错误必须可见：把 last_error 转成提示条（之前它是死字段）。
@@ -8606,6 +8647,7 @@ impl OrditexApp {
         // 只有显式一次批准令牌才放行；任何在途确认/保存/拆窗优先，重复请求一律 CancelClose 且不改已有确认。
         // 只有第一下未经批准的新退出请求才把拆窗收回主窗，之后才可统一询问脏稿。
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.persist_file_window_geometry();
             if self.project.is_some() && self.hot_exit && !self.clear_writes_disabled { self.save_session(); }
             if self.close_approved_for_quit {
                 self.close_approved_for_quit = false; // 一次性令牌交还 eframe 真正关闭；后续若仍存活必须重新获准

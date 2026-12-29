@@ -1640,5 +1640,41 @@ fn workspace_session_roundtrips_window_geometry_and_project_switch_restores_it()
     h2.app.track_project_window(&h2.ctx);
     assert!(h2.app.pending_win_geom.is_none(), "geometry is only restored when window layout saving is on");
     assert_eq!(h2.app.last_normal_geom, None);
+    // File mode has its own global geometry in config.json: any file / welcome window uses it.
+    let file_geom = [200.0_f32, 140.0, 900.0, 700.0];
+    let mut hf = H::new(1320.0, 860.0, "正文\n");
+    hf.app.config.hot_exit = orditex_gui::config::HotExit::OnExitAndWindowClose;
+    hf.app.hot_exit = true;
+    hf.app.config.file_window_geom = Some(file_geom);
+    hf.app.config.file_window_maximized = true;
+    assert!(hf.app.project.is_none(), "file mode has no active project");
+    hf.app.track_project_window(&hf.ctx);
+    assert_eq!(hf.app.last_normal_geom, Some(file_geom), "file-mode geometry comes from config for any opened file");
+    assert!(hf.app.win_geom_file_ready && hf.app.geom_apply_wait > 0, "file-mode layout restore is scheduled");
+    let moved = [64.0_f32, 48.0, 960.0, 640.0];
+    hf.app.last_normal_geom = Some(moved);
+    hf.app.last_win_maximized = false;
+    hf.app.persist_file_window_geometry();
+    assert_eq!(hf.app.config.file_window_geom, Some(moved), "file-mode geometry is written to config");
+    assert!(!hf.app.config.file_window_maximized, "maximized flag is updated too");
+    // Same preference gate as project mode: OnExit saves sessions but not window layout.
+    let mut hf2 = H::new(1320.0, 860.0, "正文\n");
+    hf2.app.config.hot_exit = orditex_gui::config::HotExit::OnExit;
+    hf2.app.hot_exit = true;
+    hf2.app.config.file_window_geom = Some(file_geom);
+    hf2.app.track_project_window(&hf2.ctx);
+    assert!(hf2.app.pending_win_geom.is_none() && hf2.app.last_normal_geom.is_none(), "file geometry is not restored when layout saving is off");
+    // Opening a project from file mode first persists the file-mode geometry.
+    let mut hf3 = H::new(1320.0, 860.0, "正文\n");
+    hf3.app.config.hot_exit = orditex_gui::config::HotExit::OnExitAndWindowClose;
+    hf3.app.hot_exit = true;
+    hf3.app.track_project_window(&hf3.ctx);
+    hf3.app.last_normal_geom = Some(moved);
+    hf3.app.last_win_maximized = false;
+    hf3.app.config.file_window_geom = None;
+    hf3.app.project = Some(Project::open(&root).unwrap());
+    hf3.app.track_project_window(&hf3.ctx);
+    assert_eq!(hf3.app.config.file_window_geom, Some(moved), "leaving file mode for a project keeps the file-mode layout in config");
+    assert_eq!(hf3.app.last_normal_geom, Some(stored), "the project still gets its own stored layout");
     let _ = std::fs::remove_dir_all(&root);
 }

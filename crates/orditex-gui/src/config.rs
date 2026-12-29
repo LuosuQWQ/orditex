@@ -251,6 +251,13 @@ pub struct Config {
     /// 上次成功新建工程所用父目录；下次打开新建对话框优先作为默认位置，缺失/失效回退 Documents。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_new_project_parent: Option<String>,
+    /// 文件模式（欢迎页/单开文档）的主窗口几何 [外框x, 外框y, 内宽, 内高]，所有文件共用一份。
+    /// 仅在「保存会话和窗口布局」开启时写入与恢复；与工程各自的 workspace.json 互不影响。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_window_geom: Option<[f32; 4]>,
+    /// 文件模式上次关闭时主窗口是否最大化。
+    #[serde(default)]
+    pub file_window_maximized: bool,
 }
 
 impl Default for Config {
@@ -290,6 +297,8 @@ impl Default for Config {
             show_recent_projects: true,
             show_recent_files: true,
             last_new_project_parent: None,
+            file_window_geom: None,
+            file_window_maximized: false,
         }
     }
 }

@@ -61,13 +61,13 @@ pub fn draw_about(ctx: &egui::Context, app: &mut OrditexApp) {
                     });
                     ui.add_space(12.0);
 
-                    ui.label(egui::RichText::new("Orditex 0.1").size(20.0).color(theme::ink()));
+                    ui.label(egui::RichText::new(format!("Orditex {}", env!("CARGO_PKG_VERSION"))).size(20.0).color(theme::ink()));
                     ui.add_space(5.0);
                     ui.label(
                         egui::RichText::new(if zh {
-                            "本地 Markdown 编辑器。"
+                            "本地优先的 Markdown 写作工作台。"
                         } else {
-                            "Local Markdown editor."
+                            "Local-first Markdown writing studio."
                         })
                         .size(12.5)
                         .color(theme::ink_dim()),
