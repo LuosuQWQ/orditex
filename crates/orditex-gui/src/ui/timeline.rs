@@ -27,6 +27,7 @@ struct State {
     /// Snapshot whose full revision modal is open (double click).
     detail: Option<String>,
     pending_restore: Option<String>,
+    pending_overwrite: Option<String>,
     pending_delete: Option<String>,
     status: Option<(String, bool)>,
     /// Search query: file name, folder, snapshot time or changed content.
@@ -145,10 +146,26 @@ fn close_x(ui: &mut egui::Ui, on: Color32, zh: bool) -> bool {
 // ============================================================ diff blocks
 
 #[derive(Clone, Debug)]
+struct DiffLine {
+    kind: crate::ui::history::DiffKind,
+    text: String,
+    old_line: usize,
+    new_line: usize,
+}
+
+#[derive(Clone, Debug)]
 struct DiffBlock {
-    /// Unchanged lines skipped before this block (meaningful for blocks after the first).
+    /// Unchanged lines between the previous changed block and this one.
     gap_before: usize,
-    rows: Vec<crate::ui::history::DiffRow>,
+    old_start: usize,
+    old_end: usize,
+    new_start: usize,
+    new_end: usize,
+    old_count: usize,
+    new_count: usize,
+    context_before: Vec<DiffLine>,
+    rows: Vec<DiffLine>,
+    context_after: Vec<DiffLine>,
 }
 #[derive(Clone, Debug, Default)]
 struct DiffSummary {
@@ -157,37 +174,73 @@ struct DiffSummary {
     removed: usize,
 }
 
-/// Turn a line diff into blocks of contiguous changed rows. Equal lines are dropped and counted
-/// as gaps, so non-contiguous changes stay separated and can be labelled "N unchanged lines".
+/// Convert a line diff into changed blocks with old/new line ranges and up to two context lines
+/// before/after each block. Equal lines are never part of `rows`; they only survive as context or
+/// as the gap count between blocks.
 fn build_blocks(old: &str, new: &str) -> DiffSummary {
     use crate::ui::history::DiffKind;
-    let mut rows = crate::ui::history::line_diff(old, new);
+    let mut raw = crate::ui::history::line_diff(old, new);
     if old.is_empty() {
         // line_diff("", text) models the empty side as one empty line; for the first snapshot it must not count as a removal.
-        rows.retain(|r| !(matches!(r.kind, DiffKind::Del | DiffKind::Add) && r.text.is_empty()));
+        raw.retain(|r| !(matches!(r.kind, DiffKind::Del | DiffKind::Add) && r.text.is_empty()));
     }
-    let mut out = DiffSummary::default();
-    let mut cur: Option<DiffBlock> = None;
-    let mut gap = 0usize;
-    for r in rows {
+    // Attach 1-based old/new line numbers to every diff row.
+    let mut rows: Vec<DiffLine> = Vec::with_capacity(raw.len());
+    let (mut old_no, mut new_no) = (1usize, 1usize);
+    for r in raw {
+        rows.push(DiffLine { kind: r.kind, text: r.text, old_line: old_no, new_line: new_no });
         match r.kind {
-            DiffKind::Same => {
-                gap += 1;
-                if let Some(b) = cur.take() { out.blocks.push(b); }
-            }
-            DiffKind::Add => {
-                out.added += 1;
-                if cur.is_none() { cur = Some(DiffBlock { gap_before: std::mem::take(&mut gap), rows: Vec::new() }); }
-                cur.as_mut().unwrap().rows.push(r);
-            }
-            DiffKind::Del => {
-                out.removed += 1;
-                if cur.is_none() { cur = Some(DiffBlock { gap_before: std::mem::take(&mut gap), rows: Vec::new() }); }
-                cur.as_mut().unwrap().rows.push(r);
-            }
+            DiffKind::Same => { old_no += 1; new_no += 1; }
+            DiffKind::Del => { old_no += 1; }
+            DiffKind::Add => { new_no += 1; }
         }
     }
-    if let Some(b) = cur.take() { out.blocks.push(b); }
+    let mut out = DiffSummary::default();
+    let mut i = 0usize;
+    let mut last_end = 0usize;
+    while i < rows.len() {
+        if matches!(rows[i].kind, DiffKind::Same) { i += 1; continue; }
+        let start = i;
+        while i < rows.len() && !matches!(rows[i].kind, DiffKind::Same) { i += 1; }
+        let end = i;
+        let context_before: Vec<DiffLine> = rows[start.saturating_sub(2).max(last_end)..start].to_vec();
+        let context_after: Vec<DiffLine> = rows[end..(end + 2).min(rows.len())].to_vec();
+        let block_rows: Vec<DiffLine> = rows[start..end].to_vec();
+        let (mut old_min, mut old_max, mut new_min, mut new_max) = (usize::MAX, 0usize, usize::MAX, 0usize);
+        let (mut old_count, mut new_count) = (0usize, 0usize);
+        for r in &block_rows {
+            // Only removed rows belong to the old range and only added rows to the new range:
+            // an added row still carries the old-side cursor, which must not widen the old range.
+            match r.kind {
+                DiffKind::Del => {
+                    old_min = old_min.min(r.old_line);
+                    old_max = old_max.max(r.old_line);
+                    old_count += 1;
+                    out.removed += 1;
+                }
+                DiffKind::Add => {
+                    new_min = new_min.min(r.new_line);
+                    new_max = new_max.max(r.new_line);
+                    new_count += 1;
+                    out.added += 1;
+                }
+                DiffKind::Same => {}
+            }
+        }
+        out.blocks.push(DiffBlock {
+            gap_before: start - last_end,
+            old_start: old_min,
+            old_end: old_max,
+            new_start: new_min,
+            new_end: new_max,
+            old_count,
+            new_count,
+            context_before,
+            rows: block_rows,
+            context_after,
+        });
+        last_end = end;
+    }
     out
 }
 
@@ -208,18 +261,41 @@ fn diff_for(store: &HistoryStore, snaps: &[VersionMeta], idx: usize, rel: &str) 
 }
 
 fn gap_label(zh: bool, gap: usize) -> String {
-    if zh { format!("⋯ 中间 {gap} 行未改动 ⋯") } else { format!("⋯ {gap} unchanged line(s) ⋯") }
+    if zh { format!("⋯ 未改动 {gap} 行 ⋯") } else { format!("⋯ {gap} unchanged line(s) ⋯") }
 }
 
-fn paint_diff_line(ui: &mut egui::Ui, row: &crate::ui::history::DiffRow, width: f32, font_size: f32) {
+fn range_label(a: usize, b: usize) -> String {
+    if a == b { format!("{a}") } else { format!("{a}–{b}") }
+}
+
+fn block_header(zh: bool, n: usize, b: &DiffBlock) -> String {
+    if zh {
+        if b.old_count == 0 {
+            format!("块 {n} · 当前第 {} 行新增", range_label(b.new_start, b.new_end))
+        } else if b.new_count == 0 {
+            format!("块 {n} · 原第 {} 行删除", range_label(b.old_start, b.old_end))
+        } else {
+            format!("块 {n} · 原第 {} 行 → 当前第 {} 行", range_label(b.old_start, b.old_end), range_label(b.new_start, b.new_end))
+        }
+    } else if b.old_count == 0 {
+        format!("Block {n} · added at current line {}", range_label(b.new_start, b.new_end))
+    } else if b.new_count == 0 {
+        format!("Block {n} · deleted from old line {}", range_label(b.old_start, b.old_end))
+    } else {
+        format!("Block {n} · old line {} → current line {}", range_label(b.old_start, b.old_end), range_label(b.new_start, b.new_end))
+    }
+}
+
+/// Render one diff row with `old new │` line-number gutter and +/-/space prefix.
+fn paint_diff_line(ui: &mut egui::Ui, row: &DiffLine, width: f32, font_size: f32) {
     use crate::ui::history::DiffKind;
     let surface = theme::surface();
-    let (prefix, fg, bg) = match row.kind {
-        DiffKind::Same => ("  ", theme::ink_dim(), Color32::TRANSPARENT),
-        DiffKind::Del => ("- ", theme::danger(), theme::mix(surface, theme::danger(), 0.11)),
-        DiffKind::Add => ("+ ", theme::syn_string(), theme::mix(surface, theme::syn_string(), 0.13)),
+    let (gutter, fg, bg) = match row.kind {
+        DiffKind::Same => (format!("  {:>4} {:>4} │ ", row.old_line, row.new_line), theme::ink_faint(), Color32::TRANSPARENT),
+        DiffKind::Del => (format!("- {:>4}      │ ", row.old_line), theme::danger(), theme::mix(surface, theme::danger(), 0.11)),
+        DiffKind::Add => (format!("+      {:>4} │ ", row.new_line), theme::syn_string(), theme::mix(surface, theme::syn_string(), 0.13)),
     };
-    let line = format!("{prefix}{}", row.text.replace('\t', "    "));
+    let line = format!("{gutter}{}", row.text.replace('\t', "    "));
     let font = FontId::proportional(font_size);
     let g = truncated_label(ui.painter(), &line, font, fg, (width - 10.0).max(60.0));
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, font_size + 7.0), egui::Sense::hover());
@@ -228,7 +304,6 @@ fn paint_diff_line(ui: &mut egui::Ui, row: &crate::ui::history::DiffRow, width: 
     }
     ui.painter().galley(egui::pos2(rect.left() + 5.0, rect.center().y - g.size().y * 0.5), g, fg);
 }
-
 // ============================================================ app actions
 
 impl OrditexApp {
@@ -238,7 +313,7 @@ impl OrditexApp {
         let zh = self.lang == crate::i18n::Lang::Zh;
         let rel = rel.replace('\\', "/");
         if !managed_text(&rel) {
-            return (ui_text(zh, "只有 Markdown / 纯文本工程文档可以建立快照。", "Only managed Markdown/plain-text documents can be snapshotted.").into(), true, None);
+            return (ui_text(zh, "仅支持 Markdown / 纯文本。", "Markdown/plain text only.").into(), true, None);
         }
         let bytes: Vec<u8> = match self.doc().path.as_deref() {
             Some(p) if rel_under(root, p).as_deref() == Some(rel.as_str()) => {
@@ -247,7 +322,7 @@ impl OrditexApp {
             }
             _ => match std::fs::read(root.join(&rel)) {
                 Ok(b) => b,
-                Err(e) => return (format!("{}: {e}", ui_text(zh, "读取文件失败，未建立快照", "Could not read file; snapshot not created")), true, None),
+                Err(e) => return (format!("{}: {e}", ui_text(zh, "读取失败", "Read failed")), true, None),
             },
         };
         let label = if zh { "手动" } else { "Manual" };
@@ -261,15 +336,12 @@ impl OrditexApp {
                     protect_manual: true,
                 };
                 let _ = history.prune(&policy);
-                let msg = if zh {
-                    format!("已为 {} 建立手动快照 #{}（{}）", rel, m.id.trim_start_matches('0'), stats_line(&m, zh))
-                } else {
-                    format!("Created manual snapshot #{} for {} ({})", m.id.trim_start_matches('0'), rel, stats_line(&m, zh))
-                };
+                let short = m.id.trim_start_matches('0').to_string();
+                let msg = if zh { format!("已建立快照 #{short}") } else { format!("Snapshot #{short} created") };
                 (msg, false, Some(m.id))
             }
-            Ok(None) => (ui_text(zh, "未建立快照（内容未变化）。", "Snapshot not created (unchanged).").into(), false, None),
-            Err(e) => (format!("{}: {e}", ui_text(zh, "建立快照失败", "Snapshot failed")), true, None),
+            Ok(None) => (ui_text(zh, "内容未变化", "Unchanged").into(), false, None),
+            Err(e) => (format!("{}: {e}", ui_text(zh, "快照失败", "Snapshot failed")), true, None),
         }
     }
 
@@ -277,15 +349,15 @@ impl OrditexApp {
     pub fn timeline_create_major(&mut self, _ctx: &egui::Context) {
         let zh = self.lang == crate::i18n::Lang::Zh;
         let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
-            self.last_error = Some(ui_text(zh, "建立快照只在工程模式可用。", "Snapshots are available in project mode only.").into());
+            self.last_error = Some(ui_text(zh, "仅工程模式可用。", "Project mode only.").into());
             return;
         };
         let Some(path) = self.doc().path.clone() else {
-            self.last_error = Some(ui_text(zh, "当前文档还没有保存路径，无法为其建立快照。", "This document has no path yet, so it cannot be snapshotted.").into());
+            self.last_error = Some(ui_text(zh, "当前文档尚未保存。", "Save this document first.").into());
             return;
         };
         let Some(rel) = rel_under(&root, &path) else {
-            self.last_error = Some(ui_text(zh, "当前文档不在这个工程里，无法建立工程快照。", "The current document is outside this project.").into());
+            self.last_error = Some(ui_text(zh, "当前文档不在工程内。", "This document is outside the project.").into());
             return;
         };
         let (msg, _err, _id) = self.timeline_create_file_snapshot(&root, &rel);
@@ -307,15 +379,15 @@ impl OrditexApp {
         }
         if let Some(title) = blocker {
             return (if zh {
-                format!("没有恢复：{} 有未保存的修改或预览。请先保存（Ctrl+S）或关闭该标签，再恢复此文件。", title)
+                format!("「{title}」有未保存修改，请先保存或关闭。")
             } else {
-                format!("Not restored: save or close the unsaved/preview tab first: {title}")
+                format!("Unsaved changes in {title}; save or close it first.")
             }, true);
         }
         // 2) atomic write of this one file + pre-restore safety snapshot of its current bytes
         let rep = match store.restore_file(rel, id) {
             Ok(r) => r,
-            Err(e) => return (format!("{}: {e}", ui_text(zh, "恢复失败，磁盘未被改动", "Restore failed; nothing was changed")), true),
+            Err(e) => return (format!("{}: {e}", ui_text(zh, "恢复失败", "Restore failed")), true),
         };
         // 3) reload clean open tabs that show this file
         let mut skipped: Vec<String> = Vec::new();
@@ -331,20 +403,38 @@ impl OrditexApp {
         }
         crate::sidebar::actions::rescan_project(self);
         self.refresh_toc();
-        let skipped_note = if skipped.is_empty() { String::new() } else if zh {
-            format!(" 以下标签未能自动重载，请手动关闭后重开：{}。", skipped.join("、"))
-        } else {
-            format!(" Reload these tabs manually: {}.", skipped.join(", "))
-        };
         let safety = rep.safety_version.unwrap_or_default();
-        (if zh {
-            format!("已将 {} 恢复到快照 #{}；恢复前状态保存为保护快照 #{}。{}", rel, id.trim_start_matches('0'), safety.trim_start_matches('0'), skipped_note)
+        let safety_short = safety.trim_start_matches('0').to_string();
+        let msg = if zh {
+            let mut m = format!("已覆盖 {rel}");
+            if !safety.is_empty() { m.push_str(&format!(" · 保护点 #{safety_short}")); }
+            if !skipped.is_empty() { m.push_str(&format!(" · 未重载：{}", skipped.join("、"))); }
+            m
         } else {
-            format!("Restored {} to snapshot #{}; current state saved as protective snapshot #{}.{}", rel, id.trim_start_matches('0'), safety.trim_start_matches('0'), skipped_note)
-        }, false)
+            let mut m = format!("Overwrote {rel}");
+            if !safety.is_empty() { m.push_str(&format!(" · safety #{safety_short}")); }
+            if !skipped.is_empty() { m.push_str(&format!(" · not reloaded: {}", skipped.join(", "))); }
+            m
+        };
+        (msg, false)
+    }
+
+    /// 把快照 `id` 的内容另存为原文件旁的新文件并打开，原文件保持不变。
+    pub fn timeline_restore_file_as_new(&mut self, root: &std::path::Path, store: &HistoryStore, rel: &str, id: &str) -> (String, bool, Option<String>) {
+        let zh = self.lang == crate::i18n::Lang::Zh;
+        let tag = if zh { "快照" } else { "snapshot" };
+        match store.restore_file_as_new(rel, id, tag) {
+            Ok((new_rel, abs)) => {
+                crate::sidebar::actions::rescan_project(self);
+                self.refresh_toc();
+                self.open_file_at(abs);
+                let msg = if zh { format!("已新建 {new_rel}") } else { format!("Created {new_rel}") };
+                (msg, false, Some(new_rel))
+            }
+            Err(e) => (format!("{}: {e}", ui_text(zh, "新建失败", "Could not create file")), true, None),
+        }
     }
 }
-
 fn all_project_docs(store: &HistoryStore, active_rel: Option<&str>) -> Vec<String> {
     let mut docs = store.managed_docs().unwrap_or_default();
     if let Ok(entries) = store.list() {
@@ -384,13 +474,36 @@ fn confirm_dialog(ctx: &egui::Context, zh: bool, key: &'static str, title: &str,
     decision
 }
 
+/// Choose how to restore: 0 = save as a new file, 1 = overwrite the existing file, 2 = cancel.
+fn restore_choice_dialog(ctx: &egui::Context, zh: bool, short: &str, file: &str) -> Option<u8> {
+    let mut decision: Option<u8> = None;
+    egui::Area::new(egui::Id::new("orditex_timeline_restore_choice"))
+        .order(egui::Order::Debug)
+        .movable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::none().fill(theme::surface()).rounding(egui::Rounding::same(theme::RADIUS_CARD)).shadow(theme::floating_shadow()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
+                ui.set_width(430.0);
+                ui.label(RichText::new(format!("{} #{short}", ui_text(zh, "恢复到快照", "Restore snapshot"))).size(14.0).strong().color(theme::ink()));
+                ui.add_space(4.0);
+                ui.label(RichText::new(file).size(12.0).color(theme::ink_dim()));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if kit_btn(ui, "restore_as_new", ui_text(zh, "另存为新文件", "Save as new file"), ButtonKind::Primary, true) { decision = Some(0); }
+                    if kit_btn(ui, "restore_overwrite", ui_text(zh, "覆盖原文件…", "Overwrite original…"), ButtonKind::Secondary, true) { decision = Some(1); }
+                    if kit_btn(ui, "restore_cancel", ui_text(zh, "取消", "Cancel"), ButtonKind::Ghost, true) { decision = Some(2); }
+                });
+            });
+        });
+    decision
+}
 fn detail_modal(ctx: &egui::Context, zh: bool, file: &str, snap: &VersionMeta, snaps: &[VersionMeta], store: &HistoryStore) -> bool {
     let mut close = false;
     let idx = snaps.iter().position(|e| e.id == snap.id).unwrap_or(0);
     let summary = diff_for(store, snaps, idx, file);
     let screen = ctx.screen_rect();
-    let w = (screen.width() - 64.0).clamp(300.0, 760.0);
-    let list_h = (screen.height() - 220.0).clamp(140.0, 480.0);
+    let w = (screen.width() - 64.0).clamp(320.0, 840.0);
+    let list_h = (screen.height() - 240.0).clamp(140.0, 520.0);
     let (added, removed) = match &summary { Ok(s) => (s.added, s.removed), Err(_) => (0, 0) };
     egui::Area::new(egui::Id::new("orditex_timeline_detail"))
         .order(egui::Order::Debug)
@@ -400,32 +513,37 @@ fn detail_modal(ctx: &egui::Context, zh: bool, file: &str, snap: &VersionMeta, s
             egui::Frame::none().fill(theme::surface()).rounding(egui::Rounding::same(theme::RADIUS_CARD)).shadow(theme::floating_shadow()).inner_margin(egui::Margin::same(16.0)).show(ui, |ui| {
                 ui.set_width(w);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} · {}", ui_text(zh, "修订内容", "Revision details"), version_title(snap, zh))).size(14.0).strong().color(theme::ink()));
+                    ui.label(RichText::new(format!("修订 · {} · #{}", version_title(snap, zh), snap.id.trim_start_matches('0'))).size(14.0).strong().color(theme::ink()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if close_x(ui, theme::surface(), zh) { close = true; }
                     });
                 });
-                ui.add_space(4.0);
-                let prev = if idx > 0 { format!("#{}", snaps[idx - 1].id.trim_start_matches('0')) } else { ui_text(zh, "（首个快照）", "(first snapshot)").to_string() };
-                ui.label(RichText::new(format!("{}  ·  {}  ·  {}  →  {}", file, format_time(snap.ts_ms), prev, format!("#{}", snap.id.trim_start_matches('0')))).size(11.5).color(theme::ink_dim()));
-                ui.add_space(8.0);
+                ui.add_space(2.0);
+                let prev = if idx > 0 { format!("#{}", snaps[idx - 1].id.trim_start_matches('0')) } else { ui_text(zh, "首个快照", "first snapshot").to_string() };
+                ui.label(RichText::new(format!("{file} · {} · 对比 {prev}", format_time(snap.ts_ms))).size(11.5).color(theme::ink_dim()));
+                ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(4.0);
-                let inner_w = (w - 8.0).max(200.0);
+                let inner_w = (w - 8.0).max(220.0);
                 egui::ScrollArea::vertical().id_salt(("tl_detail_scroll", snap.id.clone())).max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_width(inner_w);
                     match &summary {
                         Ok(s) => {
                             if s.blocks.is_empty() {
-                                ui.label(RichText::new(ui_text(zh, "与上一快照内容相同，没有改动行。", "Identical to the previous snapshot; no changed lines.")).size(12.0).color(theme::ink_dim()));
+                                ui.label(RichText::new(ui_text(zh, "与上一快照相同。", "Identical to the previous snapshot.")).size(12.0).color(theme::ink_dim()));
                             } else {
                                 for (bi, b) in s.blocks.iter().enumerate() {
-                                    if bi > 0 {
-                                        ui.add_space(4.0);
-                                        ui.label(RichText::new(gap_label(zh, b.gap_before)).size(11.0).color(theme::ink_faint()));
-                                        ui.add_space(4.0);
+                                    let next_gap = s.blocks.get(bi + 1).map(|n| n.gap_before).unwrap_or(usize::MAX);
+                                    let show_cb = bi == 0 || b.gap_before > 2;
+                                    let show_ca = next_gap > 2;
+                                    if bi > 0 && b.gap_before > 0 {
+                                        ui.label(RichText::new(gap_label(zh, b.gap_before)).size(10.5).color(theme::ink_faint()));
                                     }
+                                    if show_cb { for c in &b.context_before { paint_diff_line(ui, c, inner_w, 12.5); } }
+                                    ui.label(RichText::new(block_header(zh, bi + 1, b)).size(11.0).strong().color(theme::ink_dim()));
                                     for r in &b.rows { paint_diff_line(ui, r, inner_w, 12.5); }
+                                    if show_ca { for c in &b.context_after { paint_diff_line(ui, c, inner_w, 12.5); } }
+                                    ui.add_space(6.0);
                                 }
                             }
                         }
@@ -434,7 +552,7 @@ fn detail_modal(ctx: &egui::Context, zh: bool, file: &str, snap: &VersionMeta, s
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("+{added} 行  -{removed} 行")).size(11.5).color(theme::ink_dim()));
+                    ui.label(RichText::new(format!("+{added} -{removed} 行")).size(11.5).color(theme::ink_dim()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if kit_btn(ui, "detail_close_btn", ui_text(zh, "关闭", "Close"), ButtonKind::Secondary, true) { close = true; }
                     });
@@ -443,9 +561,6 @@ fn detail_modal(ctx: &egui::Context, zh: bool, file: &str, snap: &VersionMeta, s
         });
     close
 }
-
-// ============================================================ draw
-
 #[derive(Clone, Debug)]
 struct TreeRow {
     label: String,
@@ -454,8 +569,6 @@ struct TreeRow {
     is_dir: bool,
 }
 
-/// Flatten project documents into an always-expanded folder hierarchy (directories first, then files,
-/// each alphabetically). Depth drives visual indentation in the left column.
 fn build_doc_tree(docs: &[String]) -> Vec<TreeRow> {
     use std::collections::BTreeMap;
     enum Node { Dir(BTreeMap<String, Node>), File(String) }
@@ -569,31 +682,36 @@ fn inline_diff_ui(ui: &mut egui::Ui, store: &HistoryStore, snaps: &[VersionMeta]
         match summary {
             Ok(s) => {
                 if s.blocks.is_empty() {
-                    ui.label(RichText::new(ui_text(zh, "与上一快照内容相同，没有改动。", "Identical to the previous snapshot.")).size(11.5).color(theme::ink_faint()));
+                    ui.label(RichText::new(ui_text(zh, "与上一快照相同。", "Identical to the previous snapshot.")).size(11.5).color(theme::ink_faint()));
                 } else {
                     let mut budget = 6usize;
                     let mut truncated = false;
-                    for (bi, b) in s.blocks.iter().enumerate() {
+                    'blocks: for (bi, b) in s.blocks.iter().enumerate() {
                         if budget == 0 { truncated = true; break; }
-                        if bi > 0 {
+                        if bi > 0 && b.gap_before > 0 {
                             ui.label(RichText::new(gap_label(zh, b.gap_before)).size(10.5).color(theme::ink_faint()));
+                            budget = budget.saturating_sub(1);
+                            if budget == 0 { truncated = true; break; }
+                        }
+                        // One line of context before each block, then the block location header.
+                        if let Some(c) = b.context_before.last() {
+                            paint_diff_line(ui, c, dw, 11.5);
                             budget -= 1;
                             if budget == 0 { truncated = true; break; }
                         }
+                        ui.label(RichText::new(block_header(zh, bi + 1, b)).size(10.5).strong().color(theme::ink_dim()));
+                        budget = budget.saturating_sub(1);
+                        if budget == 0 { truncated = true; break; }
                         for r in &b.rows {
-                            if budget == 0 { truncated = true; break; }
+                            if budget == 0 { truncated = true; break 'blocks; }
                             paint_diff_line(ui, r, dw, 12.0);
                             budget -= 1;
                         }
                     }
                     if truncated {
-                        ui.label(RichText::new(if zh {
-                            format!("… 共 +{} / -{} 行改动，双击查看全部", s.added, s.removed)
-                        } else {
-                            format!("… +{} / -{} changed lines, double-click for all", s.added, s.removed)
-                        }).size(11.0).color(theme::ink_dim()));
+                        ui.label(RichText::new(ui_text(zh, "… 双击查看全部", "… double-click for all")).size(10.5).color(theme::ink_dim()));
                     } else {
-                        ui.label(RichText::new(format!("+{} / -{} 行", s.added, s.removed)).size(10.5).color(theme::ink_faint()));
+                        ui.label(RichText::new(format!("+{} -{} 行", s.added, s.removed)).size(10.5).color(theme::ink_faint()));
                     }
                 }
             }
@@ -616,10 +734,11 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
     let mut st = state(ctx);
     let mut open = true;
 
-    // Esc priority: detail modal > confirm dialogs > timeline window. Never while IME composing.
+    // Esc priority: detail modal > dialogs > search > window. Never while IME composing.
     let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.ime_preedit.is_empty();
     if esc {
         if st.detail.is_some() { st.detail = None; }
+        else if st.pending_overwrite.is_some() { st.pending_overwrite = None; }
         else if st.pending_restore.is_some() { st.pending_restore = None; }
         else if st.pending_delete.is_some() { st.pending_delete = None; }
         else if !st.query.is_empty() { st.query.clear(); st.search_cache = None; }
@@ -652,7 +771,8 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
 
     if open {
         egui::Area::new(egui::Id::new("orditex_timeline_window"))
-            .order(egui::Order::Debug)
+            // Foreground (not Debug): egui context menus render at Foreground, so a Debug window would sit above them and swallow clicks.
+            .order(egui::Order::Foreground)
             .movable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -660,39 +780,38 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                     ui.set_width(inner_w);
                     ui.set_min_height(inner_h);
                     ui.set_max_height(inner_h);
-                    // Header
+                    // Header: title only, usage on the right.
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(ui_text(zh, "快照时间轴", "Snapshot timeline")).size(14.5).strong().color(theme::ink()));
-                        ui.label(RichText::new(ui_text(zh, "按文件保存的快照", "Per-file snapshots")).size(11.5).color(theme::ink_dim()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if close_x(ui, surface, zh) { act = Some("close"); }
                             if let Ok(u) = store.usage() {
-                                ui.label(RichText::new(format!("{} 个快照 · {} 个内容块 · {}", u.versions, u.chunks, format_bytes(u.total_bytes))).size(11.5).color(theme::ink_dim()));
+                                ui.label(RichText::new(format!("{} 个快照 · {} 个存储块 · {}", u.versions, u.chunks, format_bytes(u.total_bytes))).size(11.5).color(theme::ink_dim()));
                             }
                         });
                     });
                     ui.add_space(6.0);
-                    // Toolbar: operations apply to selected file / selected snapshot only.
+                    // Toolbar: operations apply to the selected file / selected snapshot only.
                     ui.horizontal(|ui| {
-                        let fl = file_opt.clone().unwrap_or_else(|| ui_text(zh, "未选择文件", "No file selected").into());
-                        ui.label(RichText::new(format!("{}  {}", ui_text(zh, "当前文件", "File"), fl)).strong().size(12.5).color(theme::ink()));
+                        let fl = file_opt.clone().unwrap_or_else(|| ui_text(zh, "未选择", "None").into());
+                        ui.label(RichText::new(fl).strong().size(12.5).color(theme::ink()));
                         ui.add_space(10.0);
                         if kit_btn(ui, "new_file_snapshot", ui_text(zh, "建立快照", "New snapshot"), ButtonKind::Primary, file_opt.is_some()) { act = Some("create"); }
-                        if kit_btn(ui, "restore_file", ui_text(zh, "恢复此文件…", "Restore file…"), ButtonKind::Secondary, file_opt.is_some() && st.selected.is_some()) { act = Some("restore"); }
-                        if kit_btn(ui, "delete_snapshot", ui_text(zh, "删除快照…", "Delete snapshot…"), ButtonKind::Ghost, st.selected.is_some()) { act = Some("delete"); }
+                        if kit_btn(ui, "restore_file", ui_text(zh, "恢复…", "Restore…"), ButtonKind::Secondary, file_opt.is_some() && st.selected.is_some()) { act = Some("restore"); }
+                        if kit_btn(ui, "delete_snapshot", ui_text(zh, "删除…", "Delete…"), ButtonKind::Ghost, st.selected.is_some()) { act = Some("delete"); }
                     });
                     ui.add_space(6.0);
-                    // Search box: matches file name/folder, snapshot time or changed content across all files.
-                    ui.horizontal(|ui| {
+                    // Search box: file name/folder, snapshot time or changed content across all files.
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::left_to_right(Align::Center), |ui| {
                         ui.label(RichText::new(ui_text(zh, "搜索", "Search")).size(12.0).color(theme::ink_dim()));
                         egui::Frame::none().fill(theme::surface_2()).rounding(egui::Rounding::same(theme::RADIUS_SMALL)).inner_margin(egui::Margin::symmetric(8.0, 3.0)).show(ui, |ui| {
-                            let _te_resp = ui.add(egui::TextEdit::singleline(&mut st.query)
+                            ui.add(egui::TextEdit::singleline(&mut st.query)
                                 .id(egui::Id::new("orditex_timeline_search_input"))
                                 .frame(false)
                                 .margin(egui::Margin::symmetric(1.0, 4.0))
                                 .font(FontId::proportional(12.5))
                                 .text_color(theme::ink())
-                                .hint_text(RichText::new(ui_text(zh, "搜索文件名、文件夹、快照时间或修改内容…", "Search file, folder, snapshot time or changed content…")).color(theme::ink_faint()))
+                                .hint_text(RichText::new(ui_text(zh, "搜索文件、时间、内容", "Search files, time, content")).color(theme::ink_faint()))
                                 .desired_width((inner_w - 156.0).max(120.0)));
                         });
                         if kit_btn(ui, "clear_search", ui_text(zh, "清除", "Clear"), ButtonKind::Ghost, !st.query.is_empty()) {
@@ -725,10 +844,12 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                         // LEFT: project documents in always-expanded folder hierarchy
                         ui.allocate_ui_with_layout(Vec2::new(220.0, col_h), Layout::top_down(Align::LEFT), |ui| {
                             ui.set_min_width(220.0);
+                            let left_bg = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(220.0, col_h));
+                            let left_bg_resp = ui.interact(left_bg, egui::Id::new("tl_left_bg"), egui::Sense::click());
                             let left_title = if q_trim.is_empty() {
-                                ui_text(zh, "工程文档", "Project documents").to_string()
+                                ui_text(zh, "工程文档", "Documents").to_string()
                             } else {
-                                format!("{} · {}", ui_text(zh, "工程文档", "Project documents"), left_docs.len())
+                                format!("{} · {}", ui_text(zh, "工程文档", "Documents"), left_docs.len())
                             };
                             ui.label(RichText::new(left_title).size(12.0).color(theme::ink_dim()));
                             ui.add_space(4.0);
@@ -736,7 +857,7 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                                 ui.set_width(220.0);
                                 if tree.is_empty() {
                                     ui.add_space(8.0);
-                                    ui.label(RichText::new(if q_trim.is_empty() { ui_text(zh, "工程里还没有文本文档。", "No text documents in this project yet.") } else { ui_text(zh, "没有匹配的文件。", "No matching files.") }).size(12.0).color(theme::ink_faint()));
+                                    ui.label(RichText::new(if q_trim.is_empty() { ui_text(zh, "暂无文档。", "No documents.") } else { ui_text(zh, "无匹配文件。", "No files match.") }).size(12.0).color(theme::ink_faint()));
                                 }
                                 for row in &tree {
                                     let x = 8.0 + row.depth as f32 * 14.0;
@@ -778,24 +899,53 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                                             }
                                             if !st.query.is_empty() { st.query.clear(); st.search_cache = None; }
                                         }
+                                        let latest = store.file_snapshots(&rel).ok().and_then(|v| v.last().map(|e| e.id.clone()));
+                                        resp.context_menu(|ui| {
+                                            st.file = Some(rel.clone());
+                                            st.selected = latest.clone();
+                                            if ui.button(ui_text(zh, "建立快照", "New snapshot")).clicked() { act = Some("create"); ui.close_menu(); }
+                                            if ui.add_enabled(latest.is_some(), egui::Button::new(ui_text(zh, "恢复最新快照…", "Restore latest…"))).clicked() {
+                                                st.pending_restore = latest.clone();
+                                                ui.close_menu();
+                                            }
+                                            if !st.query.is_empty() {
+                                                ui.separator();
+                                                if ui.button(ui_text(zh, "清除搜索", "Clear search")).clicked() { st.query.clear(); st.search_cache = None; ui.close_menu(); }
+                                            }
+                                        });
                                     }
+                                }
+                            });
+                            left_bg_resp.context_menu(|ui| {
+                                if ui.add_enabled(st.file.is_some(), egui::Button::new(ui_text(zh, "建立快照", "New snapshot"))).clicked() { act = Some("create"); ui.close_menu(); }
+                                let latest = st.file.as_ref().and_then(|f| store.file_snapshots(f).ok()).and_then(|v| v.last().map(|e| e.id.clone()));
+                                if ui.add_enabled(latest.is_some(), egui::Button::new(ui_text(zh, "恢复最新快照…", "Restore latest…"))).clicked() {
+                                    st.selected = latest.clone();
+                                    st.pending_restore = latest.clone();
+                                    ui.close_menu();
+                                }
+                                if !st.query.is_empty() {
+                                    ui.separator();
+                                    if ui.button(ui_text(zh, "清除搜索", "Clear search")).clicked() { st.query.clear(); st.search_cache = None; ui.close_menu(); }
                                 }
                             });
                         });
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(8.0);
-                        // RIGHT: either global search results, or snapshots of selected file
+                        // RIGHT: either global search results, or snapshots of the selected file
                         let right_w = (ui.available_width() - 2.0).max(160.0);
                         ui.allocate_ui_with_layout(Vec2::new(right_w, col_h), Layout::top_down(Align::LEFT), |ui| {
                             ui.set_min_width(right_w);
+                            let right_bg = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(right_w, col_h));
+                            let right_bg_resp = ui.interact(right_bg, egui::Id::new(("tl_right_bg", q_trim.is_empty())), egui::Sense::click());
                             let row_w = (right_w - 14.0).max(140.0);
                             if !q_trim.is_empty() {
-                                ui.label(RichText::new(format!("{}（{}）· {}", ui_text(zh, "搜索结果", "Search results"), hits.len(), ui_text(zh, "单击展开，双击查看完整修订", "click to expand, double-click for details"))).size(12.0).color(theme::ink_dim()));
+                                ui.label(RichText::new(format!("{} · {}", ui_text(zh, "搜索结果", "Results"), hits.len())).size(12.0).color(theme::ink_dim()));
                                 ui.add_space(4.0);
                                 if hits.is_empty() {
                                     ui.add_space(20.0);
-                                    ui.label(RichText::new(ui_text(zh, "没有匹配的快照。可以搜文件名、文件夹、快照时间，或修改内容里的文字。", "No matching snapshots. Search a file name, folder, snapshot time, or text in changed content.")).size(12.0).color(theme::ink_faint()));
+                                    ui.label(RichText::new(ui_text(zh, "无匹配快照。", "No matching snapshots.")).size(12.0).color(theme::ink_faint()));
                                 } else {
                                     egui::ScrollArea::vertical().id_salt(("tl_search_results_v1", q_trim.clone())).auto_shrink([false, false]).max_height((col_h - 24.0).max(60.0)).show(ui, |ui| {
                                         ui.set_width(row_w);
@@ -846,20 +996,29 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                                                     ui.add_space(4.0);
                                                 }
                                             }
+                                            let rel = h.rel.clone();
+                                            resp.context_menu(|ui| {
+                                                st.file = Some(rel.clone());
+                                                st.selected = Some(id.clone());
+                                                if ui.button(ui_text(zh, "恢复为新文件", "Restore as new file")).clicked() { act = Some("restore_new"); ui.close_menu(); }
+                                                if ui.button(ui_text(zh, "覆盖原文件…", "Overwrite original…")).clicked() { st.pending_overwrite = Some(id.clone()); ui.close_menu(); }
+                                                ui.separator();
+                                                if ui.button(ui_text(zh, "删除快照…", "Delete snapshot…")).clicked() { st.pending_delete = Some(id.clone()); ui.close_menu(); }
+                                            });
                                         }
                                     });
                                 }
                             } else {
-                                ui.label(RichText::new(ui_text(zh, "快照（最新在上）· 单击展开改动，双击查看完整修订", "Snapshots (newest first) · click to expand changes, double-click for details")).size(12.0).color(theme::ink_dim()));
+                                ui.label(RichText::new(ui_text(zh, "快照", "Snapshots")).size(12.0).color(theme::ink_dim()));
                                 ui.add_space(4.0);
                                 let Some(file) = file_opt.clone() else {
                                     ui.add_space(20.0);
-                                    ui.label(RichText::new(ui_text(zh, "从左侧选择一篇文档。", "Select a document on the left.")).size(12.0).color(theme::ink_faint()));
+                                    ui.label(RichText::new(ui_text(zh, "选择左侧文档。", "Select a document on the left.")).size(12.0).color(theme::ink_faint()));
                                     return;
                                 };
                                 if snaps.is_empty() {
                                     ui.add_space(20.0);
-                                    ui.label(RichText::new(ui_text(zh, "这个文件还没有快照。保存时会自动记录，也可以点上方「建立快照」手动固定一条。", "No snapshots for this file yet. Saving records one automatically, or click New snapshot above.")).size(12.0).color(theme::ink_faint()));
+                                    ui.label(RichText::new(ui_text(zh, "暂无快照，保存时自动记录。", "No snapshots yet; saving records one.")).size(12.0).color(theme::ink_faint()));
                                     return;
                                 }
                                 egui::ScrollArea::vertical().id_salt(("tl_snaps_v3", file.clone())).auto_shrink([false, false]).max_height((col_h - 24.0).max(60.0)).show(ui, |ui| {
@@ -902,16 +1061,36 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                                             inline_diff_ui(ui, &store, &snaps, i, &file, zh, row_w);
                                             ui.add_space(4.0);
                                         }
+                                        resp.context_menu(|ui| {
+                                            st.selected = Some(id.clone());
+                                            if ui.button(ui_text(zh, "恢复为新文件", "Restore as new file")).clicked() { act = Some("restore_new"); ui.close_menu(); }
+                                            if ui.button(ui_text(zh, "覆盖原文件…", "Overwrite original…")).clicked() { st.pending_overwrite = Some(id.clone()); ui.close_menu(); }
+                                            ui.separator();
+                                            if ui.button(ui_text(zh, "删除快照…", "Delete snapshot…")).clicked() { st.pending_delete = Some(id.clone()); ui.close_menu(); }
+                                        });
                                     }
                                 });
                             }
+                            right_bg_resp.context_menu(|ui| {
+                                if ui.add_enabled(st.file.is_some(), egui::Button::new(ui_text(zh, "建立快照", "New snapshot"))).clicked() { act = Some("create"); ui.close_menu(); }
+                                let latest = snaps.last().map(|e| e.id.clone());
+                                if ui.add_enabled(latest.is_some(), egui::Button::new(ui_text(zh, "恢复最新快照…", "Restore latest…"))).clicked() {
+                                    st.selected = latest.clone();
+                                    st.pending_restore = latest.clone();
+                                    ui.close_menu();
+                                }
+                                if !st.query.is_empty() {
+                                    ui.separator();
+                                    if ui.button(ui_text(zh, "清除搜索", "Clear search")).clicked() { st.query.clear(); st.search_cache = None; ui.close_menu(); }
+                                }
+                            });
                         });
                     });
                     ui.add_space(6.0);
                     if let Some((msg, is_err)) = &st.status {
                         ui.label(RichText::new(msg).size(11.5).color(if *is_err { theme::danger() } else { theme::ink_dim() }));
                     } else {
-                        ui.label(RichText::new(ui_text(zh, "左侧按文件夹层级展示文档；搜索可匹配文件名、文件夹、快照时间或修改内容。恢复或删除前会二次确认。", "Left side shows the folder hierarchy. Search matches file, folder, snapshot time or changed content. Restore/delete ask for confirmation.")).size(11.0).color(theme::ink_faint()));
+                        ui.label(RichText::new(ui_text(zh, "右键可建立、恢复或删除快照", "Right-click to create, restore or delete")).size(11.0).color(theme::ink_faint()));
                     }
                 });
             });
@@ -928,33 +1107,62 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
             }
         }
         Some("restore") => { if let Some(id) = st.selected.clone() { st.pending_restore = Some(id); } }
+        Some("restore_new") => {
+            if let (Some(id), Some(rel)) = (st.selected.clone(), st.file.clone()) {
+                let (msg, err, new_rel) = app.timeline_restore_file_as_new(&root, &store, &rel, &id);
+                st.status = Some((msg, err));
+                if let Some(nr) = new_rel {
+                    st.file = Some(nr);
+                    st.selected = None; st.expanded = None; st.detail = None; st.search_cache = None;
+                }
+            }
+        }
         Some("delete") => { if let Some(id) = st.selected.clone() { st.pending_delete = Some(id); } }
         _ => {}
     }
 
+    // Restore step 1: choose between saving as a new file or overwriting the original.
     if let (Some(id), Some(rel)) = (st.pending_restore.clone(), st.file.clone()) {
-        let body = if zh {
-            format!("将用快照 #{} 的正文覆盖磁盘上的 {}。\n\n只改这一篇文件，其他文件和工程结构不受影响。若磁盘上的当前内容与快照不同，会先为当前内容保存一个「恢复前保护点」快照。已经打开的干净标签会重新载入；这篇文件有未保存修改的打开标签会阻止恢复。", id.trim_start_matches('0'), rel)
-        } else {
-            format!("Replace {} on disk with snapshot #{}. Only this file changes; other files and project structure are untouched. If the current content differs, a protective pre-restore snapshot is saved first. Clean open tabs reload; an open tab with unsaved edits blocks the restore.", rel, id.trim_start_matches('0'))
-        };
-        match confirm_dialog(ctx, zh, "restore", ui_text(zh, "确认恢复此文件", "Confirm file restore"), &body, ui_text(zh, "确认恢复", "Restore")) {
-            Some(true) => {
+        let short = id.trim_start_matches('0').to_string();
+        match restore_choice_dialog(ctx, zh, &short, &rel) {
+            Some(0) => {
                 st.pending_restore = None;
+                let (msg, err, new_rel) = app.timeline_restore_file_as_new(&root, &store, &rel, &id);
+                st.status = Some((msg, err));
+                if let Some(nr) = new_rel {
+                    st.file = Some(nr);
+                    st.selected = None; st.expanded = None; st.detail = None; st.search_cache = None;
+                }
+            }
+            Some(1) => {
+                st.pending_restore = None;
+                st.pending_overwrite = Some(id.clone());
+            }
+            Some(_) => { st.pending_restore = None; }
+            None => {}
+        }
+    }
+    // Restore step 2: overwriting the original file needs explicit confirmation.
+    if let (Some(id), Some(rel)) = (st.pending_overwrite.clone(), st.file.clone()) {
+        let body = if zh {
+            format!("{rel}\n当前内容会先存为保护快照。")
+        } else {
+            format!("{rel}\nThe current content is kept as a safety snapshot first.")
+        };
+        match confirm_dialog(ctx, zh, "overwrite", ui_text(zh, "覆盖原文件？", "Overwrite the original?"), &body, ui_text(zh, "覆盖", "Overwrite")) {
+            Some(true) => {
+                st.pending_overwrite = None;
                 let (msg, err) = app.timeline_restore_file_confirmed(&root, &store, &rel, &id);
                 st.status = Some((msg, err));
             }
-            Some(false) => { st.pending_restore = None; }
+            Some(false) => { st.pending_overwrite = None; }
             None => {}
         }
     }
     if let Some(id) = st.pending_delete.clone() {
-        let body = if zh {
-            format!("删除快照 #{}？\n\n未被其他快照引用的内容块会一并回收；此操作不可撤销。", id.trim_start_matches('0'))
-        } else {
-            format!("Delete snapshot #{}? Content chunks not referenced by any other snapshot are collected. This cannot be undone.", id.trim_start_matches('0'))
-        };
-        match confirm_dialog(ctx, zh, "delete", ui_text(zh, "确认删除快照", "Confirm snapshot delete"), &body, ui_text(zh, "删除", "Delete")) {
+        let short = id.trim_start_matches('0').to_string();
+        let title = if zh { format!("删除快照 #{short}？") } else { format!("Delete snapshot #{short}?") };
+        match confirm_dialog(ctx, zh, "delete", &title, ui_text(zh, "不可撤销。", "This cannot be undone."), ui_text(zh, "删除", "Delete")) {
             Some(true) => {
                 st.pending_delete = None;
                 match store.delete_version(&id) {
@@ -963,9 +1171,9 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
                         if st.expanded.as_deref() == Some(id.as_str()) { st.expanded = None; }
                         if st.detail.as_deref() == Some(id.as_str()) { st.detail = None; }
                         st.search_cache = None;
-                        st.status = Some((ui_text(zh, "已删除快照并回收无引用内容块。", "Snapshot deleted; unreachable chunks collected.").into(), false));
+                        st.status = Some((ui_text(zh, "已删除快照", "Snapshot deleted").into(), false));
                     }
-                    Ok(false) => { st.status = Some((ui_text(zh, "快照已不存在。", "Snapshot no longer exists.").into(), true)); }
+                    Ok(false) => { st.status = Some((ui_text(zh, "快照已不存在", "Snapshot no longer exists").into(), true)); }
                     Err(e) => { st.status = Some((format!("{}: {e}", ui_text(zh, "删除失败", "Delete failed")), true)); }
                 }
             }
@@ -985,11 +1193,10 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp) {
     }
 
     if !app.timeline_open {
-        st.expanded = None; st.detail = None; st.pending_restore = None; st.pending_delete = None;
+        st.expanded = None; st.detail = None; st.pending_restore = None; st.pending_overwrite = None; st.pending_delete = None;
     }
     set_state(ctx, st);
-}
-#[cfg(test)]
+}#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

@@ -1570,6 +1570,13 @@ pub struct OrditexApp {
     pub spell_stamp: (usize, u64),
     /// 会话恢复开关（hot exit，由 config 派生）
     pub hot_exit: bool,
+    /// Per-project main-window geometry: saved with the project workspace when the preference is
+    /// "save session and window layout"; restored when that project is opened again.
+    pub win_geom_owner: Option<std::path::PathBuf>,
+    pub last_normal_geom: Option<[f32; 4]>,
+    pub last_win_maximized: bool,
+    pub pending_win_geom: Option<([f32; 4], bool)>,
+    pub geom_apply_wait: u8,
     /// GUI-M01：一次经用户明确批准的退出令牌。仅保存/不保存/保存队列完成等获准路径可置真；
     /// 每个原生 close_requested 在仍有未保存稿且无令牌时都必须 CancelClose。
     pub close_approved_for_quit: bool,
@@ -2468,6 +2475,11 @@ impl OrditexApp {
             ime_allowed_sent: false,
             ime_report_frames: 0,
             hot_exit: std::env::var("ORDITEX_NO_HOT_EXIT").is_err(),
+            win_geom_owner: None,
+            last_normal_geom: None,
+            last_win_maximized: false,
+            pending_win_geom: None,
+            geom_apply_wait: 0,
             close_approved_for_quit: false,
             clear_confirm_open: false,
             clear_error: None,
@@ -2959,6 +2971,11 @@ impl OrditexApp {
             ime_allowed_sent: false,
             ime_report_frames: 0,
             hot_exit: false,
+            win_geom_owner: None,
+            last_normal_geom: None,
+            last_win_maximized: false,
+            pending_win_geom: None,
+            geom_apply_wait: 0,
             close_approved_for_quit: false,
             clear_confirm_open: false,
             clear_error: None,
@@ -3386,6 +3403,7 @@ pub fn default_save_name(doc: &Document) -> String {
         }
         self.stitch_reset_soft();
         let leaving_project = self.project.is_some();
+        if leaving_project { self.save_session(); }
         self.project = None;
         if leaving_project { self.apply_view_prefs_for_current_mode(); }
         // 文件模式默认收起侧栏（标签栏最左的 › 按钮、Ctrl+B 或菜单仍可展开）。
@@ -3980,6 +3998,8 @@ pub fn default_save_name(doc: &Document) -> String {
             self.last_error = Some(if zh { format!("无法切换工程：还有未保存的旧稿/草稿（{}）。请先保存或关闭它们；当前工程、标签与磁盘均未改动。", dirty_foreign.join("、")) } else { format!("Cannot switch projects while these old drafts have unsaved changes: {}. Save or close them first; nothing was changed.", dirty_foreign.join(", ")) });
             return false;
         }
+        // Persist the outgoing project (tabs + its window geometry) before switching away.
+        self.save_session();
         // 事务前置全部通过：关闭不属于新工程根的干净旧标签/预览；只保留新根内的有效已开本。
         self.docs.retain(|d| d.stitch.is_none() && d.path.as_deref().map(|p| Self::rel_in_project(new_root, p).is_some()).unwrap_or(false));
         // attach/视觉偏好应用期间必须始终有活动 Document；空工程随后由 ensure_blank_editing_doc 换成工程内真实空白稿。
@@ -4420,6 +4440,59 @@ pub fn default_save_name(doc: &Document) -> String {
         self.doc().path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()))
     }
 
+    /// Per-project window geometry. When a project becomes the active one, restore the geometry
+    /// stored in its workspace (only when the preference is "save session and window layout").
+    /// While a project is active, remember its last normal (non-maximized) main-window geometry.
+    pub fn track_project_window(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
+            self.win_geom_owner = None;
+            self.pending_win_geom = None;
+            self.geom_apply_wait = 0;
+            return;
+        };
+        if self.win_geom_owner.as_deref() != Some(root.as_path()) {
+            self.win_geom_owner = Some(root.clone());
+            self.last_normal_geom = None;
+            self.last_win_maximized = false;
+            self.geom_apply_wait = 0;
+            if self.hot_exit && self.config.hot_exit == crate::config::HotExit::OnExitAndWindowClose {
+                if let Some(sess) = crate::session::load_workspace(&root) {
+                    if let Some(g) = sess.window_geom {
+                        self.last_normal_geom = Some(g);
+                        let max = sess.window_maximized.unwrap_or(false);
+                        self.pending_win_geom = Some((g, max));
+                        self.geom_apply_wait = 6;
+                    }
+                }
+            }
+        }
+        if let Some((g, max)) = self.pending_win_geom.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(g[2].max(420.0), g[3].max(300.0))));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(g[0], g[1])));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(max));
+            if max { self.maximized = true; self.maximize_cmd_grace = 4; }
+        }
+        if self.geom_apply_wait > 0 {
+            self.geom_apply_wait -= 1;
+            // Still record whether the restored window is maximized, but don't capture the
+            // pre-restore geometry while the resize command is still in flight.
+            if let Some(m) = ctx.input(|i| i.viewport().maximized) { self.last_win_maximized = m; }
+            return;
+        }
+        let (inner, outer, vp_max) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.outer_rect, v.maximized)
+        });
+        let max = vp_max.unwrap_or(self.maximized);
+        self.last_win_maximized = max;
+        if !max {
+            if let (Some(inner), Some(outer)) = (inner, outer) {
+                if inner.width().is_finite() && inner.height().is_finite() && inner.width() >= 420.0 && inner.height() >= 300.0 && inner.width() <= 20000.0 && inner.height() <= 20000.0 {
+                    self.last_normal_geom = Some([outer.min.x, outer.min.y, inner.width(), inner.height()]);
+                }
+            }
+        }
+    }
     /// 把当前状态写成会话文件
     pub fn save_session(&mut self) {
         if self.clear_writes_disabled { return; }
@@ -4472,6 +4545,18 @@ pub fn default_save_name(doc: &Document) -> String {
         let active_plain = self.docs.iter().take(self.active + 1).filter(|d| d.stitch.is_none()).count().saturating_sub(1).min(tabs.len().saturating_sub(1));
         let mut sidebar_expanded: Vec<String> = self.sidebar.expanded.iter().cloned().collect();
         sidebar_expanded.sort();
+        // Window geometry is per project and only saved when the preference asks for layout.
+        let geom_ok = self.config.hot_exit == crate::config::HotExit::OnExitAndWindowClose
+            && self.win_geom_owner.as_deref() == Some(root.as_path());
+        let (window_geom, window_maximized) = if self.project.is_some() {
+            if geom_ok {
+                (self.last_normal_geom, Some(self.last_win_maximized))
+            } else {
+                // Preserve whatever this project already stored.
+                let old = crate::session::load_workspace(&root);
+                (old.as_ref().and_then(|s| s.window_geom), old.as_ref().and_then(|s| s.window_maximized))
+            }
+        } else { (None, None) };
         let sess = crate::session::Session {
             tabs,
             active: active_plain,
@@ -4481,6 +4566,8 @@ pub fn default_save_name(doc: &Document) -> String {
             sidebar_open: Some(self.sidebar_open),
             sidebar_width: Some(self.sidebar_w),
             sidebar_scroll: Some(self.sidebar.scroll),
+            window_geom,
+            window_maximized,
         };
         let _ = crate::session::save(&root, std::process::id(), &sess, self.hot_exit);
         if self.project.is_some() {
@@ -7448,6 +7535,7 @@ impl eframe::App for OrditexApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // IME 是每窗口独立的：主窗 UI 期间显式绑定主窗 HWND；拆窗各自在绘制闭包内绑定。
+        self.track_project_window(ctx);
         let root_hwnd = self.main_hwnd_now();
         {
             let _ime_scope = crate::ime::enter_target(root_hwnd);

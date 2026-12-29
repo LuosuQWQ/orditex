@@ -128,3 +128,8 @@
 - 存储：file_snapshots/create_file_snapshot/restore_file/managed_docs；按文件内容寻址快照，自动去重，手动拍当前内存稿，新快照不再设 major；恢复只写该文件并先留保护快照。保存钩子改用按文件自动快照。
 - 界面重写：ModalLayer::Timeline、固定居中不可拖弹窗、双栏、左栏文件夹层级全部展开；单击内联改动块（截断 …、不连续标注未改动行数）、双击完整详情；全局搜索文件名/文件夹/时间/修改内容并缓存。入口移到工程菜单，命令面板登记；移除自动大版本间隔设置。
 - 全量 1732 passed / 0 failed / 42 ignored，invariants 全过；包 out/orditex-20261229-r8-win64.zip 5,832,954 B SHA-256 92BC071467F00372FC3AE13AB576726E6539C4697038C22B7D1A41B27C8A1E05；orditex.exe SHA-256 1582617EF86B47F488AAAB16AE723913A1DA1305CD5C9194F0E397257BCEBA05。
+
+## 2026-12-29 · 第九轮：时间轴反馈修复与工程窗口几何
+- 时间轴：改动块带旧/新行号、块范围与上下文；恢复支持另存为新文件/覆盖原文件；快照行、文档行、空白区右键菜单；文案按 docs/42 收敛；首选项改名快照容量上限/保留时间/保留数量。
+- 工程级主窗口几何随 workspace.json 保存，在「保存会话和窗口布局」下打开工程时恢复；文件模式不保存不恢复。
+- 验证：1736 passed / 0 failed / 42 ignored，invariants 全过；out/orditex-20261229-r9-win64.zip 5,843,416 B SHA-256 4EC9A36B05F4BC7F981157DCED7FCC24AEA21C7002A1977CC988D1EFDCE9890D。

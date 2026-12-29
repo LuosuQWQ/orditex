@@ -1045,8 +1045,8 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, ch
     ui.add_space(18.0);
 
     // ---- 设置卡：快照时间轴（仅工程模式）——页面上唯一需要成块的保存/恢复项 ----
-    let help_zh = "仅工程模式。每个文件各自保存快照：保存时若内容有变化自动记录一条，手动「建立快照」可随时固定当前内容（包含未保存修改）。清理只回收超出规则的自动快照，手动快照与恢复保护点始终保留。入口：工程 → 快照时间轴。";
-    let help_en = "Projects only. Snapshots are per file: each save records one automatically when content changed; New snapshot pins the current content manually (including unsaved edits). Pruning only removes automatic snapshots outside the rules; manual snapshots and restore safety points are kept. Open via Project → Snapshot timeline.";
+    let help_zh = "仅工程模式。保存时内容有变化自动记录快照，手动「建立快照」包含未保存修改。自动快照超过保留时间、且已有保留数量的更新自动快照时清理；手动快照与保护点不自动清理。入口：工程 → 快照时间轴。";
+    let help_en = "Projects only. Saving records a snapshot when content changed; New snapshot includes unsaved edits. Automatic snapshots older than the retention time are pruned once enough newer ones remain (retention count). Manual snapshots and safety points are never pruned. Open via Project → Snapshot timeline.";
     let (reset_timeline, _) = prefs_block(ui, zh, "save-timeline", if zh { "快照时间轴 · 仅工程" } else { "Snapshot timeline · projects" }, Some(("prefs_timeline_help", help_zh, help_en)), |ui| {
         let mut enabled = app.config.timeline_enabled;
         if ui.checkbox(&mut enabled, if zh { "保存时自动记录该文件快照" } else { "Record this file's snapshot on save" }).changed() {
@@ -1057,7 +1057,7 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, ch
             ui.add_space(6.0);
             let mut mb = app.config.timeline_max_mb;
             ui.horizontal(|ui| {
-                let label = if zh { "容量上限" } else { "Size budget" };
+                let label = if zh { "快照容量上限" } else { "Snapshot size limit" };
                 ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
                 let mut vf = mb as f32;
                 if prefs_kit_slider(ui, "timeline_max_mb", &mut vf, 32.0..=2048.0, 32.0, 70.0, label) {
@@ -1072,7 +1072,7 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, ch
             });
             let mut days = app.config.timeline_keep_days;
             ui.horizontal(|ui| {
-                let label = if zh { "自动版本保留" } else { "Keep automatic" };
+                let label = if zh { "快照保留时间" } else { "Snapshot retention time" };
                 ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
                 let mut vf = days as f32;
                 if prefs_kit_slider(ui, "timeline_keep_days", &mut vf, 1.0..=365.0, 1.0, 64.0, label) {
@@ -1087,7 +1087,7 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, ch
             });
             let mut recent = app.config.timeline_keep_recent;
             ui.horizontal(|ui| {
-                let label = if zh { "最近自动版本" } else { "Recent automatic" };
+                let label = if zh { "快照保留数量" } else { "Snapshot retention count" };
                 ui.label(egui::RichText::new(label).size(12.5).color(theme::ink()));
                 let mut vf = recent as f32;
                 if prefs_kit_slider(ui, "timeline_keep_recent", &mut vf, 4.0..=200.0, 1.0, 74.0, label) {
@@ -1104,7 +1104,7 @@ fn prefs_page_save_recover(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, ch
             if let Some(root) = app.project.as_ref().map(|p| p.root().to_path_buf()) {
                 let store = orditex_store::timeline::HistoryStore::new(&root);
                 if let Ok(u) = store.usage() {
-                    ui.label(egui::RichText::new(format!("{:.1} MB · {} {} · {} {}", u.total_bytes as f64 / 1_048_576.0, if zh { "个内容块" } else { "blocks" }, u.chunks, if zh { "个版本" } else { "versions" }, u.versions)).size(11.5).color(theme::ink_dim()));
+                    ui.label(egui::RichText::new(format!("{:.1} MB · {} {} · {} {}", u.total_bytes as f64 / 1_048_576.0, if zh { "个存储块" } else { "blocks" }, u.chunks, if zh { "个版本" } else { "versions" }, u.versions)).size(11.5).color(theme::ink_dim()));
                 }
                 if ui.button(if zh { "立即清理" } else { "Prune now" }).clicked() {
                     let policy = orditex_store::TimelinePolicy { max_bytes: u64::from(app.config.timeline_max_mb) * 1024 * 1024, keep_days: app.config.timeline_keep_days as u64, keep_recent: app.config.timeline_keep_recent as usize, protect_manual: true };

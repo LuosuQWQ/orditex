@@ -59,6 +59,13 @@ pub struct Session {
     pub sidebar_width: Option<f32>,
     #[serde(default)]
     pub sidebar_scroll: Option<f32>,
+    /// Main-window geometry saved with the project workspace: [outer_x, outer_y, inner_w, inner_h]
+    /// in egui points. Only written when the preference is save session and window layout.
+    #[serde(default)]
+    pub window_geom: Option<[f32; 4]>,
+    /// Whether the main window was maximized when the project was last closed.
+    #[serde(default)]
+    pub window_maximized: Option<bool>,
 }
 
 /// 会话文件目录：有工程就放工程里，没有就放文件旁边的 `.orditex/session`

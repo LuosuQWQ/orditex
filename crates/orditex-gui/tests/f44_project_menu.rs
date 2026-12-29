@@ -529,7 +529,7 @@ fn every_project_menu_item_clicks_and_reaches_its_real_action() {
             }
             MenuAction::CreateSnapshot => {
                 let feedback: String = h.app.toasts.iter().map(|t| t.text.clone()).chain(h.app.last_error.clone()).collect::<Vec<_>>().join(" | ");
-                assert!(feedback.contains("快照") || feedback.to_lowercase().contains("snapshot"), "为当前文件建立快照应给出结果反馈: {feedback:?}");
+                assert!(!feedback.is_empty() && (feedback.contains("快照") || feedback.contains("尚未保存") || feedback.to_lowercase().contains("save")), "为当前文件建立快照应给出结果反馈: {feedback:?}");
                 h.app.last_error = None;
             }
             MenuAction::ShowTrash => panic!("UX-M03：已撤除的回收站不能作为可点击工程菜单项重新出现"),

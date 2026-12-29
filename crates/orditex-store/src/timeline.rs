@@ -600,6 +600,37 @@ impl HistoryStore {
             safety_version: safety,
         })
     }
+    /// Restore snapshot `id` of `rel` as a NEW file beside the original (original file untouched).
+    /// `tag` is the localized word used in the generated name, e.g. `快照` / `snapshot`.
+    /// Returns `(new_relative_path, absolute_path)`.
+    pub fn restore_file_as_new(&self, rel: &str, id: &str, tag: &str) -> Result<(String, PathBuf)> {
+        let rel = normalize_rel(rel);
+        let data = self
+            .read_doc(id, &rel)?
+            .ok_or_else(|| err(format!("timeline: version {id} does not contain {rel}")))?;
+        let p = join_rel(&self.root, &rel)?;
+        let parent = p.parent().unwrap_or(&self.root).to_path_buf();
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("snapshot").to_string();
+        let ext = p.extension().and_then(|s| s.to_str()).map(|s| s.to_string());
+        let short = id.trim_start_matches('0');
+        let short = if short.is_empty() { id } else { short };
+        for n in 1..=9999u32 {
+            let suffix = if n == 1 { format!("({tag} {short})") } else { format!("({tag} {short} {n})") };
+            let name = match &ext {
+                Some(e) => format!("{stem} {suffix}.{e}"),
+                None => format!("{stem} {suffix}"),
+            };
+            let cand = parent.join(&name);
+            if cand.exists() { continue; }
+            write_atomic(&cand, &data)?;
+            let new_rel = cand
+                .strip_prefix(&self.root)
+                .map(|q| q.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+            return Ok((new_rel, cand));
+        }
+        Err(err("timeline: could not find a free snapshot filename"))
+    }
     /// Capture the whole project from disk as a pinned, named manual major snapshot.
     pub fn create_major(&self, label: Option<String>) -> Result<VersionMeta> {
         let docs = self.scan_docs()?;
