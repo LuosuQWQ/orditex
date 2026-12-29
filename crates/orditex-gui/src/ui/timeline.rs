@@ -203,8 +203,9 @@ fn build_blocks(old: &str, new: &str) -> DiffSummary {
         let start = i;
         while i < rows.len() && !matches!(rows[i].kind, DiffKind::Same) { i += 1; }
         let end = i;
-        let context_before: Vec<DiffLine> = rows[start.saturating_sub(2).max(last_end)..start].to_vec();
-        let context_after: Vec<DiffLine> = rows[end..(end + 2).min(rows.len())].to_vec();
+        // Context only shows lines that actually have content: blank or whitespace-only lines are skipped.
+        let context_before: Vec<DiffLine> = rows[last_end..start].iter().rev().filter(|r| matches!(r.kind, DiffKind::Same) && !r.text.trim().is_empty()).take(2).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+        let context_after: Vec<DiffLine> = rows[end..].iter().take_while(|r| matches!(r.kind, DiffKind::Same)).filter(|r| !r.text.trim().is_empty()).take(2).cloned().collect();
         let block_rows: Vec<DiffLine> = rows[start..end].to_vec();
         let (mut old_min, mut old_max, mut new_min, mut new_max) = (usize::MAX, 0usize, usize::MAX, 0usize);
         let (mut old_count, mut new_count) = (0usize, 0usize);
@@ -497,6 +498,191 @@ fn restore_choice_dialog(ctx: &egui::Context, zh: bool, short: &str, file: &str)
         });
     decision
 }
+/// One piece of an inline (intra-line) diff. `Same` is shared text, `Del` was removed from the
+/// old line, `Add` was inserted in the new line.
+#[derive(Clone, Debug)]
+struct ChangeSeg {
+    kind: crate::ui::history::DiffKind,
+    text: String,
+}
+
+/// One visual line in a change block. A replaced line pairs old and new into a single row
+/// (`kind = Same`, both line numbers present, segments carry the inline diff); pure deletions
+/// and pure insertions keep their `Del` / `Add` kind.
+#[derive(Clone, Debug)]
+struct ChangeLine {
+    kind: crate::ui::history::DiffKind,
+    old_line: Option<usize>,
+    new_line: Option<usize>,
+    segments: Vec<ChangeSeg>,
+}
+
+/// Split a line into diff tokens: runs of ASCII word characters stay together, runs of spaces
+/// stay together, every other character (CJK, punctuation) is its own token.
+fn tokenize_line(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            let mut w = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_alphanumeric() || d == '_' { w.push(d); chars.next(); } else { break; }
+            }
+            out.push(w);
+        } else if c == ' ' || c == '\t' {
+            let mut w = String::new();
+            while let Some(&d) = chars.peek() {
+                if d == ' ' || d == '\t' { w.push(d); chars.next(); } else { break; }
+            }
+            out.push(w);
+        } else {
+            out.push(c.to_string());
+            chars.next();
+        }
+    }
+    out
+}
+
+fn push_seg(out: &mut Vec<ChangeSeg>, kind: crate::ui::history::DiffKind, text: &str) {
+    if text.is_empty() { return; }
+    if let Some(last) = out.last_mut() {
+        if last.kind == kind { last.text.push_str(text); return; }
+    }
+    out.push(ChangeSeg { kind, text: text.to_string() });
+}
+
+/// Character/word-level diff between one old line and its paired new line. Adjacent tokens of
+/// the same kind are merged, so removed text becomes one red strike-through run and inserted
+/// text one green run.
+fn inline_segments(old: &str, new: &str) -> Vec<ChangeSeg> {
+    use crate::ui::history::DiffKind;
+    let a = tokenize_line(old);
+    let b = tokenize_line(new);
+    let (n, m) = (a.len(), b.len());
+    let mut out: Vec<ChangeSeg> = Vec::new();
+    if n == 0 || m == 0 {
+        for t in &a { push_seg(&mut out, DiffKind::Del, t); }
+        for t in &b { push_seg(&mut out, DiffKind::Add, t); }
+        return out;
+    }
+    if n.saturating_mul(m) > 250_000 {
+        // Very long lines: common prefix/suffix only, replace the middle as a whole.
+        let mut pre = 0usize;
+        while pre < n && pre < m && a[pre] == b[pre] { pre += 1; }
+        let mut suf = 0usize;
+        while suf < n - pre && suf < m - pre && a[n - 1 - suf] == b[m - 1 - suf] { suf += 1; }
+        for t in &a[..pre] { push_seg(&mut out, DiffKind::Same, t); }
+        for t in &a[pre..n - suf] { push_seg(&mut out, DiffKind::Del, t); }
+        for t in &b[pre..m - suf] { push_seg(&mut out, DiffKind::Add, t); }
+        for t in &a[n - suf..] { push_seg(&mut out, DiffKind::Same, t); }
+        return out;
+    }
+    // dp[i][j] = LCS length of a[i..] and b[j..].
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] { dp[i + 1][j + 1] + 1 } else { dp[i + 1][j].max(dp[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            push_seg(&mut out, DiffKind::Same, &a[i]);
+            i += 1; j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            push_seg(&mut out, DiffKind::Del, &a[i]);
+            i += 1;
+        } else {
+            push_seg(&mut out, DiffKind::Add, &b[j]);
+            j += 1;
+        }
+    }
+    while i < n { push_seg(&mut out, DiffKind::Del, &a[i]); i += 1; }
+    while j < m { push_seg(&mut out, DiffKind::Add, &b[j]); j += 1; }
+    out
+}
+
+/// Turn a block's raw delete/add rows into display lines: consecutive delete/add rows are paired
+/// positionally and rendered as one inline-diff line; leftovers stay pure deletions/insertions.
+fn build_change_lines(b: &DiffBlock) -> Vec<ChangeLine> {
+    use crate::ui::history::DiffKind;
+    let rows = &b.rows;
+    let mut out: Vec<ChangeLine> = Vec::new();
+    let mut i = 0usize;
+    let mut emit = |out: &mut Vec<ChangeLine>, dels: &[DiffLine], adds: &[DiffLine]| {
+        let n = dels.len().max(adds.len());
+        for k in 0..n {
+            match (dels.get(k), adds.get(k)) {
+                (Some(d), Some(a)) => out.push(ChangeLine {
+                    kind: DiffKind::Same,
+                    old_line: Some(d.old_line),
+                    new_line: Some(a.new_line),
+                    segments: inline_segments(&d.text, &a.text),
+                }),
+                (Some(d), None) => out.push(ChangeLine { kind: DiffKind::Del, old_line: Some(d.old_line), new_line: None, segments: vec![ChangeSeg { kind: DiffKind::Del, text: d.text.clone() }] }),
+                (None, Some(a)) => out.push(ChangeLine { kind: DiffKind::Add, old_line: None, new_line: Some(a.new_line), segments: vec![ChangeSeg { kind: DiffKind::Add, text: a.text.clone() }] }),
+                (None, None) => {}
+            }
+        }
+    };
+    while i < rows.len() {
+        if rows[i].kind == DiffKind::Del {
+            let ds = i;
+            while i < rows.len() && rows[i].kind == DiffKind::Del { i += 1; }
+            let de = i;
+            let as_ = i;
+            while i < rows.len() && rows[i].kind == DiffKind::Add { i += 1; }
+            emit(&mut out, &rows[ds..de], &rows[as_..i]);
+        } else if rows[i].kind == DiffKind::Add {
+            let as_ = i;
+            while i < rows.len() && rows[i].kind == DiffKind::Add { i += 1; }
+            let ae = i;
+            let ds = i;
+            while i < rows.len() && rows[i].kind == DiffKind::Del { i += 1; }
+            emit(&mut out, &rows[ds..i], &rows[as_..ae]);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Paint one change line. Replaced lines are a single row: shared text plain, removed runs in red
+/// with strike-through on a light red background, inserted runs in green on a light green background.
+fn paint_change_line(ui: &mut egui::Ui, line: &ChangeLine, width: f32, font_size: f32) {
+    use crate::ui::history::DiffKind;
+    let surface = theme::surface();
+    let (gutter, gutter_fg, row_bg) = match line.kind {
+        DiffKind::Same => (format!("~ {:>4} {:>4} │ ", line.old_line.unwrap_or(0), line.new_line.unwrap_or(0)), theme::ink_dim(), Color32::TRANSPARENT),
+        DiffKind::Del => (format!("- {:>4}      │ ", line.old_line.unwrap_or(0)), theme::danger(), theme::mix(surface, theme::danger(), 0.10)),
+        DiffKind::Add => (format!("+      {:>4} │ ", line.new_line.unwrap_or(0)), theme::syn_string(), theme::mix(surface, theme::syn_string(), 0.12)),
+    };
+    let font = FontId::proportional(font_size);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap = egui::text::TextWrapping::truncate_at_width((width - 10.0).max(60.0));
+    job.append(&gutter, 0.0, egui::TextFormat { font_id: font.clone(), color: gutter_fg, ..Default::default() });
+    for seg in &line.segments {
+        if seg.text.is_empty() { continue; }
+        let (fg, bg, strike) = match seg.kind {
+            DiffKind::Same => (theme::ink(), Color32::TRANSPARENT, egui::Stroke::NONE),
+            DiffKind::Del => {
+                let c = theme::danger();
+                (c, theme::mix(surface, c, 0.20), egui::Stroke::new(1.2_f32, c))
+            }
+            DiffKind::Add => {
+                let c = theme::syn_string();
+                (c, theme::mix(surface, c, 0.20), egui::Stroke::NONE)
+            }
+        };
+        job.append(&seg.text, 0.0, egui::text::TextFormat { font_id: font.clone(), color: fg, background: bg, strikethrough: strike, ..Default::default() });
+    }
+    let g = ui.painter().layout_job(job);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, font_size + 7.0), egui::Sense::hover());
+    if row_bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, egui::Rounding::same(2.0), row_bg);
+    }
+    ui.painter().galley(egui::pos2(rect.left() + 5.0, rect.center().y - g.size().y * 0.5), g, gutter_fg);
+}
 fn detail_modal(ctx: &egui::Context, zh: bool, file: &str, snap: &VersionMeta, snaps: &[VersionMeta], store: &HistoryStore) -> bool {
     let mut close = false;
     let idx = snaps.iter().position(|e| e.id == snap.id).unwrap_or(0);
@@ -541,7 +727,7 @@ fn detail_modal(ctx: &egui::Context, zh: bool, file: &str, snap: &VersionMeta, s
                                     }
                                     if show_cb { for c in &b.context_before { paint_diff_line(ui, c, inner_w, 12.5); } }
                                     ui.label(RichText::new(block_header(zh, bi + 1, b)).size(11.0).strong().color(theme::ink_dim()));
-                                    for r in &b.rows { paint_diff_line(ui, r, inner_w, 12.5); }
+                                    for cl in &build_change_lines(b) { paint_change_line(ui, cl, inner_w, 12.5); }
                                     if show_ca { for c in &b.context_after { paint_diff_line(ui, c, inner_w, 12.5); } }
                                     ui.add_space(6.0);
                                 }
@@ -702,9 +888,9 @@ fn inline_diff_ui(ui: &mut egui::Ui, store: &HistoryStore, snaps: &[VersionMeta]
                         ui.label(RichText::new(block_header(zh, bi + 1, b)).size(10.5).strong().color(theme::ink_dim()));
                         budget = budget.saturating_sub(1);
                         if budget == 0 { truncated = true; break; }
-                        for r in &b.rows {
+                        for cl in &build_change_lines(b) {
                             if budget == 0 { truncated = true; break 'blocks; }
-                            paint_diff_line(ui, r, dw, 12.0);
+                            paint_change_line(ui, cl, dw, 12.0);
                             budget -= 1;
                         }
                     }
@@ -1221,5 +1407,53 @@ mod tests {
         assert_eq!(s.blocks.len(), 1);
         assert_eq!(s.added, 2);
         assert_eq!(s.removed, 0);
+    }
+    #[test]
+    fn inline_segments_mark_removed_and_added_text_within_one_line() {
+        use crate::ui::history::DiffKind;
+        let old = "她缓缓撑起身来，拍了拍身上的尘土，低123面，半天不吭声。";
+        let new = "她缓缓撑起身来，拍了拍身上的尘土，低头盯着地面，半天不吭声。";
+        let segs = inline_segments(old, new);
+        let removed: String = segs.iter().filter(|s| s.kind == DiffKind::Del).map(|s| s.text.clone()).collect();
+        let added: String = segs.iter().filter(|s| s.kind == DiffKind::Add).map(|s| s.text.clone()).collect();
+        assert_eq!(removed, "123", "removed characters are isolated as delete runs");
+        assert!(added.contains("头") && added.contains("地"), "inserted characters are isolated as add runs: {added}");
+        assert_eq!(segs.iter().filter(|s| s.kind != DiffKind::Del).map(|s| s.text.clone()).collect::<String>(), new, "same + inserted segments read as the new line");
+        let rebuilt_old: String = segs.iter().filter(|s| s.kind != DiffKind::Add).map(|s| s.text.clone()).collect();
+        assert_eq!(rebuilt_old, old, "same + removed segments reconstruct the old line");
+        let english_old = "The quick brown fox jumps over the lazy dog";
+        let english_new = "The quick red fox jumped over a lazy dog";
+        let es = inline_segments(english_old, english_new);
+        assert_eq!(es.iter().filter(|s| s.kind != DiffKind::Add).map(|s| s.text.clone()).collect::<String>(), english_old);
+        assert_eq!(es.iter().filter(|s| s.kind != DiffKind::Del).map(|s| s.text.clone()).collect::<String>(), english_new);
+        assert!(es.iter().any(|s| s.kind == DiffKind::Del) && es.iter().any(|s| s.kind == DiffKind::Add));
+    }
+    #[test]
+    fn change_lines_pair_replacements_and_keep_leftover_deletions() {
+        use crate::ui::history::DiffKind;
+        let old = "a\nold1\nold2\nz\n";
+        let new = "a\nnew1\nz\n";
+        let s = build_blocks(old, new);
+        let lines = build_change_lines(&s.blocks[0]);
+        assert_eq!(lines.len(), 2, "old1/new1 become one row; old2 is a pure deletion");
+        assert_eq!(lines[0].kind, DiffKind::Same);
+        assert_eq!((lines[0].old_line, lines[0].new_line), (Some(2), Some(2)));
+        assert_eq!(lines[0].segments.iter().filter(|s| s.kind != DiffKind::Del).map(|s| s.text.clone()).collect::<String>(), "new1");
+        assert_eq!(lines[0].segments.iter().filter(|s| s.kind == DiffKind::Del).map(|s| s.text.clone()).collect::<String>(), "old1", "removed text stays in the same row as a delete run");
+        assert_eq!(lines[1].kind, DiffKind::Del);
+        assert_eq!(lines[1].old_line, Some(3));
+        assert_eq!(lines[1].segments.iter().map(|s| s.text.clone()).collect::<String>(), "old2");
+    }
+    #[test]
+    fn context_lines_skip_blank_whitespace_only_lines() {
+        let old = "keep-a\n\n   \n\nold\n\n\t\n\nkeep-b\n";
+        let new = "keep-a\n\n   \n\nnew\n\n\t\n\nkeep-b\n";
+        let s = build_blocks(old, new);
+        let b = &s.blocks[0];
+        let before: Vec<&str> = b.context_before.iter().map(|c| c.text.as_str()).collect();
+        let after: Vec<&str> = b.context_after.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(before, vec!["keep-a"], "only non-empty lines are shown as context before");
+        assert_eq!(after, vec!["keep-b"], "only non-empty lines are shown as context after");
+        assert!(b.context_before.iter().all(|c| !c.text.trim().is_empty()) && b.context_after.iter().all(|c| !c.text.trim().is_empty()));
     }
 }

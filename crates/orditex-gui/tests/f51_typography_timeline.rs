@@ -627,7 +627,7 @@ fn timeline_single_click_expands_truncated_blocks_and_double_click_opens_full_de
     let out = h.settle(3);
     let txt = all_text(&out);
     assert!(txt.contains("块 1 · 原第 1–") && txt.contains("→ 当前第 1–"), "inline diff names the block and its old/current line range:\n{txt}");
-    assert!(txt.contains("│ one") && txt.contains("│ ONE") && txt.contains("│ two") && txt.contains("│ TWO"), "inline diff shows changed lines with line-number gutters:\n{txt}");
+    assert!(txt.contains("│ oneONE") && txt.contains("│ twoTWO"), "inline diff pairs each replaced line into one row with old/new line numbers:\n{txt}");
     assert!(txt.contains("⋯ 未改动 7 行 ⋯"), "inline diff labels the gap between non-contiguous blocks:\n{txt}");
     assert!(txt.contains("… 双击查看全部"), "inline output truncates with … when too much:\n{txt}");
     assert!(!txt.contains("│ last-new"), "trailing lines beyond the inline budget are collapsed:\n{txt}");
@@ -640,7 +640,7 @@ fn timeline_single_click_expands_truncated_blocks_and_double_click_opens_full_de
     assert!(txt.contains("修订 · 自动快照"), "detail modal title:\n{txt}");
     let modal = h.ctx.memory(|m| m.area_rect(egui::Id::new("orditex_timeline_detail"))).expect("detail modal area");
     let modal_txt: String = collect_text(&out).into_iter().filter(|p| p.rect().intersects(modal)).map(|p| p.text).collect::<Vec<_>>().join("\n");
-    assert!(modal_txt.contains("│ last-old") && modal_txt.contains("│ last-new"), "detail modal shows the collapsed trailing change with line numbers:\n{modal_txt}");
+    assert!(modal_txt.contains("│ last-oldnew"), "detail modal shows the trailing replacement as one inline-diff row:\n{modal_txt}");
     assert!(modal_txt.contains("块 2 · 原第 10 行 → 当前第 10 行") && modal_txt.contains("块 1 · 原第 1–"), "detail modal shows every block with its line ranges:\n{modal_txt}");
     assert!(modal_txt.contains("│ keep5") && modal_txt.contains("│ keep4"), "detail modal shows unchanged context lines around each block:\n{modal_txt}");
     assert!(modal_txt.contains("⋯ 未改动 7 行 ⋯"), "detail modal also marks non-contiguous gaps:\n{modal_txt}");
