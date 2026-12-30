@@ -385,47 +385,62 @@ fn menus_trimmed_brand_dot_removed_and_close_shortcuts_still_work() {
 // ============================================================ D5. 原生标题栏移动：普通/最大化/F11 后各一次；松键清理；双击第二击不误拖
 #[test]
 fn native_titlebar_move_probe_regular_max_fullscreen_cleanup_and_double_click() {
-    let p = Pos2::new(700.0, 18.0); let injected = 0x1234_isize;
+    let p = Pos2::new(700.0, 18.0);
     for maximized in [false, true] {
-        let mut h = H::new_editing(); h.app.main_hwnd = injected; h.app.maximized = maximized;
+        let mut h = H::new_editing(); h.app.maximized = maximized;
         let _ = h.frame(vec![Event::PointerMoved(p)]);
         let out = h.frame(vec![h.button(p, true)]);
-        assert_eq!(h.app.native_move_calls, vec![injected], "maximized={maximized} 按下沿立即原生移动一次（注入 hwnd）");
-        assert!(!has_cmd(&out, |c| matches!(c, ViewportCommand::StartDrag)), "不再发送 winit StartDrag");
-        assert!(!has_cmd(&out, |c| matches!(c, ViewportCommand::Maximized(_))), "最大化还原交给 OS 原生循环，不抢发命令");
-        let _ = h.frame(vec![Event::PointerMoved(p + Vec2::new(30.0, 8.0))]); let _ = h.idle();
-        assert_eq!(h.app.native_move_calls.len(), 1, "一次按住只触发一次原生移动，无重试");
+        assert!(!has_cmd(&out, |c| matches!(c, ViewportCommand::StartDrag | ViewportCommand::Maximized(_))), "maximized={maximized} 单纯按下不移动也不还原");
+        let mut n_start = 0;
+        for dx in [2.0, 8.0, 24.0, 36.0] {
+            let mv = h.frame(vec![Event::PointerMoved(p + Vec2::new(dx, 8.0))]);
+            assert!(!has_cmd(&mv, |c| matches!(c, ViewportCommand::Maximized(_))), "最大化还原交给 OS 原生 MoveSizeLoop，不抢发 Maximized(false)");
+            if has_cmd(&mv, |c| matches!(c, ViewportCommand::StartDrag)) { n_start += 1; }
+        }
+        let idle = h.idle();
+        if has_cmd(&idle, |c| matches!(c, ViewportCommand::StartDrag)) { n_start += 1; }
+        assert_eq!(n_start, 1, "maximized={maximized} 一次按住只发一次 StartDrag");
         let _ = h.frame(vec![h.button(p, false)]); let _ = h.settle(3);
-        assert!(!h.app.suppress_drag_until_release && h.app.snap_drag.is_idle(), "松键后状态清理");
-        let _ = h.settle(40); // 超过系统双击间隔后才是新的单次按下
-        let _ = h.frame(vec![Event::PointerMoved(p)]); let _ = h.frame(vec![h.button(p, true)]); let _ = h.frame(vec![h.button(p, false)]); let _ = h.settle(2);
-        assert_eq!(h.app.native_move_calls.len(), 2, "下一次单按重新触发一次");
+        assert!(h.app.titlebar_press_origin.is_none() && !h.app.suppress_drag_until_release && h.app.snap_drag.is_idle(), "松键后状态清理");
+        h.settle(40);
+        let _ = h.frame(vec![Event::PointerMoved(p)]); let _ = h.frame(vec![h.button(p, true)]);
+        let mv2 = h.frame(vec![Event::PointerMoved(p + Vec2::new(28.0, 0.0))]);
+        assert!(has_cmd(&mv2, |c| matches!(c, ViewportCommand::StartDrag)), "下一次按住拖动重新可发 StartDrag");
+        let _ = h.frame(vec![h.button(p, false)]); let _ = h.settle(40);
     }
-    // F11 全屏：按下先退出并恢复进入前 bounds；当帧不原生移动；等视口普通后恰好一次；释放清干净。
-    let mut f = H::new_editing(); f.app.main_hwnd = injected; f.app.fullscreen = true;
+    // F11 全屏：单纯单击/双击不退出全屏；移动超阈值才退出并恢复进入前 bounds，下一帧普通窗口且仍按住恰好一次 StartDrag；释放清干净。
+    let mut click_fs = H::new_editing(); click_fs.app.fullscreen = true;
+    let _ = click_fs.click_at(p); let _ = click_fs.click_at(p); let _ = click_fs.settle(3);
+    assert!(click_fs.app.fullscreen, "全屏下双击标题栏不误退全屏");
+
+    let mut f = H::new_editing(); f.app.fullscreen = true;
     let inner = Rect::from_min_size(Pos2::new(100.0, 80.0), Vec2::new(1200.0, 760.0)); let outer = Rect::from_min_size(Pos2::new(80.0, 50.0), Vec2::new(1240.0, 820.0));
     f.app.fullscreen_restore = Some(orditex_gui::app::fullscreen_restore_from(Some(inner), Some(outer), false));
     let _ = f.frame(vec![Event::PointerMoved(p)]);
     let press = f.frame(vec![f.button(p, true)]);
-    assert!(f.app.native_move_calls.is_empty(), "全屏当帧只恢复，不发原生移动（仍全屏）");
-    assert!(has_cmd(&press, |c| matches!(c, ViewportCommand::Fullscreen(false))), "先退出全屏");
-    assert!(has_cmd(&press, |c| matches!(c, ViewportCommand::InnerSize(sz) if (*sz - Vec2::new(1200.0, 760.0)).length() < 0.01)), "恢复进入前尺寸");
-    assert!(has_cmd(&press, |c| matches!(c, ViewportCommand::OuterPosition(pos) if (*pos - Pos2::new(80.0, 50.0)).length() < 0.01)), "恢复进入前位置");
-    assert!(!has_cmd(&press, |c| matches!(c, ViewportCommand::StartDrag)) && f.app.pending_drag_after_fullscreen);
+    assert!(f.app.fullscreen && !has_cmd(&press, |c| matches!(c, ViewportCommand::Fullscreen(false) | ViewportCommand::StartDrag)), "全屏单纯按下不退出");
+    let drag = f.frame(vec![Event::PointerMoved(p + Vec2::new(30.0, 6.0))]);
+    assert!(has_cmd(&drag, |c| matches!(c, ViewportCommand::Fullscreen(false))), "拖动意图出现后先退出全屏");
+    assert!(has_cmd(&drag, |c| matches!(c, ViewportCommand::InnerSize(sz) if (*sz - Vec2::new(1200.0, 760.0)).length() < 0.01)), "恢复进入前尺寸");
+    assert!(has_cmd(&drag, |c| matches!(c, ViewportCommand::OuterPosition(pos) if (*pos - Pos2::new(80.0, 50.0)).length() < 0.01)), "恢复进入前位置");
+    assert!(!has_cmd(&drag, |c| matches!(c, ViewportCommand::StartDrag)) && f.app.pending_drag_after_fullscreen);
     let next = f.frame(Vec::new());
-    assert_eq!(f.app.native_move_calls, vec![injected], "退出后下一帧普通窗口且仍按住→恰好一次原生移动");
-    assert!(!has_cmd(&next, |c| matches!(c, ViewportCommand::StartDrag)));
-    let _ = f.idle(); assert_eq!(f.app.native_move_calls.len(), 1, "不重试、不重复");
+    assert!(has_cmd(&next, |c| matches!(c, ViewportCommand::StartDrag)), "退出后下一帧仍按住→恰好一次 StartDrag");
+    let after = f.idle();
+    assert!(!has_cmd(&after, |c| matches!(c, ViewportCommand::StartDrag)), "StartDrag 不重试、不重复");
     let _ = f.frame(vec![f.button(p, false)]); let _ = f.settle(3);
-    assert!(!f.app.pending_drag_after_fullscreen && !f.app.suppress_drag_until_release && f.app.snap_drag.is_idle());
-    // 双击：第一击按下沿原生一次；第二击在系统双击时间内不再开移动循环，释放时 egui 正常切换最大化；第二次双击还原同样只一次原生。
-    let mut d = H::new_editing(); d.app.main_hwnd = injected;
+    assert!(!f.app.pending_drag_after_fullscreen && !f.app.suppress_drag_until_release && f.app.snap_drag.is_idle() && f.app.titlebar_press_origin.is_none());
+    // 双击：两次 press/release 都干净到达 egui，切换最大化且不夹杂 StartDrag。
+    let mut d = H::new_editing();
+    let mut cmds = Vec::new();
+    for _ in 0..2 {
+        cmds.extend(d.click_at(p).viewport_output.values().flat_map(|v| v.commands.clone()));
+    }
+    assert!(d.app.maximized && cmds.iter().any(|c| matches!(c, ViewportCommand::Maximized(true))), "双击最大化");
+    assert!(!cmds.iter().any(|c| matches!(c, ViewportCommand::StartDrag)), "双击过程零 StartDrag");
+    d.settle(80);
     let _ = d.click_at(p); let out = d.click_at(p);
-    assert!(d.app.maximized && has_cmd(&out, |c| matches!(c, ViewportCommand::Maximized(true))), "双击仍最大化");
-    assert_eq!(d.app.native_move_calls, vec![injected], "双击第二击不误启原生移动，总调用仅第一击一次");
-    d.settle(80); let _ = d.click_at(p); let out = d.click_at(p);
-    assert!(!d.app.maximized && has_cmd(&out, |c| matches!(c, ViewportCommand::Maximized(false))));
-    assert_eq!(d.app.native_move_calls.len(), 2, "第二次双击也只在第一击原生一次");
+    assert!(!d.app.maximized && has_cmd(&out, |c| matches!(c, ViewportCommand::Maximized(false))), "再双击还原");
 }
 // ============================================================ D6a. 字体弹层动效：Gentle 中间帧透明度/落位→终态；Off 首帧满不透明且无位移
 #[test]
@@ -796,7 +811,7 @@ fn dragging_editor_scrollbar_into_text_scrolls_without_changing_cursor_or_select
 }
 
 #[test]
-fn wrapped_editor_text_keeps_clear_right_padding_before_border_and_scrollbar() {
+fn wrapped_editor_text_respects_right_page_margin_and_scrollbar() {
     let mut h = H::new_editing();
     // Reproduce the reported proportional pairing: Song-style CJK (STSong) + Times New Roman Latin.
     let (song, times) = (std::path::Path::new(r"C:\Windows\Fonts\STSONG.TTF"), std::path::Path::new(r"C:\Windows\Fonts\times.ttf"));
@@ -828,8 +843,8 @@ fn wrapped_editor_text_keeps_clear_right_padding_before_border_and_scrollbar() {
     rows.sort_by(|a, b| a.partial_cmp(b).unwrap()); rows.dedup_by(|a, b| (*a - *b).abs() < 1.0);
     assert!(rows.len() >= 3, "long paragraph should wrap into several visual rows: {rows:?}");
     let clearance = rect.right() - max_right;
-    assert!(clearance >= 16.0, "text right edge {max_right} leaves only {clearance}px to editor border {} (must stay outside the 16px scrollbar hit band)", rect.right());
-    assert!(clearance <= 44.0, "text column leaves an excessive {clearance}px gap to editor border {} (target: only enough to clear the scrollbar, not a wide blank margin)", rect.right());
+    assert!(clearance >= 24.0, "text right edge {max_right} must stay clear of scrollbar and right margin (pane right {})", rect.right());
+    assert!(clearance <= h.app.page_margins.right + 2.0 && h.app.page_margins.right - clearance <= 26.0, "text right edge should track configured right margin {} (within ~1.5 chars wrap tolerance), actual clearance={clearance}", h.app.page_margins.right);
 }
 
 

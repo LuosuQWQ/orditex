@@ -543,6 +543,8 @@ struct WrapKey {
     /// 同一标签位换掉文档时（序号/版本都不变）会读到上一份文档的行边界。
     content: u64,
     cols: usize,
+    /// 精确像素换行宽（千分之一 pt）。`cols` 取整不变但 avail_w 变了几个像素时也必须重排，否则小步拖轮廓不换行。
+    wrap_w_milli: u32,
     mode: u8,
     /// 仅「仅当前行隐藏」档位参与，其余档位固定 0
     cursor_line: usize,
@@ -989,8 +991,230 @@ pub fn image_block_a11y_name(alt: &str, src: &str, ok: bool, zh: bool) -> String
     }
 }
 
+/// 可拖页边轮廓的四条边。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarginEdge { Left, Right, Top, Bottom }
+
+/// 版心几何：绘制、滚动、命中与轮廓手柄共用同一份坐标，杜绝各算一套漂移。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageLayout {
+    pub text_x: f32,
+    pub text_right: f32,
+    pub top_pad: f32,
+    pub bottom_pad: f32,
+    pub avail_w: f32,
+    pub gutter_right: f32,
+    pub page_box: Rect,
+    pub margins: crate::config::PageMargins,
+}
+impl Default for PageLayout {
+    fn default() -> Self {
+        Self {
+            text_x: 0.0, text_right: 0.0, top_pad: 0.0, bottom_pad: 0.0, avail_w: 0.0, gutter_right: 0.0,
+            page_box: Rect::NOTHING, margins: crate::config::PageMargins::default(),
+        }
+    }
+}
+impl PageLayout {
+    /// 正文水平裁剪范围：左起 text_x、右到 text_right（不压右侧 16px 滚动条带），纵向仍按整个 pane 裁剪让滚动平滑。
+    pub fn text_clip_rect(&self, pane: Rect) -> Rect {
+        Rect::from_min_max(egui::pos2(self.text_x, pane.top()), egui::pos2(self.text_right, pane.bottom()))
+    }
+
+    /// 四条轮廓线各自 12px（±6）宽的手柄热区。
+    pub fn handle_rects(&self) -> [(MarginEdge, Rect); 4] {
+        let (l, r, t, b) = (self.page_box.left(), self.page_box.right(), self.page_box.top(), self.page_box.bottom());
+        [
+            (MarginEdge::Left, Rect::from_min_max(egui::pos2(l - 6.0, t - 6.0), egui::pos2(l + 6.0, b + 6.0))),
+            (MarginEdge::Right, Rect::from_min_max(egui::pos2(r - 6.0, t - 6.0), egui::pos2(r + 6.0, b + 6.0))),
+            (MarginEdge::Top, Rect::from_min_max(egui::pos2(l - 6.0, t - 6.0), egui::pos2(r + 6.0, t + 6.0))),
+            (MarginEdge::Bottom, Rect::from_min_max(egui::pos2(l - 6.0, b - 6.0), egui::pos2(r + 6.0, b + 6.0))),
+        ]
+    }
+}
+
+/// 统一页边距几何：行号画在左边距内（右对齐到 text_x-10），text_x 即左页边内缘；正文右缘不越过右侧 24px 安全带。
+pub fn compute_page_layout(rect: Rect, margins: crate::config::PageMargins, _line_numbers: bool, char_w: f32) -> PageLayout {
+    let m = margins.clamped_for_pane(rect.width(), rect.height());
+    let text_x = rect.left() + m.left;
+    let right_bound = (rect.right() - 24.0).max(text_x);
+    let text_right = (rect.right() - m.right).min(right_bound);
+    let avail_w = (text_right - text_x).max(char_w * 4.0);
+    let top_pad = m.top;
+    let bottom_pad = m.bottom;
+    let top_y = rect.top() + top_pad;
+    let bot_y = (rect.bottom() - bottom_pad).max(top_y + 16.0);
+    let page_box = Rect::from_min_max(egui::pos2(text_x, top_y), egui::pos2(text_right, bot_y));
+    let gutter_right = (text_x - 10.0).max(rect.left() + 8.0).min(text_x - 4.0);
+    PageLayout { text_x, text_right, top_pad, bottom_pad, avail_w, gutter_right, page_box, margins: m }
+}
+
+/// 命中手柄：四角重叠时按到四条轮廓线的垂直距离取最近的一条。
+pub fn hit_margin_handle(p: egui::Pos2, handles: &[(MarginEdge, Rect); 4]) -> Option<MarginEdge> {
+    let mut best: Option<(MarginEdge, f32)> = None;
+    for (edge, r) in handles {
+        if !r.contains(p) { continue; }
+        let d = match edge {
+            MarginEdge::Left => (p.x - r.center().x).abs(),
+            MarginEdge::Right => (p.x - r.center().x).abs(),
+            MarginEdge::Top => (p.y - r.center().y).abs(),
+            MarginEdge::Bottom => (p.y - r.center().y).abs(),
+        };
+        if best.map(|(_, bd)| d < bd).unwrap_or(true) { best = Some((*edge, d)); }
+    }
+    best.map(|(e, _)| e)
+}
+
+/// 轮廓手柄交互（在正文点击/光标逻辑之前跑）：返回 margin_pointer_busy，供 I-beam/右键/定位/扩选统一避让。
+pub fn interact_margin_guides(ui: &mut egui::Ui, rect: Rect, page: PageLayout, app: &mut OrditexApp) -> bool {
+    let handles = page.handle_rects();
+    app.last_margin_hit_rects = handles.to_vec();
+    app.margin_guides_drawn = true;
+
+    let (pointer_down, pointer_pressed, hover_pos, press_origin, cur_pos) = ui.input(|i| (
+        i.pointer.primary_down(),
+        i.pointer.primary_pressed(),
+        i.pointer.hover_pos().or(i.pointer.interact_pos()),
+        i.pointer.press_origin(),
+        i.pointer.interact_pos(),
+    ));
+
+    if let Some(edge) = app.margin_drag {
+        if pointer_down {
+            if let (Some((start_p, start_m)), Some(cur)) = (app.margin_drag_origin, cur_pos) {
+                let (dx, dy) = (cur.x - start_p.x, cur.y - start_p.y);
+                let mut m = start_m;
+                match edge {
+                    MarginEdge::Left => m.left += dx,
+                    MarginEdge::Right => m.right -= dx,
+                    MarginEdge::Top => m.top += dy,
+                    MarginEdge::Bottom => m.bottom -= dy,
+                }
+                let m = m.clamped_for_pane(rect.width(), rect.height());
+                app.page_margins = m;
+                app.config.page_margins = m;
+            }
+        } else {
+            let changed = app.margin_drag_origin.map(|(_, m0)| m0 != app.page_margins).unwrap_or(true);
+            app.config.page_margins = app.page_margins;
+            if changed { app.persist_config(); }
+            app.margin_drag = None;
+            app.margin_drag_origin = None;
+        }
+    } else if pointer_pressed {
+        if let (Some(hp), Some(origin)) = (hover_pos, press_origin) {
+            let on_ed = ui.ctx().layer_id_at(origin).map(|l| l == ui.layer_id()).unwrap_or(false);
+            if rect.contains(origin) && origin.x <= rect.right() - 16.0 && on_ed {
+                if let Some(edge) = hit_margin_handle(hp, &handles) {
+                    app.margin_drag = Some(edge);
+                    app.margin_drag_origin = Some((origin, app.page_margins));
+                }
+            }
+        }
+    }
+
+    let my_layer = ui.layer_id();
+    let hover_edge = if let Some(e) = app.margin_drag {
+        Some(e)
+    } else {
+        hover_pos.and_then(|p| {
+            let on_ed = ui.ctx().layer_id_at(p).map(|l| l == my_layer).unwrap_or(false);
+            if rect.contains(p) && p.x <= rect.right() - 16.0 && on_ed { hit_margin_handle(p, &handles) } else { None }
+        })
+    };
+    app.margin_hover_edge = hover_edge;
+
+    if let Some(e) = app.margin_drag.or(hover_edge) {
+        ui.ctx().set_cursor_icon(match e {
+            MarginEdge::Left | MarginEdge::Right => egui::CursorIcon::ResizeHorizontal,
+            MarginEdge::Top | MarginEdge::Bottom => egui::CursorIcon::ResizeVertical,
+        });
+        ui.ctx().request_repaint();
+    }
+
+    app.margin_drag.is_some()
+        || hover_edge.is_some()
+        || (pointer_down && press_origin.map(|o| handles.iter().any(|(_, r)| r.contains(o))).unwrap_or(false))
+}
+
+fn dash_line(p: &egui::Painter, a: egui::Pos2, b: egui::Pos2, stroke: Stroke, dash: f32, gap: f32) {
+    let d = b - a;
+    let len = d.length();
+    if len <= 0.01 { return; }
+    let dir = d / len;
+    let mut s = 0.0;
+    while s < len {
+        let e = (s + dash).min(len);
+        p.line_segment([a + dir * s, a + dir * e], stroke);
+        s += dash + gap;
+    }
+}
+
+/// 绘制页框轮廓、四边中点握把与拖动数值气泡（放在正文/光标画完之后，视觉最上层）。
+pub fn paint_margin_guides(ui: &mut egui::Ui, page: &PageLayout, app: &OrditexApp) {
+    if !app.margin_guides_drawn { return; }
+    let p = ui.painter();
+    let pb = page.page_box;
+    let active = app.margin_drag.or(app.margin_hover_edge);
+    let idle_col = theme::accent().gamma_multiply(0.45);
+    let idle_st = Stroke::new(1.0, idle_col);
+    dash_line(&p, egui::pos2(pb.left(), pb.top()), egui::pos2(pb.left(), pb.bottom()), idle_st, 5.0, 4.0);
+    dash_line(&p, egui::pos2(pb.right(), pb.top()), egui::pos2(pb.right(), pb.bottom()), idle_st, 5.0, 4.0);
+    dash_line(&p, egui::pos2(pb.left(), pb.top()), egui::pos2(pb.right(), pb.top()), idle_st, 5.0, 4.0);
+    dash_line(&p, egui::pos2(pb.left(), pb.bottom()), egui::pos2(pb.right(), pb.bottom()), idle_st, 5.0, 4.0);
+
+    let edges = [
+        (MarginEdge::Left, egui::pos2(pb.left(), pb.top()), egui::pos2(pb.left(), pb.bottom())),
+        (MarginEdge::Right, egui::pos2(pb.right(), pb.top()), egui::pos2(pb.right(), pb.bottom())),
+        (MarginEdge::Top, egui::pos2(pb.left(), pb.top()), egui::pos2(pb.right(), pb.top())),
+        (MarginEdge::Bottom, egui::pos2(pb.left(), pb.bottom()), egui::pos2(pb.right(), pb.bottom())),
+    ];
+    for (e, a, b) in edges {
+        if active == Some(e) {
+            p.line_segment([a, b], Stroke::new(1.5, theme::accent()));
+        }
+        let c = a + (b - a) * 0.5;
+        let sz = match e {
+            MarginEdge::Left | MarginEdge::Right => Vec2::new(5.0, 16.0),
+            MarginEdge::Top | MarginEdge::Bottom => Vec2::new(16.0, 5.0),
+        };
+        let gr = Rect::from_center_size(c, sz);
+        p.rect_filled(gr, Rounding::same(2.5), theme::surface());
+        p.rect_stroke(gr, Rounding::same(2.5), Stroke::new(1.0, if active == Some(e) { theme::accent() } else { theme::accent().gamma_multiply(0.65) }));
+    }
+
+    if let Some(e) = app.margin_drag {
+        let zh = app.lang == crate::i18n::Lang::Zh;
+        let m = page.margins;
+        let label = match e {
+            MarginEdge::Left => if zh { format!("左边距 {} pt · 正文宽 {} pt", m.left.round() as i32, (pb.width()).round() as i32) } else { format!("Left margin {} pt · width {} pt", m.left.round() as i32, pb.width().round() as i32) },
+            MarginEdge::Right => if zh { format!("右边距 {} pt · 正文宽 {} pt", m.right.round() as i32, pb.width().round() as i32) } else { format!("Right margin {} pt · width {} pt", m.right.round() as i32, pb.width().round() as i32) },
+            MarginEdge::Top => if zh { format!("上边距 {} pt · 正文高 {} pt", m.top.round() as i32, pb.height().round() as i32) } else { format!("Top margin {} pt · height {} pt", m.top.round() as i32, pb.height().round() as i32) },
+            MarginEdge::Bottom => if zh { format!("下边距 {} pt · 正文高 {} pt", m.bottom.round() as i32, pb.height().round() as i32) } else { format!("Bottom margin {} pt · height {} pt", m.bottom.round() as i32, pb.height().round() as i32) },
+        };
+        let font = FontId::new(11.5, egui::FontFamily::Proportional);
+        let galley = p.layout_no_wrap(label, font, theme::ink());
+        let pane = app.last_editor_rect;
+        let cur = ui.input(|i| i.pointer.interact_pos()).unwrap_or_else(|| pb.center());
+        let sz = galley.size() + Vec2::new(18.0, 10.0);
+        let mut pr = Rect::from_min_size(egui::pos2(cur.x + 16.0, cur.y - sz.y - 10.0), sz);
+        if pr.right() > pane.right() - 6.0 { pr = pr.translate(egui::vec2(pane.right() - 6.0 - pr.right(), 0.0)); }
+        if pr.left() < pane.left() + 6.0 { pr = pr.translate(egui::vec2(pane.left() + 6.0 - pr.left(), 0.0)); }
+        if pr.top() < pane.top() + 6.0 { pr = pr.translate(egui::vec2(0.0, pane.top() + 6.0 - pr.top())); }
+        if pr.bottom() > pane.bottom() - 6.0 { pr = pr.translate(egui::vec2(0.0, pane.bottom() - 6.0 - pr.bottom())); }
+        p.rect_filled(pr, Rounding::same(theme::RADIUS_SMALL), theme::surface());
+        p.rect_stroke(pr, Rounding::same(theme::RADIUS_SMALL), Stroke::new(1.0, theme::line_soft()));
+        p.galley(egui::pos2(pr.left() + 9.0, pr.top() + 5.0), galley, theme::ink());
+    }
+}
+
 pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
+    app.margin_guides_drawn = false;
     if app.is_project_empty() {
+        app.margin_drag = None;
+        app.margin_drag_origin = None;
+        app.margin_hover_edge = None;
+        app.last_margin_hit_rects.clear();
         app.last_editor_rect = rect;
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, Rounding::ZERO, theme::paper());
@@ -1005,6 +1229,28 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     }
     let _ = ui.interact(rect, egui::Id::new("editor_area"), Sense::click_and_drag());
     app.last_editor_rect = rect;
+    let typo = Typography::for_app(app);
+    let zoom = typo.zoom;
+    let line_spacing = typo.line_spacing;
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let font = font_for_size(body_font_size(zoom), ppp);
+    let char_w = ui.ctx().fonts(|f| f.layout_no_wrap("a".into(), font.clone(), theme::ink()).size().x).max(1.0);
+    let will_welcome = app.doc().buffer.len_bytes() == 0 && app.doc().show_welcome && !app.palette_open;
+    let show_guides = app.margin_guides && !will_welcome;
+    let page_before = compute_page_layout(rect, app.page_margins, app.line_numbers, char_w);
+    let margin_busy = if show_guides {
+        interact_margin_guides(ui, rect, page_before, app)
+    } else {
+        app.margin_drag = None;
+        app.margin_drag_origin = None;
+        app.margin_hover_edge = None;
+        app.last_margin_hit_rects.clear();
+        false
+    };
+    // 拖动手柄已在本帧前段更新 page_margins：用新边距重算当帧版心，文字/握把/探针同帧同步不滞后。
+    let page = compute_page_layout(rect, app.page_margins, app.line_numbers, char_w);
+    app.last_page_layout = page;
+    if show_guides { app.last_margin_hit_rects = page.handle_rects().to_vec(); }
     // Pointer ownership for the self-drawn scrollbar: a press that began in its 16px right-edge hit band
     // remains a scrollbar gesture even after the pointer wanders over the text. It must never anchor,
     // extend or restyle a text selection, nor show the I-beam while the button is held.
@@ -1022,6 +1268,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         if ui.rect_contains_pointer(rect)
             && !on_scrollbar
             && !scrollbar_gesture
+            && !margin_busy
             && !app.palette_open
             && !app.prefs_open
             && app.close_confirm.is_none()
@@ -1030,12 +1277,13 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         }
     }
     let painter = ui.painter_at(rect);
+    let text_painter = ui.painter_at(page.text_clip_rect(rect));
     painter.rect_filled(rect, Rounding::ZERO, theme::paper());
     // 连续预览 R2：分界装饰探针每帧重算；普通文档/欢迎页/分片路径一律为空。
     app.stitch_dividers.clear();
 
     // 右键菜单（D1 的可视化格式入口 + B13a 的"连标记复制"都在这儿）
-    if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(rect) {
+    if ui.input(|i| i.pointer.secondary_clicked()) && !margin_busy && ui.rect_contains_pointer(rect) {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             app.editor_menu = Some(pos);
         }
@@ -1072,22 +1320,16 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
 
     // 大文件（分片缓冲）→ 只渲染可见行、关闭标记
     if app.doc().buffer.is_chunked() {
-        draw_large(ui, rect, app);
+        draw_large(ui, rect, app, page, margin_busy);
         return;
     }
 
-    let typo = Typography::for_app(app);
-    let zoom = typo.zoom;
-    let line_spacing = typo.line_spacing;
     let cjk_pt = typo.cjk_letter_pt();
     let latin_pt = typo.latin_letter_pt();
     let word_pt = typo.latin_word_pt();
     let render_mode = app.render_mode;
     // 字号**对齐到物理像素整数**：`15pt × 1.5 = 22.5px` 这种半像素会让字形插值发糊
     // （用户："项目里很多字都发糊"）。先把目标 px 四舍五入，再换回 points。
-    let ppp = ui.ctx().pixels_per_point().max(1.0);
-    // 正文字体（整篇的"基准"）。每一行真正的字体由 `size_for_line` 决定（UI-21）。
-    let font = font_for_size(body_font_size(zoom), ppp);
     let row_h = ui.ctx().fonts(|f| f.row_height(&font));
     // 正文行高 = 字体行高 × 用户在首选项里设定的行距倍率（默认 1.66）
     let line_h = row_h * line_spacing;
@@ -1107,28 +1349,12 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     // 围栏内一律按纯文本画（不再按语言着色）
     let lang_for_fence = Lang::Plain;
 
-    let digits = lines.len().max(1).to_string().len();
-    // 行号槽：视图菜单可关（关掉后不留空，正文左移贴边）
-    let gutter_w = if app.line_numbers {
-        14.0 + (digits as f32 + 1.0) * 7.5 * zoom
-    } else {
-        6.0
-    };
-    let text_x = rect.left() + gutter_w;
-    // 与标签栏无缝：首行的当前行高亮直接贴住标签栏下沿
-    let top_pad = 0.0;
-
-    // ---- 软换行列宽：可用宽度 / 单个等宽字符宽度 ----
-    let char_w = ui
-        .ctx()
-        .fonts(|f| f.layout_no_wrap("a".into(), font.clone(), theme::ink()).size().x)
-        .max(1.0);
-    // Just enough breathing room to stay visually clear of the thin scrollbar thumb (which occupies about
-    // 5–11px from the right edge). 18px keeps the measured text column outside the 16px hit band by 2px and
-    // leaves a natural ~7px optical gap to the visible thumb; wrapping is pixel-measured, so no overflow padding
-    // is needed. Anything much larger looks like an accidental empty margin rather than an editor gutter.
-    const EDITOR_RIGHT_PAD: f32 = 18.0;
-    let avail_w = (rect.width() - gutter_w - EDITOR_RIGHT_PAD).max(char_w * 4.0);
+    // 行号画在左页边距内，text_x 即左页边内缘；四边留白均来自 PageMargins（pt，不随 zoom 缩放）。
+    let text_x = page.text_x;
+    let text_right = page.text_right;
+    let top_pad = page.top_pad;
+    let bottom_pad = page.bottom_pad;
+    let avail_w = page.avail_w;
     // 关换行的两种情况：用户关掉；行数 > 5000（速度优先，不往状态栏写东西）
     let wrap_on = app.wrap && lines.len() <= WRAP_MAX_LINES && cache.text.len() <= WRAP_MAX_BYTES;
     let cols = if wrap_on { ((avail_w / char_w).floor() as usize).max(4) } else { 0 };
@@ -1170,6 +1396,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         version: app.doc().buffer.version(),
         content: content_hash(app),
         cols,
+        wrap_w_milli: (avail_w * 1000.0).round().max(0.0) as u32,
         mode: mode_tag(render_mode),
         // 两档之后"光标行"不再影响排版，缓存键里固定 0
         cursor_line: 0,
@@ -1239,7 +1466,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let total_rows = cache.total.max(1);
     app.last_total_rows = total_rows;
     // 全文高度 = 段高之和（标题行更高，不能再乘统一行高）
-    let total_h = cache.total_h() + top_pad;
+    // top_pad/bottom_pad 计入文档流前置/后置留白：滚到顶首行位于 rect.top()+top_pad，滚到底末行下缘位于 rect.bottom()-bottom_pad。
+    let total_h = cache.total_h() + top_pad + bottom_pad;
     let max_scroll = (total_h - rect.height()).max(0.0);
     let mut scroll = app.doc().scroll.clamp(0.0, max_scroll);
     // 本帧用户有没有主动滚动（决定要不要把 scroll 写回文档）
@@ -1263,7 +1491,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             let li = line_no
                 .saturating_sub(1)
                 .min(cache.before.len().saturating_sub(2));
-            let target = cache.row_top(cache.before[li] as usize);
+            let target = cache.row_top(cache.before[li] as usize) + top_pad;
             scroll = target.clamp(0.0, max_scroll);
             // 写回文档：不然下一帧 `doc.scroll` 又顶回去，"切档停在原来那段文字上"等于没生效
             app.doc_mut().scroll = scroll;
@@ -1317,7 +1545,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         Some(lo)
     };
     // 末段：可见底边落在哪一段（+1 是"跨到底边的那一段"，再加 1 段余量）
-    let last_row = (cache.row_at(scroll + rect.height()) + 2).min(total_rows).max(first_row + 1);
+    let last_row = (cache.row_at((scroll + rect.height() - top_pad).max(0.0)) + 2).min(total_rows).max(first_row + 1);
 
     // 验收探针（只读）：ORDITEX_LAYOUT_LOG=1 时把本帧排版统计追加到 orditex-layout.log
     if std::env::var("ORDITEX_LAYOUT_LOG").is_ok() {
@@ -1465,7 +1693,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         // 当前行高亮：软换行的每个段各画一条带
         if Some(li) == cursor_line {
             painter.rect_filled(
-                Rect::from_min_size(egui::pos2(rect.left(), y), Vec2::new(rect.width(), rh)),
+                Rect::from_min_size(egui::pos2(rect.left(), y), Vec2::new(text_right - rect.left(), rh)),
                 Rounding::ZERO,
                 theme::surface(),
             );
@@ -1499,9 +1727,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             let pos = egui::pos2(text_x + code_indent, y + (rh - galley.size().y) * 0.5);
             if ri == 0 && app.line_numbers {
                 let baseline = pos.y + first_baseline(&galley);
-                paint_line_number(&painter, rect.left() + gutter_w - 10.0, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
+                paint_line_number(&painter, page.gutter_right, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
             }
-            paint_weighted(&painter, pos, galley.clone());
+            paint_weighted(&text_painter, pos, galley.clone());
             let src: Vec<u32> = pl.src.into_iter().map(|o| o + hs as u32).collect();
             painted.push(RowPaint {
                 line: li,
@@ -1643,9 +1871,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         let pos = egui::pos2(text_x + code_indent, y + (rh - galley.size().y) * 0.5);
         if ri == 0 && app.line_numbers {
             let baseline = pos.y + first_baseline(&galley);
-            paint_line_number(&painter, rect.left() + gutter_w - 10.0, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
+            paint_line_number(&painter, page.gutter_right, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
         }
-        paint_weighted(&painter, pos, galley.clone());
+        paint_weighted(&text_painter, pos, galley.clone());
 
         let row_start = if ri == 0 {
             0
@@ -1729,7 +1957,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             );
             if let Some(p) = ptr {
                 if hr.contains(p) {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    if !margin_busy { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
                 }
                 if app.image_resize.is_none() && pressed && hr.contains(p) {
                     let (_, _, src, w) = hover.unwrap();
@@ -1781,7 +2009,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 // 空行 / 空段：给一个 6px 的竖条，表示"这行被选中了"
                 if covers {
                     let x = rp.pos.x;
-                    painter.rect_filled(
+                    text_painter.rect_filled(
                         Rect::from_min_max(
                             egui::pos2(x, rp.pos.y - 1.0),
                             egui::pos2(x + 6.0, rp.pos.y + rp.galley.size().y + 1.0),
@@ -1809,7 +2037,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             if x2 <= x1 {
                 continue;
             }
-            painter.rect_filled(
+            text_painter.rect_filled(
                 Rect::from_min_max(
                     egui::pos2(x1, rp.pos.y - 1.0),
                     egui::pos2(x2, rp.pos.y + rp.galley.size().y + 1.0),
@@ -1823,7 +2051,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     // 查找命中高亮：全部命中淡一层，当前命中更实并描边。
     // 面板一关就一帧都不画——否则关掉查找后满屏亮块，看着像没退出去。
     if app.find_open && !app.find_hits.is_empty() {
-        paint_find_hits(ui, &painter, &painted, &starts, &app.find_hits, app.find_index);
+        paint_find_hits(ui, &text_painter, &painted, &starts, &app.find_hits, app.find_index);
     }
 
     // 光标（闪烁）：刚移动/输入过的 0.45 秒内保持实心，避免"点了看不见"
@@ -2069,7 +2297,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         if let Some(hp) = pointer.hover_pos() {
             let on_scrollbar = hp.x > rect.right() - SCROLLBAR_HIT_W;
             if rect.contains(hp) && !on_scrollbar && !scrollbar_gesture && on_editor_layer(ui.ctx(), hp) {
-                if let Some(byte) = hit_at(hp) {
+                if let Some(byte) = hit_at(hp).filter(|_| !margin_busy) {
                     if app.editor_link_at(byte).is_some() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -2080,7 +2308,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
 
     // 只在"按下的那一帧"决定选区：之前用 press_origin().is_some() 会持续成立，
     // 双击选完词后下一帧又被打回单击，所以双击/三击看起来"无效"。
-    if pointer.primary_pressed() && !app.prefs_open {
+    if pointer.primary_pressed() && !app.prefs_open && !margin_busy {
         if let Some(pp) = pointer.interact_pos() {
             // The whole 16px scrollbar hit band belongs to the scrollbar, not to text cursor placement.
             let on_scrollbar = pp.x > rect.right() - SCROLLBAR_HIT_W;
@@ -2148,7 +2376,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         // origin check, scrolling by dragging the bar selected text as soon as the pointer crossed the page.
         let press_began_on_text = pointer
             .press_origin()
-            .map(|o| rect.contains(o) && o.x <= rect.right() - SCROLLBAR_HIT_W && on_editor_layer(ui.ctx(), o))
+            .map(|o| rect.contains(o) && o.x <= rect.right() - SCROLLBAR_HIT_W && !margin_busy && !margin_press_on_handle(o, app) && on_editor_layer(ui.ctx(), o))
             .unwrap_or(false);
         // F-41：按住的是 Ctrl+链接（打开/提示已在按下帧结算）或 Ctrl+链接文字上拖动：不扩选、不动选区。
         let press_on_link = press_began_on_text && ctrl_down
@@ -2480,6 +2708,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     if user_scrolled {
         app.doc_mut().scroll = scroll;
     }
+    paint_margin_guides(ui, &page, app);
+}
+
+fn margin_press_on_handle(origin: egui::Pos2, app: &OrditexApp) -> bool {
+    app.margin_drag.is_some() || app.last_margin_hit_rects.iter().any(|(_, r)| r.contains(origin))
 }
 
 
@@ -2710,7 +2943,7 @@ impl LargeRows {
     }
 }
 
-fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
+fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp, page: PageLayout, margin_busy: bool) {
     let _ = ui.interact(rect, egui::Id::new("editor_large"), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     // 大文件路径同样服从首选项的字体/字重/行距/字距；只渲染可见行，排版成本与普通行一致。
@@ -2727,7 +2960,7 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let total_rows = rows.len().max(1);
     app.last_total_rows = total_rows;
     app.last_line_h = line_h;
-    let total_h = total_rows as f32 * line_h;
+    let total_h = total_rows as f32 * line_h + page.top_pad + page.bottom_pad;
     let max_scroll = (total_h - rect.height()).max(0.0);
     let mut scroll = app.doc().scroll.clamp(0.0, max_scroll);
     let mut user_scrolled = false;
@@ -2741,12 +2974,9 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     }
     app.doc_mut().scroll = scroll;
 
-    let total_lines = app.doc().buffer.line_count().max(1);
-    let digits = total_lines.to_string().len();
-    let gutter_w = 14.0 + (digits as f32 + 1.0) * 7.5 * zoom;
-    let text_x = rect.left() + gutter_w;
-
-    let first = (scroll / line_h).floor().max(0.0) as usize;
+    let text_x = page.text_x;
+    let text_painter = ui.painter_at(page.text_clip_rect(rect));
+    let first = ((scroll - page.top_pad).max(0.0) / line_h).floor().max(0.0) as usize;
     let visible = (rect.height() / line_h).ceil() as usize + 2;
 
     // 当前行
@@ -2761,7 +2991,7 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             break;
         }
         let (li, s, e) = rows.at(r, &app.doc().buffer);
-        let y = rect.top() + r as f32 * line_h - scroll;
+        let y = rect.top() + page.top_pad + r as f32 * line_h - scroll;
         // 行号只画在逻辑行的第一段（硬切出来的后续段不重复画）
         let line_start = app.doc().buffer.line_to_byte(li + 1).unwrap_or(0);
         if li + 1 == cur_line {
@@ -2782,9 +3012,9 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         let pos = egui::pos2(text_x, y + (line_h - galley.size().y) * 0.5);
         if s == line_start && app.line_numbers {
             let baseline = pos.y + first_baseline(&galley);
-            paint_line_number(&painter, rect.left() + gutter_w - 10.0, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
+            paint_line_number(&painter, page.gutter_right, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
         }
-        paint_weighted(&painter, pos, galley.clone());
+        paint_weighted(&text_painter, pos, galley.clone());
         if cursor_byte >= s && cursor_byte <= e {
             let col = app.doc().buffer.slice(s..cursor_byte).chars().count();
             let shown = pl.boundaries.get(col).copied().unwrap_or(col);
@@ -2809,14 +3039,15 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         }
     }
 
+    paint_margin_guides(ui, &page, app);
     // 点击定位 + 输入
     if app.palette_open {
         return;
     }
-    if let Some(press) = ui.input(|i| i.pointer.press_origin()) {
+    if let Some(press) = ui.input(|i| i.pointer.press_origin()).filter(|_| !margin_busy && app.margin_drag.is_none()) {
         if rect.contains(press) && press.x > text_x - 4.0 {
             // 按「视觉行」定位：硬切出来的后续段也要能点（LB-02）
-            let row = (((press.y - rect.top() + scroll) / line_h).floor().max(0.0) as usize)
+            let row = (((press.y - rect.top() - page.top_pad + scroll) / line_h).floor().max(0.0) as usize)
                 .min(total_rows.saturating_sub(1));
             let (_li, s, e) = rows.at(row, &app.doc().buffer);
             let line = app.doc().buffer.slice(s..e).to_string();

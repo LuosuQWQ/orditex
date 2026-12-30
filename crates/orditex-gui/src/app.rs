@@ -1559,6 +1559,20 @@ pub struct OrditexApp {
     pub toolbar_open: bool,
     /// 编辑区行号槽是否显示（视图菜单可关）
     pub line_numbers: bool,
+    /// 「视图 → 页边轮廓」是否开启（按文件/工程模式存 ViewPrefs）。
+    pub margin_guides: bool,
+    /// 当前四边页边距（pt，运行时与 config.page_margins 同步；拖动中只改内存，松手一次落盘）。
+    pub page_margins: crate::config::PageMargins,
+    /// 正在拖动的页边手柄（Some 表示按住轮廓手柄拖动中）。
+    pub margin_drag: Option<crate::ui::editor::MarginEdge>,
+    /// 页边手柄拖动起点（指针按下点 + 按下时的四边页边距）。
+    pub margin_drag_origin: Option<(egui::Pos2, crate::config::PageMargins)>,
+    /// 当前悬停/激活的页边手柄（绘制高亮与光标共用）。
+    pub margin_hover_edge: Option<crate::ui::editor::MarginEdge>,
+    /// 上一帧编辑器版心几何与轮廓手柄热区探针（仅当 margin_guides 生效时有手柄）。
+    pub last_page_layout: crate::ui::editor::PageLayout,
+    pub last_margin_hit_rects: Vec<(crate::ui::editor::MarginEdge, egui::Rect)>,
+    pub margin_guides_drawn: bool,
     /// 上一帧的活动标签（用来检测"切换了标签"，好同步侧栏目录）
     pub last_active: usize,
     /// 工具栏「样式」下拉是否展开
@@ -1639,16 +1653,12 @@ pub struct OrditexApp {
     pub suppress_drag_until_release: bool,
     /// 自绘最大化按钮/双击刚发出 Maximized 命令后的短暂宽限帧：别用尚未更新的旧视口状态覆盖乐观值。
     pub maximize_cmd_grace: u8,
-    /// 批 C：Snap/最大化拖动确认后的纯状态机（Tracking→Waiting真实视口→Sent有限重试）。
+    /// 批 C：Snap/全屏恢复拖动确认后的纯状态机。
     pub snap_drag: crate::ui::snap_drag::SnapDrag,
     /// 标题栏 egui `drag_started()` 兜底信号，帧首泵消费一次。
     pub snap_drag_hint: bool,
-    /// 批 D：生产 new()=true 才真的调用 Win32 SendMessage 原生移动；new_for_test=false 仅记录探针，不阻塞。
-    pub native_move_runtime: bool,
-    /// 原生标题栏移动调用记录（真实 hwnd；无头测试通常为 0）：普通/最大按下沿各一次、F11 恢复普通后一次。
-    pub native_move_calls: Vec<isize>,
-    /// 上次启动原生移动按下时间/位置：第二击落入系统双击时间+距离时不再启动另一轮模态循环，留给 egui 双击切换最大化。
-    pub native_move_last_press: Option<(f64, egui::Pos2)>,
+    /// 标题栏本次按下的起点（视口 Id + 逻辑坐标）：跨左/右两段拖动区共享；移动超过 max_click_dist 才发 StartDrag，原地松开留给 egui 判双击。
+    pub titlebar_press_origin: Option<(egui::ViewportId, egui::Pos2)>,
     /// F-27：人物与设定（提及表）浮层开着没
     pub mentions_open: bool,
     /// F-27：提及表面板状态（词表 / 输入 / 缓存索引 / 回执 / 热区，见 `ui::mentions`）
@@ -2732,6 +2742,7 @@ impl OrditexApp {
         // 首选项里选了 English 重启就变回中文。
         let lang = Lang::from_config(&config.lang).unwrap_or(Lang::Zh);
         let typewriter0 = config.typewriter;
+        let page_margins0 = config.page_margins;
         let mut app = Self {
             lang,
             typewriter: typewriter0,
@@ -2793,6 +2804,14 @@ impl OrditexApp {
             editor_menu: None,
             toolbar_open: true,
             line_numbers: true,
+            margin_guides: false,
+            page_margins: page_margins0,
+            margin_drag: None,
+            margin_drag_origin: None,
+            margin_hover_edge: None,
+            last_page_layout: crate::ui::editor::PageLayout::default(),
+            last_margin_hit_rects: Vec::new(),
+            margin_guides_drawn: false,
             last_active: 0,
             style_menu: false,
             sel_memo: None,
@@ -2837,9 +2856,7 @@ impl OrditexApp {
             maximize_cmd_grace: 0,
             snap_drag: crate::ui::snap_drag::SnapDrag::default(),
             snap_drag_hint: false,
-            native_move_runtime: true,
-            native_move_calls: Vec::new(),
-            native_move_last_press: None,
+            titlebar_press_origin: None,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -3177,6 +3194,14 @@ impl OrditexApp {
             editor_menu: None,
             toolbar_open: true,
             line_numbers: true,
+            margin_guides: false,
+            page_margins: crate::config::PageMargins::default(),
+            margin_drag: None,
+            margin_drag_origin: None,
+            margin_hover_edge: None,
+            last_page_layout: crate::ui::editor::PageLayout::default(),
+            last_margin_hit_rects: Vec::new(),
+            margin_guides_drawn: false,
             last_active: 0,
             style_menu: false,
             sel_memo: None,
@@ -3216,9 +3241,7 @@ impl OrditexApp {
             maximize_cmd_grace: 0,
             snap_drag: crate::ui::snap_drag::SnapDrag::default(),
             snap_drag_hint: false,
-            native_move_runtime: false,
-            native_move_calls: Vec::new(),
-            native_move_last_press: None,
+            titlebar_press_origin: None,
             mentions_open: false,
             mentions_ui: crate::ui::mentions::MentionsUiState::default(),
             replace_open: false,
@@ -4719,12 +4742,13 @@ pub fn default_save_name(doc: &Document) -> String {
     /// 当前应使用哪一组视图偏好：有打开的工程 = 工程模式，其余（欢迎/文件/单开文档）= 文件模式。
     pub fn view_mode_project(&self) -> bool { self.project.is_some() }
     pub fn view_prefs_snapshot(&self) -> crate::config::ViewPrefs {
-        crate::config::ViewPrefs { toolbar_open: self.toolbar_open, line_numbers: self.line_numbers, render_mode: match self.render_mode { orditex_syntax::RenderMode::Hidden => "hidden", orditex_syntax::RenderMode::All => "all", orditex_syntax::RenderMode::CursorLine => "cursor" }.to_string(), typewriter: self.typewriter, spell_on: self.spell_on }
+        crate::config::ViewPrefs { toolbar_open: self.toolbar_open, line_numbers: self.line_numbers, margin_guides: self.margin_guides, render_mode: match self.render_mode { orditex_syntax::RenderMode::Hidden => "hidden", orditex_syntax::RenderMode::All => "all", orditex_syntax::RenderMode::CursorLine => "cursor" }.to_string(), typewriter: self.typewriter, spell_on: self.spell_on }
     }
     /// 按当前模式套用独立视图偏好（不写盘）；切入工程/回到文件时调用。
     pub fn apply_view_prefs_for_current_mode(&mut self) {
         let p = self.config.effective_view_prefs(self.view_mode_project());
         self.toolbar_open = p.toolbar_open; self.line_numbers = p.line_numbers;
+        self.margin_guides = p.margin_guides;
         self.render_mode = match p.normalized_render() { "hidden" => orditex_syntax::RenderMode::Hidden, "all" => orditex_syntax::RenderMode::All, _ => orditex_syntax::RenderMode::CursorLine };
         self.typewriter = p.typewriter; self.typewriter_seen = None;
         self.spell_on = p.spell_on; self.spell_stamp = (usize::MAX, u64::MAX);
@@ -4738,6 +4762,12 @@ pub fn default_save_name(doc: &Document) -> String {
     }
     pub fn toggle_toolbar_view(&mut self) { self.toolbar_open = !self.toolbar_open; self.store_current_view_prefs(); }
     pub fn toggle_line_number_view(&mut self) { self.line_numbers = !self.line_numbers; self.store_current_view_prefs(); }
+    pub fn toggle_margin_guides_view(&mut self) { self.margin_guides = !self.margin_guides; self.store_current_view_prefs(); }
+    pub fn reset_page_margins(&mut self) {
+        self.page_margins = crate::config::PageMargins::default();
+        self.config.page_margins = self.page_margins;
+        self.persist_config();
+    }
     pub fn toggle_spell_view(&mut self) {
         self.spell_on = !self.spell_on;
         if !self.spell_on { self.doc_mut().spell_hits.clear(); } else { self.spell_stamp = (usize::MAX, u64::MAX); }
@@ -5534,8 +5564,8 @@ pub fn default_save_name(doc: &Document) -> String {
         if self.fullscreen { self.exit_fullscreen(ctx); } else { self.enter_fullscreen(ctx); }
     }
 
-    /// 全屏时在标题栏空白处按下拖动：立刻退出全屏、取消最大化、恢复进入前 size/pos（或合理小窗默认），
-    /// 设 pending；下一帧窗口已普通化且指针仍按住才发 StartDrag（避免在仍全屏时 StartDrag 卡死）。
+    /// 全屏时标题栏出现真实拖动意图（移动超阈值）后：退出全屏、取消最大化、恢复进入前 size/pos，
+    /// 由 `pump_fullscreen_drag` 等窗口普通化且指针仍按住后通过 `ViewportCommand::StartDrag` 移动。
     pub fn leave_fullscreen_for_drag(&mut self, ctx: &egui::Context) {
         if !self.fullscreen { return; }
         self.fullscreen = false;
@@ -5553,18 +5583,6 @@ pub fn default_save_name(doc: &Document) -> String {
         self.maximized = on;
         self.maximize_cmd_grace = 4;
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(on));
-    }
-
-    /// OS 最大化（例如拖动到屏幕顶端 Snap）后再从标题栏拖动：先 Maximized(false) 回普通可移动窗口，
-    /// 下一帧仍按住再发一次 StartDrag（与全屏拖动共用 pending/suppress，防重复、松键清理）。
-    pub fn leave_maximized_for_drag(&mut self, ctx: &egui::Context) {
-        if !self.maximized { return; }
-        self.maximized = false;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-        self.pending_drag_after_fullscreen = true;
-        self.suppress_drag_until_release = true;
-        self.maximize_cmd_grace = 4;
-        self.snap_drag.enter_waiting(crate::ui::snap_drag::DragKind::Maximized);
     }
 
     /// 读取真实 OS/viewport 最大化状态（系统 Snap、Win+Up、Aero Snap 等），不只信自绘按钮；宽限帧后接受系统真相。
@@ -5586,41 +5604,8 @@ pub fn default_save_name(doc: &Document) -> String {
         if let Some(m) = real { self.maximized = m; }
     }
 
-    /// 批 D：真正的原生标题栏移动（Windows HTCAPTION 模态循环）。生产调用 Win32；无头只记录不阻塞。
-    pub fn perform_native_move_hwnd(&mut self, ctx: &egui::Context, hwnd: isize) -> bool {
-        self.native_move_calls.push(hwnd);
-        if self.native_move_runtime {
-            // With wgpu/DX12 frames presenting promptly, use Windows' native HTCAPTION move loop again.
-            // It provides smooth OS-driven tracking, Snap/drag-to-top, and dragging a maximized/fullscreen
-            // window restores it to a normal movable window instead of dragging the large window itself.
-            if hwnd != 0 { return crate::win::begin_native_move(hwnd); }
-            return false;
-        }
-        // new_for_test：不调用真实 SendMessage；仅请求一帧，模拟模态循环结束后恢复渲染。
-        ctx.request_repaint();
-        true
-    }
-
-    /// 标题栏普通/最大化按下沿：立即原生移动（系统自己负责最大化/Snap 还原、拖动、再吸附）。
-    /// 第二击落在系统双击时间/距离内则不再开第二轮移动，让 egui double_clicked 正常切换最大化；双击不移动窗口。
-    pub fn titlebar_native_move_pressed(&mut self, ctx: &egui::Context, pos: egui::Pos2, detached: bool) -> bool {
-        let now = ctx.input(|i| i.time);
-        let (dbl_ms, dbl_px) = if self.native_move_runtime { (crate::win::double_click_ms(), crate::win::double_click_distance_px()) } else { (500, 6.0) };
-        if let Some((t, p)) = self.native_move_last_press {
-            if now >= t && (now - t) * 1000.0 <= dbl_ms as f64 && p.distance(pos) <= dbl_px {
-                self.native_move_last_press = None; // 第二击：交给 egui 双击切换，不启动原生移动
-                return false;
-            }
-        }
-        self.native_move_last_press = Some((now, pos));
-        let hwnd = if detached {
-            let vid = ctx.viewport_id();
-            self.child_hwnd.iter().find(|(v, _)| *v == vid).map(|(_, h)| *h).unwrap_or(0)
-        } else if self.native_move_runtime { self.main_hwnd_now() } else { self.main_hwnd };
-        self.perform_native_move_hwnd(ctx, hwnd)
-    }
-
-    /// 每帧开头驱动全屏恢复后的原生移动：只等视口报告已退出全屏/最大化（或有限超时），触发一次 native move；不重试。
+    /// 每帧开头驱动全屏恢复后的原生移动：只等视口报告已退出全屏/最大化（或有限超时），
+    /// 通过 `ViewportCommand::StartDrag` 走 winit `drag_window()`（置 `state.dragging` 并在退出模态循环时补发 WM_LBUTTONUP），不重试。
     fn pump_fullscreen_drag(&mut self, ctx: &egui::Context) {
         use crate::ui::snap_drag::{SnapAction, SnapFrame};
         let (down, any, pos, real_max, real_fs) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.any_down(), i.pointer.interact_pos(), i.viewport().maximized, i.viewport().fullscreen));
@@ -5634,8 +5619,7 @@ pub fn default_save_name(doc: &Document) -> String {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                 }
                 SnapAction::NativeMove => {
-                    let hwnd = if self.native_move_runtime { self.main_hwnd_now() } else { self.main_hwnd };
-                    self.perform_native_move_hwnd(ctx, hwnd);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
             }
         }

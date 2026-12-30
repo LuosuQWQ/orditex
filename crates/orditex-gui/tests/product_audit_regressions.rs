@@ -253,16 +253,16 @@ fn card_m01_stitched_preview_cannot_be_detached_or_lose_source_save_semantics() 
     h.app.docs[idx].dirty=false; assert!(h.app.detach_tab_ex(idx).is_none()); assert!(h.app.detached.is_empty()); assert!(h.app.docs[idx].stitch.is_some());
 }
 
-// ============================================================ NAT-M03 原生移动不再同步进入系统模态：纯门控/无效 HWND 安全失败；生产路径只异步投递（真机拖动残余）
+// ============================================================ NAT-M03 标题栏移动走 winit StartDrag（drag_window 置 state.dragging 并在退出模态循环补发 release）；禁止绕过 winit 手投 WM_NCLBUTTONDOWN
 #[test]
-fn nat_m03_native_move_gate_rejects_invalid_or_nonphysical_press_and_async_entry_fails_safe() {
-    assert!(!orditex_gui::win::native_move_gate(false,true,false),"无效/已销毁窗口拒绝");
-    assert!(!orditex_gui::win::native_move_gate(true,false,false),"物理左键未按下（合成/触控/松键丢失）拒绝");
-    assert!(!orditex_gui::win::native_move_gate(true,true,true),"已有在途移动拒绝重复投递，防同步/递归模态");
-    assert!(!orditex_gui::win::native_move_gate(false,false,true));
-    assert!(orditex_gui::win::native_move_gate(true,true,false),"仅窗口有效+左键确实按下+无在途时才允许");
-    assert!(!orditex_gui::win::begin_native_move(0),"零句柄失败");
-    let t=std::time::Instant::now(); assert!(!orditex_gui::win::begin_native_move(isize::MAX),"伪造/已销毁 HWND 由 IsWindow 拒绝"); assert!(t.elapsed()<std::time::Duration::from_millis(500),"失败路径不进入系统模态阻塞");
-    // 生产入口静态保证：begin_native_move 不含同步 SendMessageW；仅 ReleaseCapture+PostMessageW 立即返回。
-    let src=include_str!("../src/win.rs"); let a=src.find("pub fn begin_native_move").unwrap(); let body=&src[a..a+src[a..].find("\n}\n").unwrap()+3]; assert!(body.contains("PostMessageW")&&!body.contains("SendMessageW(hwnd, WM_NCLBUTTONDOWN"),"原生移动入口必须异步投递，不再同步 SendMessage"); assert!(!body.contains("show_viewport_immediate")&&!body.contains("app."),"启动函数不接触 egui/App 借用");
+fn nat_m03_titlebar_move_uses_winit_startdrag_without_manual_nc_capture_hijack() {
+    let win_src = include_str!("../src/win.rs");
+    assert!(!win_src.contains("pub fn begin_native_move") && !win_src.contains("PostMessageW(hwnd, WM_NCLBUTTONDOWN"), "禁止恢复手投 WM_NCLBUTTONDOWN 的旧入口（吞 release 坏双击）");
+    let tb_src = include_str!("../src/ui/titlebar.rs");
+    assert!(tb_src.contains("ViewportCommand::StartDrag"), "标题栏拖动必须发 StartDrag");
+    let d = tb_src.find("fn drag_region").unwrap();
+    let body = &tb_src[d..];
+    let press_block = &body[..body.find("if want_drag").unwrap()];
+    assert!(!press_block.contains("StartDrag") && !press_block.contains("leave_fullscreen_for_drag"), "按下沿绝不启动移动或退出全屏");
+    assert!(!body.contains("ReleaseCapture") && !body.contains("WM_NCLBUTTONDOWN"), "标题栏不得自行 ReleaseCapture/投递非客户区消息");
 }

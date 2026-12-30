@@ -154,12 +154,9 @@ impl H {
             .fonts(|f| f.layout_no_wrap("a".to_owned(), font, theme::ink()).size().x)
             .max(1.0);
         let lines = text.split('\n').count().max(1);
-        let digits = lines.to_string().len();
-        let gutter_w = 14.0 + (digits as f32 + 1.0) * 7.5;
-        self.text_x = theme::SIDEBAR_W + gutter_w;
-        self.editor_top = theme::TITLE_BAR_H
-            + theme::TAB_BAR_H
-            + if self.app.toolbar_open { theme::TOOLBAR_H } else { 0.0 };
+        let ed = self.app.last_editor_rect;
+        self.text_x = (if ed.width().is_finite() && ed.width() > 0.0 { ed.left() } else { theme::SIDEBAR_W }) + self.app.page_margins.left;
+        self.editor_top = (if ed.height().is_finite() && ed.height() > 0.0 { ed.top() } else { theme::TITLE_BAR_H + theme::TAB_BAR_H + if self.app.toolbar_open { theme::TOOLBAR_H } else { 0.0 } }) + self.app.page_margins.top;
     }
 
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {

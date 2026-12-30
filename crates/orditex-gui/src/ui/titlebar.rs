@@ -211,28 +211,51 @@ pub fn draw(ctx: &egui::Context, app: &mut OrditexApp, detached: bool) {
         });
 }
 
-/// 标题栏空白处：拖动窗口 / 双击最大化（和旧行为一致，只是避开视图按钮所在托盘）。
-fn drag_region(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut OrditexApp, drag: Rect, id: &str, detached: bool) {
+/// 标题栏空白处：单击不移动窗口；拖动超过 max_click_dist 才发 `ViewportCommand::StartDrag`（winit `drag_window`）；
+/// 原地快速两击由 egui 判 `double_clicked()` 切换最大化。按下沿绝不 ReleaseCapture/进模态移动循环，否则吞掉第一击 release 破坏双击。
+fn drag_region(ctx: &egui::Context, ui: &mut egui::Ui, app: &mut OrditexApp, drag: Rect, id: &str, _detached: bool) {
     if drag.width() < 2.0 || drag.height() < 2.0 {
         return;
     }
     let resp = ui.interact(drag, egui::Id::new(id), Sense::click_and_drag());
-    // 批 D：Windows 原生标题栏移动。普通窗口与最大化（含 Snap）都在按下沿直接走 ReleaseCapture + WM_NCLBUTTONDOWN(HTCAPTION)；
-    // OS 自己负责从最大化还原小窗、跟随鼠标、再次 Snap，不再用 winit StartDrag/视口等待/重试。
-    // F11 全屏仍先退出并恢复进入前 bounds；下一帧等系统确认普通窗口后由 pump 触发一次原生移动。
-    // 第二击在系统双击时间/距离内不重复开模态循环，保留 egui double_clicked 切换最大化；按下时同帧也正确处理双击事件。
-    if app.snap_drag.is_busy() { return; }
-    let pressed_here = resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed());
-    if pressed_here {
-        if app.fullscreen {
-            app.leave_fullscreen_for_drag(ctx);
-            return;
+    let vp = ctx.viewport_id();
+    let max_click_dist = ctx.options(|o| o.input_options.max_click_dist);
+    let (pressed_in, press_origin, down, cur_pos) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed() && i.pointer.press_origin().map(|p| drag.contains(p)).unwrap_or(false),
+            i.pointer.press_origin(),
+            i.pointer.primary_down(),
+            i.pointer.interact_pos(),
+        )
+    });
+    if pressed_in {
+        if let Some(pos) = press_origin {
+            app.titlebar_press_origin = Some((vp, pos));
         }
-        let pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.press_origin())).unwrap_or_else(|| resp.rect.center());
-        app.titlebar_native_move_pressed(ctx, pos, detached);
+    }
+    if app.titlebar_press_origin.map(|(v, _)| v == vp).unwrap_or(false) && !down {
+        app.titlebar_press_origin = None;
+        if !app.snap_drag.is_busy() {
+            app.suppress_drag_until_release = false;
+        }
+    }
+    let want_drag = app.titlebar_press_origin
+        .and_then(|(v, origin)| if v == vp && down && !app.suppress_drag_until_release && !app.snap_drag.is_busy() { cur_pos.map(|cur| origin.distance(cur) > max_click_dist) } else { None })
+        .unwrap_or(false);
+    if want_drag {
+        app.titlebar_press_origin = None;
+        if app.fullscreen {
+            // 全屏只有出现拖动意图才退出；由 pump_fullscreen_drag 等视口普通化后发一次 StartDrag。
+            app.leave_fullscreen_for_drag(ctx);
+        } else {
+            app.suppress_drag_until_release = false;
+            app.snap_drag.cancel();
+            app.snap_drag_hint = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
     }
     if resp.double_clicked() && !app.fullscreen {
-        // 双击不拖：清掉跟踪态（若存在），正常切换最大化/还原。
+        app.titlebar_press_origin = None;
         app.snap_drag.cancel();
         app.suppress_drag_until_release = false;
         app.snap_drag_hint = false;
@@ -406,6 +429,8 @@ pub fn menu_items(app: &OrditexApp, which: usize) -> Vec<(&'static str, &'static
                 None,
                 MenuAction::ToggleLineNumbers,
             ),
+            (t("页边轮廓", "Margin guides"), "", None, MenuAction::ToggleMarginGuides),
+            (t("重置页边距", "Reset margins"), "", None, MenuAction::ResetMargins),
             (t("切换显示档位", "Switch display mode"), crate::shortcuts::hint("view.render_mode"), None, MenuAction::CycleMode),
             (t("拼写检查", "Spell check"), "", None, MenuAction::ToggleSpell),
             (
@@ -510,6 +535,9 @@ pub enum MenuAction {
     ToggleToolbar,
     /// 行号开关
     ToggleLineNumbers,
+    /// 页边轮廓开关与页边距重置
+    ToggleMarginGuides,
+    ResetMargins,
     Quit,
     About,
     CheckUpdate,
@@ -524,7 +552,7 @@ pub fn menu_separators_after(app: &OrditexApp, which: usize) -> Vec<usize> {
         0 => &[1, 3, 4, 5],
         1 => &[1, 4, 6, 9],
         2 => &[1, 4, 6],
-        3 => &[2, 4, 6, 7],
+        3 => &[4, 6, 8, 9],
         4 => &[1, 3, 5],
         _ => &[],
     };
@@ -537,6 +565,7 @@ pub fn menu_toggle_state(app: &OrditexApp, act: MenuAction) -> Option<bool> {
         MenuAction::ToggleSidebar => Some(app.sidebar_open),
         MenuAction::ToggleToolbar => Some(app.toolbar_open),
         MenuAction::ToggleLineNumbers => Some(app.line_numbers),
+        MenuAction::ToggleMarginGuides => Some(app.margin_guides),
         MenuAction::ToggleSpell => Some(app.spell_on),
         MenuAction::ToggleTypewriter => Some(app.typewriter),
         _ => None,
@@ -664,6 +693,8 @@ fn draw_menu(ctx: &egui::Context, app: &mut OrditexApp, which: usize, at: egui::
             MenuAction::CycleMode => app.cycle_render_mode(),
             MenuAction::ToggleToolbar => app.toggle_toolbar_view(),
             MenuAction::ToggleLineNumbers => app.toggle_line_number_view(),
+            MenuAction::ToggleMarginGuides => app.toggle_margin_guides_view(),
+            MenuAction::ResetMargins => app.reset_page_margins(),
             MenuAction::ToggleSidebar => app.sidebar_open = !app.sidebar_open,
             MenuAction::ToggleSpell => app.toggle_spell_view(),
             MenuAction::Shortcuts => app.shortcuts_open = true,

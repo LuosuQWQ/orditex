@@ -82,7 +82,7 @@ impl Harness {
         h
     }
 
-    fn calibrate(&mut self, text: &str) {
+    fn calibrate(&mut self, _text: &str) {
         let font = FontId::new(15.0, FontFamily::Monospace);
         // 和 ui/editor.rs 一致：row_h * 1.66
         self.line_h = self.ctx.fonts(|f| f.row_height(&font)) * 1.66;
@@ -90,14 +90,11 @@ impl Harness {
             .ctx
             .fonts(|f| f.layout_no_wrap("a".to_owned(), font, theme::ink()).size().x)
             .max(1.0);
-        let lines = text.split('\n').count().max(1);
-        let digits = lines.to_string().len();
-        // 行号栏宽度：14 + (位数 + 1) * 7.5 （zoom = 1）
-        let gutter_w = 14.0 + (digits as f32 + 1.0) * 7.5;
-        self.text_x = theme::SIDEBAR_W + gutter_w; // 侧栏展开时编辑区左边 = 侧栏宽
-        // 工具栏是默认显示的（视图菜单可关），几何计算要把它算进去
-        self.editor_top = theme::TITLE_BAR_H + theme::TAB_BAR_H
-            + if self.app.toolbar_open { theme::TOOLBAR_H } else { 0.0 };
+        // 行号画在左页边距内，正文左缘 = 编辑区左缘 + margin_left；首行顶 = 编辑区顶 + margin_top。
+        let ed = self.app.last_editor_rect;
+        self.text_x = (if ed.width().is_finite() && ed.width() > 0.0 { ed.left() } else { theme::SIDEBAR_W }) + self.app.page_margins.left;
+        let ed2_top = if ed.height().is_finite() && ed.height() > 0.0 { ed.top() } else { theme::TITLE_BAR_H + theme::TAB_BAR_H + if self.app.toolbar_open { theme::TOOLBAR_H } else { 0.0 } };
+        self.editor_top = ed2_top + self.app.page_margins.top;
     }
 
     /// 跑一帧。事件按顺序进 `RawInput.events`，和真实后端的顺序一致。

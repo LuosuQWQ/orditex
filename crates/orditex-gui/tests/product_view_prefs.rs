@@ -150,7 +150,7 @@ fn view_prefs_are_remembered_separately_for_file_and_project_modes() {
     assert_eq!(h.app.config.view_file.as_ref().map(|v|v.render_mode.as_str()),Some("hidden"));
     assert_eq!((h.app.config.render_mode.as_str(),h.app.config.typewriter),("hidden",true),"旧字段镜像当前组兼容旧读者");
     fn load_disk()->orditex_gui::config::Config { orditex_gui::config::Config::load() }
-    let disk=load_disk(); assert_eq!(disk.effective_view_prefs(false),(orditex_gui::config::ViewPrefs{toolbar_open:false,line_numbers:false,render_mode:"hidden".into(),typewriter:true,spell_on:false}));
+    let disk=load_disk(); assert_eq!(disk.effective_view_prefs(false),(orditex_gui::config::ViewPrefs{toolbar_open:false,line_numbers:false,margin_guides:false,render_mode:"hidden".into(),typewriter:true,spell_on:false}));
     let _=disk;
     // 打开真实工程（空工程）→ 切入工程模式：应用工程组缺省（预设种子固定为默认），不继承文件组临时值。
     let (dir,_p)=project_at("vf-proj"); assert!(h.app.open_existing_project_at(&dir)); h.app.persist_to_disk=true;
@@ -158,7 +158,7 @@ fn view_prefs_are_remembered_separately_for_file_and_project_modes() {
     // 工程模式单独改：显示档位 Cursor→All；打字机开关两次回到 false；并确认文件组未被覆盖。
     h.app.cycle_render_mode(); assert_eq!(h.app.render_mode,RenderMode::All); h.app.toggle_typewriter(); assert!(h.app.typewriter); h.app.toggle_typewriter(); assert!(!h.app.typewriter);
     let pv=h.app.config.effective_view_prefs(true); assert_eq!((pv.toolbar_open,pv.line_numbers,pv.render_mode.as_str(),pv.typewriter,pv.spell_on),(true,true,"all",false,true));
-    assert_eq!(h.app.config.effective_view_prefs(false),(orditex_gui::config::ViewPrefs{toolbar_open:false,line_numbers:false,render_mode:"hidden".into(),typewriter:true,spell_on:false}),"工程操作绝不覆盖文件组");
+    assert_eq!(h.app.config.effective_view_prefs(false),(orditex_gui::config::ViewPrefs{toolbar_open:false,line_numbers:false,margin_guides:false,render_mode:"hidden".into(),typewriter:true,spell_on:false}),"工程操作绝不覆盖文件组");
     assert_eq!((h.app.config.render_mode.as_str(),h.app.config.typewriter),("all",false),"旧字段镜像工程组");
     // 回文件模式（欢迎→新建文本入口）：应用文件组原值。
     h.app.welcome_begin_file_mode(); assert!(h.app.project.is_none());
@@ -180,7 +180,7 @@ fn view_prefs_legacy_migration_roundtrip_restart_and_menu_labels() {
     use orditex_gui::config::ViewPrefs; use orditex_syntax::RenderMode;
     let _g=env_guard(); let _root=fresh_local("migrate");
     let mut old=Config::default(); old.render_mode="all".into(); old.typewriter=true;
-    let seeded=ViewPrefs{toolbar_open:true,line_numbers:true,render_mode:"all".into(),typewriter:true,spell_on:true};
+    let seeded=ViewPrefs{toolbar_open:true,line_numbers:true,margin_guides:false,render_mode:"all".into(),typewriter:true,spell_on:true};
     assert_eq!(old.effective_view_prefs(false),seeded); assert_eq!(old.effective_view_prefs(true),seeded,"旧配置两模式初值继承旧值");
     let j=serde_json::to_value(&old).unwrap(); assert!(j.get("view_file").is_none() && j.get("view_project").is_none(),"旧形态回写不强制生成新组");
     let mut back:Config=serde_json::from_value(j).unwrap(); assert_eq!(back.effective_view_prefs(true),seeded);

@@ -113,32 +113,53 @@ fn a11y(h: &mut H, frames: usize) -> Vec<Node> {
     out_nodes
 }
 fn has_node(nodes: &[Node], role: &str, name: &str) -> bool { nodes.iter().any(|n| n.role == role && n.name == name) }
-// ============================================================ A. 标题栏空白区：按下沿发 StartDrag；双击仍最大化/还原
+// ============================================================ A. 标题栏空白区：原地单击/双击不进原生移动；拖超阈值发一次 StartDrag；双击最大化/还原
 #[test]
 fn titlebar_blank_press_emits_startdrag_and_double_click_still_toggles_maximize() {
     let mut h = H::new_editing();
     let p = Pos2::new(700.0, 18.0);
     let _ = h.frame(vec![Event::PointerMoved(p)]);
     let out = h.frame(vec![h.button(p, true)]);
-    assert_eq!(h.app.native_move_calls.len(), 1, "标题栏空白一按下就应直接进入 Windows 原生移动一次");
-    assert!(!has_cmd(&out, |c| matches!(c, ViewportCommand::StartDrag)), "不再发 winit StartDrag");
-    assert!(!has_cmd(&out, |c| matches!(c, ViewportCommand::Maximized(_))), "普通窗口按下不应切最大化");
+    assert!(!has_cmd(&out, |c| matches!(c, ViewportCommand::StartDrag | ViewportCommand::Maximized(_))), "按下沿不启动移动也不改最大化");
+    assert!(h.app.titlebar_press_origin.is_some(), "记录按下起点等待判断拖动意图");
+    let out_up = h.frame(vec![h.button(p, false)]);
+    assert!(!has_cmd(&out_up, |c| matches!(c, ViewportCommand::StartDrag | ViewportCommand::Maximized(_))), "原地单击不发 StartDrag/最大化");
+    assert!(h.app.titlebar_press_origin.is_none());
+    h.settle(40);
+
+    // 按下后移动超过阈值：恰好一次 StartDrag，不重复、不最大化；松手清理，下次按下可再拖。
+    let _ = h.frame(vec![Event::PointerMoved(p)]);
+    let _ = h.frame(vec![h.button(p, true)]);
+    let mut drag_cmds = 0;
+    for dx in [3.0, 9.0, 20.0, 40.0] {
+        let out = h.frame(vec![Event::PointerMoved(p + Vec2::new(dx, 2.0))]);
+        assert!(!has_cmd(&out, |c| matches!(c, ViewportCommand::Maximized(_))));
+        if has_cmd(&out, |c| matches!(c, ViewportCommand::StartDrag)) { drag_cmds += 1; }
+    }
+    let out_idle = h.idle();
+    if has_cmd(&out_idle, |c| matches!(c, ViewportCommand::StartDrag)) { drag_cmds += 1; }
+    assert_eq!(drag_cmds, 1, "一次按住拖动只发一次 StartDrag");
     let _ = h.frame(vec![h.button(p, false)]);
-    let _ = h.settle(20);
+    assert!(h.app.titlebar_press_origin.is_none() && !h.app.suppress_drag_until_release, "松手后拖动状态清干净");
 
     let mut d = H::new_editing();
     assert!(!d.app.maximized);
-    let _ = d.click_at(p);
-    let out = d.click_at(p);
+    let mut all_cmds: Vec<ViewportCommand> = Vec::new();
+    for _ in 0..2 {
+        all_cmds.extend(d.frame(vec![Event::PointerMoved(p)]).viewport_output.values().flat_map(|v| v.commands.clone()));
+        all_cmds.extend(d.frame(vec![d.button(p, true)]).viewport_output.values().flat_map(|v| v.commands.clone()));
+        all_cmds.extend(d.frame(vec![d.button(p, false)]).viewport_output.values().flat_map(|v| v.commands.clone()));
+    }
     assert!(d.app.maximized, "空白区双击应切换最大化状态");
-    assert_eq!(d.app.native_move_calls.len(), 1, "双击只在第一击启动一次原生移动；第二击留给双击切换");
-    assert!(has_cmd(&out, |c| matches!(c, ViewportCommand::Maximized(true))), "双击应发 Maximized(true)：{:?}", out.viewport_output.values().map(|v| v.commands.clone()).collect::<Vec<_>>());
+    assert_eq!(all_cmds.iter().filter(|c| matches!(c, ViewportCommand::StartDrag)).count(), 0, "双击绝不触发 StartDrag：{all_cmds:?}");
+    assert_eq!(all_cmds.iter().filter(|c| matches!(c, ViewportCommand::Maximized(true))).count(), 1, "一次双击只发一次 Maximized(true)");
     d.settle(80);
-    let _ = d.click_at(p);
-    let out = d.click_at(p);
-    assert!(!d.app.maximized, "再双击应还原");
-    assert_eq!(d.app.native_move_calls.len(), 2, "第二次双击也只第一击原生移动一次");
-    assert!(has_cmd(&out, |c| matches!(c, ViewportCommand::Maximized(false))));
+    let mut out2 = d.idle();
+    for evs in [vec![Event::PointerMoved(p)], vec![d.button(p, true)], vec![d.button(p, false)], vec![Event::PointerMoved(p)], vec![d.button(p, true)], vec![d.button(p, false)]] {
+        out2 = d.frame(evs);
+        assert!(!has_cmd(&out2, |c| matches!(c, ViewportCommand::StartDrag)), "还原双击也不发 StartDrag");
+    }
+    assert!(!d.app.maximized && has_cmd(&out2, |c| matches!(c, ViewportCommand::Maximized(false))), "再双击还原并发 Maximized(false)");
 }
 
 // ============================================================ B. 极简欢迎页：仅两个主操作，无模板/长说明，家具全隐藏；点击入口真实可用

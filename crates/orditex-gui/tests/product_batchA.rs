@@ -482,29 +482,37 @@ fn fullscreen_restore_plan_drag_exit_commands_icon_and_f11() {
     assert!(matches!(fallback_plan.get(2), Some(Cmd::InnerSize(sz)) if *sz == Vec2::new(1180.0, 760.0)));
     assert!(!fallback_plan.iter().any(|c| matches!(c, Cmd::OuterPosition(_))));
 
-    // 标题栏真实按下：全屏内先退出/还原/恢复尺寸位置；此时不启动原生移动。下一帧系统视口视为普通窗口→恰好一次 native move（无 StartDrag）。
+    // 全屏下单纯单击不退出全屏；移动超阈值才退出/还原/恢复尺寸位置，下一帧系统视口普通且仍按住→恰好一次 StartDrag。
+    let mut hc = H::new_editing();
+    hc.app.fullscreen = true;
+    hc.app.fullscreen_restore = Some(r.clone());
+    let pc = Pos2::new(700.0, 18.0);
+    let _ = hc.frame(vec![Event::PointerMoved(pc)]);
+    let press_c = hc.frame(vec![hc.button(pc, true)]);
+    let click_c = hc.frame(vec![hc.button(pc, false)]);
+    assert!(hc.app.fullscreen && !press_c.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, Cmd::Fullscreen(false)))) && !click_c.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, Cmd::Fullscreen(false)))), "全屏单击不退出全屏");
+
     let mut h = H::new_editing();
     h.app.fullscreen = true;
     h.app.fullscreen_restore = Some(r.clone());
     let p = Pos2::new(700.0, 18.0);
     let _ = h.frame(vec![Event::PointerMoved(p)]);
     let out = h.frame(vec![h.button(p, true)]);
-    let cmds: Vec<Cmd> = out.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
-    assert!(!cmds.iter().any(|c| matches!(c, Cmd::StartDrag)), "不再使用 winit StartDrag：{cmds:?}");
-    assert!(cmds.iter().any(|c| matches!(c, Cmd::Fullscreen(false))), "应先退出全屏：{cmds:?}");
+    assert!(h.app.fullscreen && !h.app.suppress_drag_until_release && h.app.snap_drag.is_idle(), "全屏单纯按下不退出全屏、不进恢复等待");
+    let out_drag = h.frame(vec![Event::PointerMoved(p + Vec2::new(30.0, 5.0))]);
+    let cmds: Vec<Cmd> = out_drag.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
+    assert!(cmds.iter().any(|c| matches!(c, Cmd::Fullscreen(false))), "拖动超阈值后应先退出全屏：{cmds:?}");
     assert!(cmds.iter().any(|c| matches!(c, Cmd::Maximized(false))), "应取消最大化：{cmds:?}");
     assert!(cmds.iter().any(|c| matches!(c, Cmd::InnerSize(sz) if *sz == Vec2::new(1200.0, 760.0))), "应恢复进入前 inner size：{cmds:?}");
     assert!(cmds.iter().any(|c| matches!(c, Cmd::OuterPosition(pos) if *pos == Pos2::new(80.0, 50.0))), "应恢复位置：{cmds:?}");
+    assert!(!cmds.iter().any(|c| matches!(c, Cmd::StartDrag)), "退出全屏当帧不发 StartDrag：{cmds:?}");
     assert!(!h.app.fullscreen && h.app.pending_drag_after_fullscreen && h.app.suppress_drag_until_release);
-    assert!(h.app.native_move_calls.is_empty(), "退出全屏当帧不应急着发原生移动");
     let out2 = h.frame(Vec::new());
     let cmds2: Vec<Cmd> = out2.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
-    assert_eq!(h.app.native_move_calls.len(), 1, "下一帧普通窗口且仍按住→恰好一次原生移动：{:?}", h.app.native_move_calls);
-    assert!(!cmds2.iter().any(|c| matches!(c, Cmd::StartDrag)), "原生移动替代 StartDrag：{cmds2:?}");
+    assert_eq!(cmds2.iter().filter(|c| matches!(c, Cmd::StartDrag)).count(), 1, "下一帧普通窗口且仍按住→恰好一次 StartDrag：{cmds2:?}");
     assert!(!h.app.pending_drag_after_fullscreen);
     let out3 = h.idle();
-    assert_eq!(h.app.native_move_calls.len(), 1, "原生移动不重试；下一次按住前不再调用");
-    assert!(!out3.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, Cmd::StartDrag))));
+    assert!(!out3.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, Cmd::StartDrag))), "StartDrag 不重试");
     let _ = h.frame(vec![h.button(p, false)]);
     let _ = h.settle(3);
     assert!(!h.app.suppress_drag_until_release && h.app.snap_drag.is_idle(), "松键清理全屏拖动状态");
@@ -551,29 +559,27 @@ fn fullscreen_restore_plan_drag_exit_commands_icon_and_f11() {
     assert!(st.app.maximized, "宽限后读到 OS 最大化=true → 同步 restore 图标状态");
     st.app.apply_viewport_maximized(Some(false));
     assert!(!st.app.maximized, "退出最大化同步回单框");
-    // 普通/OS 最大化标题栏按下沿：直接调用 Windows 原生移动一次；系统自己负责最大化/Snap 还原、跟手拖动与再次吸附。
+    // 最大化标题栏：按下沿不还原也不移动；拖动超阈值发一次 StartDrag（还原小窗跟随由 OS 原生 MoveSizeLoop 负责），松键清理。
     let mut m = H::new_editing();
     m.app.maximized = true;
     let mp = Pos2::new(700.0, 18.0);
     let _ = m.frame(vec![Event::PointerMoved(mp)]);
     let press = m.frame(vec![m.button(mp, true)]);
     let pc: Vec<Cmd> = press.viewport_output.values().flat_map(|v| v.commands.clone()).collect();
-    assert_eq!(m.app.native_move_calls.len(), 1, "最大化标题栏按下沿即触发原生移动，不等 drag_started/视口/重试");
-    assert!(!pc.iter().any(|c| matches!(c, Cmd::Maximized(false) | Cmd::StartDrag)), "不自行发还原/StartDrag，由 OS 原生循环处理：{pc:?}");
+    assert!(!pc.iter().any(|c| matches!(c, Cmd::Maximized(false) | Cmd::StartDrag)), "最大化单纯按下不还原也不发 StartDrag：{pc:?}");
     let moved = m.frame(vec![Event::PointerMoved(mp + Vec2::new(24.0, 12.0))]);
-    assert_eq!(m.app.native_move_calls.len(), 1, "同一次按住不重复原生移动");
-    assert!(!moved.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, Cmd::StartDrag))));
-    let _ = m.idle();
-    assert_eq!(m.app.native_move_calls.len(), 1);
+    assert_eq!(moved.viewport_output.values().flat_map(|v| v.commands.clone()).filter(|c| matches!(c, Cmd::StartDrag)).count(), 1, "拖动超阈值发一次 StartDrag");
+    assert!(!moved.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, Cmd::Maximized(false)))));
+    let idle_m = m.idle();
+    assert!(!idle_m.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, Cmd::StartDrag))));
     let _ = m.frame(vec![m.button(mp, false)]);
     let _ = m.settle(3);
-    assert!(!m.app.pending_drag_after_fullscreen && !m.app.suppress_drag_until_release, "松键清理状态");
-    // 普通窗口同样按下沿原生移动一次，不发 winit StartDrag。
+    assert!(!m.app.pending_drag_after_fullscreen && !m.app.suppress_drag_until_release && m.app.titlebar_press_origin.is_none(), "松键清理状态");
+    // 普通窗口单纯按下也不发 StartDrag。
     let mut n = H::new_editing();
     let _ = n.frame(vec![Event::PointerMoved(mp)]);
     let np = n.frame(vec![n.button(mp, true)]);
-    assert_eq!(n.app.native_move_calls.len(), 1, "普通窗口按下沿原生移动一次");
-    assert!(!np.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, Cmd::StartDrag))), "不再发 StartDrag");
+    assert!(!np.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, Cmd::StartDrag))), "普通窗口按下沿不发 StartDrag");
     let _ = n.frame(vec![n.button(mp, false)]); let _ = n.settle(3);
     // F11 仍切换全屏；退出清理 pending，不遗留拖动。
     let mut k = H::new_editing();

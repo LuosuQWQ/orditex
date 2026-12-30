@@ -1,6 +1,6 @@
-//! 批 D：全屏退出后的「确认已成为普通窗口再交由 Windows 原生移动」纯状态机。
-//! 普通窗口/最大化已改为标题栏按下沿直接 `win::begin_native_move`；这里只保留 F11 全屏先恢复 bounds、
-//! 等真实 viewport 报告不再是全屏/最大化（或有限帧超时）后触发**一次**原生移动。原生 SendMessage 模态循环会阻塞到松键，不重试。
+//! 全屏拖动退出后的「确认已成为普通窗口再发一次 `ViewportCommand::StartDrag`」纯状态机。
+//! 普通/最大化窗口由标题栏直接发 `StartDrag`；这里只保留 F11 全屏在出现拖动意图后先恢复 bounds、
+//! 等真实 viewport 报告不再是全屏/最大化（或有限帧超时）后触发**一次** `StartDrag`，不重试。
 
 use eframe::egui::Pos2;
 

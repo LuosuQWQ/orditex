@@ -146,19 +146,57 @@ pub enum StartupMode {
     Unknown,
 }
 
+/// 正文四边页边距（逻辑点 pt，不随字号 zoom 缩放）。全局排版偏好，放 `config.json` 跟机器走。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PageMargins {
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+}
+impl Default for PageMargins {
+    fn default() -> Self { Self { left: 88.0, right: 80.0, top: 36.0, bottom: 32.0 } }
+}
+impl PageMargins {
+    /// 配置读入清洗：非有限数回对应默认值，其余夹在 0..=600（不含窗宽约束，由 `clamped_for_pane` 按实际版心再夹）。
+    pub fn sanitized_values(&self) -> Self {
+        let d = Self::default();
+        let clean = |v: f32, dv: f32| if v.is_finite() { v.clamp(0.0, 600.0) } else { dv };
+        Self { left: clean(self.left, d.left), right: clean(self.right, d.right), top: clean(self.top, d.top), bottom: clean(self.bottom, d.bottom) }
+    }
+
+    /// 按编辑区尺寸夹紧：保证左右/上下之和留出最小正文区（宽 ≥160pt、高 ≥120pt，窄窗退到 pane 的一半），且单边不超过 pane 的 42%。
+    pub fn clamped_for_pane(&self, pane_w: f32, pane_h: f32) -> Self {
+        let v = self.sanitized_values();
+        let (pw, ph) = (pane_w.max(0.0), pane_h.max(0.0));
+        let max_x_each = (pw * 0.42).min(600.0);
+        let max_x_sum = (pw - (160.0_f32).min(pw * 0.5)).max(0.0);
+        let left = v.left.min(max_x_each).min(max_x_sum);
+        let right = v.right.min(max_x_each).min((max_x_sum - left).max(0.0));
+        let max_y_each = (ph * 0.42).min(600.0);
+        let max_y_sum = (ph - (120.0_f32).min(ph * 0.5)).max(0.0);
+        let top = v.top.min(max_y_each).min(max_y_sum);
+        let bottom = v.bottom.min(max_y_each).min((max_y_sum - top).max(0.0));
+        Self { left, right, top, bottom }
+    }
+}
+
 /// 工作区呈现开关（按文件模式 / 工程模式各存一份）。全局外观（主题/语言/字号）不在其中。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewPrefs {
     pub toolbar_open: bool,
     pub line_numbers: bool,
+    /// 「视图 → 页边轮廓」开关：默认关，随文件/工程模式各自记忆。
+    pub margin_guides: bool,
     /// "hidden" / "all" / "cursor"（空=默认仅当前行）。
     pub render_mode: String,
     pub typewriter: bool,
     pub spell_on: bool,
 }
 impl Default for ViewPrefs {
-    fn default() -> Self { Self { toolbar_open: true, line_numbers: true, render_mode: String::new(), typewriter: false, spell_on: true } }
+    fn default() -> Self { Self { toolbar_open: true, line_numbers: true, margin_guides: false, render_mode: String::new(), typewriter: false, spell_on: true } }
 }
 impl ViewPrefs {
     pub fn normalized_render(&self) -> &'static str { match self.render_mode.as_str() { "hidden" => "hidden", "all" => "all", _ => "cursor" } }
@@ -174,6 +212,9 @@ impl ViewPrefs {
 pub struct Config {
     /// 正文字号缩放（0.8–2.0）
     pub zoom: f32,
+    /// 正文四边页边距（pt）。
+    #[serde(default)]
+    pub page_margins: PageMargins,
     pub hot_exit: HotExit,
     /// 自动保存间隔（秒），0 = 关
     pub autosave_secs: u32,
@@ -264,6 +305,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             zoom: 1.0,
+            page_margins: PageMargins::default(),
             hot_exit: HotExit::OnExit,
             autosave_secs: 0,
             timeline_enabled: true,
@@ -523,6 +565,7 @@ impl Config {
         if !(0.6..=2.5).contains(&self.zoom) || self.zoom.is_nan() {
             self.zoom = 1.0;
         }
+        self.page_margins = self.page_margins.sanitized_values();
         // 排版与时间轴：手改坏的配置回退到安全的默认档，不让异常值进入布局。
         // 字重和字号一样是连续数值，只钳制到可合成的 400..=900，不再吸附到整百档。
         self.font_weight = self.font_weight.clamp(100, 900);
