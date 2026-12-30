@@ -642,3 +642,52 @@ fn reset_in_daily_non_maximized_window_uses_small_window_defaults_not_wide_ones(
     assert_eq!(h.app.page_margins, want, "拉回日常窗自动回小窗档默认");
     assert_eq!(h.app.config.page_margins, want, "窗口尺寸变化不改写小窗重置写入的配置");
 }
+
+fn filled_rects(out: &FullOutput) -> Vec<(Rect, egui::Color32)> {
+    fn walk(s: &egui::Shape, acc: &mut Vec<(Rect, egui::Color32)>) {
+        match s {
+            egui::Shape::Rect(r) => acc.push((r.rect, r.fill)),
+            egui::Shape::Vec(v) => for s in v { walk(s, acc); },
+            _ => {}
+        }
+    }
+    let mut acc = Vec::new();
+    for c in &out.shapes { walk(&c.shape, &mut acc); }
+    acc
+}
+
+#[test]
+fn current_line_highlight_spans_full_editor_width_in_wide_and_small_windows() {
+    // 回归：大窗自动居中时正文右侧留白很大，当前行背景条曾被截到 text_right（不铺满右侧留白）。
+    // 背景条必须始终横铺满整个编辑区（rect 全宽，含左右页边距），小窗/日常窗/大窗一致。
+    let text = "第一章 新人店长不会梦见极道与猫娘\n\n东京秋叶原，八月里一个平平无奇的清晨。\n\n清木抱着一台半自动咖啡机，小心翼翼地爬着楼梯。";
+    let mut h = H::new_editing(text);
+    h.app.sidebar_open = false;
+    let surface = theme::surface();
+    for (w, hh) in [(2560.0_f32, 1440.0_f32), (1044.0, 899.0), (720.0, 900.0)] {
+        let out = h.settle_sized(w, hh, 4);
+        let ed = h.app.last_editor_rect;
+        let row_h = h.app.last_line_h;
+        assert!(ed.width() > 500.0 && row_h > 5.0, "编辑区/行高有效：{ed:?} row_h={row_h}");
+        // 确保这组尺寸下页边距确实占宽（老 bug 只会在正文列比编辑区窄时露出来）。
+        let m = h.app.last_page_layout.margins;
+        assert!(m.left + m.right > 1.0, "尺寸 {w}×{hh} 有左右页边距：{m:?}");
+        let bands: Vec<Rect> = filled_rects(&out)
+            .into_iter()
+            .filter(|(r, c)| {
+                *c == surface
+                    && (r.left() - ed.left()).abs() < 0.51
+                    && r.top() >= ed.top() - 0.5
+                    && r.bottom() <= ed.bottom() + 0.5
+                    && (r.height() - row_h).abs() < 1.5
+            })
+            .map(|(r, _)| r)
+            .collect();
+        assert!(!bands.is_empty(), "尺寸 {w}×{hh} 应画出当前行背景条");
+        assert!(
+            bands.iter().any(|r| (r.width() - ed.width()).abs() < 0.51),
+            "尺寸 {w}×{hh} 当前行背景条应铺满整个编辑区宽 {}（左缘 {:.1}），实际条带 {:?}",
+            ed.width(), ed.left(), bands
+        );
+    }
+}

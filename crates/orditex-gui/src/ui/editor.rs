@@ -1410,7 +1410,6 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
 
     // 行号画在左页边距内，text_x 即左页边内缘；四边留白均来自 PageMargins（pt，不随 zoom 缩放）。
     let text_x = page.text_x;
-    let text_right = page.text_right;
     let top_pad = page.top_pad;
     let bottom_pad = page.bottom_pad;
     let avail_w = page.avail_w;
@@ -1749,10 +1748,12 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         let in_fence_here = fences.get(li).copied().unwrap_or(false);
         let row_font = font_for_size(size_for_line(line, in_fence_here, zoom), ppp);
 
-        // 当前行高亮：软换行的每个段各画一条带
+        // 当前行高亮：软换行的每个段各画一条带。始终横铺满整个编辑区（rect 全宽，含左右页边距），
+        // 不能止于 text_right——大窗自动居中时正文右侧留白很大，截到 text_right 会看起来“背景条没铺满”。
+        // 大文件路径 draw_large 同样用 rect.width()，两条路径保持一致。
         if Some(li) == cursor_line {
             painter.rect_filled(
-                Rect::from_min_size(egui::pos2(rect.left(), y), Vec2::new(text_right - rect.left(), rh)),
+                Rect::from_min_size(egui::pos2(rect.left(), y), Vec2::new(rect.width(), rh)),
                 Rounding::ZERO,
                 theme::surface(),
             );
