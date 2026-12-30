@@ -120,19 +120,34 @@ pub(crate) fn paint_weighted(painter: &egui::Painter, pos: egui::Pos2, galley: s
     painter.galley(pos, galley, theme::ink());
 }
 
-/// 单行 galley 第一行的字形基线（相对 galley 顶）。行号与正文按同一条基线对齐，
-/// 而不是各自在自己的行盒里垂直居中（两者字体/字号不同，居中会视觉错位）。
-pub(crate) fn first_baseline(galley: &egui::Galley) -> f32 {
-    galley.rows.first().and_then(|r| r.glyphs.first()).map(|g| g.pos.y).unwrap_or_else(|| galley.size().y * 0.8)
+/// 单行 galley 第一行可见字形墨迹（绘制四边形）的垂直中心（相对 galley 顶）。
+/// 与 epaint `tessellate_glyphs` 的绘制矩形一致：顶 = `glyph.pos.y + uv_rect.offset.y`，高 = `uv_rect.size.y`。
+/// 用可见字形中心而不是行盒中心或基线，是因为数字无下伸部、不同标题字号行盒高差异大，按墨迹中心对齐视觉最正。
+pub(crate) fn glyph_ink_center_y(galley: &egui::Galley) -> f32 {
+    if let Some(row) = galley.rows.first() {
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for g in &row.glyphs {
+            if g.chr.is_whitespace() || g.uv_rect.is_nothing() { continue; }
+            let top = g.pos.y + g.uv_rect.offset.y;
+            let bot = top + g.uv_rect.size.y;
+            if top < min_y { min_y = top; }
+            if bot > max_y { max_y = bot; }
+        }
+        if min_y.is_finite() && max_y > min_y {
+            return (min_y + max_y) * 0.5;
+        }
+    }
+    galley.size().y * 0.5
 }
 
-/// 在行号槽右侧对齐地画一个行号，其基线落在 `body_baseline_y` 上。
-pub(crate) fn paint_line_number(painter: &egui::Painter, gutter_right_x: f32, body_baseline_y: f32, number: &str, zoom: f32, color: egui::Color32) {
+/// 在行号槽右侧对齐地画一个行号，其可见字形墨迹垂直中心落在该行正文的 `line_center_y` 上（垂直居中对齐）。
+pub(crate) fn paint_line_number(painter: &egui::Painter, gutter_right_x: f32, line_center_y: f32, number: &str, zoom: f32, color: egui::Color32) {
     let px = (11.5 * zoom).max(6.0);
     let font = FontId::new(px, egui::FontFamily::Monospace);
     let galley = painter.layout_no_wrap(number.to_string(), font, color);
     let x = gutter_right_x - galley.size().x;
-    let y = body_baseline_y - first_baseline(&galley);
+    let y = line_center_y - glyph_ink_center_y(&galley);
     painter.galley(egui::pos2(x, y), galley, color);
 }
 
@@ -1035,7 +1050,9 @@ impl PageLayout {
 
 /// 统一页边距几何：行号画在左边距内（右对齐到 text_x-10），text_x 即左页边内缘；正文右缘不越过右侧 24px 安全带。
 pub fn compute_page_layout(rect: Rect, margins: crate::config::PageMargins, _line_numbers: bool, char_w: f32) -> PageLayout {
-    let m = margins.clamped_for_pane(rect.width(), rect.height());
+    // 纯几何层只做硬安全夹紧（版心不夹没、单边不超硬上限）；Typora 式被动舒适适配由帧首
+    // `app.sync_page_margins_for_pane` 按窗格尺寸变化统一完成，保证拖好的边距松手后 1:1 显示不弹回。
+    let m = margins.clamped_hard_for_pane(rect.width(), rect.height());
     let text_x = rect.left() + m.left;
     let right_bound = (rect.right() - 24.0).max(text_x);
     let text_right = (rect.right() - m.right).min(right_bound);
@@ -1065,6 +1082,31 @@ pub fn hit_margin_handle(p: egui::Pos2, handles: &[(MarginEdge, Rect); 4]) -> Op
     best.map(|(e, _)| e)
 }
 
+/// 主动拖拽某一条轮廓手柄时的夹紧：只夹正在拖的这一条边（不挤动其它三边、不走舒适水位分配），
+/// 结果满足硬安全边界（因此松手后与 `compute_page_layout` 完全一致、不弹回，手柄与鼠标 1:1 跟手）。
+pub fn clamp_for_drag_edge(mut m: crate::config::PageMargins, edge: MarginEdge, pane_w: f32, pane_h: f32) -> crate::config::PageMargins {
+    let (max_each_x, max_each_y, max_sum_x, max_sum_y) = crate::config::PageMargins::hard_limits(pane_w, pane_h);
+    match edge {
+        MarginEdge::Left => {
+            let cap = max_each_x.min((max_sum_x - m.right).max(0.0)).max(0.0);
+            m.left = m.left.clamp(0.0, cap);
+        }
+        MarginEdge::Right => {
+            let cap = max_each_x.min((max_sum_x - m.left).max(0.0)).max(0.0);
+            m.right = m.right.clamp(0.0, cap);
+        }
+        MarginEdge::Top => {
+            let cap = max_each_y.min((max_sum_y - m.bottom).max(0.0)).max(0.0);
+            m.top = m.top.clamp(0.0, cap);
+        }
+        MarginEdge::Bottom => {
+            let cap = max_each_y.min((max_sum_y - m.top).max(0.0)).max(0.0);
+            m.bottom = m.bottom.clamp(0.0, cap);
+        }
+    }
+    m
+}
+
 /// 轮廓手柄交互（在正文点击/光标逻辑之前跑）：返回 margin_pointer_busy，供 I-beam/右键/定位/扩选统一避让。
 pub fn interact_margin_guides(ui: &mut egui::Ui, rect: Rect, page: PageLayout, app: &mut OrditexApp) -> bool {
     let handles = page.handle_rects();
@@ -1085,19 +1127,28 @@ pub fn interact_margin_guides(ui: &mut egui::Ui, rect: Rect, page: PageLayout, a
                 let (dx, dy) = (cur.x - start_p.x, cur.y - start_p.y);
                 let mut m = start_m;
                 match edge {
-                    MarginEdge::Left => m.left += dx,
-                    MarginEdge::Right => m.right -= dx,
+                    MarginEdge::Left => { m.left += dx; m.auto_x = false; }
+                    MarginEdge::Right => { m.right -= dx; m.auto_x = false; }
                     MarginEdge::Top => m.top += dy,
                     MarginEdge::Bottom => m.bottom -= dy,
                 }
-                let m = m.clamped_for_pane(rect.width(), rect.height());
+                // 只夹当前拖动的这一条边：其它三边保持拖动起点时的显示值，不联动缩边、不跳变。
+                let m = clamp_for_drag_edge(m, edge, rect.width(), rect.height());
                 app.page_margins = m;
                 app.config.page_margins = m;
+                app.margin_pane_size = Some([rect.width(), rect.height()]);
             }
         } else {
-            let changed = app.margin_drag_origin.map(|(_, m0)| m0 != app.page_margins).unwrap_or(true);
-            app.config.page_margins = app.page_margins;
-            if changed { app.persist_config(); }
+            let m0 = app.margin_drag_origin.map(|(_, m0)| m0);
+            if m0.map(|m0| !m0.pos_eq(&app.page_margins)).unwrap_or(true) {
+                // 真正拖动了数值：把当前显示边距（含手动模式的 auto_x=false）一次性持久化。
+                app.config.page_margins = app.page_margins;
+                app.persist_config();
+            } else if let Some(m0) = m0 {
+                // 原地单击未移动：不恢复/不改写 auto_x，也不写盘（保持「单击轮廓不写配置」契约）。
+                app.page_margins.auto_x = m0.auto_x;
+                app.config.page_margins.auto_x = m0.auto_x;
+            }
             app.margin_drag = None;
             app.margin_drag_origin = None;
         }
@@ -1107,7 +1158,7 @@ pub fn interact_margin_guides(ui: &mut egui::Ui, rect: Rect, page: PageLayout, a
             if rect.contains(origin) && origin.x <= rect.right() - 16.0 && on_ed {
                 if let Some(edge) = hit_margin_handle(hp, &handles) {
                     app.margin_drag = Some(edge);
-                    app.margin_drag_origin = Some((origin, app.page_margins));
+                    app.margin_drag_origin = Some((origin, page.margins));
                 }
             }
         }
@@ -1229,6 +1280,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     }
     let _ = ui.interact(rect, egui::Id::new("editor_area"), Sense::click_and_drag());
     app.last_editor_rect = rect;
+    // 窗格尺寸变化（全屏↔小窗、最大化↔还原、侧栏伸缩）时按 config.page_margins 做被动舒适适配（只改运行时显示值）；
+    // 必须在 page_before 之前跑，保证本帧轮廓手柄、文字与版心几何同步。
+    app.sync_page_margins_for_pane(rect.width(), rect.height());
     let typo = Typography::for_app(app);
     let zoom = typo.zoom;
     let line_spacing = typo.line_spacing;
@@ -1704,7 +1758,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         // `**` / `_` 被当成强调。（语法着色也去掉了，见 `lang_for_fence` 的赋值。）
         let code_indent = 0.0f32;
 
-        // 行号延后到本段 galley 建好之后再画：按正文第一行的真实字形基线对齐（见 paint_line_number）。
+        // 行号延后到本段 galley 建好之后再画：按该行可见字形的墨迹垂直中心对齐（见 paint_line_number / glyph_ink_center_y）。
 
         // ---- 超长行：按固定字符宽度硬切虚拟行，只给可见那一段造 galley（PF-01） ----
         //
@@ -1726,8 +1780,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
             let galley = ui.ctx().fonts(|f| f.layout_job(job));
             let pos = egui::pos2(text_x + code_indent, y + (rh - galley.size().y) * 0.5);
             if ri == 0 && app.line_numbers {
-                let baseline = pos.y + first_baseline(&galley);
-                paint_line_number(&painter, page.gutter_right, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
+                let center_y = pos.y + glyph_ink_center_y(&galley);
+                paint_line_number(&painter, page.gutter_right, center_y, &format!("{}", li + 1), zoom, theme::ink_faint());
             }
             paint_weighted(&text_painter, pos, galley.clone());
             let src: Vec<u32> = pl.src.into_iter().map(|o| o + hs as u32).collect();
@@ -1870,8 +1924,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         let galley = ui.ctx().fonts(|f| f.layout_job(job));
         let pos = egui::pos2(text_x + code_indent, y + (rh - galley.size().y) * 0.5);
         if ri == 0 && app.line_numbers {
-            let baseline = pos.y + first_baseline(&galley);
-            paint_line_number(&painter, page.gutter_right, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
+            let center_y = pos.y + glyph_ink_center_y(&galley);
+            paint_line_number(&painter, page.gutter_right, center_y, &format!("{}", li + 1), zoom, theme::ink_faint());
         }
         paint_weighted(&text_painter, pos, galley.clone());
 
@@ -3011,8 +3065,8 @@ fn draw_large(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp, page: PageLay
         let galley = ui.ctx().fonts(|f| f.layout_job(job));
         let pos = egui::pos2(text_x, y + (line_h - galley.size().y) * 0.5);
         if s == line_start && app.line_numbers {
-            let baseline = pos.y + first_baseline(&galley);
-            paint_line_number(&painter, page.gutter_right, baseline, &format!("{}", li + 1), zoom, theme::ink_faint());
+            let center_y = pos.y + glyph_ink_center_y(&galley);
+            paint_line_number(&painter, page.gutter_right, center_y, &format!("{}", li + 1), zoom, theme::ink_faint());
         }
         paint_weighted(&text_painter, pos, galley.clone());
         if cursor_byte >= s && cursor_byte <= e {

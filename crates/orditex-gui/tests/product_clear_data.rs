@@ -85,6 +85,27 @@ fn texts_in(out: &FullOutput, area: Rect) -> Vec<String> {
     buf
 }
 fn painted(out: &FullOutput) -> String { texts_in(out, Rect::from_min_max(Pos2::new(-1.0e6, -1.0e6), Pos2::new(1.0e6, 1.0e6))).join("\n") }
+/// 只收集画在弹窗面板不透明背景「之后」的文本（面板下方被盖住的编辑器正文文字不属于弹窗自身文案）。
+fn texts_on_panel(out: &FullOutput, panel: Rect) -> Vec<String> {
+    let mut start_idx = 0usize;
+    for (i, cs) in out.shapes.iter().enumerate() {
+        if let egui::Shape::Rect(r) = &cs.shape {
+            if r.rect.width() >= panel.width() - 4.0 && r.rect.height() >= panel.height() - 4.0 && r.rect.intersects(panel) {
+                start_idx = i;
+            }
+        }
+    }
+    let mut buf = Vec::new();
+    fn walk(shape: &egui::Shape, area: Rect, buf: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => { let r = Rect::from_min_size(t.pos, t.galley.size()); if r.intersects(area) { buf.push(t.galley.text().to_string()); } }
+            egui::Shape::Vec(v) => { for s in v { walk(s, area, buf); } }
+            _ => {}
+        }
+    }
+    for cs in out.shapes.iter().skip(start_idx) { walk(&cs.shape, panel, &mut buf); }
+    buf
+}
 fn has_cmd(out: &FullOutput, pred: impl Fn(&ViewportCommand) -> bool) -> bool {
     out.viewport_output.values().any(|v| v.commands.iter().any(&pred))
 }
@@ -193,7 +214,7 @@ fn clear_menu_opens_confirm_and_cancel_paths_never_touch_any_data() {
     // 英文重绘：同样范围/危险按钮翻译，不泄漏中文。
     h.app.lang=orditex_gui::i18n::Lang::En; let out=h.idle(); let txt=painted(&out);
     for want in ["Clear user data?","Clear and quit","Cancel","will NOT be deleted",".orditex","Session drafts","version history","archives","Orditex will quit","orditex.exe","orditex-cli.exe","7 data folder(s) and 3 diagnostic log(s)"] { assert!(txt.contains(want),"English confirm missing {want}: {txt}"); }
-    let ptx=texts_in(&out,clear_data::hits(&h.ctx).unwrap().panel.expand(2.0)); assert!(!cjk(&ptx.join(" ")),"英文确认面板泄漏中文：{ptx:?}"); let nodes=a11y(&mut h,3); assert!(has_node(&nodes,"Button","Clear and quit")&&has_node(&nodes,"Button","Cancel")&&has_node(&nodes,"Dialog","Clear user data?"));
+    let ptx=texts_on_panel(&out,clear_data::hits(&h.ctx).unwrap().panel.expand(2.0)); assert!(!cjk(&ptx.join(" ")),"英文确认面板泄漏中文：{ptx:?}"); let nodes=a11y(&mut h,3); assert!(has_node(&nodes,"Button","Clear and quit")&&has_node(&nodes,"Button","Cancel")&&has_node(&nodes,"Dialog","Clear user data?"));
     h.app.lang=orditex_gui::i18n::Lang::Zh;
     let intact=|p:&Pop|->bool{ p.meta_dirs.iter().all(|d|d.exists()) && p.logs.iter().all(|f|f.exists()) };
     // Esc 零删除。

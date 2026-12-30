@@ -146,7 +146,44 @@ pub enum StartupMode {
     Unknown,
 }
 
+/// Typora 1.14 默认 GitHub 主题的最低侧留白（`#write { padding-left/right: 30px }`）。
+pub const TYPORA_MIN_SIDE_X: f32 = 30.0;
+/// 被动挤压时单边最低保留边距（水平 30pt，垂直 20pt；用户明确设为 0 的边不强行抬高）。
+pub const MARGIN_FLOOR_X: f32 = 30.0;
+pub const MARGIN_FLOOR_Y: f32 = 20.0;
+
+/// 一对边距的被动适配：先保留各自设定大小，仅当总和超出 `max_sum`（或单边超 `max_each`）时向内挤压。
+/// 挤压采用「地板 + 超出部分等比水位分配」：两边都向内让位（绝不左先吃满右被挤死）、保留地板 `min(orig, f)`、
+/// 且输出严格满足幂等（再次传入自身结果返回完全相同的值）。
+fn fit_pair(a: f32, b: f32, max_each: f32, max_sum: f32, floor_pref: f32) -> (f32, f32) {
+    let max_sum = max_sum.max(0.0);
+    let max_each = max_each.max(0.0).min(max_sum);
+    if max_sum <= 0.0 { return (0.0, 0.0); }
+    let a = a.clamp(0.0, max_each);
+    let b = b.clamp(0.0, max_each);
+    if a + b <= max_sum + 1e-4 { return (a, b); }
+    let f = floor_pref.min(max_sum * 0.25).max(0.0);
+    let fa = f.min(a);
+    let fb = f.min(b);
+    let r = (max_sum - fa - fb).max(0.0);
+    let ex_a = (a - fa).max(0.0);
+    let ex_b = (b - fb).max(0.0);
+    let ex_sum = ex_a + ex_b;
+    if ex_sum <= 1e-6 { return (fa, fb); }
+    let a2 = (fa + ex_a * (r / ex_sum)).clamp(fa, a);
+    let b2 = (max_sum - a2).max(0.0);
+    (a2, b2)
+}
+
 /// 正文四边页边距（逻辑点 pt，不随字号 zoom 缩放）。全局排版偏好，放 `config.json` 跟机器走。
+///
+/// 默认参数按 Typora（默认 GitHub 主题）：
+/// - 水平为自动居中（`auto_x = true`，对应 CSS `margin: 0 auto`）：正文目标内容宽按 Typora 断点取
+///   800 / 964 / 1140 pt（`max-width` 860 / 1024 / 1200 减去左右各 30px 内边距），左右留白对称且不小于 30pt。
+/// - 上下固定留白 `top = 44`（Typora `padding-top:30px` + 首块 `margin-top:14px` 的首行盒位置）、`bottom = 100`（`padding-bottom:100px`）。
+///
+/// 用户拖动左右手柄或调整左右 px 滑条会把 `auto_x` 切为 `false`（固定 px 边距，手拉多少就是多少）；
+/// 手动设定的值在空间够时原样保留，只在窗口空间不足以保住正文版心最小大小时向内挤压。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PageMargins {
@@ -154,31 +191,106 @@ pub struct PageMargins {
     pub right: f32,
     pub top: f32,
     pub bottom: f32,
+    /// 水平自动居中（`margin: 0 auto`）。字段缺省为 `false`（旧版显式存过四边数值的 config 保留其固定值）；
+    /// `PageMargins::default()` 显式给出 `true`（全新配置默认 Typora 自动居中）。
+    #[serde(default)]
+    pub auto_x: bool,
 }
 impl Default for PageMargins {
-    fn default() -> Self { Self { left: 88.0, right: 80.0, top: 36.0, bottom: 32.0 } }
+    fn default() -> Self { Self { left: 30.0, right: 30.0, top: 44.0, bottom: 100.0, auto_x: true } }
 }
 impl PageMargins {
-    /// 配置读入清洗：非有限数回对应默认值，其余夹在 0..=600（不含窗宽约束，由 `clamped_for_pane` 按实际版心再夹）。
-    pub fn sanitized_values(&self) -> Self {
-        let d = Self::default();
-        let clean = |v: f32, dv: f32| if v.is_finite() { v.clamp(0.0, 600.0) } else { dv };
-        Self { left: clean(self.left, d.left), right: clean(self.right, d.right), top: clean(self.top, d.top), bottom: clean(self.bottom, d.bottom) }
+    /// Typora 默认 GitHub 主题在当前宽度下对应的正文目标内容宽（`max-width` 断点换算成去掉 2×30 内边距后的内容宽）。
+    pub fn typora_target_text_width(width: f32) -> f32 {
+        if width >= 1800.0 { 1140.0 } else if width >= 1400.0 { 964.0 } else { 800.0 }
     }
 
-    /// 按编辑区尺寸夹紧：保证左右/上下之和留出最小正文区（宽 ≥160pt、高 ≥120pt，窄窗退到 pane 的一半），且单边不超过 pane 的 42%。
-    pub fn clamped_for_pane(&self, pane_w: f32, pane_h: f32) -> Self {
+    /// 配置读入清洗：非有限数回对应默认值，其余夹在 0..=1200（防手改坏配置塞入极端大数；实际显示另按窗格尺寸约束）；保留 `auto_x` 开关。
+    pub fn sanitized_values(&self) -> Self {
+        let d = Self::default();
+        let clean = |v: f32, dv: f32| if v.is_finite() { v.clamp(0.0, 1200.0) } else { dv };
+        Self {
+            left: clean(self.left, d.left),
+            right: clean(self.right, d.right),
+            top: clean(self.top, d.top),
+            bottom: clean(self.bottom, d.bottom),
+            auto_x: self.auto_x,
+        }
+    }
+
+    /// 硬安全边界（版心绝对下限：宽 160pt、高 120pt，窄窗退一半；单边 ≤ pane 的 42%）。
+    /// 返回 `(max_each_x, max_each_y, max_sum_x, max_sum_y)`。
+    pub fn hard_limits(pane_w: f32, pane_h: f32) -> (f32, f32, f32, f32) {
+        let (pw, ph) = (pane_w.max(0.0), pane_h.max(0.0));
+        let max_sum_x = (pw - (160.0_f32).min(pw * 0.5)).max(0.0);
+        let max_each_x = (pw * 0.42).min(max_sum_x);
+        let max_sum_y = (ph - (120.0_f32).min(ph * 0.5)).max(0.0);
+        let max_each_y = (ph * 0.42).min(max_sum_y);
+        (max_each_x, max_each_y, max_sum_x, max_sum_y)
+    }
+
+    /// 几何硬夹紧（只保证版心非退化与四边非负；不做舒适度挤压，因此用户拖好或首选项改好的值在松手后 1:1 保持、不弹回）。
+    pub fn clamped_hard_for_pane(&self, pane_w: f32, pane_h: f32) -> Self {
+        let v = self.sanitized_values();
+        let (max_each_x, max_each_y, max_sum_x, max_sum_y) = Self::hard_limits(pane_w, pane_h);
+        let mut l = v.left.min(max_each_x);
+        let mut r = v.right.min(max_each_x);
+        if l + r > max_sum_x + 1e-4 && l + r > 0.0 {
+            let k = max_sum_x / (l + r);
+            l *= k;
+            r = (max_sum_x - l).max(0.0);
+        }
+        let mut t = v.top.min(max_each_y);
+        let mut b = v.bottom.min(max_each_y);
+        if t + b > max_sum_y + 1e-4 && t + b > 0.0 {
+            let k = max_sum_y / (t + b);
+            t *= k;
+            b = (max_sum_y - t).max(0.0);
+        }
+        Self { left: l, right: r, top: t, bottom: b, auto_x: v.auto_x }
+    }
+
+    /// 被动按窗格尺寸适配（Typora 式「保正文版心大小、空间不足才向内挤压边距、保留最低边距」）：
+    /// - `auto_x = true`：左右对称自动居中，正文目标宽按 Typora 断点（800/964/1140pt），左右留白最低 30pt。
+    /// - `auto_x = false`：保留固定设定边距；当设定边距会把正文宽压到舒适下限 `min(420pt, 0.6*pane_w)`（或正文高 `min(280pt, 0.5*pane_h)`）以下时，
+    ///   才把边距向内挤压（左右对称水位压缩、最低保留左右各 30pt / 上下各 20pt，用户自己设成 0 的边保持 0）。
+    /// 纯函数、幂等；不会比传入值更大（只会向内缩小或不变）。
+    pub fn fitted_for_pane(&self, pane_w: f32, pane_h: f32) -> Self {
         let v = self.sanitized_values();
         let (pw, ph) = (pane_w.max(0.0), pane_h.max(0.0));
-        let max_x_each = (pw * 0.42).min(600.0);
-        let max_x_sum = (pw - (160.0_f32).min(pw * 0.5)).max(0.0);
-        let left = v.left.min(max_x_each).min(max_x_sum);
-        let right = v.right.min(max_x_each).min((max_x_sum - left).max(0.0));
-        let max_y_each = (ph * 0.42).min(600.0);
-        let max_y_sum = (ph - (120.0_f32).min(ph * 0.5)).max(0.0);
-        let top = v.top.min(max_y_each).min(max_y_sum);
-        let bottom = v.bottom.min(max_y_each).min((max_y_sum - top).max(0.0));
-        Self { left, right, top, bottom }
+
+        let min_body_h = 280.0_f32.min(ph * 0.5);
+        let max_sum_y = (ph - min_body_h).max(0.0);
+        let max_each_y = (ph * 0.42).min(max_sum_y);
+        let (top, bottom) = fit_pair(v.top, v.bottom, max_each_y, max_sum_y, MARGIN_FLOOR_Y);
+
+        let (left, right) = if v.auto_x {
+            let target_w = Self::typora_target_text_width(pw);
+            let raw = TYPORA_MIN_SIDE_X.max((pw - target_w) * 0.5);
+            let (hx, _, hsx, _) = Self::hard_limits(pw, ph);
+            let m = raw.min(hx).min((hsx * 0.5).max(0.0)).max(0.0);
+            (m, m)
+        } else {
+            let min_body_w = 420.0_f32.min(pw * 0.6);
+            let max_sum_x = (pw - min_body_w).max(0.0);
+            let max_each_x = (pw * 0.42).min(max_sum_x);
+            fit_pair(v.left, v.right, max_each_x, max_sum_x, MARGIN_FLOOR_X)
+        };
+
+        Self { left, right, top, bottom, auto_x: v.auto_x }
+    }
+
+    /// 兼容入口：等同 `fitted_for_pane`（被动按窗格尺寸适配）。
+    pub fn clamped_for_pane(&self, pane_w: f32, pane_h: f32) -> Self {
+        self.fitted_for_pane(pane_w, pane_h)
+    }
+
+    /// 四边数值是否一致（忽略 `auto_x` 标志；用于区分「单击未移动」与「真正拖动修改了数值」）。
+    pub fn pos_eq(&self, other: &Self) -> bool {
+        (self.left - other.left).abs() < 1e-3
+            && (self.right - other.right).abs() < 1e-3
+            && (self.top - other.top).abs() < 1e-3
+            && (self.bottom - other.bottom).abs() < 1e-3
     }
 }
 
@@ -468,10 +580,11 @@ impl Config {
         self.latin_word_spacing = d.latin_word_spacing;
     }
 
-    /// 字体与字号整页。
+    /// 字体与字号整页（含页边距卡）。
     pub fn reset_fonts_page(&mut self) {
         self.reset_font_family_block();
         self.reset_typography_block();
+        self.page_margins = PageMargins::default();
     }
 
     /// 界面语言块。

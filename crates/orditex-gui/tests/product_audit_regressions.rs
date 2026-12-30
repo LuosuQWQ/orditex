@@ -136,7 +136,9 @@ impl H {
         for _ in 0..2 { let raw=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1280.0,800.0))),time:Some(self.t),predicted_dt:DT as f32,modifiers:Modifiers::NONE,events:Vec::new(),focused:true,..Default::default()}; let _=self.ctx.run(raw,|c|self.app.draw_detached_doc(c,0)); self.t+=DT; }
         let mut raw=RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1280.0,800.0))),time:Some(self.t),predicted_dt:DT as f32,modifiers:Modifiers::NONE,events:vec![Event::Text(text.to_string())],focused:true,..Default::default()};
         // 在拆窗编辑器客户区落一次真实左键，让它成为焦点（同一 egui Context 内主窗之前占着焦点）。
-        let pt=Pos2::new(360.0,300.0);
+        // 位置从当前版心几何取（不硬编码 x/y，避免默认边距调整时点进左页边距或落在正文字母中间）：首行上、文本末尾之后。
+        let (ed, pg) = (self.app.last_editor_rect, self.app.last_page_layout);
+        let pt = Pos2::new((pg.text_x + 600.0).min(ed.right() - 40.0).max(pg.text_x + 80.0), pg.page_box.top() + 12.0);
         for evs in [vec![Event::PointerMoved(pt)],vec![Event::PointerButton{pos:pt,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}],vec![Event::PointerButton{pos:pt,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}]] { raw.events=evs; raw.time=Some(self.t); let _=self.ctx.run(raw.clone(),|c|self.app.draw_detached_doc(c,0)); self.t+=DT; }
         raw.events=vec![Event::Text(text.to_string())]; raw.time=Some(self.t);
         let mut out=self.ctx.run(raw.clone(),|c|self.app.draw_detached_doc(c,0)); self.t+=DT;

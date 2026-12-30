@@ -7,19 +7,19 @@ use orditex_gui::app::OrditexApp;
 use orditex_gui::config::{Config, PageMargins, ViewPrefs};
 use orditex_gui::i18n::Lang;
 use orditex_gui::theme;
-use orditex_gui::ui::editor::{compute_page_layout, MarginEdge, PageLayout};
+use orditex_gui::ui::editor::{compute_page_layout, MarginEdge};
 use orditex_gui::ui::titlebar::{menu_items, menu_separators_after, menu_toggle_state, MenuAction};
 
 const DT: f64 = 1.0 / 60.0;
 
-struct H { ctx: egui::Context, app: OrditexApp, t: f64 }
+struct H { ctx: egui::Context, app: OrditexApp, t: f64, w: f32, h: f32 }
 impl H {
     fn new() -> Self {
         let ctx = egui::Context::default();
         orditex_gui::fonts::install(&ctx);
         theme::apply(&ctx);
         let app = OrditexApp::new_for_test();
-        let mut h = Self { ctx, app, t: 0.0 };
+        let mut h = Self { ctx, app, t: 0.0, w: 1280.0, h: 800.0 };
         h.idle();
         h.idle();
         h
@@ -37,10 +37,21 @@ impl H {
         h
     }
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
-        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))), time: Some(self.t), predicted_dt: DT as f32, modifiers: Modifiers::NONE, events, focused: true, ..Default::default() };
+        let (w, h) = (self.w, self.h);
+        self.frame_sized(w, h, events)
+    }
+    fn frame_sized(&mut self, w: f32, h: f32, events: Vec<Event>) -> FullOutput {
+        self.w = w;
+        self.h = h;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))), time: Some(self.t), predicted_dt: DT as f32, modifiers: Modifiers::NONE, events, focused: true, ..Default::default() };
         let Self { ctx, app, .. } = self;
         let out = ctx.run(raw, |c| app.ui(c));
         self.t += DT;
+        out
+    }
+    fn settle_sized(&mut self, w: f32, h: f32, n: usize) -> FullOutput {
+        let mut out = self.frame_sized(w, h, Vec::new());
+        for _ in 1..n { out = self.frame_sized(w, h, Vec::new()); }
         out
     }
     fn idle(&mut self) -> FullOutput { self.frame(Vec::new()) }
@@ -69,29 +80,37 @@ impl H {
 
 #[test]
 fn page_margins_defaults_sanitize_and_config_json_compat() {
-    assert_eq!(PageMargins::default(), PageMargins { left: 88.0, right: 80.0, top: 36.0, bottom: 32.0 });
+    // 默认参数按 Typora：水平自动居中（min 30pt 侧留白），上边距 44pt、下边距 100pt。
+    assert_eq!(PageMargins::default(), PageMargins { left: 30.0, right: 30.0, top: 44.0, bottom: 100.0, auto_x: true });
     let old_json = r#"{"zoom":1.2,"toolbar_open":true}"#;
     let c: Config = serde_json::from_str(old_json).unwrap();
     assert_eq!(c.page_margins, PageMargins::default(), "旧 config.json 缺 page_margins 落默认");
+    assert!(c.page_margins.auto_x, "全新默认开启 Typora 自动居中");
+    // 旧版显式存过四边数值但还没有 auto_x 字段的 config：保留固定数值、不自动改居中（例如用户自己设的 top=0）。
+    let legacy_m: PageMargins = serde_json::from_str(r#"{"left":50.0,"right":50.0,"top":0.0,"bottom":32.0}"#).unwrap();
+    assert!(!legacy_m.auto_x, "显式旧四边数值缺 auto_x 字段时落 false，保留用户手调值");
+    assert_eq!(legacy_m.top, 0.0);
     let vj = r#"{"toolbar_open":false,"line_numbers":true,"render_mode":"","typewriter":false,"spell_on":true}"#;
     let vp: ViewPrefs = serde_json::from_str(vj).unwrap();
     assert!(!vp.margin_guides, "旧 ViewPrefs 缺 margin_guides 默认 false");
 
-    let dirty = PageMargins { left: f32::NAN, right: -25.0, top: f32::INFINITY, bottom: 99999.0 };
+    let dirty = PageMargins { left: f32::NAN, right: -25.0, top: f32::INFINITY, bottom: 99999.0, auto_x: false };
     let clean = dirty.sanitized_values();
-    assert_eq!(clean.left, 88.0);
+    assert_eq!(clean.left, 30.0);
     assert_eq!(clean.right, 0.0);
-    assert_eq!(clean.top, 36.0);
-    assert_eq!(clean.bottom, 600.0);
+    assert_eq!(clean.top, 44.0);
+    assert_eq!(clean.bottom, 1200.0);
 
-    let extreme = PageMargins { left: 500.0, right: 500.0, top: 500.0, bottom: 500.0 }.clamped_for_pane(1000.0, 800.0);
+    let extreme = PageMargins { left: 500.0, right: 500.0, top: 500.0, bottom: 500.0, auto_x: false }.clamped_for_pane(1000.0, 800.0);
     assert!(extreme.left + extreme.right <= 840.01 && extreme.left <= 420.01 && extreme.right <= 420.01, "左右夹紧后仍保住正文宽：{extreme:?}");
     assert!(1000.0 - extreme.left - extreme.right >= 159.99);
     assert!(extreme.top + extreme.bottom <= 680.01 && 800.0 - extreme.top - extreme.bottom >= 119.99);
+    assert!(extreme.left >= 29.9 && extreme.right >= 29.9, "被动挤压后仍保留最低左右边距 ≥30：{extreme:?}");
+    assert!(extreme.top >= 19.9 && extreme.bottom >= 19.9, "被动挤压后仍保留最低上下边距 ≥20：{extreme:?}");
 
     let mut cfg = Config { page_margins: dirty, ..Config::default() };
     cfg.sanitize();
-    assert!(cfg.page_margins.left.is_finite() && cfg.page_margins.bottom <= 600.0);
+    assert!(cfg.page_margins.left.is_finite() && cfg.page_margins.bottom <= 1200.0);
     let ser = serde_json::to_string(&cfg).unwrap();
     let round: Config = serde_json::from_str(&ser).unwrap();
     assert_eq!(round.page_margins, cfg.page_margins, "序列化 round-trip 不丢精度");
@@ -147,18 +166,20 @@ fn view_menu_margin_guides_labels_toggle_and_separators_en_zh() {
 #[test]
 fn compute_page_layout_pure_geometry_defaults_and_extremes() {
     let rect = Rect::from_min_max(Pos2::new(240.0, 80.0), Pos2::new(1280.0, 780.0));
-    let p = compute_page_layout(rect, PageMargins::default(), true, 7.5);
+    let explicit = PageMargins { left: 88.0, right: 80.0, top: 36.0, bottom: 32.0, auto_x: false };
+    let p = compute_page_layout(rect, explicit, true, 7.5);
     assert!((p.text_x - (rect.left() + 88.0)).abs() < 0.01);
     assert!((p.page_box.top() - (rect.top() + 36.0)).abs() < 0.01);
     assert!((p.text_right - (rect.right() - 80.0)).abs() < 0.01);
     assert!((p.page_box.bottom() - (rect.bottom() - 32.0)).abs() < 0.01);
+    assert_eq!(p.margins, explicit);
     assert!(p.gutter_right < p.text_x && p.gutter_right > rect.left());
     assert!(p.avail_w <= p.text_right - p.text_x + 0.01);
     for (_, hr) in p.handle_rects() {
         assert!(hr.right() <= rect.right() - 16.0 + 0.01 || !hr.intersects(Rect::from_min_max(Pos2::new(rect.right() - 16.0, rect.top()), rect.max)), "手柄热区不侵入滚动条 16px 带：{hr:?}");
     }
 
-    let big = compute_page_layout(rect, PageMargins { left: 4000.0, right: 4000.0, top: 3000.0, bottom: 3000.0 }, false, 7.5);
+    let big = compute_page_layout(rect, PageMargins { left: 4000.0, right: 4000.0, top: 3000.0, bottom: 3000.0, auto_x: false }, false, 7.5);
     assert!(big.text_right > big.text_x && big.page_box.bottom() > big.page_box.top());
     assert!(big.text_x - rect.left() <= rect.width() * 0.42 + 0.01);
 }
@@ -274,4 +295,129 @@ fn chunked_large_document_uses_page_margins_and_margin_handles() {
     h.drag_handle(MarginEdge::Left, Vec2::new(20.0, 0.0));
     assert!((h.app.page_margins.left - (l0 + 20.0)).abs() < 0.05, "分片大文件路径同样可拖左轮廓");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn typora_auto_defaults_match_measured_reference_geometry() {
+    // 对照本机 Typora 1.14（GitHub 默认主题）实测像素推导出的版心几何：
+    // pane_w=1252（1280 窗）→ 左 226 / 右 226 / 正文 800；pane_w=692（720 窗）→ 30 / 30 / 正文 632；
+    // pane_w=452（480 窗）→ 30 / 30 / 正文 392；pane_w=2548（2560 最大化 ≥1800 断点）→ 左 704 / 正文 1140。
+    let cfg = PageMargins::default();
+    for (pw, want_side) in [(1252.0_f32, 226.0_f32), (692.0, 30.0), (452.0, 30.0), (2548.0, 704.0)] {
+        let m = cfg.fitted_for_pane(pw, 766.0);
+        assert!((m.left - want_side).abs() < 0.01 && (m.right - want_side).abs() < 0.01, "pw={pw} side margin {:?} vs {want_side}", m.left);
+        assert!((m.top - 44.0).abs() < 0.01 && (m.bottom - 100.0).abs() < 0.01, "typography vertical defaults {:?}", m);
+        let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(pw, 766.0));
+        let pl = compute_page_layout(rect, m, true, 7.5);
+        assert!(((pl.text_right - pl.text_x) - (pw - 2.0 * want_side)).abs() < 0.05, "pw={pw} text width mismatch");
+        assert_eq!(m.fitted_for_pane(pw, 766.0), m, "auto fit idempotent at pw={pw}");
+    }
+    // ≥1400px 中间断点（1024 - 60 = 964 正文目标宽）
+    let mid = cfg.fitted_for_pane(1500.0, 900.0);
+    assert!((mid.left - (1500.0 - 964.0) * 0.5).abs() < 0.01, "1400..1800 breakpoint target 964: {mid:?}");
+}
+
+#[test]
+fn manual_margins_squeeze_only_when_space_short_and_restore_in_fullscreen() {
+    let cfg = PageMargins { left: 350.0, right: 350.0, top: 200.0, bottom: 150.0, auto_x: false };
+    let big = cfg.fitted_for_pane(2400.0, 1300.0);
+    assert!(big.pos_eq(&cfg) && !big.auto_x, "空间充足时固定 px 设定原样保留、不按比例放大：{big:?}");
+
+    let small = cfg.fitted_for_pane(700.0, 766.0);
+    assert!(small.left < 349.0 && small.right < 349.0, "小窗空间不足时边距向内挤压：{small:?}");
+    assert!(small.left >= 29.9 && small.right >= 29.9, "挤压后仍保留左右最低边距 ≥30pt：{small:?}");
+    assert!((small.left - small.right).abs() < 0.5, "对称设定挤压后仍保持对称，不左先占满右被挤死：{small:?}");
+    assert!((700.0 - small.left - small.right) >= 419.9, "内部文字页面宽度优先保住 ≥420pt（不被压成 160pt 细条）：{small:?}");
+    assert!((small.top - 200.0).abs() < 0.01 && (small.bottom - 150.0).abs() < 0.01, "纵向空间充足时上下边距保持设定不动：{small:?}");
+    assert_eq!(small.fitted_for_pane(700.0, 766.0), small, "手动 fit 幂等");
+
+    // 回到全屏：原设定完整恢复
+    let back = cfg.fitted_for_pane(2400.0, 1300.0);
+    assert_eq!(back, big, "回到全屏/大窗恢复用户原设定值");
+
+    // 用户明确设为 0 的边在挤压时保持 0，不被地板强行抬高
+    let zero_top = PageMargins { left: 400.0, right: 400.0, top: 0.0, bottom: 500.0, auto_x: false }.fitted_for_pane(500.0, 360.0);
+    assert_eq!(zero_top.top, 0.0, "用户显式设 0 的上边距在被动挤压中保持 0：{zero_top:?}");
+}
+
+#[test]
+fn fullscreen_to_small_window_live_resize_preserves_body_and_restores() {
+    let text = (0..80).map(|i| format!("第 {i} 行：写作页面应当在小窗口里保留足够宽的正文版心，而不是被页边距挤成窄条。")).collect::<Vec<_>>().join("\n");
+    let mut h = H::new_editing(&text);
+    h.app.margin_guides = true;
+    h.app.sidebar_open = false; // 真实纵向小窗默认收起侧栏
+    h.app.config.page_margins = PageMargins { left: 350.0, right: 350.0, top: 150.0, bottom: 120.0, auto_x: false };
+    h.app.margin_pane_size = None;
+    let _ = h.settle_sized(2560.0, 1440.0, 4);
+    assert!((h.app.last_page_layout.margins.left - 350.0).abs() < 0.05, "全屏下设定 350 原样显示：{:?}", h.app.last_page_layout.margins);
+
+    // 切回小窗（720×900）：实际显示的边距向内挤压，正文宽保住；config 里的设定值不被小窗挤压覆盖。
+    let _ = h.settle_sized(720.0, 900.0, 4);
+    let pw = h.app.last_editor_rect.width();
+    let m_small = h.app.last_page_layout.margins;
+    let body_w = h.app.last_page_layout.text_right - h.app.last_page_layout.text_x;
+    assert!(m_small.left < 349.0 && m_small.right < 349.0, "小窗显示边距向内挤压：{m_small:?} (pane_w={pw})");
+    assert!(m_small.left >= 29.0 && m_small.right >= 29.0, "小窗仍保留左右边距 ≥30pt：{m_small:?}");
+    let want_min_body = 420.0_f32.min(pw * 0.6);
+    assert!(body_w >= want_min_body - 1.0 && body_w >= 400.0, "小窗正文版心宽 {body_w:.1} 保住保障下限 {want_min_body}（不被压成 160pt 细条，pane_w={pw}）");
+    assert_eq!(h.app.config.page_margins.left, 350.0, "被动挤压绝不改写 config.page_margins 持久化设定");
+    assert!(!h.app.config.page_margins.auto_x);
+    assert!((h.app.page_margins.left - m_small.left).abs() < 0.01, "运行时 page_margins 与实际显示边距一致");
+
+    // 回到全屏：自动恢复 350/350 原设定
+    let _ = h.settle_sized(2560.0, 1440.0, 4);
+    assert!((h.app.last_page_layout.margins.left - 350.0).abs() < 0.05 && (h.app.last_page_layout.margins.right - 350.0).abs() < 0.05, "回全屏恢复原设定 350/350：{:?}", h.app.last_page_layout.margins);
+
+    // 再回小窗，在小窗里主动拖左轮廓 +18px：1:1 跟手、其余三边不动、松手后不弹回、config 同步更新。
+    let _ = h.settle_sized(720.0, 900.0, 3);
+    let mb = h.app.page_margins;
+    let cursor0 = h.app.doc().cursor;
+    h.drag_handle(MarginEdge::Left, Vec2::new(18.0, 0.0));
+    let _ = h.settle(3);
+    let ma = h.app.page_margins;
+    assert!((ma.left - (mb.left + 18.0)).abs() < 0.05, "小窗挤压态拖左轮廓仍精确 +18：{} vs {}", ma.left, mb.left);
+    assert!((ma.right - mb.right).abs() < 0.01 && (ma.top - mb.top).abs() < 0.01 && (ma.bottom - mb.bottom).abs() < 0.01, "拖左轮廓时其余三边显示值不动：{mb:?} -> {ma:?}");
+    assert_eq!(h.app.config.page_margins, ma, "松手后 config 与当前显示一致（已持久化）");
+    assert_eq!(h.app.doc().cursor, cursor0, "拖轮廓不动文本光标");
+}
+
+#[test]
+fn margin_guide_click_without_move_keeps_auto_and_prefs_setters_sync_and_persist() {
+    let text = (0..30).map(|i| format!("第 {i} 行中文正文内容，用来测试单击轮廓不切换模式与首选项滑条设定即时生效。")).collect::<Vec<_>>().join("\n");
+    let mut h = H::new_editing(&text);
+    h.app.margin_guides = true;
+    let _ = h.settle(3);
+    assert!(h.app.config.page_margins.auto_x && h.app.page_margins.auto_x, "默认处于 Typora 自动居中");
+
+    // 原地单击左轮廓手柄（不移动）：不退出 auto_x、不改数值。
+    let lp = h.handle_point(MarginEdge::Left);
+    let m_before = h.app.page_margins;
+    let _ = h.frame(vec![Event::PointerMoved(lp)]);
+    let _ = h.frame(vec![h.button(lp, true)]);
+    let _ = h.frame(vec![h.button(lp, false)]);
+    let _ = h.settle(2);
+    assert!(h.app.page_margins.auto_x && h.app.config.page_margins.auto_x, "单击未移动不关闭自动居中");
+    assert!(m_before.pos_eq(&h.app.page_margins), "单击未移动不改变边距数值：{m_before:?} -> {:?}", h.app.page_margins);
+
+    // 首选项手动滑条设定左/上边距：立即生效到运行时显示并保持数值（不按舒适下限二次挤走）。
+    h.app.set_page_margin_manual(MarginEdge::Left, 120.0);
+    let _ = h.settle(3);
+    assert!((h.app.last_page_layout.margins.left - 120.0).abs() < 0.05 && (h.app.page_margins.left - 120.0).abs() < 0.05, "滑条设左 120 后版心立即为 120：{:?}", h.app.last_page_layout.margins);
+    assert!(!h.app.config.page_margins.auto_x, "手动设左滑条退出 auto_x");
+
+    h.app.set_page_margin_manual(MarginEdge::Top, 40.0);
+    let _ = h.settle(3);
+    assert!((h.app.last_page_layout.margins.top - 40.0).abs() < 0.05, "滑条设上 40 后 top_pad 立即为 40");
+    assert!((h.app.last_page_layout.margins.left - 120.0).abs() < 0.05, "调上边距不动左边距");
+
+    // 切回自动居中：左右对称
+    h.app.set_page_margin_auto_x(true);
+    let _ = h.settle(2);
+    assert!(h.app.config.page_margins.auto_x && h.app.page_margins.auto_x);
+    assert!((h.app.page_margins.left - h.app.page_margins.right).abs() < 0.01, "自动居中左右对称：{:?}", h.app.page_margins);
+
+    // 纯函数单边拖拽夹紧：只夹目标边，其余三边原样
+    let m = PageMargins { left: 300.0, right: 80.0, top: 40.0, bottom: 30.0, auto_x: false };
+    let m2 = orditex_gui::ui::editor::clamp_for_drag_edge(PageMargins { left: 2000.0, ..m }, MarginEdge::Left, 800.0, 700.0);
+    assert!(m2.left < 2000.0 && m2.right == 80.0 && m2.top == 40.0 && m2.bottom == 30.0, "clamp_for_drag_edge 只夹左边、其余三边不动：{m2:?}");
 }

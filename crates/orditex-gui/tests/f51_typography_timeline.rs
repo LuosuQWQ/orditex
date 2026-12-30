@@ -155,6 +155,25 @@ impl PaintedText {
     }
 }
 
+/// 绘制出来的文字首行可见字形墨迹（四边形）垂直中心的屏幕 y 坐标（与 editor 的 glyph_ink_center_y 同公式）。
+fn glyph_ink_center_y_of(p: &PaintedText) -> f32 {
+    if let Some(row) = p.galley.rows.first() {
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for g in &row.glyphs {
+            if g.chr.is_whitespace() || g.uv_rect.is_nothing() { continue; }
+            let top = g.pos.y + g.uv_rect.offset.y;
+            let bot = top + g.uv_rect.size.y;
+            if top < min_y { min_y = top; }
+            if bot > max_y { max_y = bot; }
+        }
+        if min_y.is_finite() && max_y > min_y {
+            return p.pos.y + (min_y + max_y) * 0.5;
+        }
+    }
+    p.pos.y + p.baseline - p.font_size * 0.3
+}
+
 fn collect_text(out: &FullOutput) -> Vec<PaintedText> {
     fn walk(s: &egui::Shape, acc: &mut Vec<PaintedText>) {
         match s {
@@ -258,7 +277,7 @@ fn attach(h: &mut H, dir: &Path, rel: &str, text: &str) {
 // ============================================================ typography
 
 #[test]
-fn line_spacing_reflows_every_row_and_line_numbers_share_the_body_baseline() {
+fn line_spacing_reflows_every_row_and_line_numbers_are_vertically_centered() {
     let mut h = H::new(1000.0, WIN_H, "第一行正文\n第二行正文\n第三行正文\n");
     h.app.config.line_spacing = 1.66;
     let out = h.settle(3);
@@ -286,7 +305,7 @@ fn line_spacing_reflows_every_row_and_line_numbers_share_the_body_baseline() {
         rows[0].size.y
     );
     assert!((rows[1].pos.y - rows[0].pos.y - (rows[2].pos.y - rows[1].pos.y)).abs() < 0.05);
-    // Line numbers: same baseline as the actual body glyph of their row (not centred independently).
+    // Line numbers: vertically centred with the visible body glyph ink centre of their row (user requirement).
     for (i, row) in rows.iter().enumerate() {
         let num_text = format!("{}", i + 1);
         let nums: Vec<PaintedText> = collect_text(&out)
@@ -294,11 +313,11 @@ fn line_spacing_reflows_every_row_and_line_numbers_share_the_body_baseline() {
             .filter(|p| p.text == num_text && p.rect().intersects(rect) && p.font_size < 13.0)
             .collect();
         assert_eq!(nums.len(), 1, "one gutter number {num_text}: {nums:?}");
-        let body_baseline = row.pos.y + row.baseline;
-        let num_baseline = nums[0].pos.y + nums[0].baseline;
+        let body_c = glyph_ink_center_y_of(row);
+        let num_c = glyph_ink_center_y_of(&nums[0]);
         assert!(
-            (body_baseline - num_baseline).abs() < 0.51,
-            "row {} number baseline {num_baseline} vs body {body_baseline}",
+            (body_c - num_c).abs() < 0.75,
+            "row {} number center {num_c} vs body ink center {body_c}",
             i + 1
         );
     }
@@ -324,10 +343,91 @@ fn line_spacing_reflows_every_row_and_line_numbers_share_the_body_baseline() {
             })
             .unwrap();
         assert!(
-            ((row.pos.y + row.baseline) - (num.pos.y + num.baseline)).abs() < 0.51,
-            "gutter baseline drifted after spacing change"
+            (glyph_ink_center_y_of(&row) - glyph_ink_center_y_of(&num)).abs() < 0.75,
+            "gutter center alignment drifted after spacing change"
         );
     }
+}
+
+#[test]
+fn line_numbers_vertically_center_on_headings_and_plain_lines() {
+    let text = "# 标题一\n正文第一行测试文字\n## 标题二\n正文第二行测试文字\n普通第三行\n";
+    let mut h = H::new(1000.0, WIN_H, text);
+    h.app.config.line_spacing = 1.8;
+    let out = h.settle(3);
+    let rect = h.app.last_editor_rect;
+    let targets = [(1usize, "标题一"), (2, "正文第一行测试文字"), (3, "标题二"), (4, "正文第二行测试文字"), (5, "普通第三行")];
+    for (ln, needle) in targets {
+        let bodies: Vec<PaintedText> = collect_text(&out)
+            .into_iter()
+            .filter(|p| p.text.contains(needle) && p.rect().intersects(rect) && p.font_size >= 13.0)
+            .collect();
+        assert!(!bodies.is_empty(), "line {ln} body text ({needle}) painted");
+        let num_text = ln.to_string();
+        let nums: Vec<PaintedText> = collect_text(&out)
+            .into_iter()
+            .filter(|p| p.text == num_text && p.rect().intersects(rect) && p.font_size < 13.0)
+            .collect();
+        assert_eq!(nums.len(), 1, "one gutter number {num_text}: found {}", nums.len());
+        let bc = glyph_ink_center_y_of(&bodies[0]);
+        let nc = glyph_ink_center_y_of(&nums[0]);
+        assert!((bc - nc).abs() < 1.0, "line {ln} number center {nc} not vertically centred with text center {bc}");
+    }
+}
+
+#[test]
+fn prefs_page_margin_sliders_toggle_and_default_button_work() {
+    // 高窗口让「页边距」普通分区无需滚动即可完整可见；真实点击滑条轨道/开关/按钮验证可视化控件接线。
+    let mut h = H::new(1280.0, 1280.0, "正文预览文字\n第二行正文\n");
+    let out = open_prefs_at(&mut h, 1);
+    let txt = all_text(&out);
+    for want in ["页边距", "自动居中", "左页边距", "右页边距", "上边距", "下边距", "默认"] {
+        assert!(txt.contains(want), "prefs margins section missing {want}");
+    }
+    assert!(!txt.contains("Typora"), "界面文案不得出现 Typora 字样：{txt}");
+    assert!(h.app.config.page_margins.auto_x, "初始为自动居中");
+    // 页边距必须是独立设置卡，带自己的局部默认按钮 Id（与「正文排版」卡的默认互不共用）。
+    assert!(h.ctx.read_response(egui::Id::new(("prefs_block_default", "page-margins"))).is_some(), "页边距独立卡片右上角默认按钮存在");
+
+    // 1. 真实点击「左页边距」滑条轨道（0..=800 量程）偏右处 → 数值明显增大，退出自动居中，运行时显示与 config 同步。
+    let sl = h.ctx.read_response(egui::Id::new(("prefs_slider", "margin_left_pt"))).expect("left margin slider response").rect;
+    let before_left = h.app.page_margins.left;
+    h.click(egui::pos2(sl.left() + sl.width() * 0.8, sl.center().y));
+    let _ = h.settle(2);
+    assert!(!h.app.config.page_margins.auto_x, "点击左页边距滑条后退出自动居中");
+    assert!(h.app.config.page_margins.left > before_left + 100.0 && h.app.config.page_margins.left <= 800.0, "点轨道 80% 处左页边距应明显增大：{} (before {before_left})", h.app.config.page_margins.left);
+    assert!((h.app.page_margins.left - h.app.config.page_margins.left).abs() < 0.01, "运行时显示与 config 同步");
+    assert!(h.app.page_margins.left > before_left, "左页边距确实增大：{before_left} -> {}", h.app.page_margins.left);
+    assert!((h.app.last_page_layout.margins.left - h.app.page_margins.left).abs() < 0.01, "正文版心立即采用新边距");
+
+    // 2. 点击「自动居中」开关（开关在标签文字左侧）→ 回到对称自动边距。
+    let auto_label = text_rect(&out, "自动居中").expect("auto-center label painted");
+    h.click(egui::pos2(auto_label.left() - 14.0, auto_label.center().y));
+    let _ = h.settle(3);
+    assert!(h.app.config.page_margins.auto_x && h.app.page_margins.auto_x, "开关切回自动居中");
+    assert!((h.app.page_margins.left - h.app.page_margins.right).abs() < 0.01, "自动居中左右边距对称");
+
+    // 3. 再改一次左边距（并把字号/行距改成非默认值）后点本卡右上角「默认」→ 只恢复页边距，不动字号/行距。
+    let sl2 = h.ctx.read_response(egui::Id::new(("prefs_slider", "margin_left_pt"))).expect("left slider 2").rect;
+    h.click(egui::pos2(sl2.left() + sl2.width() * 0.8, sl2.center().y));
+    h.app.config.zoom = 1.33;
+    h.app.zoom = 1.33;
+    h.app.config.line_spacing = 1.85;
+    let _ = h.settle(2);
+    assert!(!h.app.config.page_margins.auto_x);
+    let reset_rect = h.ctx.read_response(egui::Id::new(("prefs_block_default", "page-margins"))).expect("page-margins block default rect").rect;
+    h.click(reset_rect.center());
+    let _ = h.settle(3);
+    assert_eq!(h.app.config.page_margins, orditex_gui::config::PageMargins::default(), "本卡默认按钮恢复页边距默认配置");
+    assert!(h.app.page_margins.auto_x, "运行时也恢复自动居中");
+    assert!((h.app.config.zoom - 1.33).abs() < 1e-4 && (h.app.config.line_spacing - 1.85).abs() < 1e-4, "本卡局部默认绝不影响字号/行距：zoom={} ls={}", h.app.config.zoom, h.app.config.line_spacing);
+
+    // 英文界面同样不得出现 Typora 字样（且不含中文，满足 G-09）
+    h.app.lang = orditex_gui::i18n::Lang::En;
+    let out_en = open_prefs_at(&mut h, 1);
+    let txt_en = all_text(&out_en);
+    assert!(txt_en.contains("Auto-center") && txt_en.contains("Page margins"), "English margin labels present");
+    assert!(!txt_en.contains("Typora"), "English UI must not show Typora wording");
 }
 
 #[test]

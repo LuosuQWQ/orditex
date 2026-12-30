@@ -1561,8 +1561,10 @@ pub struct OrditexApp {
     pub line_numbers: bool,
     /// 「视图 → 页边轮廓」是否开启（按文件/工程模式存 ViewPrefs）。
     pub margin_guides: bool,
-    /// 当前四边页边距（pt，运行时与 config.page_margins 同步；拖动中只改内存，松手一次落盘）。
+    /// 当前运行时显示的四边页边距（pt，始终与实际画出的版心一致；手动拖动/滑条修改时同步到 config.page_margins）。
     pub page_margins: crate::config::PageMargins,
+    /// 上一次按 `config.page_margins` 完成被动适配时的编辑区尺寸 `(w, h)`（用于检测全屏↔小窗/最大化↔还原/侧栏伸缩）。
+    pub margin_pane_size: Option<[f32; 2]>,
     /// 正在拖动的页边手柄（Some 表示按住轮廓手柄拖动中）。
     pub margin_drag: Option<crate::ui::editor::MarginEdge>,
     /// 页边手柄拖动起点（指针按下点 + 按下时的四边页边距）。
@@ -2806,6 +2808,7 @@ impl OrditexApp {
             line_numbers: true,
             margin_guides: false,
             page_margins: page_margins0,
+            margin_pane_size: None,
             margin_drag: None,
             margin_drag_origin: None,
             margin_hover_edge: None,
@@ -3196,6 +3199,7 @@ impl OrditexApp {
             line_numbers: true,
             margin_guides: false,
             page_margins: crate::config::PageMargins::default(),
+            margin_pane_size: None,
             margin_drag: None,
             margin_drag_origin: None,
             margin_hover_edge: None,
@@ -4764,8 +4768,72 @@ pub fn default_save_name(doc: &Document) -> String {
     pub fn toggle_line_number_view(&mut self) { self.line_numbers = !self.line_numbers; self.store_current_view_prefs(); }
     pub fn toggle_margin_guides_view(&mut self) { self.margin_guides = !self.margin_guides; self.store_current_view_prefs(); }
     pub fn reset_page_margins(&mut self) {
-        self.page_margins = crate::config::PageMargins::default();
-        self.config.page_margins = self.page_margins;
+        self.config.page_margins = crate::config::PageMargins::default();
+        self.page_margins = self.config.page_margins;
+        self.margin_pane_size = None; // 下一帧按当前窗格重算 Typora 自动边距的实际显示值
+        self.persist_config();
+    }
+
+    /// 立即按给定窗格尺寸重算运行时显示边距（来自 `config.page_margins`），不回写配置、不写盘。
+    pub fn refit_runtime_page_margins(&mut self, pane_w: f32, pane_h: f32) {
+        if pane_w <= 1.0 || pane_h <= 1.0 { return; }
+        self.page_margins = self.config.page_margins.fitted_for_pane(pane_w, pane_h);
+        self.margin_pane_size = Some([pane_w, pane_h]);
+    }
+
+    /// 编辑器每帧开头同步：窗口尺寸 / 侧栏宽度变化（全屏↔小窗、最大化↔还原等）时按 `config.page_margins`
+    /// 重新做被动适配（空间不足才向内挤压边距、保住正文版心大小）；拖动期间不打断手柄。
+    /// 关键：只改 `self.page_margins`（运行时显示值），不改 `self.config.page_margins`（持久化设定值），
+    /// 因此回到全屏/大窗时原设定自动恢复，也不会因窗口缩放污染 config.json。
+    pub fn sync_page_margins_for_pane(&mut self, pane_w: f32, pane_h: f32) {
+        if pane_w <= 1.0 || pane_h <= 1.0 { return; }
+        if self.margin_drag.is_some() {
+            self.margin_pane_size = Some([pane_w, pane_h]);
+            return;
+        }
+        let changed_pane = match self.margin_pane_size {
+            Some([pw, ph]) => (pw - pane_w).abs() > 0.5 || (ph - pane_h).abs() > 0.5,
+            None => true,
+        };
+        if changed_pane {
+            self.refit_runtime_page_margins(pane_w, pane_h);
+        }
+    }
+
+    /// 首选项滑条手动改某条边的 px 参数：以当前屏幕显示值为基准改这一条（其余三边显示不跳变），
+    /// 左/右改动会把 `auto_x` 切为 false（固定 px 模式）；立即同步运行时并持久化到 config.json。
+    pub fn set_page_margin_manual(&mut self, edge: crate::ui::editor::MarginEdge, value: f32) {
+        use crate::ui::editor::MarginEdge;
+        let mut m = self.page_margins;
+        let [pw, ph] = if self.last_editor_rect.width() > 1.0 && self.last_editor_rect.height() > 1.0 {
+            [self.last_editor_rect.width(), self.last_editor_rect.height()]
+        } else {
+            self.margin_pane_size.unwrap_or([1280.0, 800.0])
+        };
+        match edge {
+            MarginEdge::Left => { m.left = value; m.auto_x = false; }
+            MarginEdge::Right => { m.right = value; m.auto_x = false; }
+            MarginEdge::Top => { m.top = value; }
+            MarginEdge::Bottom => { m.bottom = value; }
+        }
+        m = m.clamped_hard_for_pane(pw.max(1.0), ph.max(1.0));
+        self.page_margins = m;
+        self.config.page_margins = m;
+        if pw > 1.0 && ph > 1.0 { self.margin_pane_size = Some([pw, ph]); }
+        self.persist_config();
+    }
+
+    /// 首选项切换「自动居中（Typora）」：开启时左右恢复 Typora 自动对称边距；关闭时回到手动 px 模式。
+    pub fn set_page_margin_auto_x(&mut self, auto: bool) {
+        self.config.page_margins.auto_x = auto;
+        if self.last_editor_rect.width() > 1.0 && self.last_editor_rect.height() > 1.0 {
+            self.refit_runtime_page_margins(self.last_editor_rect.width(), self.last_editor_rect.height());
+        } else {
+            self.page_margins.auto_x = auto;
+            self.margin_pane_size = None;
+        }
+        self.config.page_margins.auto_x = auto;
+        self.page_margins.auto_x = auto;
         self.persist_config();
     }
     pub fn toggle_spell_view(&mut self) {
@@ -9308,7 +9376,6 @@ impl OrditexApp {
         self.key_frame_end();
     }
 }
-
 
 
 

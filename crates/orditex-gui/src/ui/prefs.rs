@@ -829,6 +829,7 @@ fn reset_prefs_page(app: &mut OrditexApp, ctx: &egui::Context, page: u8) -> bool
         1 => {
             app.config.reset_fonts_page();
             app.zoom = app.config.zoom;
+            app.margin_pane_size = None; // 下一帧按当前窗格重算默认页边距的运行时显示值
         }
         2 => {
             app.config.reset_language_page();
@@ -1007,6 +1008,57 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
         app.config.reset_typography_block();
         app.zoom = app.config.zoom;
         *changed = true;
+    }
+
+    // ---- 页边距：独立设置卡，右上角「默认」只恢复这一组页边距参数（局部复位，不动字号/行距/字体）----
+    // 卡内每个滑条/开关走 app.set_page_margin_*（内部已持久化并同步运行时），不置 `*changed` 避免每帧重装字体。
+    ui.add_space(8.0);
+    let (reset_margins, _) = prefs_block(
+        ui,
+        zh,
+        "page-margins",
+        if zh { "页边距" } else { "Page margins" },
+        Some((
+            "prefs_margins_help",
+            "默认正文版心自动居中（左右留白对称、最低各 30pt），上边距 44pt、下边距 100pt。可拖动正文里的页边轮廓手柄，或用这里的滑条手拉调整数值，改动自动保存。手动调整左/右边距后退出自动居中；窗口空间不足放不下设定边距时，优先保住正文版心大小，把边距向内挤压并保留最低边距（左右各 30pt、上下各 20pt）。右上角「默认」只恢复本组页边距，不影响字号、行距等其它设置。",
+            "By default the text column is auto-centered (symmetric side margins, minimum 30pt each), with a 44pt top margin and 100pt bottom margin. Drag the margin guides on the page or use these sliders; changes are saved automatically. Adjusting left or right margin turns off auto-centering. When window space is insufficient, margins squeeze inward to preserve the text body size while retaining minimum margins. The Default button here resets only these margins and leaves font size and line spacing untouched.",
+        )),
+        |ui| {
+            let mut av = app.config.page_margins.auto_x;
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(30.0, 24.0), egui::Sense::hover());
+                if crate::ui::kit::switch(ui, rect, egui::Id::new("prefs_margin_auto_x"), av, true, if zh { "自动居中" } else { "Auto-center" }) { av = !av; }
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(if zh { "自动居中" } else { "Auto-center" }).size(12.0).color(theme::ink()));
+            });
+            if av != app.config.page_margins.auto_x {
+                app.set_page_margin_auto_x(av);
+            }
+            ui.add_space(8.0);
+            let mut ml = app.page_margins.left;
+            if prefs_slider_row(ui, zh, "margin_left_pt", if zh { "左页边距" } else { "Left margin" }, &mut ml, 0.0..=800.0, 1.0, " pt", |v| format!("{v:.0} pt")) {
+                app.set_page_margin_manual(crate::ui::editor::MarginEdge::Left, ml);
+            }
+            ui.add_space(8.0);
+            let mut mr = app.page_margins.right;
+            if prefs_slider_row(ui, zh, "margin_right_pt", if zh { "右页边距" } else { "Right margin" }, &mut mr, 0.0..=800.0, 1.0, " pt", |v| format!("{v:.0} pt")) {
+                app.set_page_margin_manual(crate::ui::editor::MarginEdge::Right, mr);
+            }
+            ui.add_space(8.0);
+            let mut mt = app.page_margins.top;
+            if prefs_slider_row(ui, zh, "margin_top_pt", if zh { "上边距" } else { "Top margin" }, &mut mt, 0.0..=200.0, 1.0, " pt", |v| format!("{v:.0} pt")) {
+                app.set_page_margin_manual(crate::ui::editor::MarginEdge::Top, mt);
+            }
+            ui.add_space(8.0);
+            let mut mb = app.page_margins.bottom;
+            if prefs_slider_row(ui, zh, "margin_bottom_pt", if zh { "下边距" } else { "Bottom margin" }, &mut mb, 0.0..=240.0, 1.0, " pt", |v| format!("{v:.0} pt")) {
+                app.set_page_margin_manual(crate::ui::editor::MarginEdge::Bottom, mb);
+            }
+        },
+    );
+    if reset_margins {
+        app.reset_page_margins();
+        app.refit_runtime_page_margins(app.last_editor_rect.width(), app.last_editor_rect.height());
     }
 }
 
