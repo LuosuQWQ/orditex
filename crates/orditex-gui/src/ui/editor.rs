@@ -1129,7 +1129,9 @@ pub fn interact_margin_guides(ui: &mut egui::Ui, rect: Rect, page: PageLayout, a
                 match edge {
                     MarginEdge::Left => { m.left += dx; m.auto_x = false; }
                     MarginEdge::Right => { m.right -= dx; m.auto_x = false; }
-                    MarginEdge::Top => m.top += dy,
+                    // 只有主动拖上边距才把上边距从「响应式默认（小窗 0 / 大窗 35）」切为固定手调值；
+                    // 拖下边距/左右边距不冻结上边距，上边距继续跟随窗口宽度取默认。
+                    MarginEdge::Top => { m.top += dy; m.auto_top = false; }
                     MarginEdge::Bottom => m.bottom -= dy,
                 }
                 // 只夹当前拖动的这一条边：其它三边保持拖动起点时的显示值，不联动缩边、不跳变。
@@ -1141,13 +1143,16 @@ pub fn interact_margin_guides(ui: &mut egui::Ui, rect: Rect, page: PageLayout, a
         } else {
             let m0 = app.margin_drag_origin.map(|(_, m0)| m0);
             if m0.map(|m0| !m0.pos_eq(&app.page_margins)).unwrap_or(true) {
-                // 真正拖动了数值：把当前显示边距（含手动模式的 auto_x=false）一次性持久化。
+                // 真正拖动了数值：把当前显示边距（含手动模式的 auto_x=false / auto_top=false）一次性持久化。
                 app.config.page_margins = app.page_margins;
                 app.persist_config();
             } else if let Some(m0) = m0 {
-                // 原地单击未移动：不恢复/不改写 auto_x，也不写盘（保持「单击轮廓不写配置」契约）。
+                // 原地单击未移动：恢复按下瞬间的 auto_x / auto_top（拖上边距的按下帧曾把 auto_top 置 false），
+                // 不改数值、不写盘（保持「单击轮廓不写配置」契约）。
                 app.page_margins.auto_x = m0.auto_x;
                 app.config.page_margins.auto_x = m0.auto_x;
+                app.page_margins.auto_top = m0.auto_top;
+                app.config.page_margins.auto_top = m0.auto_top;
             }
             app.margin_drag = None;
             app.margin_drag_origin = None;

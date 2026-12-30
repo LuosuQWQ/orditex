@@ -4801,7 +4801,8 @@ pub fn default_save_name(doc: &Document) -> String {
     }
 
     /// 首选项滑条手动改某条边的 px 参数：以当前屏幕显示值为基准改这一条（其余三边显示不跳变），
-    /// 左/右改动会把 `auto_x` 切为 false（固定 px 模式）；立即同步运行时并持久化到 config.json。
+    /// 左/右改动会把 `auto_x` 切为 false（固定 px 模式）；上边距改动会把 `auto_top` 切为 false
+    /// （固定手调上边距，不再随小窗/大窗取 0/35）；下边距改动不冻结上边距。立即同步运行时并持久化到 config.json。
     pub fn set_page_margin_manual(&mut self, edge: crate::ui::editor::MarginEdge, value: f32) {
         use crate::ui::editor::MarginEdge;
         let mut m = self.page_margins;
@@ -4813,7 +4814,7 @@ pub fn default_save_name(doc: &Document) -> String {
         match edge {
             MarginEdge::Left => { m.left = value; m.auto_x = false; }
             MarginEdge::Right => { m.right = value; m.auto_x = false; }
-            MarginEdge::Top => { m.top = value; }
+            MarginEdge::Top => { m.top = value; m.auto_top = false; }
             MarginEdge::Bottom => { m.bottom = value; }
         }
         m = m.clamped_hard_for_pane(pw.max(1.0), ph.max(1.0));
@@ -9525,7 +9526,6 @@ impl OrditexApp {
         self.key_frame_end();
     }
 }
-
 
 
 

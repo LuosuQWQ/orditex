@@ -4,6 +4,8 @@
 >
 > **当前正式版（v0.2.2，2026-12-30）**：标题栏双击最大化/还原修复、默认版心自动居中与可拖页边轮廓（小窗挤压保正文、回大窗恢复设定）、首选项「页边距」独立卡（自动居中开关/滑条/局部默认）、行号垂直居中、工具栏改标题可撤销与 `Ctrl+1`–`Ctrl+6` 标题快捷键。全工作区 `--locked` 测试 **1854 passed / 0 failed**，`orditex-gui` **992 passed / 0 failed**；GitHub Release v0.2.2 含 zip 与独立 orditex.exe 更新资产，哈希与下载见 [README](README.md#下载)。详见 [CHANGELOG.md](CHANGELOG.md) 与 [NOTES/2026-12-30-标题撤销与Ctrl快捷键及v0.2.2发布.md](NOTES/2026-12-30-标题撤销与Ctrl快捷键及v0.2.2发布.md)。
 >
+> **master 未发布后续（2026-12-30，本地提交，未推送/未发新版）**：默认上边距改为响应式——小窗（编辑区宽 <900 pt）默认 0 pt，大窗（≥900 pt）默认 35 pt，下边距仍 100 pt；`PageMargins.auto_top` 默认开启，手调上边距/上滑条后固定，只调下边距不冻结上边距，卡片「默认」/重置恢复响应式。定向测试 `f57` 13 passed、`f51` 26 passed（按要求未跑全量）。GitHub Release v0.2.2 与 `out/orditex-0.2.2-win64.zip` 仍是旧默认（上 44）的已发布资产，未覆盖；桌面 `D:\Desktop\orditex.exe` 已更新为本地新构建（SHA-256 `1487DCB3EE140BDD76D5A96964C3C297E2151D9073265B804D5320DDBD7CE657`）。详见 `NOTES/2026-12-30-响应式默认上边距.md`。
+>
 > **v0.2.1（2026-12-30）** 为上一正式版：可靠性/性能整改与 UI 精修，全量测试 1833 passed / 0 failed / 46 ignored，详见 CHANGELOG 与 `NOTES/2026-12-30-UI精修与版本历史统一.md`。
 >
 > **v0.2.0（2026-12-29）** 为上一正式版：1739 passed / 0 failed / 42 ignored（144 组），记录保留于 CHANGELOG。

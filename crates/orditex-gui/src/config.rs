@@ -3,7 +3,7 @@
 //! 放 `%LOCALAPPDATA%\orditex\config.json`——**跟机器走，不跟工程走**。
 //! 工程相关的（比如 manifest）在 `.orditex/`，两者别混。
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::PathBuf;
 
 /// 自定义主题的四原色（`config.json` 里存 4 个 `#RRGGBB` 字符串）。
@@ -151,6 +151,11 @@ pub const TYPORA_MIN_SIDE_X: f32 = 30.0;
 /// 被动挤压时单边最低保留边距（水平 30pt，垂直 20pt；用户明确设为 0 的边不强行抬高）。
 pub const MARGIN_FLOOR_X: f32 = 30.0;
 pub const MARGIN_FLOOR_Y: f32 = 20.0;
+/// 自动上边距（`auto_top = true`）：按编辑区宽度响应式取值——窄窗 0pt、宽窗 35pt；
+/// 分界宽窗阈值 900pt：默认 720 小窗（编辑区约 692pt）落窄档，1280 大窗（约 1252pt）及更大落宽档。
+pub const AUTO_TOP_NARROW: f32 = 0.0;
+pub const AUTO_TOP_WIDE: f32 = 35.0;
+pub const AUTO_TOP_WIDE_MIN_PANE_W: f32 = 900.0;
 
 /// 一对边距的被动适配：先保留各自设定大小，仅当总和超出 `max_sum`（或单边超 `max_each`）时向内挤压。
 /// 挤压采用「地板 + 超出部分等比水位分配」：两边都向内让位（绝不左先吃满右被挤死）、保留地板 `min(orig, f)`、
@@ -180,12 +185,14 @@ fn fit_pair(a: f32, b: f32, max_each: f32, max_sum: f32, floor_pref: f32) -> (f3
 /// 默认参数按 Typora（默认 GitHub 主题）：
 /// - 水平为自动居中（`auto_x = true`，对应 CSS `margin: 0 auto`）：正文目标内容宽按 Typora 断点取
 ///   800 / 964 / 1140 pt（`max-width` 860 / 1024 / 1200 减去左右各 30px 内边距），左右留白对称且不小于 30pt。
-/// - 上下固定留白 `top = 44`（Typora `padding-top:30px` + 首块 `margin-top:14px` 的首行盒位置）、`bottom = 100`（`padding-bottom:100px`）。
+/// - 上边距默认响应式（`auto_top = true`）：窄窗（编辑区宽 < 900pt，如默认 720 小窗）默认 `0pt`，
+///   大窗（编辑区宽 ≥ 900pt，如 1280 大窗/最大化/全屏）默认 `35pt`；`top` 字段存的是固定模式值或 `35` 的默认基线。
+/// - 下边距固定留白 `bottom = 100`（Typora `padding-bottom:100px`）。
 ///
 /// 用户拖动左右手柄或调整左右 px 滑条会把 `auto_x` 切为 `false`（固定 px 边距，手拉多少就是多少）；
+/// 手动拖上边距或调整上边距滑条会把 `auto_top` 切为 `false`（固定 px 上边距，手拉多少就是多少）；
 /// 手动设定的值在空间够时原样保留，只在窗口空间不足以保住正文版心最小大小时向内挤压。
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct PageMargins {
     pub left: f32,
     pub right: f32,
@@ -193,11 +200,54 @@ pub struct PageMargins {
     pub bottom: f32,
     /// 水平自动居中（`margin: 0 auto`）。字段缺省为 `false`（旧版显式存过四边数值的 config 保留其固定值）；
     /// `PageMargins::default()` 显式给出 `true`（全新配置默认 Typora 自动居中）。
-    #[serde(default)]
     pub auto_x: bool,
+    /// 上边距自动响应宽度（窄窗 `AUTO_TOP_NARROW`、宽窗 `AUTO_TOP_WIDE`）。
+    /// 手调上边距（拖轮廓/上滑条）后为 `false`，固定使用 `top`；点「默认」/重置恢复 `true`。
+    pub auto_top: bool,
 }
 impl Default for PageMargins {
-    fn default() -> Self { Self { left: 30.0, right: 30.0, top: 44.0, bottom: 100.0, auto_x: true } }
+    fn default() -> Self { Self { left: 30.0, right: 30.0, top: AUTO_TOP_WIDE, bottom: 100.0, auto_x: true, auto_top: true } }
+}
+
+/// 手写反序列化（`auto_top` 是后加字段，需要区分「缺省」与显式 `false`）：
+/// - 全新/缺 `page_margins`：由 `Config` 的 `#[serde(default)]` 落到 `PageMargins::default()`（`auto_top = true`）。
+/// - 旧版没有 `auto_top` 的 config：
+///   - 显式四边数值的旧手调配置（`auto_x = false`，例如 50/50/0/32）→ `auto_top = false`，原样保留用户手调 top；
+///   - v0.2.2 自动居中配置（`auto_x = true`）且 `top` 仍是旧默认 `44`（或新默认 `35`）→ `auto_top = true`，
+///     让从没手调过上边距的旧配置直接获得新的「小窗 0 / 大窗 35」默认；
+///   - `auto_x = true` 但 `top` 是用户手拖过的其它值（如 80）→ `auto_top = false`，保留用户手调 top。
+impl<'de> Deserialize<'de> for PageMargins {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct Raw {
+            left: f32,
+            right: f32,
+            top: f32,
+            bottom: f32,
+            // 字段级 default：缺 auto_x 的旧四边显式配置必须落 false（不能用 PageMargins 的新默认 true）。
+            #[serde(default)]
+            auto_x: bool,
+            auto_top: Option<bool>,
+        }
+        impl Default for Raw {
+            fn default() -> Self {
+                let d = PageMargins::default();
+                Self { left: d.left, right: d.right, top: d.top, bottom: d.bottom, auto_x: d.auto_x, auto_top: None }
+            }
+        }
+        let r = Raw::deserialize(d)?;
+        let legacy_auto_top = r.auto_x
+            && ((r.top - 44.0).abs() < 1e-3 || (r.top - AUTO_TOP_WIDE).abs() < 1e-3);
+        Ok(Self {
+            left: r.left,
+            right: r.right,
+            top: r.top,
+            bottom: r.bottom,
+            auto_x: r.auto_x,
+            auto_top: r.auto_top.unwrap_or(legacy_auto_top),
+        })
+    }
 }
 impl PageMargins {
     /// Typora 默认 GitHub 主题在当前宽度下对应的正文目标内容宽（`max-width` 断点换算成去掉 2×30 内边距后的内容宽）。
@@ -205,7 +255,7 @@ impl PageMargins {
         if width >= 1800.0 { 1140.0 } else if width >= 1400.0 { 964.0 } else { 800.0 }
     }
 
-    /// 配置读入清洗：非有限数回对应默认值，其余夹在 0..=1200（防手改坏配置塞入极端大数；实际显示另按窗格尺寸约束）；保留 `auto_x` 开关。
+    /// 配置读入清洗：非有限数回对应默认值，其余夹在 0..=1200（防手改坏配置塞入极端大数；实际显示另按窗格尺寸约束）；保留 `auto_x` / `auto_top` 开关。
     pub fn sanitized_values(&self) -> Self {
         let d = Self::default();
         let clean = |v: f32, dv: f32| if v.is_finite() { v.clamp(0.0, 1200.0) } else { dv };
@@ -215,6 +265,7 @@ impl PageMargins {
             top: clean(self.top, d.top),
             bottom: clean(self.bottom, d.bottom),
             auto_x: self.auto_x,
+            auto_top: self.auto_top,
         }
     }
 
@@ -247,13 +298,15 @@ impl PageMargins {
             t *= k;
             b = (max_sum_y - t).max(0.0);
         }
-        Self { left: l, right: r, top: t, bottom: b, auto_x: v.auto_x }
+        Self { left: l, right: r, top: t, bottom: b, auto_x: v.auto_x, auto_top: v.auto_top }
     }
 
     /// 被动按窗格尺寸适配（Typora 式「保正文版心大小、空间不足才向内挤压边距、保留最低边距」）：
     /// - `auto_x = true`：左右对称自动居中，正文目标宽按 Typora 断点（800/964/1140pt），左右留白最低 30pt。
     /// - `auto_x = false`：保留固定设定边距；当设定边距会把正文宽压到舒适下限 `min(420pt, 0.6*pane_w)`（或正文高 `min(280pt, 0.5*pane_h)`）以下时，
     ///   才把边距向内挤压（左右对称水位压缩、最低保留左右各 30pt / 上下各 20pt，用户自己设成 0 的边保持 0）。
+    /// - `auto_top = true`：上边距取响应式默认——编辑区宽 `pw < 900pt` 为 `0pt`，`pw >= 900pt` 为 `35pt`，
+    ///   再与下边距一起按高度做被动挤压；`auto_top = false`：上边距固定用 `v.top`。
     /// 纯函数、幂等；不会比传入值更大（只会向内缩小或不变）。
     pub fn fitted_for_pane(&self, pane_w: f32, pane_h: f32) -> Self {
         let v = self.sanitized_values();
@@ -262,7 +315,12 @@ impl PageMargins {
         let min_body_h = 280.0_f32.min(ph * 0.5);
         let max_sum_y = (ph - min_body_h).max(0.0);
         let max_each_y = (ph * 0.42).min(max_sum_y);
-        let (top, bottom) = fit_pair(v.top, v.bottom, max_each_y, max_sum_y, MARGIN_FLOOR_Y);
+        let top_want = if v.auto_top {
+            if pw >= AUTO_TOP_WIDE_MIN_PANE_W { AUTO_TOP_WIDE } else { AUTO_TOP_NARROW }
+        } else {
+            v.top
+        };
+        let (top, bottom) = fit_pair(top_want, v.bottom, max_each_y, max_sum_y, MARGIN_FLOOR_Y);
 
         let (left, right) = if v.auto_x {
             let target_w = Self::typora_target_text_width(pw);
@@ -277,7 +335,7 @@ impl PageMargins {
             fit_pair(v.left, v.right, max_each_x, max_sum_x, MARGIN_FLOOR_X)
         };
 
-        Self { left, right, top, bottom, auto_x: v.auto_x }
+        Self { left, right, top, bottom, auto_x: v.auto_x, auto_top: v.auto_top }
     }
 
     /// 兼容入口：等同 `fitted_for_pane`（被动按窗格尺寸适配）。
@@ -285,7 +343,7 @@ impl PageMargins {
         self.fitted_for_pane(pane_w, pane_h)
     }
 
-    /// 四边数值是否一致（忽略 `auto_x` 标志；用于区分「单击未移动」与「真正拖动修改了数值」）。
+    /// 四边数值是否一致（忽略 `auto_x` / `auto_top` 标志；用于区分「单击未移动」与「真正拖动修改了数值」）。
     pub fn pos_eq(&self, other: &Self) -> bool {
         (self.left - other.left).abs() < 1e-3
             && (self.right - other.right).abs() < 1e-3
