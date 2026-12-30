@@ -7442,6 +7442,128 @@ pub fn default_save_name(doc: &Document) -> String {
         }
     }
 
+    /// `Ctrl+1..6`（以及代码内直接调用）：将本行（或当前真实选区覆盖的行）设为标题 1..6；
+    /// 已是同级标题时再次触发切回正文；`level = 0` 直接回正文。忽略 `sel_memo` 旧选区记忆。
+    pub fn apply_heading_level(&mut self, level: u8) {
+        self.set_paragraph_level(level, false);
+    }
+
+    /// 工具栏「段落样式」下拉入口：`level = 0` 正文，`1..=6` 标题 1..6（同级再选一次也切回正文）。
+    /// 与键盘走同一套可撤销原子替换（修掉旧工具栏裸调 `buffer.replace` 不进撤销栈的问题）；
+    /// 允许用 `sel_memo` 接住点击工具栏时可能被焦点逻辑清掉的选区。
+    pub fn apply_toolbar_paragraph_style(&mut self, level: u8) {
+        self.set_paragraph_level(level, true);
+    }
+
+    /// 段落样式统一下层实现：整块一次 `buffer.replace` + WAL + `undo.record`（Ctrl+Z 一步撤回整次变更）。
+    /// 保留原缩进与 CRLF/LF 行尾符；剥掉旧行首块标记（`scan_prefix`）再写新标记，绝不叠出 `## # `。
+    fn set_paragraph_level(&mut self, level: u8, use_sel_memo: bool) {
+        if level > 6 || !self.format_guarded() {
+            return;
+        }
+        let memo = if use_sel_memo { self.sel_memo } else { None };
+        let lang_zh = self.lang == Lang::Zh;
+        let res: Result<(), String> = 'run: {
+            let doc = self.doc_mut();
+            let len = doc.buffer.len_bytes();
+            let old_cursor = doc.cursor.min(len);
+            let sel = doc.selection().or(memo).map(|(x, y)| (x.min(y).min(len), y.max(x).min(len)));
+            let single = sel.is_none();
+            let (a, b) = sel.unwrap_or((old_cursor, old_cursor));
+
+            let first_line = doc.buffer.byte_to_line_col(a).map(|(l, _)| l).unwrap_or(1);
+            let last_line = doc.buffer.byte_to_line_col(b).map(|(l, _)| l).unwrap_or(first_line).max(first_line);
+            let block_start = doc.buffer.line_to_byte(first_line).unwrap_or(0);
+            let mut block_end = doc.buffer.line_to_byte(last_line + 1).unwrap_or(len);
+
+            // 内容 + 原行尾符分开保存：CRLF 文档改完仍是 CRLF。
+            let mut lines: Vec<(String, String)> = Vec::new();
+            for n in first_line..=last_line {
+                let s = doc.buffer.line_to_byte(n).unwrap_or(len);
+                let e = doc.buffer.line_to_byte(n + 1).unwrap_or(len);
+                let raw = doc.buffer.slice(s..e).to_string();
+                let content = doc.buffer.line(n).to_string();
+                let term = if raw.len() >= content.len() { raw[content.len()..].to_string() } else { String::new() };
+                lines.push((content, term));
+            }
+            while !single && lines.len() > 1 && block_end == len && lines.last().map(|(c, t)| c.is_empty() && t.is_empty()).unwrap_or(false) {
+                lines.pop();
+                let last_l = first_line + lines.len() - 1;
+                block_end = doc.buffer.line_to_byte(last_l + 1).unwrap_or(len);
+            }
+            if lines.is_empty() {
+                break 'run Ok(());
+            }
+
+            // 同级标题再按一次 → 拆回正文；异级直接替换为新级别；level=0 → 正文。
+            let all_same = level > 0
+                && lines.iter().all(|(c, _)| matches!(crate::mdmark::scan_prefix(c).block, crate::mdmark::Block::Heading(n) if n == level));
+            let marker = if all_same { String::new() } else if level == 0 { String::new() } else { format!("{} ", "#".repeat(level as usize)) };
+
+            let mut new_block = String::new();
+            let mut first_content = block_start;
+            let mut first_existing_prefix = 0usize;
+            let mut last_content_end = block_start;
+            for (i, (content, term)) in lines.iter().enumerate() {
+                let pre = crate::mdmark::scan_prefix(content);
+                let ind_len = pre.indent.min(content.len());
+                let body_off = pre.len.min(content.len());
+                let indent = &content[..ind_len];
+                let body = &content[body_off..];
+                if i == 0 {
+                    first_existing_prefix = body_off;
+                    first_content = block_start + ind_len + marker.len();
+                }
+                new_block.push_str(indent);
+                new_block.push_str(&marker);
+                new_block.push_str(body);
+                new_block.push_str(term);
+                last_content_end = block_start + new_block.len() - term.len();
+            }
+            let old_block = doc.buffer.slice(block_start..block_end).to_string();
+            if old_block == new_block {
+                // 文本没变化：不产生空撤销步、不置 dirty。
+                doc.cursor = old_cursor;
+                if single { doc.anchor = None; }
+                break 'run Ok(());
+            }
+            match doc.buffer.replace(block_start..block_end, &new_block) {
+                Ok(_) => {
+                    doc.io.append_wal(block_start, old_block.len(), &new_block);
+                    doc.undo.record(block_start, &old_block, &new_block);
+                }
+                Err(e) => break 'run Err(format!("{block_start}..{block_end}: {e}")),
+            }
+            doc.dirty = true;
+
+            let turn_off = level == 0 || all_same;
+            let new_len = doc.buffer.len_bytes();
+            if single {
+                if turn_off {
+                    // 拆回正文时把光标留在原正文字符位置（不跳回行首、不落到换行符上）。
+                    let content_end = block_start + new_block.len().saturating_sub(lines[0].1.len());
+                    let rel_body = old_cursor.saturating_sub(block_start).saturating_sub(first_existing_prefix);
+                    let c = block_start.saturating_add(rel_body).clamp(block_start, content_end);
+                    doc.cursor = Document::snap_byte(&doc.buffer, c).clamp(block_start, content_end);
+                } else {
+                    doc.cursor = first_content.min(new_len);
+                }
+                doc.anchor = None;
+            } else {
+                doc.anchor = Some(first_content.min(new_len));
+                doc.cursor = last_content_end.max(first_content).min(new_len);
+            }
+            Ok(())
+        };
+        if let Err(e) = res {
+            self.last_error = Some(if lang_zh {
+                format!("段落样式修改失败（{e}）")
+            } else {
+                format!("Paragraph style change failed ({e})")
+            });
+        }
+    }
+
     fn key_frame_begin(&mut self, ctx: &egui::Context) {
         self.key_viewport = ctx.viewport_id();
         // P3b：回收站家具不可见（侧栏收起/切到文件或目录/没工程）时，它的确认态与控件键盘焦点一律作废。
@@ -8001,6 +8123,33 @@ pub fn default_save_name(doc: &Document) -> String {
         });
         if ctrl_bold && !self.palette_open {
             self.run_command(CommandId::FmtBold);
+        }
+        // Ctrl+1..6：本行设为标题 1..6（同级再按切回正文，异级直接换级；一次原子编辑 Ctrl+Z 可撤）。
+        // 只认纯 Ctrl/Cmd（不带 Shift/Alt）；输入法组合中、命令面板打开、或焦点在文本输入框时不触发。
+        let heading_key = ctx.input_mut(|i| {
+            if !i.modifiers.command || i.modifiers.shift || i.modifiers.alt {
+                return None;
+            }
+            let keys = [
+                (egui::Key::Num1, 1u8),
+                (egui::Key::Num2, 2u8),
+                (egui::Key::Num3, 3u8),
+                (egui::Key::Num4, 4u8),
+                (egui::Key::Num5, 5u8),
+                (egui::Key::Num6, 6u8),
+            ];
+            for (k, lv) in keys {
+                if i.consume_key(egui::Modifiers::COMMAND, k) {
+                    return Some(lv);
+                }
+            }
+            None
+        });
+        if let Some(lv) = heading_key {
+            if !self.palette_open && !ctx.wants_keyboard_input() && !self.ime_is_composing() {
+                self.apply_heading_level(lv);
+            }
+            return;
         }
         if ctrl_s {
             self.run_command(CommandId::DocSave);
@@ -9376,9 +9525,6 @@ impl OrditexApp {
         self.key_frame_end();
     }
 }
-
-
-
 
 
 

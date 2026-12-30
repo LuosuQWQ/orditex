@@ -426,16 +426,16 @@ fn draw_style_menu(ctx: &egui::Context, app: &mut OrditexApp, at: egui::Pos2) {
     let zh = app.lang == crate::i18n::Lang::Zh;
     // 用户口径：不做代码块了，所以下拉里只有"段落级"格式；
     // 之前只给了标题 1-6，缺引用和列表——这次补齐。
-    let items: Vec<(&str, &str)> = vec![
-        (if zh { "正文" } else { "Body" }, ""),
-        (if zh { "标题 1" } else { "Heading 1" }, "# "),
-        (if zh { "标题 2" } else { "Heading 2" }, "## "),
-        (if zh { "标题 3" } else { "Heading 3" }, "### "),
-        (if zh { "标题 4" } else { "Heading 4" }, "#### "),
-        (if zh { "标题 5" } else { "Heading 5" }, "##### "),
-        (if zh { "标题 6" } else { "Heading 6" }, "###### "),
+    let items: Vec<(&str, u8)> = vec![
+        (if zh { "正文" } else { "Body" }, 0u8),
+        (if zh { "标题 1" } else { "Heading 1" }, 1u8),
+        (if zh { "标题 2" } else { "Heading 2" }, 2u8),
+        (if zh { "标题 3" } else { "Heading 3" }, 3u8),
+        (if zh { "标题 4" } else { "Heading 4" }, 4u8),
+        (if zh { "标题 5" } else { "Heading 5" }, 5u8),
+        (if zh { "标题 6" } else { "Heading 6" }, 6u8),
     ];
-    let mut picked: Option<&str> = None;
+    let mut picked: Option<u8> = None;
     let menu_mid = egui::Id::new(("tb_style_menu_enter", at.x.to_bits(), at.y.to_bits()));
     let menu_alpha = crate::ui::motion::enter(ctx, menu_mid, true, crate::ui::motion::QUICK);
     let menu_dy = crate::ui::motion::slide_in(ctx, menu_mid, true, crate::ui::motion::QUICK, crate::ui::motion::SLIDE_POPOVER);
@@ -451,8 +451,8 @@ fn draw_style_menu(ctx: &egui::Context, app: &mut OrditexApp, at: egui::Pos2) {
                 .inner_margin(egui::Margin::same(4.0))
                 .show(ui, |ui| {
                     ui.set_width(200.0);
-                    for (label, prefix) in items.iter() {
-                        let (r, resp) = ui.allocate_exact_size(egui::vec2(172.0, 26.0), Sense::click());
+                    for (label, lv) in items.iter() {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::click());
                         let p = ui.painter();
                         if resp.hovered() {
                             p.rect_filled(r, egui::Rounding::same(theme::RADIUS_SMALL), theme::surface_2());
@@ -464,14 +464,24 @@ fn draw_style_menu(ctx: &egui::Context, app: &mut OrditexApp, at: egui::Pos2) {
                             egui::FontId::new(12.5, egui::FontFamily::Proportional),
                             theme::ink(),
                         );
+                        if *lv > 0 {
+                            let hk = format!("fmt.h{lv}");
+                            p.text(
+                                egui::pos2(r.right() - 8.0, r.center().y),
+                                Align2::RIGHT_CENTER,
+                                crate::shortcuts::hint(&hk),
+                                egui::FontId::new(10.5, egui::FontFamily::Monospace),
+                                theme::ink_faint(),
+                            );
+                        }
                         if resp.clicked() {
-                            picked = Some(*prefix);
+                            picked = Some(*lv);
                         }
                     }
                 });
         });
-    if let Some(prefix) = picked {
-        apply_style(app, prefix);
+    if let Some(lv) = picked {
+        app.apply_toolbar_paragraph_style(lv);
         app.style_menu = false;
     } else if ctx.input(|i| i.pointer.any_click())
         && ctx.input(|i| i.time) - app.style_menu_at > 0.2
@@ -514,28 +524,6 @@ pub fn style_label_for(line: &str, zh: bool) -> &'static str {
         return if zh { "有序列表" } else { "Numbered list" };
     }
     if zh { "正文" } else { "Body" }
-}
-
-/// 样式：整行加前缀（标题/引用/代码块）
-fn apply_style(app: &mut OrditexApp, prefix: &str) {
-    use orditex_core::TextBuffer;
-    let start = app.doc().line_col().0;
-    let d = app.doc_mut();
-    // 先删掉行首已有的 #/>,再按需要加
-    let line_start = d.buffer.line_to_byte(start).unwrap_or(0);
-    let line_end = d.buffer.line_to_byte(start + 1).unwrap_or_else(|| d.buffer.len_bytes());
-    let line = d.buffer.slice(line_start..line_end).to_string();
-    // 用和 `app.rs::apply_line_mark` 同一套「行首块级标记」口径（UI-33）：
-    // 以前这里只 trim `#`/`>`/空格，于是在 `- x` 上选「正文」会留下 `- `，
-    // 选「标题 2」会得到 `## - x`（旧标记变成正文）。
-    let pre = crate::mdmark::scan_prefix(&line);
-    let indent = &line[..pre.indent.min(line.len())];
-    let body = &line[pre.len.min(line.len())..];
-    let new_line = format!("{indent}{prefix}{body}");
-    let _ = d.buffer.replace(line_start..line_end, &new_line);
-    // 光标落在新标记后面（缩进 + 标记），接着打字不会插在 `## ` 前面
-    d.cursor = line_start + indent.len() + prefix.len();
-    d.dirty = true;
 }
 
 fn apply(app: &mut OrditexApp, id: &str) {
