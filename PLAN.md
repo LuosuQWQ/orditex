@@ -9,7 +9,11 @@
 > 入口：产品与下载看 [README.md](README.md)；用户看 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)；CLI/Agent 看 [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)；版本变化看 [CHANGELOG.md](CHANGELOG.md)；设计总览看 [docs/README.md](docs/README.md)；第三方依赖与补丁看 [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md)。过程流水在 [NOTES/](NOTES/README.md)，旧版清单/蓝图/交接已移入 [docs/archive/](docs/archive/README.md)，不再代表当前状态。
 
 
+> **2026-12-30 交接（未完成，待 Kimi Code 接手）**：用户报告「双击标题栏无法最大化」，并要求正文默认页边距 + 视图菜单「页边距轮廓」开关（开启后可拖轮廓调四边边距）。上一轮只做了调查与交接，**未改任何源码/测试**（HEAD `8520ac8`）；根因、修复方案、涉及代码与验收见 [NOTES/2026-12-30-handoff-双击最大化与页边距.md](NOTES/2026-12-30-handoff-双击最大化与页边距.md)。接手请从该文档开始；完成后补本文件与 NOTES。
+
 下方里程碑与逐轮记录越靠后越新，保留为流水账。
+
+> **2026-12-30 Kimi Code 实现完成，转 DSH 做真机 GUI 验收**：已完成标题栏「点击与拖拽分离 + `ViewportCommand::StartDrag`」修复（双击不再被原生模态循环吞 release）与默认四边页边距（88/80/36/32 pt、行号入左页边）+ `视图 → 页边轮廓 / 重置页边距` 可拖轮廓调节。`orditex-gui` 全量测试绿、不变量脚本过；私有桌面 `PostMessage` 因 `TrackMouseEvent`/`WM_MOUSELEAVE` 清空 `hover_pos` 不适合做真实双击验收，已转交 DSH 用其 GUI 测试插件在真实输入桌面验收并更新 `D:\Desktop\orditex.exe`。详见 [NOTES/2026-12-30-handoff2-DSH-GUI插件验收.md](NOTES/2026-12-30-handoff2-DSH-GUI插件验收.md)。
 
 > 历史 WIP 标注（2026-12-29 补注）：里程碑表中的 WIP/待做标记是当时（主要是 2026-12-15）的状态快照，已经过时，不应当作当前待办。旧表提到的大纲入口已按作者决定撤下，当前顶栏是「正文｜卡片」；不要依据旧表恢复已撤功能。历史流水保留，不删除。
 
