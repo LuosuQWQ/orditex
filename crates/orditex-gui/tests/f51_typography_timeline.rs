@@ -1514,7 +1514,13 @@ fn ime_enter_commit_in_prefs_filter_does_not_select_font_and_keeps_focus() {
     let _ = h.settle(8);
     h.tap(Key::Enter);
     let _ = h.settle(3);
-    assert!(!h.app.config.font_cjk.is_empty(), "a later real Enter adopts the filtered font");
+    if has_font("华文") {
+        assert!(!h.app.config.font_cjk.is_empty(), "a later real Enter adopts the filtered font");
+    } else {
+        // 无华文系列字体的环境（如 GitHub Actions windows-latest）里“华文”筛选结果为空，没有可采用的字体；
+        // 保留上面全部 IME 回车守卫断言，只跳过这一条依赖字体的采用断言。
+        eprintln!("skip later-Enter adoption assertion: 本机未安装华文系列字体（例如 GitHub Actions runner）");
+    }
     assert!(h.app.prefs_open, "Preferences remains open");
 }
 
