@@ -152,10 +152,11 @@ pub const TYPORA_MIN_SIDE_X: f32 = 30.0;
 pub const MARGIN_FLOOR_X: f32 = 30.0;
 pub const MARGIN_FLOOR_Y: f32 = 20.0;
 /// 自动上边距（`auto_top = true`）：按编辑区宽度响应式取值——窄窗 0pt、宽窗 35pt；
-/// 分界宽窗阈值 900pt：默认 720 小窗（编辑区约 692pt）落窄档，1280 大窗（约 1252pt）及更大落宽档。
+/// 分界宽窗阈值 1200pt（编辑区宽度，不是外框）：默认 720 小窗（约 692pt）与日常非最大化恢复窗
+/// （如内宽 1044pt，编辑区约 1044pt）落窄档 top=0；1280 窗（约 1252pt）、更宽窗与最大化/全屏落宽档 top=35。
 pub const AUTO_TOP_NARROW: f32 = 0.0;
 pub const AUTO_TOP_WIDE: f32 = 35.0;
-pub const AUTO_TOP_WIDE_MIN_PANE_W: f32 = 900.0;
+pub const AUTO_TOP_WIDE_MIN_PANE_W: f32 = 1200.0;
 
 /// 一对边距的被动适配：先保留各自设定大小，仅当总和超出 `max_sum`（或单边超 `max_each`）时向内挤压。
 /// 挤压采用「地板 + 超出部分等比水位分配」：两边都向内让位（绝不左先吃满右被挤死）、保留地板 `min(orig, f)`、
@@ -185,8 +186,8 @@ fn fit_pair(a: f32, b: f32, max_each: f32, max_sum: f32, floor_pref: f32) -> (f3
 /// 默认参数按 Typora（默认 GitHub 主题）：
 /// - 水平为自动居中（`auto_x = true`，对应 CSS `margin: 0 auto`）：正文目标内容宽按 Typora 断点取
 ///   800 / 964 / 1140 pt（`max-width` 860 / 1024 / 1200 减去左右各 30px 内边距），左右留白对称且不小于 30pt。
-/// - 上边距默认响应式（`auto_top = true`）：窄窗（编辑区宽 < 900pt，如默认 720 小窗）默认 `0pt`，
-///   大窗（编辑区宽 ≥ 900pt，如 1280 大窗/最大化/全屏）默认 `35pt`；`top` 字段存的是固定模式值或 `35` 的默认基线。
+/// - 上边距默认响应式（`auto_top = true`）：窄窗（编辑区宽 < 1200pt，如默认 720 小窗或 1044pt 宽的日常窗）默认 `0pt`，
+///   大窗（编辑区宽 ≥ 1200pt，如 1280 宽窗/最大化/全屏）默认 `35pt`；`top` 字段存的是固定模式值或 `35` 的默认基线。
 /// - 下边距固定留白 `bottom = 100`（Typora `padding-bottom:100px`）。
 ///
 /// 用户拖动左右手柄或调整左右 px 滑条会把 `auto_x` 切为 `false`（固定 px 边距，手拉多少就是多少）；
@@ -250,6 +251,11 @@ impl<'de> Deserialize<'de> for PageMargins {
     }
 }
 impl PageMargins {
+    /// 响应式默认上边距：编辑区宽 `< 1200pt`（小窗）为 `0pt`，`>= 1200pt`（大窗）为 `35pt`。
+    pub fn auto_top_for_pane(pane_w: f32) -> f32 {
+        if pane_w >= AUTO_TOP_WIDE_MIN_PANE_W { AUTO_TOP_WIDE } else { AUTO_TOP_NARROW }
+    }
+
     /// Typora 默认 GitHub 主题在当前宽度下对应的正文目标内容宽（`max-width` 断点换算成去掉 2×30 内边距后的内容宽）。
     pub fn typora_target_text_width(width: f32) -> f32 {
         if width >= 1800.0 { 1140.0 } else if width >= 1400.0 { 964.0 } else { 800.0 }
@@ -305,7 +311,7 @@ impl PageMargins {
     /// - `auto_x = true`：左右对称自动居中，正文目标宽按 Typora 断点（800/964/1140pt），左右留白最低 30pt。
     /// - `auto_x = false`：保留固定设定边距；当设定边距会把正文宽压到舒适下限 `min(420pt, 0.6*pane_w)`（或正文高 `min(280pt, 0.5*pane_h)`）以下时，
     ///   才把边距向内挤压（左右对称水位压缩、最低保留左右各 30pt / 上下各 20pt，用户自己设成 0 的边保持 0）。
-    /// - `auto_top = true`：上边距取响应式默认——编辑区宽 `pw < 900pt` 为 `0pt`，`pw >= 900pt` 为 `35pt`，
+    /// - `auto_top = true`：上边距取响应式默认——编辑区宽 `pw < 1200pt` 为 `0pt`，`pw >= 1200pt` 为 `35pt`，
     ///   再与下边距一起按高度做被动挤压；`auto_top = false`：上边距固定用 `v.top`。
     /// 纯函数、幂等；不会比传入值更大（只会向内缩小或不变）。
     pub fn fitted_for_pane(&self, pane_w: f32, pane_h: f32) -> Self {
@@ -315,11 +321,7 @@ impl PageMargins {
         let min_body_h = 280.0_f32.min(ph * 0.5);
         let max_sum_y = (ph - min_body_h).max(0.0);
         let max_each_y = (ph * 0.42).min(max_sum_y);
-        let top_want = if v.auto_top {
-            if pw >= AUTO_TOP_WIDE_MIN_PANE_W { AUTO_TOP_WIDE } else { AUTO_TOP_NARROW }
-        } else {
-            v.top
-        };
+        let top_want = if v.auto_top { Self::auto_top_for_pane(pw) } else { v.top };
         let (top, bottom) = fit_pair(top_want, v.bottom, max_each_y, max_sum_y, MARGIN_FLOOR_Y);
 
         let (left, right) = if v.auto_x {

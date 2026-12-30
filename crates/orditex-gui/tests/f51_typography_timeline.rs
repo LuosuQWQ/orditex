@@ -418,8 +418,11 @@ fn prefs_page_margin_sliders_toggle_and_default_button_work() {
     let reset_rect = h.ctx.read_response(egui::Id::new(("prefs_block_default", "page-margins"))).expect("page-margins block default rect").rect;
     h.click(reset_rect.center());
     let _ = h.settle(3);
-    assert_eq!(h.app.config.page_margins, orditex_gui::config::PageMargins::default(), "本卡默认按钮恢复页边距默认配置");
-    assert!(h.app.page_margins.auto_x, "运行时也恢复自动居中");
+    let pane = [h.app.last_editor_rect.width(), h.app.last_editor_rect.height()];
+    let want_margins = orditex_gui::config::PageMargins::default().fitted_for_pane(pane[0], pane[1]);
+    assert_eq!(h.app.config.page_margins, want_margins, "本卡默认按钮按当前编辑区尺寸恢复这一档的页边距默认配置");
+    assert_eq!(h.app.page_margins, want_margins, "运行时立即同步为同一档默认值");
+    assert!(h.app.page_margins.auto_x && h.app.page_margins.auto_top, "运行时也恢复自动居中与响应式上边距");
     assert!((h.app.config.zoom - 1.33).abs() < 1e-4 && (h.app.config.line_spacing - 1.85).abs() < 1e-4, "本卡局部默认绝不影响字号/行距：zoom={} ls={}", h.app.config.zoom, h.app.config.line_spacing);
 
     // 英文界面同样不得出现 Typora 字样（且不含中文，满足 G-09）
@@ -428,6 +431,25 @@ fn prefs_page_margin_sliders_toggle_and_default_button_work() {
     let txt_en = all_text(&out_en);
     assert!(txt_en.contains("Auto-center") && txt_en.contains("Page margins"), "English margin labels present");
     assert!(!txt_en.contains("Typora"), "English UI must not show Typora wording");
+}
+
+#[test]
+fn prefs_footer_reset_in_narrow_window_writes_narrow_margin_defaults() {
+    // 回归：小窗里点「首选项 → 字体与字号 → 恢复本页默认」时，页边距必须按当前编辑区尺寸取小窗档
+    // （top 0 / 左右 30 / bottom 100），不能一律写成大窗默认（top 35）。
+    let mut h = H::new(720.0, 900.0, "正文预览\n第二行正文\n");
+    let out = open_prefs_at(&mut h, 1);
+    let reset = text_rect(&out, "恢复本页默认").expect("窄窗首选项底栏应画出恢复本页默认");
+    h.click(reset.center());
+    let _ = h.settle(4);
+    let pane = [h.app.last_editor_rect.width(), h.app.last_editor_rect.height()];
+    assert!(pane[0] > 1.0 && pane[0] < 1200.0, "720 窗编辑区应落小窗档：{pane:?}");
+    let want = orditex_gui::config::PageMargins::default().fitted_for_pane(pane[0], pane[1]);
+    assert_eq!((want.top, want.left, want.right, want.bottom), (0.0, 30.0, 30.0, 100.0), "小窗默认四边：{want:?}");
+    assert_eq!(h.app.config.page_margins, want, "底栏恢复本页默认写入小窗档页边距默认");
+    assert_eq!(h.app.page_margins, want, "运行时页边距也是小窗档默认");
+    assert_eq!(h.app.last_page_layout.margins, want, "实际布局四边都是小窗默认数据（上边距 0，不是 35）");
+    assert!(h.app.config.page_margins.auto_x && h.app.config.page_margins.auto_top, "仍保持自动居中与响应式上边距");
 }
 
 #[test]

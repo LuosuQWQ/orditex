@@ -4767,10 +4767,30 @@ pub fn default_save_name(doc: &Document) -> String {
     pub fn toggle_toolbar_view(&mut self) { self.toolbar_open = !self.toolbar_open; self.store_current_view_prefs(); }
     pub fn toggle_line_number_view(&mut self) { self.line_numbers = !self.line_numbers; self.store_current_view_prefs(); }
     pub fn toggle_margin_guides_view(&mut self) { self.margin_guides = !self.margin_guides; self.store_current_view_prefs(); }
+    /// 恢复默认页边距——**按当前编辑区（窗格）尺寸取对应档位的默认值**，不能一律写大窗默认：
+    /// - 小窗（编辑区宽 `< 1200pt`，如 720×900 或内宽 1044 的日常窗）：`top = 0`、左右自动居中、`bottom = 100`；
+    /// - 大窗（编辑区宽 `>= 1200pt`，如 1280×800/最大化）：`top = 35`、左右按断点自动居中、`bottom = 100`。
+    /// 写回的 `config.page_margins` 是当前窗格这一档的默认（auto_x/auto_top 仍为 true，窗口再变会重新适配），
+    /// 同时立即把运行时 `page_margins` 设为同一值，因此小窗里点重置不会闪成/存成大窗的 `top=35`。
     pub fn reset_page_margins(&mut self) {
-        self.config.page_margins = crate::config::PageMargins::default();
-        self.page_margins = self.config.page_margins;
-        self.margin_pane_size = None; // 下一帧按当前窗格重算 Typora 自动边距的实际显示值
+        let d = crate::config::PageMargins::default();
+        let r = self.last_editor_rect;
+        let pane = if r.width() > 1.0 && r.height() > 1.0 {
+            Some([r.width(), r.height()])
+        } else {
+            self.margin_pane_size.filter(|[w, h]| *w > 1.0 && *h > 1.0)
+        };
+        if let Some([pw, ph]) = pane {
+            let m = d.fitted_for_pane(pw, ph);
+            self.config.page_margins = m;
+            self.page_margins = m;
+            self.margin_pane_size = Some([pw, ph]);
+        } else {
+            // 还没画过编辑区（拿不到窗格尺寸）：先落默认基线，下一帧 sync 会按真实窗格重新取档。
+            self.config.page_margins = d;
+            self.page_margins = d;
+            self.margin_pane_size = None;
+        }
         self.persist_config();
     }
 
@@ -9526,8 +9546,6 @@ impl OrditexApp {
         self.key_frame_end();
     }
 }
-
-
 
 
 

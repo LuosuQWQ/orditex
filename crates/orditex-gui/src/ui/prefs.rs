@@ -829,7 +829,9 @@ fn reset_prefs_page(app: &mut OrditexApp, ctx: &egui::Context, page: u8) -> bool
         1 => {
             app.config.reset_fonts_page();
             app.zoom = app.config.zoom;
-            app.margin_pane_size = None; // 下一帧按当前窗格重算默认页边距的运行时显示值
+            // 页边距也属于本页：按当前编辑区尺寸恢复对应档位（小窗 top 0 / 大窗 top 35），
+            // 立即重算运行时显示值并写回当前档默认，而不是一律写大窗默认 top 35。
+            app.reset_page_margins();
         }
         2 => {
             app.config.reset_language_page();
@@ -1020,8 +1022,8 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
         if zh { "页边距" } else { "Page margins" },
         Some((
             "prefs_margins_help",
-            "默认正文版心自动居中（左右留白对称、最低各 30pt），下边距 100pt；上边距随编辑区宽度自动取值：窄窗 0pt、宽窗（≥900pt）35pt。可拖动正文里的页边轮廓手柄，或用这里的滑条手拉调整数值，改动自动保存。手动调整上边距后固定为手调值；手动调整左/右边距后退出自动居中；窗口空间不足放不下设定边距时，优先保住正文版心大小，把边距向内挤压并保留最低边距（左右各 30pt、上下各 20pt）。右上角「默认」只恢复本组页边距，不影响字号、行距等其它设置。",
-            "By default the text column is auto-centered (symmetric side margins, minimum 30pt each) with a 100pt bottom margin. The top margin follows the editor width: 0pt in narrow windows and 35pt in wide windows (900pt or more). Drag the margin guides on the page or use these sliders; changes are saved automatically. Adjusting the top margin fixes it at the dragged value; adjusting left or right margins turns off auto-centering. When window space is insufficient, margins squeeze inward to preserve the text body size while retaining minimum margins. The Default button here resets only these margins and leaves font size and line spacing untouched.",
+            "默认正文版心自动居中（左右留白对称、最低各 30pt），下边距 100pt；上边距随编辑区宽度自动取值：窄窗 0pt、宽窗（≥1200pt）35pt。重置按当前编辑区尺寸恢复对应档位的默认边距。可拖动正文里的页边轮廓手柄，或用这里的滑条手拉调整数值，改动自动保存。手动调整上边距后固定为手调值；手动调整左、右边距后退出自动居中；窗口空间不足放不下设定边距时，优先保住正文版心大小，把边距向内挤压并保留最低边距（左右各 30pt、上下各 20pt）。右上角「默认」只恢复本组页边距，不影响字号、行距等其它设置。",
+            "By default the text column is auto-centered (symmetric side margins, minimum 30pt each) with a 100pt bottom margin. The top margin follows the editor width: 0pt in narrow windows and 35pt in wide windows (1200pt or more). Resetting restores the defaults for the current editor width. Drag the margin guides on the page or use these sliders; changes are saved automatically. Adjusting the top margin fixes it at the dragged value; adjusting left or right margins turns off auto-centering. When window space is insufficient, margins squeeze inward to preserve the text body size while retaining minimum margins. The Default button here resets only these margins and leaves font size and line spacing untouched.",
         )),
         |ui| {
             let mut av = app.config.page_margins.auto_x;
@@ -1058,7 +1060,6 @@ fn prefs_page_fonts(ui: &mut egui::Ui, app: &mut OrditexApp, zh: bool, changed: 
     );
     if reset_margins {
         app.reset_page_margins();
-        app.refit_runtime_page_margins(app.last_editor_rect.width(), app.last_editor_rect.height());
     }
 }
 

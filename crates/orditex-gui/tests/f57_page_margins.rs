@@ -177,9 +177,16 @@ fn view_menu_margin_guides_labels_toggle_and_separators_en_zh() {
     assert!(en_items.iter().any(|(l, _, _, a)| *l == "Reset margins" && *a == MenuAction::ResetMargins));
 
     h.app.page_margins.left = 160.0;
+    // H::new 此时还没画过编辑区（default app 尚未取到窗格尺寸）：给一个明确的大窗编辑区验证大窗档重置。
+    h.app.last_editor_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+    let pane = [h.app.last_editor_rect.width(), h.app.last_editor_rect.height()];
+    let want = PageMargins::default().fitted_for_pane(pane[0], pane[1]);
+    assert_eq!((want.top, want.left, want.right, want.bottom), (35.0, 240.0, 240.0, 100.0), "1280 编辑区的大窗档默认");
     h.app.reset_page_margins();
-    assert_eq!(h.app.page_margins, PageMargins::default());
-    assert_eq!(h.app.config.page_margins, PageMargins::default());
+    assert_eq!(h.app.page_margins, want, "重置立即按当前编辑区尺寸取该档默认值");
+    assert_eq!(h.app.config.page_margins, want, "写入配置的也是当前档默认（不是一律大窗默认）");
+    assert!(want.auto_x && want.auto_top, "重置后恢复自动居中与响应式上边距");
+    assert_eq!(want.top, if pane[0] >= 1200.0 { 35.0 } else { 0.0 }, "窗口档位决定重置后的上边距");
 }
 
 #[test]
@@ -434,7 +441,10 @@ fn margin_guide_click_without_move_keeps_auto_and_prefs_setters_sync_and_persist
     let _ = h.frame(vec![h.button(tp, false)]);
     let _ = h.settle(2);
     assert!(h.app.page_margins.auto_top && h.app.config.page_margins.auto_top, "单击上轮廓未移动不冻结上边距");
-    assert!((h.app.page_margins.top - 35.0).abs() < 0.01, "单击上轮廓后大窗默认上边距仍为 35：{:?}", h.app.page_margins);
+    let pane_now = [h.app.last_editor_rect.width(), h.app.last_editor_rect.height()];
+    let want_top = PageMargins::default().fitted_for_pane(pane_now[0], pane_now[1]).top;
+    assert_eq!(want_top, if pane_now[0] >= 1200.0 { 35.0 } else { 0.0 });
+    assert!((h.app.page_margins.top - want_top).abs() < 0.01, "单击上轮廓后仍为该窗格档位默认上边距 {want_top}（pane={pane_now:?}）：{:?}", h.app.page_margins);
 
     // 首选项手动滑条设定左/上边距：立即生效到运行时显示并保持数值（不按舒适下限二次挤走）。
     h.app.set_page_margin_manual(MarginEdge::Left, 120.0);
@@ -464,14 +474,15 @@ fn margin_guide_click_without_move_keeps_auto_and_prefs_setters_sync_and_persist
 
 #[test]
 fn auto_top_default_follows_pane_width_and_manual_top_stays_fixed() {
-    // 纯函数：窄窗（<900pt）默认 0，宽窗（>=900pt）默认 35；下边距始终 100。
+    // 纯函数：窄窗（<1200pt）默认 0，宽窗（>=1200pt）默认 35；下边距始终 100。
     let cfg = PageMargins::default();
-    assert_eq!(cfg.fitted_for_pane(899.9, 766.0).top, 0.0, "900pt 阈值以下默认上边距 0");
-    assert_eq!(cfg.fitted_for_pane(900.0, 766.0).top, 35.0, "900pt 阈值起默认上边距 35");
+    assert_eq!(cfg.fitted_for_pane(1199.9, 766.0).top, 0.0, "1200pt 阈值以下默认上边距 0");
+    assert_eq!(cfg.fitted_for_pane(1200.0, 766.0).top, 35.0, "1200pt 阈值起默认上边距 35");
     assert_eq!(cfg.fitted_for_pane(720.0, 766.0).top, 0.0, "默认 720 小窗上边距 0");
+    assert_eq!(cfg.fitted_for_pane(1044.0, 766.0).top, 0.0, "非最大化的日常窗（内宽约 1044）也属小窗档：上边距 0");
     assert_eq!(cfg.fitted_for_pane(1280.0, 766.0).top, 35.0, "默认 1280 大窗上边距 35");
     assert_eq!(cfg.fitted_for_pane(2560.0, 1440.0).top, 35.0, "最大化/全屏上边距 35");
-    for pw in [452.0_f32, 692.0, 899.9, 900.0, 1252.0, 2548.0] {
+    for pw in [452.0_f32, 692.0, 1044.0, 1199.9, 1200.0, 1252.0, 2548.0] {
         let m = cfg.fitted_for_pane(pw, 766.0);
         assert!((m.bottom - 100.0).abs() < 0.01, "下边距默认保持 100（pw={pw}）：{m:?}");
         assert_eq!(m.fitted_for_pane(pw, 766.0), m, "响应式默认 fit 幂等（pw={pw}）");
@@ -482,7 +493,7 @@ fn auto_top_default_follows_pane_width_and_manual_top_stays_fixed() {
         let m = cfg.fitted_for_pane(pw, ph);
         let body_h = ph - m.top - m.bottom;
         assert!(body_h >= 280.0_f32.min(ph * 0.5) - 0.01, "短窗保住最小正文高（pw={pw}）：{m:?} 正文高 {body_h}");
-        assert!(m.top <= if pw >= 900.0 { 35.0 } else { 0.0 } + 1e-3, "挤压只会向内缩小默认上边距：{m:?}");
+        assert!(m.top <= if pw >= 1200.0 { 35.0 } else { 0.0 } + 1e-3, "挤压只会向内缩小默认上边距：{m:?}");
     }
 
     let text = (0..60).map(|i| format!("第 {i} 行：测试小窗与大窗的默认上边距随编辑区宽度自动切换。")).collect::<Vec<_>>().join("\n");
@@ -491,15 +502,22 @@ fn auto_top_default_follows_pane_width_and_manual_top_stays_fixed() {
     h.app.margin_guides = true;
     let _ = h.settle_sized(720.0, 900.0, 4);
     let pw_small = h.app.last_editor_rect.width();
-    assert!(pw_small < 900.0, "720 窗编辑区落窄档：pane_w={pw_small}");
+    assert!(pw_small < 1200.0, "720 窗编辑区落窄档：pane_w={pw_small}");
     assert_eq!(h.app.page_margins.top, 0.0, "小窗默认上边距 0：{:?}", h.app.page_margins);
     assert_eq!(h.app.last_page_layout.margins.top, 0.0, "小窗实际布局上边距 0");
     assert!(h.app.config.page_margins.auto_top && h.app.page_margins.auto_top, "默认处于响应式上边距");
     assert_eq!(h.app.config.page_margins.top, 35.0, "被动按窗格取值不改写持久化的默认基线 35");
 
+    // 用户的日常非最大化窗（内宽约 1044×899）也是小窗档：自动上边距 0，而不是 35。
+    let _ = h.settle_sized(1044.0, 899.0, 4);
+    let pw_daily = h.app.last_editor_rect.width();
+    assert!(pw_daily >= 1000.0 && pw_daily < 1200.0, "1044 内宽窗编辑区落小窗档：pane_w={pw_daily}");
+    assert_eq!(h.app.page_margins.top, 0.0, "1044 日常窗默认上边距 0：{:?}", h.app.page_margins);
+    assert_eq!(h.app.last_page_layout.margins.top, 0.0, "1044 日常窗实际布局上边距 0（不是大窗 35）");
+
     let _ = h.settle_sized(1280.0, 800.0, 4);
     let pw_big = h.app.last_editor_rect.width();
-    assert!(pw_big >= 900.0, "1280 窗编辑区落宽档：pane_w={pw_big}");
+    assert!(pw_big >= 1200.0, "1280 窗编辑区落宽档：pane_w={pw_big}");
     assert_eq!(h.app.page_margins.top, 35.0, "大窗默认上边距 35：{:?}", h.app.page_margins);
     assert_eq!(h.app.last_page_layout.margins.top, 35.0, "大窗实际布局上边距 35");
     assert_eq!(h.app.config.page_margins, PageMargins::default(), "窗口来回切换不改写 config 默认值");
@@ -522,9 +540,13 @@ fn auto_top_default_follows_pane_width_and_manual_top_stays_fixed() {
     assert!((h.app.last_page_layout.margins.top - 60.0).abs() < 0.05, "回大窗仍保持手调 60：{:?}", h.app.last_page_layout.margins);
 
     // 下边距手调不冻结上边距：重置后只拖/改下边距，上边距继续随宽度 0 ↔ 35。
+    let pane_big_reset = [h.app.last_editor_rect.width(), h.app.last_editor_rect.height()];
+    let want_big_reset = PageMargins::default().fitted_for_pane(pane_big_reset[0], pane_big_reset[1]);
+    assert!(pane_big_reset[0] >= 1200.0);
     h.app.reset_page_margins();
     let _ = h.settle_sized(1280.0, 800.0, 4);
-    assert_eq!(h.app.config.page_margins, PageMargins::default(), "重置恢复响应式默认（auto_top=true, top=35）");
+    assert_eq!(h.app.config.page_margins, want_big_reset, "大窗重置写入大窗档默认（auto_top=true, top=35）");
+    assert!(h.app.config.page_margins.auto_top && h.app.config.page_margins.auto_x);
     assert_eq!(h.app.last_page_layout.margins.top, 35.0, "重置后大窗上边距 35");
     h.app.set_page_margin_manual(MarginEdge::Bottom, 140.0);
     let _ = h.settle_sized(1280.0, 800.0, 3);
@@ -537,12 +559,27 @@ fn auto_top_default_follows_pane_width_and_manual_top_stays_fixed() {
     let _ = h.settle_sized(1280.0, 800.0, 4);
     assert_eq!(h.app.page_margins.top, 35.0, "回大窗上边距自动回 35：{:?}", h.app.page_margins);
 
-    // 重置 → 小窗显示 0。
-    h.app.reset_page_margins();
+    // 在**已经处于小窗**的状态下重置：立即得到并写入小窗自己的默认数据（top=0），不是大窗的 top=35。
     let _ = h.settle_sized(720.0, 900.0, 4);
-    assert_eq!(h.app.config.page_margins, PageMargins::default());
+    let pane_small = [h.app.last_editor_rect.width(), h.app.last_editor_rect.height()];
+    assert!(pane_small[0] < 1200.0, "当前确为小窗档：{pane_small:?}");
+    let want_small = PageMargins::default().fitted_for_pane(pane_small[0], pane_small[1]);
+    assert_eq!((want_small.top, want_small.left, want_small.right, want_small.bottom), (0.0, 30.0, 30.0, 100.0), "小窗默认数据：上 0 / 左右 30 / 下 100");
+    h.app.reset_page_margins();
+    // 不等下一帧：重置调用返回时运行时与配置都已是小窗档。
+    assert_eq!(h.app.page_margins, want_small, "小窗重置后运行时立即是小窗默认数据（top=0）");
+    assert_eq!(h.app.config.page_margins, want_small, "小窗重置后配置写入小窗默认数据，不是大窗 top=35");
+    assert!(h.app.config.page_margins.auto_top && h.app.config.page_margins.auto_x);
+    let _ = h.settle_sized(720.0, 900.0, 4);
+    assert_eq!(h.app.page_margins, want_small, "小窗重置后不闪回大窗档：{:?}", h.app.page_margins);
+    assert_eq!(h.app.config.page_margins, want_small, "settle 后配置仍为小窗档默认");
+    assert_eq!(h.app.last_page_layout.margins, want_small, "重置后小窗实际布局四边都是小窗默认数据");
     assert_eq!(h.app.last_page_layout.margins.top, 0.0, "重置后小窗上边距 0");
     assert_eq!(h.app.last_page_layout.margins.bottom, 100.0, "重置后下边距回 100");
+    // 之后拉成大窗仍按响应式回到大窗默认 35，小窗里重置没有破坏自适应。
+    let _ = h.settle_sized(1280.0, 800.0, 4);
+    assert_eq!(h.app.last_page_layout.margins.top, 35.0, "小窗重置后回大窗上边距仍自动取 35");
+    assert_eq!(h.app.config.page_margins, want_small, "窗口拉大只改运行时，不回写小窗重置时写入的配置");
 }
 
 #[test]
@@ -568,4 +605,40 @@ fn dragging_bottom_guide_keeps_auto_top_responsive_across_window_sizes() {
     let _ = h.settle_sized(1280.0, 800.0, 4);
     assert_eq!(h.app.page_margins.top, 35.0, "回大窗上边距自动回 35：{:?}", h.app.page_margins);
     assert_eq!(h.app.last_page_layout.margins.top, 35.0);
+}
+
+#[test]
+fn reset_in_daily_non_maximized_window_uses_small_window_defaults_not_wide_ones() {
+    // 用户现场回归：非最大化的日常窗（内宽 1044×899）属于小窗档。此时点「重置页边距」必须得到并写入
+    // 小窗这一档的完整默认数据（上 0 / 左右按 800 版心自动居中得 122 / 下 100），而不是大窗默认（上 35）。
+    let text = (0..40).map(|i| format!("第 {i} 行：日常窗口重置页边距应当按当前窗格取小窗默认数据。")).collect::<Vec<_>>().join("\n");
+    let mut h = H::new_editing(&text);
+    h.app.sidebar_open = false;
+    let _ = h.settle_sized(1044.0, 899.0, 4);
+    let pane = [h.app.last_editor_rect.width(), h.app.last_editor_rect.height()];
+    assert_eq!(pane[0], 1044.0, "1044 内宽窗、侧栏收起时编辑区宽即 1044");
+    assert_eq!(h.app.page_margins.top, 0.0, "1044 日常窗默认上边距为 0：{:?}", h.app.page_margins);
+    let want = PageMargins::default().fitted_for_pane(pane[0], pane[1]);
+    assert_eq!((want.left, want.right, want.top, want.bottom), (122.0, 122.0, 0.0, 100.0), "1044 窗的一档默认：{:?}", want);
+
+    // 先弄脏设置，再在同一窗口尺寸下点重置：应恢复小窗档而不是大窗的 top=35。
+    h.app.set_page_margin_manual(MarginEdge::Top, 35.0);
+    let _ = h.settle_sized(1044.0, 899.0, 3);
+    assert!(!h.app.config.page_margins.auto_top && h.app.config.page_margins.top == 35.0);
+    h.app.reset_page_margins();
+    assert_eq!(h.app.page_margins, want, "1044 窗重置后运行时立即是小窗档默认（top=0，不是 35）：{:?}", h.app.page_margins);
+    assert_eq!(h.app.config.page_margins, want, "1044 窗重置后写入配置的整套数据是小窗档，不是大窗默认");
+    assert!(h.app.config.page_margins.auto_x && h.app.config.page_margins.auto_top);
+    let _ = h.settle_sized(1044.0, 899.0, 4);
+    assert_eq!(h.app.page_margins, want, "重置后小窗不闪回 35");
+    assert_eq!(h.app.last_page_layout.margins, want, "实际布局四边与写入的小窗档默认一致");
+
+    // 同一份响应式默认下，把窗拉大（≥1200）才切到大窗档 35。
+    let _ = h.settle_sized(2560.0, 1440.0, 4);
+    assert_eq!(h.app.page_margins.top, 35.0, "同一次重置后最大化/全屏自动取大窗档 35：{:?}", h.app.page_margins);
+    assert_eq!(h.app.last_page_layout.margins.top, 35.0);
+    // 拉回 1044 又回小窗档 0，且没有改写重置时写入的配置。
+    let _ = h.settle_sized(1044.0, 899.0, 4);
+    assert_eq!(h.app.page_margins, want, "拉回日常窗自动回小窗档默认");
+    assert_eq!(h.app.config.page_margins, want, "窗口尺寸变化不改写小窗重置写入的配置");
 }
