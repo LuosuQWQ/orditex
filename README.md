@@ -8,7 +8,7 @@
 Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 <p>
-<a href="https://github.com/LuosuQWQ/orditex/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/下载-v0.2.1-2b2a28?style=for-the-badge&logo=windows&logoColor=white" alt="下载 Orditex v0.2.1"></a>
+<a href="https://github.com/LuosuQWQ/orditex/releases/tag/v0.2.2"><img src="https://img.shields.io/badge/下载-v0.2.2-2b2a28?style=for-the-badge&logo=windows&logoColor=white" alt="下载 Orditex v0.2.2"></a>
 <a href="docs/SCREENSHOTS.md"><img src="https://img.shields.io/badge/界面画廊-实拍截图-cb815f?style=for-the-badge&logo=googlephotos&logoColor=white" alt="查看实际界面截图"></a>
 <a href="docs/USER_GUIDE.md"><img src="https://img.shields.io/badge/文档-使用指南-6f8f72?style=for-the-badge&logo=readthedocs&logoColor=white" alt="阅读使用指南"></a>
 <a href="docs/AGENT_GUIDE.md"><img src="https://img.shields.io/badge/CLI-Agent%20指南-b05a3c?style=for-the-badge&logo=gnometerminal&logoColor=white" alt="阅读 Agent 与 CLI 文档"></a>
@@ -37,11 +37,11 @@ Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 ---
 
-> **版本口径（2026-12-30）**：本页下载链接、SHA-256 与功能说明对应正式发布 **v0.2.1**。界面画廊截图拍摄于 v0.2.0，欢迎页、首选项等界面已在 v0.2.1 精修，后续补新图；行为细节见 [用户指南](docs/USER_GUIDE.md) 与 [Agent / CLI 指南](docs/AGENT_GUIDE.md)，第三方依赖见 [第三方说明](docs/THIRD_PARTY.md)。
+> **版本口径（2026-12-30）**：本页下载链接、SHA-256 与功能说明对应正式发布 **v0.2.2**。界面画廊截图拍摄于 v0.2.0，部分面板界面已在后续版本精修，后续补新图；行为细节见 [用户指南](docs/USER_GUIDE.md) 与 [Agent / CLI 指南](docs/AGENT_GUIDE.md)，第三方依赖见 [第三方说明](docs/THIRD_PARTY.md)。
 
 ## 下载
 
-**最新正式版：[v0.2.1 · orditex-0.2.1-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.2.1/orditex-0.2.1-win64.zip)**（约 5.60 MB）
+**最新正式版：[v0.2.2 · orditex-0.2.2-win64.zip](https://github.com/LuosuQWQ/orditex/releases/download/v0.2.2/orditex-0.2.2-win64.zip)**（约 5.47 MB）
 
 | 平台 | 运行要求 | 包内容 |
 |---|---|---|
@@ -55,9 +55,9 @@ Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 校验（SHA-256）：
 
-- `orditex-0.2.1-win64.zip`：`6BD1F1591859F8941925140242D0D3C6DD69C4F08973545B1C7D7F0E473FA9A1`
-- `orditex.exe`: `C7034274D5B1BB89DA1272C012071EDDD2D2A8DB3769CCCDD20991D3172D8543`
-- `orditex-cli.exe`: `211226793BF3D160015E7BAFD05E9CFB0DA0C96FFDFF4E02D502C3AD8BB6DFDE`
+- `orditex-0.2.2-win64.zip`：`7851E025591941C313CE59288046F7771524BF20F6794C1F7BA6671DCE6C8211`
+- `orditex.exe`: `BDE9E3593BF3135E3DD94DA6A2CA8CABE03FB55DA2E9D6A884283AD6194B627C`
+- `orditex-cli.exe`: `AA47A6E2E33C9AE55EE8D27CD4EC9D0A95BDC3DCED6A7040E952C4C847F61104`
 
 当前构建**没有代码签名**。从网络下载后 Windows SmartScreen 可能提示未知发布者；确认来源与哈希后选择「更多信息 - 仍要运行」。仓库 Release 附件是官方来源。
 
@@ -65,7 +65,7 @@ Rust + egui 原生 Windows 桌面应用，不依赖 Electron / WebView。</p>
 
 ### 写得舒服
 
-- 原生 egui 自绘正文，暖纸与墨色两套基调。**字体**：中文角色与英文角色共用同一字体库、各自独立选择；**单击**选择框即可直接进入输入筛选，按名称、文件名、无声调全拼或拼音首字母实时筛选（如 `weiruanyahei` / `wryh` 找微软雅黑，`hyqh` 找汉仪旗黑），每个可见选项以该字体自身渲染名称和适配样例。**排版**：基础字重像字号一样是连续数值（400–900，400 为常规），行距 1.0–2.6 倍；**中文字距、英文字距、英文词距三套独立**——调中文字距不会拆散英文单词，调英文字距只动单词内部字母，英文词距只增减英文单词间空格，中文没有词距概念；均独立于 Markdown 的粗体与标题，实时作用于编辑器和页内预览。行号与正文按同一条字形基线对齐。
+- 原生 egui 自绘正文，暖纸与墨色两套基调。**字体**：中文角色与英文角色共用同一字体库、各自独立选择；**单击**选择框即可直接进入输入筛选，按名称、文件名、无声调全拼或拼音首字母实时筛选（如 `weiruanyahei` / `wryh` 找微软雅黑，`hyqh` 找汉仪旗黑），每个可见选项以该字体自身渲染名称和适配样例。**排版**：基础字重像字号一样是连续数值（400–900，400 为常规），行距 1.0–2.6 倍；**中文字距、英文字距、英文词距三套独立**——调中文字距不会拆散英文单词，调英文字距只动单词内部字母，英文词距只增减英文单词间空格，中文没有词距概念；均独立于 Markdown 的粗体与标题，实时作用于编辑器和页内预览。行号在左页边距内并与该行文字垂直居中对齐；`Ctrl+1`–`Ctrl+6` 快速设置/切换标题 1–6（同键切回正文），每次变更 `Ctrl+Z` 可撤。
 - 隐藏标记 / 当前行显示 / 全部显示三档即时切换；粗体、斜体、删除线、引用、列表、表格、链接、图片等 Markdown 排版。
 - 命令面板、可配置快捷键、打字机模式、查找替换、按词/行选择、段落移动。
 - 三档动效偏好（关闭 / 轻柔 / 跟随系统），只动绘制层，不改变行高、列宽、光标和选区。
@@ -144,12 +144,12 @@ git clone https://github.com/LuosuQWQ/orditex.git
 cd orditex
 cargo test --workspace
 cargo build --release -p orditex-gui -p orditex-cli
-.\scripts\package.ps1       # 生成 out\orditex-0.2.1-win64.zip（只含两个 exe）
+.\scripts\package.ps1       # 生成 out\orditex-0.2.2-win64.zip（只含两个 exe）
 ```
 
 当前构建配置为 release 小体积优化：`opt-level = "z"`、fat LTO、单 codegen unit、`panic = "abort"`、strip symbols。主程序约 8.26 MiB（含 wgpu/DirectX 12 图形栈），已内嵌词典。
 
-> **构建与发布**：上面的构建/打包命令操作当前源码；`scripts/package.ps1` 会写入隔离 target 并生成 `out/orditex-<Cargo版本>-win64.zip`。当前正式版为 v0.2.1；若继续开发新改动，请另存正式包，避免同名 zip 被后续开发版覆盖。
+> **构建与发布**：上面的构建/打包命令操作当前源码；`scripts/package.ps1` 会写入隔离 target 并生成 `out/orditex-<Cargo版本>-win64.zip`。当前正式版为 v0.2.2；若继续开发新改动，请另存正式包，避免同名 zip 被后续开发版覆盖。
 
 ## 仓库结构
 
@@ -187,7 +187,7 @@ cargo build --release -p orditex-gui -p orditex-cli
 
 ## 当前边界
 
-- 仅支持 Windows 10/11 x64。项目处于 `0.2.1`，接口与工程格式仍可能演进。
+- 仅支持 Windows 10/11 x64。项目处于 `0.2.2`，接口与工程格式仍可能演进。
 - 未提供代码签名；SmartScreen 可能提示。没有静默自动更新：可在 Orditex 菜单手动「检查更新…」，有新版本时可更新 exe（下载校验后由助手在退出时替换）、获取完整包或到项目地址下载。
 - 工程模式是 Orditex 自己的原生格式；其他写作软件（如 Scrivener）的工程需要先转换为 Orditex 工程。
 - 文档卡可拖到另一张同文件夹文档卡调整顺序，也可拖到文件夹卡或侧栏文件夹移入该文件夹；跨工程移动仍请使用资源管理器。

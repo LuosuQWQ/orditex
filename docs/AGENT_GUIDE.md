@@ -2,7 +2,7 @@
 
 本文给 AI Agent、自动化脚本和希望把 Orditex 接入工作流的开发者。目标不是列举全部旗标，而是说明：**怎样安全、可验证地让机器读写一部长篇工程，而不破坏人的文稿。**
 
-> 适用版本：Orditex `0.2.1`，可执行文件 `orditex-cli.exe`（随发布 zip 提供，无外部依赖）。界面截图、功能总览与下载见 [项目 README](../README.md)。历史设计与交接记录见 [PLAN.md](../PLAN.md)。
+> 适用版本：Orditex `0.2.2`，可执行文件 `orditex-cli.exe`（随发布 zip 提供，无外部依赖）。界面截图、功能总览与下载见 [项目 README](../README.md)。历史设计与交接记录见 [PLAN.md](../PLAN.md)。
 
 ## 1. 给 Agent 的三十秒结论
 

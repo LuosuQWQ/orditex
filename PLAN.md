@@ -2,7 +2,9 @@
 
 > 一句话：本地优先的中文长文与小说写作工作台——Markdown 原稿 + 工程化管理 + 可脚本化 CLI。
 >
-> **当前正式版（v0.2.1，2026-12-30）**：在 v0.2.0 基础上完成可靠性/性能整改与 UI 精修并正式发布。全量测试 **1833 passed / 0 failed / 46 ignored**（宿主正常权限）；GitHub Release v0.2.1 含 zip 与独立 orditex.exe 更新资产，哈希与下载见 [README](README.md#下载)。发布内容详见 [CHANGELOG.md](CHANGELOG.md)、`NOTES/2026-12-30-UI精修与版本历史统一.md` 与 `NOTES/2026-12-30-文件模式临时状态隔离.md`。
+> **当前正式版（v0.2.2，2026-12-30）**：标题栏双击最大化/还原修复、默认版心自动居中与可拖页边轮廓（小窗挤压保正文、回大窗恢复设定）、首选项「页边距」独立卡（自动居中开关/滑条/局部默认）、行号垂直居中、工具栏改标题可撤销与 `Ctrl+1`–`Ctrl+6` 标题快捷键。全工作区 `--locked` 测试 **1854 passed / 0 failed**，`orditex-gui` **992 passed / 0 failed**；GitHub Release v0.2.2 含 zip 与独立 orditex.exe 更新资产，哈希与下载见 [README](README.md#下载)。详见 [CHANGELOG.md](CHANGELOG.md) 与 [NOTES/2026-12-30-标题撤销与Ctrl快捷键及v0.2.2发布.md](NOTES/2026-12-30-标题撤销与Ctrl快捷键及v0.2.2发布.md)。
+>
+> **v0.2.1（2026-12-30）** 为上一正式版：可靠性/性能整改与 UI 精修，全量测试 1833 passed / 0 failed / 46 ignored，详见 CHANGELOG 与 `NOTES/2026-12-30-UI精修与版本历史统一.md`。
 >
 > **v0.2.0（2026-12-29）** 为上一正式版：1739 passed / 0 failed / 42 ignored（144 组），记录保留于 CHANGELOG。
 >
