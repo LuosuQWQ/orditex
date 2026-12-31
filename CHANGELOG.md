@@ -11,7 +11,9 @@
 - **重置页边距按当前窗格取档**：`reset_page_margins` 不再一律写入大窗默认 `top=35`，而是按当前编辑区尺寸取该档整套默认并立即同步运行时/写入 config：小窗（编辑区宽 <1200 pt，含 1044 的日常窗）得到 `top=0`、左右按 800 版心自动居中（720 窗 30/30，1044 窗 122/122）、`bottom=100`；大窗（≥1200 pt）得到 `top=35`。`视图 → 重置页边距`、页边距卡片「默认」、首选项底栏「恢复本页默认」三处统一走这条路径，重置后窗口再变仍自动 0↔35。
 - **修复当前行背景条铺不满**：普通/软换行编辑路径的当前行高亮原本从编辑区左缘画到正文列右缘 `text_right`，窗口变宽（页边距自动居中留白变大，小窗/日常窗/大窗都一样）后右侧留白没有背景；改为横铺整个编辑区全宽 `rect.width()`（含左右页边距），与大文件路径 `draw_large` 一致。
 - **缓解搜狗输入法打字偶发卡顿**：识别「只有 PROCESSKEY、没有原生 IMM 组合消息」的纯 TSF 输入法（搜狗 16.x）后，不再每帧调用 `ImmGetCompositionStringW` 轮询它的预编辑串，也不再在光标移动时调用 `ImmSetCompositionWindow/ImmSetCandidateWindow`（搜狗自带 `SoPY_Comp` 组合窗且不采纳这些位置）。微软拼音等见过原生 `WM_IME_*` 组合消息的输入法完全不受影响，PROCESSKEY 退格/回车守卫保持原样。另在 `update()` 增加 ≥300ms 异常帧留痕 `%LOCALAPPDATA%\orditex\stall.log`（正常帧不写）。
-- 首选项页边距帮助气泡中英文同步新默认。定向测试：`f57_page_margins` 15 passed、`f51_typography_timeline` 27 passed（合计 42 passed / 0 failed）；后续输入法修复：`ime::` 单元测试 14 passed、`f44_ime_fixes` 24 passed；均未跑全量测试。
+- **修复微软拼音在行中间输入时预编辑串与后续文字重叠**：普通/软换行路径不再把整行正文画完后再把拼音叠在光标处；光标所在行改为拆成「光标前正文（原位、裁到插入点）＋ 自绘预编辑串（占宽、虚线）＋ 后续正文（整体右移一个预编辑串宽度）」绘制，光标落在拼音之后。原始 galley 与命中/选区/拼写定位不变；行首/行中/行尾一致，提交后恢复正常整行。
+- 输入链路诊断：`app.rs` 增加滚动日志 `%LOCALAPPDATA%\orditex\ime-input.log`（>512KiB 轮转；只记按键名/事件类型/长度，不记正文），用于区分搜狗式卡顿时是键没到应用、还是被 PROCESSKEY 兜底跳过、还是搜狗未发 Text/Commit。`ime.rs` 增加只读查询 `tsf_only_for/current_tsf_only`。
+- 首选项页边距帮助气泡中英文同步新默认。定向测试：`f57_page_margins` 15 passed、`f51_typography_timeline` 27 passed（合计 42 passed / 0 failed）；后续输入法修复：`ime::` 单元测试 14 passed、`f44_ime_fixes` 24 passed、`f60_ime_preedit_inline` 1 passed；均未跑全量测试。
 
 ## v0.2.2 · 2026-12-30
 

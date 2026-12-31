@@ -542,6 +542,15 @@ mod imp {
     pub fn os_composing_for(hwnd: isize) -> bool {
         with_state(hwnd, |s| s.composing()).unwrap_or(false)
     }
+    /// 该窗口是否已被识别为搜狗式「纯 PROCESSKEY、无原生 IMM 组合」的 TSF 输入法（诊断用）。
+    pub fn tsf_only_for(hwnd: isize) -> bool {
+        with_state(hwnd, |s| s.tsf_processkey_only()).unwrap_or(false)
+    }
+    /// 当前线程目标窗口（无作用域时为系统活动窗口）是否处于纯 TSF PROCESSKEY 模式（诊断用）。
+    pub fn current_tsf_only() -> bool {
+        let h = current_target().unwrap_or_else(active_hwnd);
+        h > 0 && tsf_only_for(h)
+    }
     pub fn os_end_seq_for(hwnd: isize) -> u64 {
         with_state(hwnd, |s| s.end_seq()).unwrap_or(0)
     }
@@ -744,7 +753,7 @@ mod imp {
 pub use imp::{
     cancel_composition, cancel_composition_for, composition, composition_for, current_target, enter_target, note_ime_consumed_key,
     note_ime_consumed_key_for, note_ime_raw_processkey, note_ime_raw_processkey_for, os_composing, os_composing_for, os_end_seq,
-    os_end_seq_for, os_start_seq, os_start_seq_for, set_position, set_position_for, set_suppressed, suppressed,
+    os_end_seq_for, os_start_seq, os_start_seq_for, set_position, set_position_for, set_suppressed, suppressed, current_tsf_only, tsf_only_for,
     take_ime_consumed_keys, take_ime_consumed_keys_for, watch_hwnd, with_target, TargetScope,
 };
 /// 把「IME 以 VK_PROCESSKEY 接管的按键队列」与 winit 还原出的 `egui::Key` 对账（只应在 `Key{pressed:true}` 上调用）：
@@ -1042,6 +1051,10 @@ pub fn watch_hwnd(_hwnd: isize) {}
 pub fn os_composing() -> bool { false }
 #[cfg(not(windows))]
 pub fn os_composing_for(_hwnd: isize) -> bool { false }
+#[cfg(not(windows))]
+pub fn tsf_only_for(_hwnd: isize) -> bool { false }
+#[cfg(not(windows))]
+pub fn current_tsf_only() -> bool { false }
 #[cfg(not(windows))]
 pub fn os_end_seq() -> u64 { 0 }
 #[cfg(not(windows))]

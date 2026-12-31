@@ -8450,6 +8450,26 @@ fn note_slow_frame(frame_ms: u128) {
     }
 }
 
+/// 输入链路滚动诊断：`%LOCALAPPDATA%\orditex\ime-input.log`（超过 512 KiB 轮转为 `.prev.log`）。
+/// 只记录按键名、修饰键、事件类型与文本长度，**不记录正文内容**。用于复盘输入法偶发「敲键没反应」时：
+/// 键到底有没有到应用、是否被 PROCESSKEY 兜底判为输入法已接管、搜狗的 Text/Commit 有没有来。
+fn diag_input(msg: &str) {
+    use std::io::Write;
+    let Some(dir) = crate::config::appdata_dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("ime-input.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
+        let _ = std::fs::rename(&path, dir.join("ime-input.prev.log"));
+    }
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{unix_ms} {msg}");
+    }
+}
+
 /// `(指针在窗口内的位置, 窗口外框)` → 指针在屏幕上的坐标。
 trait ScreenPos {
     fn pipe_screen(self) -> Option<egui::Pos2>;
@@ -8953,6 +8973,12 @@ impl OrditexApp {
                 || events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
             // 第三轮：本帧之前窗口过程观察到的「输入法已接管（VK_PROCESSKEY）」按键，按到达顺序。
             let raw_consumed = crate::ime::take_ime_consumed_keys();
+            if !raw_consumed.is_empty() {
+                diag_input(&format!(
+                    "raw processkey vks={:x?} native_ime={native_ime} os_active={os_active} prev_was={prev_was} tsf_only={} composing={}",
+                    raw_consumed, crate::ime::current_tsf_only(), self.ime_is_composing()
+                ));
+            }
             let mut ime_consumed = std::collections::VecDeque::from(raw_consumed.clone());
             // 微软拼音等标准 IME：组合态/Preedit/Commit/守卫本来就可靠，PROCESSKEY 只是同一次按键的
             // TSF 包装，绝不能拿它再干扰编辑键。只有「标准 IME 事件全都没有」的帧（搜狗 TSF 组合）
@@ -8996,6 +9022,30 @@ impl OrditexApp {
                     }
                     _ => false,
                 };
+                // 输入链路诊断（滚动文件 ime-input.log，只记事件类型/键名/长度，不记正文）：
+                // 复查「用搜狗打字偶发卡住」时判断键有没有到应用、是否被 PROCESSKEY 兜底跳过、搜狗的 Text/Commit 有没有来。
+                match e {
+                    egui::Event::Key { key, pressed, modifiers, .. } => diag_input(&format!(
+                        "ev Key {key:?} pressed={pressed} mods={modifiers:?} ime_key_handled={ime_key_handled} native={native_ime} composing={} os_active={os_active} bs_guard={:.3} enter_guard={:.3}",
+                        self.ime_is_composing(), self.ime_backspace_until, self.ime_commit_until
+                    )),
+                    egui::Event::Text(s) => diag_input(&format!(
+                        "ev Text chars={} native={native_ime} composing={} os_active={os_active}",
+                        s.chars().count(), self.ime_is_composing()
+                    )),
+                    egui::Event::Ime(ev) => diag_input(&format!(
+                        "ev Ime {} native={native_ime} composing={} os_active={os_active}",
+                        match ev {
+                            egui::ImeEvent::Preedit(s) => format!("Preedit chars={}", s.chars().count()),
+                            egui::ImeEvent::Commit(s) => format!("Commit chars={}", s.chars().count()),
+                            egui::ImeEvent::Enabled => "Enabled".to_string(),
+                            egui::ImeEvent::Disabled => "Disabled".to_string(),
+                        },
+                        self.ime_is_composing()
+                    )),
+                    egui::Event::WindowFocused(f) => diag_input(&format!("ev WindowFocused {f}")),
+                    _ => {}
+                }
                 if std::env::var_os("ORDITEX_IME_LOG").is_some() {
                     let show = match e {
                         egui::Event::Key { .. } | egui::Event::Ime(_) | egui::Event::Text(_) => true,
@@ -9572,8 +9622,6 @@ impl OrditexApp {
         self.key_frame_end();
     }
 }
-
-
 
 
 

@@ -1634,6 +1634,10 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     let mut memo: Option<LineMemo> = None;
     // F-11：本帧画出来的图片块 (行号, 矩形, src, 显示宽度)
     let mut img_hits: Vec<(usize, Rect, String, f32)> = Vec::new();
+    // IME 自绘预编辑串（微软拼音等能在 IMM 读到串的输入法）：在光标处真正插入排版——
+    // 光标前正文原位、预编辑串占宽度、光标后的后续正文整体右移，不再把拼音叠画在后续文字上。
+    let self_draw_preedit = std::env::var("ORDITEX_IME_NO_SELF_DRAW").is_err() && !app.ime_preedit.is_empty();
+    let mut preedit_drawn_inline = false;
 
     // Paint one extra visual row above the viewport so Up from the top visible row always has real
     // glyph metrics for its target; `last_row` already includes two rows below.
@@ -1929,12 +1933,6 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         }
         let galley = ui.ctx().fonts(|f| f.layout_job(job));
         let pos = egui::pos2(text_x + code_indent, y + (rh - galley.size().y) * 0.5);
-        if ri == 0 && app.line_numbers {
-            let center_y = pos.y + glyph_ink_center_y(&galley);
-            paint_line_number(&painter, page.gutter_right, center_y, &format!("{}", li + 1), zoom, theme::ink_faint());
-        }
-        paint_weighted(&text_painter, pos, galley.clone());
-
         let row_start = if ri == 0 {
             0
         } else {
@@ -1955,6 +1953,59 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         } else {
             line.len()
         };
+        if ri == 0 && app.line_numbers {
+            let center_y = pos.y + glyph_ink_center_y(&galley);
+            paint_line_number(&painter, page.gutter_right, center_y, &format!("{}", li + 1), zoom, theme::ink_faint());
+        }
+        // 光标所在视觉行若有 IME 预编辑串：拆成「光标前正文 + 预编辑串 + 右移后的后续正文」绘制。
+        // 原始 galley / pos / RowPaint 不动（命中、选区、拼写、光标定位仍按原文字形），只在绘制时错位。
+        let inline_preedit = self_draw_preedit
+            && Some(li) == cursor_line
+            && !preedit_drawn_inline
+            && {
+                let b = cursor_byte.saturating_sub(starts[li]);
+                b <= row_end || row_end >= line.len()
+            };
+        if inline_preedit {
+            let b = cursor_byte.saturating_sub(starts[li]);
+            let n = src_bytes
+                .partition_point(|&s| (s as usize) < b)
+                .min(row_text.chars().count());
+            let caret_in_row = glyph_x(&galley, n);
+            // 用本行字体（标题行也一致），与下方光标块算的预编辑宽度保持同一把尺。
+            let pg = ui.ctx().fonts(|f| f.layout_no_wrap(app.ime_preedit.clone(), row_font.clone(), theme::ink()));
+            let pw = pg.size().x;
+            let gap_x = pos.x + caret_in_row;
+            let body_clip = text_painter.clip_rect();
+            // 光标前：原位，只画到插入点。
+            if caret_in_row > 0.01 {
+                let prefix_clip = Rect::from_min_max(body_clip.min, egui::pos2(gap_x, body_clip.max.y));
+                paint_weighted(&text_painter.with_clip_rect(prefix_clip), pos, galley.clone());
+            }
+            // 光标后：整段右移预编辑串的宽度；允许暂借右侧页边距，避免行尾附近后续文字被裁掉。
+            if caret_in_row < galley.size().x - 0.01 {
+                let shifted = gap_x + pw;
+                let right = (rect.right() - 16.0).max(shifted);
+                let suffix_clip = Rect::from_min_max(egui::pos2(shifted, rect.top()), egui::pos2(right, rect.bottom()));
+                paint_weighted(&painter.with_clip_rect(suffix_clip), pos + egui::vec2(pw, 0.0), galley.clone());
+            }
+            // 预编辑串本身：画在让出来的空档里，虚线待选下划线。
+            let gy = ime_preedit_top(pos.y, galley.size().y, pg.size().y);
+            painter.galley(egui::pos2(gap_x, gy), pg.clone(), theme::ink());
+            let uy = gy + pg.size().y - 1.0;
+            let mut px = gap_x;
+            while px < gap_x + pw {
+                let nx = (px + 3.0).min(gap_x + pw);
+                painter.line_segment(
+                    [egui::pos2(px, uy), egui::pos2(nx, uy)],
+                    Stroke::new(1.2_f32, theme::ink_dim()),
+                );
+                px = nx + 3.0;
+            }
+            preedit_drawn_inline = true;
+        } else {
+            paint_weighted(&text_painter, pos, galley.clone());
+        }
         painted.push(RowPaint {
             line: li,
             pos,
@@ -2139,42 +2190,28 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                     let y = rp.pos.y - 2.0;
 
                     // IME 预编辑串：**不跟光标一起闪**；光标画在拼音之后；下划线贴字底。
-                    // （用户验收 U01：原来三样一起闪、光标在拼音前、下划线过高）
+                    // 普通编辑行已在行绘制阶段把预编辑串插入「光标前正文 / 预编辑 / 右移后的后续正文」，
+                    // 这里只按同一宽度把光标放到预编辑串之后，不再重复画第二份。
+                    // 硬切超长行 / 大文件等未走行内插入的路径仍回退为在光标处叠画（保持原行为）。
                     let mut caret_x = x;
-                    // 默认**不自己画**预编辑串：Windows 的输入法（微软拼音）会在窗口里
-                    // 自己画组合串（真机实测：我们画 `ni'hao`，它画 `你好`，两套叠一起）。
-                    // 只要有组合串就由我们画。
-                    //
-                    // 以前要求显式 `ORDITEX_IME_SELF_DRAW=1`，理由是"微软拼音会自己画，两套叠一起"。
-                    // 但真机反馈是**根本看不到拼音**：TSF 输入法（微软拼音/搜狗）在宿主没有
-                    // 文本存储时不会把组合串画进我们的窗口，而我们的 `composition()`
-                    // （ImmGetCompositionStringW）也读不到它 —— 两边都不画，用户就看不见在打什么。
-                    //
-                    // 现在的取舍：**能读到就画**（读到串本身就说明走的是 IMM32 路，
-                    // 那条路上输入法自己画的情况很少），读不到就什么都不做，行为与以前一致。
-                    // `ORDITEX_IME_NO_SELF_DRAW=1` 可以关掉（万一某个输入法两边都画）。
-                    let self_draw = std::env::var("ORDITEX_IME_NO_SELF_DRAW").is_err();
-                    if self_draw && !app.ime_preedit.is_empty() {
+                    if self_draw_preedit {
                         let g = ui.ctx().fonts(|f| {
-                            f.layout_no_wrap(app.ime_preedit.clone(), font.clone(), theme::ink())
+                            f.layout_no_wrap(app.ime_preedit.clone(), rp.font.clone(), theme::ink())
                         });
                         let gw = g.size().x;
-                        // 和正文**同一条基线**（2026-12-15 实机修正）：以正文 galley 的顶端
-                        // `rp.pos.y` 为基准在正文文字高度内居中，不再拿整行 `line_h` 二次居中
-                        //（旧公式会把微软拼音的预编辑串多推下去约 5px，用户反馈「预编辑偏下」）。
-                        // 光标顶端同样是 `rp.pos.y`，等高时 gy == rp.pos.y == 光标顶端。
-                        let gy = ime_preedit_top(rp.pos.y, rp.galley.size().y, g.size().y);
-                        painter.galley(egui::pos2(x, gy), g.clone(), theme::ink());
-                        // 下划线用**虚线**（实线看起来像下划线格式，虚点更像"待选"）
-                        let uy = gy + g.size().y - 1.0;
-                        let mut px = x;
-                        while px < x + gw {
-                            let nx = (px + 3.0).min(x + gw);
-                            painter.line_segment(
-                                [egui::pos2(px, uy), egui::pos2(nx, uy)],
-                                Stroke::new(1.2_f32, theme::ink_dim()),
-                            );
-                            px = nx + 3.0;
+                        if !preedit_drawn_inline {
+                            let gy = ime_preedit_top(rp.pos.y, rp.galley.size().y, g.size().y);
+                            painter.galley(egui::pos2(x, gy), g.clone(), theme::ink());
+                            let uy = gy + g.size().y - 1.0;
+                            let mut px = x;
+                            while px < x + gw {
+                                let nx = (px + 3.0).min(x + gw);
+                                painter.line_segment(
+                                    [egui::pos2(px, uy), egui::pos2(nx, uy)],
+                                    Stroke::new(1.2_f32, theme::ink_dim()),
+                                );
+                                px = nx + 3.0;
+                            }
                         }
                         caret_x = x + gw;
                     }
