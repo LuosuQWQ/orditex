@@ -8411,6 +8411,9 @@ impl eframe::App for OrditexApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 卡顿留痕：只记录真正拖住 UI 线程的帧（≥300ms），平时零文件写入。
+        // 用于排查输入法/磁盘/GPU 导致的偶发「敲键没反应、过一会儿恢复」。
+        let frame_started = std::time::Instant::now();
         // IME 是每窗口独立的：主窗 UI 期间显式绑定主窗 HWND；拆窗各自在绘制闭包内绑定。
         self.track_project_window(ctx);
         let root_hwnd = self.main_hwnd_now();
@@ -8420,7 +8423,30 @@ impl eframe::App for OrditexApp {
         }
         // 拆出去的窗口：同一进程、同一个 GL 上下文，只是多一个原生窗口
         self.draw_detached_windows(ctx);
+        let frame_ms = frame_started.elapsed().as_millis();
+        if frame_ms >= 300 {
+            note_slow_frame(frame_ms);
+        }
         if self.clear_done_quit && self.exit_on_clear { std::process::exit(0); }
+    }
+}
+
+/// 记录一次明显拖住 UI 线程的更新耗时到 `%LOCALAPPDATA%\orditex\stall.log`。
+/// 只在 ≥300ms 的异常帧调用；文件超过 128 KiB 先清空，避免无限增长。
+fn note_slow_frame(frame_ms: u128) {
+    use std::io::Write;
+    let Some(dir) = crate::config::appdata_dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("stall.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 128 * 1024).unwrap_or(false) {
+        let _ = std::fs::write(&path, b"");
+    }
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "unix_ms={unix_ms} ui_update_ms={frame_ms}");
     }
 }
 
@@ -9546,7 +9572,6 @@ impl OrditexApp {
         self.key_frame_end();
     }
 }
-
 
 
 

@@ -55,6 +55,18 @@ pub struct WindowImeState {
     end_seq: u64,
     consumed: VecDeque<u64>,
     last_position: Option<(i32, i32)>,
+    /// 搜狗 16.x 这类纯 TSF、完全不走 IMM 组合消息的输入法：它把按键包成
+    /// `WM_KEYDOWN wp=VK_PROCESSKEY`，但从不发 `WM_IME_START/COMPOSITION/END`，
+    /// IMM 的 `ImmGetCompositionStringW` 也永远读不到串（自带 `SoPY_Comp` 组合窗）。
+    /// 一旦观察到这种「只有 PROCESSKEY、没有原生 IMM 组合」的特征，就不要再从 UI 线程
+    /// 每帧轮询它的 HIMC——这些调用会进到输入法的进程内 DLL，搜狗偶尔卡住时会把整个
+    /// 编辑器的消息循环一起拖住（用户反馈「打字隔一阵突然卡住，键盘/Backspace 都没反应」）。
+    /// 看到任何原生 `WM_IME_STARTCOMPOSITION/COMPOSITION/ENDCOMPOSITION` 就清掉此标记，
+    /// 微软拼音等标准输入法的 IMM 轮询/候选定位完全不受影响。
+    tsf_processkey_only: bool,
+    /// 该窗口是否见过任何原生 `WM_IME_STARTCOMPOSITION/COMPOSITION/ENDCOMPOSITION`。
+    /// 一旦为真就永不再判为纯 TSF（微软拼音、混合型输入法始终保留 IMM 轮询）。
+    ever_native_ime: bool,
 }
 
 impl WindowImeState {
@@ -75,6 +87,15 @@ impl WindowImeState {
     }
     pub fn consumed_len(&self) -> usize {
         self.consumed.len()
+    }
+    /// 是否已识别为「纯 TSF、只有 PROCESSKEY」的输入法（如搜狗 16.x）。
+    pub fn tsf_processkey_only(&self) -> bool {
+        self.tsf_processkey_only
+    }
+    /// 是否应跳过对该窗口的 IMM 轮询/候选窗写入。只在纯 TSF 且当前没有原生组合态时为真；
+    /// 一旦收到原生组合消息（标准 IMM/微软拼音路径），立即恢复轮询。
+    pub fn skip_imm_poll(&self) -> bool {
+        self.tsf_processkey_only && !self.composing
     }
 
     /// OS 级开始组合。已经处于组合中（START 后补 COMPOSITION）不重复计开始。
@@ -126,11 +147,29 @@ impl WindowImeState {
     pub fn on_window_message(&mut self, msg: u32, wp: usize, lp: isize) {
         if is_ime_processkey_keydown(msg, wp) {
             self.enqueue_raw_lparam(lp);
+            // 没有原生组合态时被 PROCESSKEY 接管：这是搜狗 TSF 的特征，记下以便跳过昂贵的 IMM 轮询。
+            if !self.composing && !self.ever_native_ime {
+                self.tsf_processkey_only = true;
+            }
         }
         match msg {
-            WM_IME_STARTCOMPOSITION => self.on_start(),
-            WM_IME_COMPOSITION => self.on_composition(lp as u32),
-            WM_IME_ENDCOMPOSITION => self.on_end(),
+            WM_IME_STARTCOMPOSITION => {
+                // 原生 IMM 组合开始：不是「纯 PROCESSKEY」输入法，恢复轮询。
+                self.ever_native_ime = true;
+                self.tsf_processkey_only = false;
+                self.on_start();
+            }
+            WM_IME_COMPOSITION => {
+                // 任何原生组合消息都说明该窗口的输入法会走 IMM/标准事件路径，恢复轮询。
+                self.ever_native_ime = true;
+                self.tsf_processkey_only = false;
+                self.on_composition(lp as u32);
+            }
+            WM_IME_ENDCOMPOSITION => {
+                self.ever_native_ime = true;
+                self.tsf_processkey_only = false;
+                self.on_end();
+            }
             WM_KILLFOCUS => self.on_kill_focus(),
             _ => {}
         }
@@ -588,6 +627,13 @@ mod imp {
 
     /// 指定 HWND 的预编辑串。只读该窗口自己的 HIMC。多窗口绘制时各读各的，互不覆盖。
     pub fn composition_for(hwnd: isize) -> String {
+        // 搜狗 TSF：已确认只有 PROCESSKEY、没有原生 IMM 组合。每帧 ImmGetContext +
+        // ImmGetCompositionStringW 只会进入它的进程内 DLL，既读不到串（它自带 SoPY_Comp
+        // 组合窗），又可能在搜狗内部卡顿时把 UI 线程一起阻塞。直接返回空，预编辑显示继续
+        // 走 egui/winit 事件那条备用来源；标准 IMM/微软拼音的该标记为 false，路径不变。
+        if with_state(hwnd, |s| s.skip_imm_poll()).unwrap_or(false) {
+            return String::new();
+        }
         with_context_for(hwnd, |himc| unsafe {
             let read = read_str(himc, GCS_COMPREADSTR);
             let comp = read_str(himc, GCS_COMPSTR);
@@ -618,6 +664,12 @@ mod imp {
     /// 只在位置相对**本窗口上次成功位置**变化时写一次；每帧无条件设组合窗会把微软拼音弄坏（V01）。
     pub fn set_position_for(hwnd: isize, client_x: f32, client_y: f32) {
         if hwnd <= 0 {
+            return;
+        }
+        // 搜狗 TSF 不吃 ImmSetCompositionWindow/ImmSetCandidateWindow（实测设完位置纹丝不动，
+        // 候选窗由它自己的 SoPY_Comp 摆放）；跳过这些无用的跨 DLL 调用，避免每次光标移动都去
+        // 敲搜狗的 HIMC。标准 IMM/微软拼音不受影响。
+        if with_state(hwnd, |s| s.skip_imm_poll()).unwrap_or(false) {
             return;
         }
         let key = ((client_x.round() as i32), (client_y.round() as i32));
@@ -926,6 +978,49 @@ mod registry_tests {
         assert_eq!(current_target(), None);
         drop(inner);
         assert_eq!(current_target(), Some(a));
+    }
+
+    #[test]
+    fn processkey_without_native_ime_marks_tsf_only_and_skips_imm_polling() {
+        // 搜狗 TSF 实机特征：WM_KEYDOWN + VK_PROCESSKEY，且没有任何 WM_IME_START/COMPOSITION/END。
+        let mut st = WindowImeState::new();
+        assert!(!st.tsf_processkey_only() && !st.skip_imm_poll(), "初始不跳过任何 IME 轮询");
+        st.on_window_message(WM_KEYDOWN, VK_PROCESSKEY, 0x001e0001);
+        assert!(st.tsf_processkey_only(), "只有 PROCESSKEY 的首键即识别为纯 TSF 模式");
+        assert!(st.skip_imm_poll(), "纯 TSF 模式跳过 composition()/set_position() 的 IMM 调用");
+        assert_eq!(st.take_raw().len(), 1, "按键仍进入 PROCESSKEY 兜底队列");
+        // 后续字母/退格继续是 PROCESSKEY：保持跳过。
+        st.on_window_message(WM_KEYDOWN, VK_PROCESSKEY, 0x000e0001);
+        st.on_window_message(WM_KEYDOWN, VK_PROCESSKEY, 0x000e0001);
+        assert!(st.skip_imm_poll());
+        // 失焦不改模式；焦点回来仍是同一输入法，继续跳过，直到看见原生组合消息。
+        st.on_window_message(WM_KILLFOCUS, 0, 0);
+        assert!(st.tsf_processkey_only() && !st.composing() && st.skip_imm_poll());
+        let _ = st.take_raw();
+    }
+
+    #[test]
+    fn native_ime_messages_clear_tsf_only_and_keep_polling_for_standard_imes() {
+        // 微软拼音等标准输入法：原生 WM_IME_STARTCOMPOSITION 后处于组合态，不能跳过 IMM 轮询。
+        let mut ms = WindowImeState::new();
+        ms.on_window_message(WM_IME_STARTCOMPOSITION, 0, 0);
+        assert!(ms.composing() && !ms.tsf_processkey_only() && !ms.skip_imm_poll());
+        // 组合中即使有 PROCESSKEY 包装，也不应误判为搜狗式纯 TSF。
+        ms.on_window_message(WM_KEYDOWN, VK_PROCESSKEY, 0x001e0001);
+        assert!(!ms.tsf_processkey_only() && !ms.skip_imm_poll(), "原生组合中的 PROCESSKEY 不跳过轮询");
+        // 原生 WM_IME_COMPOSITION / END 同样清除任何之前的纯 TSF 标记。
+        let mut ime = WindowImeState::new();
+        ime.on_window_message(WM_KEYDOWN, VK_PROCESSKEY, 0x001e0001);
+        assert!(ime.skip_imm_poll());
+        ime.on_window_message(WM_IME_COMPOSITION, 0, GCS_COMPSTR_BIT as isize);
+        assert!(ime.composing() && !ime.tsf_processkey_only() && !ime.skip_imm_poll(), "看到原生组合消息即恢复轮询");
+        let mut ime2 = WindowImeState::new();
+        ime2.on_window_message(WM_IME_STARTCOMPOSITION, 0, 0);
+        ime2.on_window_message(WM_IME_ENDCOMPOSITION, 0, 0);
+        assert!(!ime2.composing() && !ime2.tsf_processkey_only() && !ime2.skip_imm_poll());
+        // 一旦该窗口见过原生 IME 消息，之后即使出现 PROCESSKEY 也不再降级为纯 TSF（微软等始终保留轮询）。
+        ime2.on_window_message(WM_KEYDOWN, VK_PROCESSKEY, 0x000e0001);
+        assert!(!ime2.tsf_processkey_only() && !ime2.skip_imm_poll());
     }
 }
 
