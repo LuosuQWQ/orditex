@@ -14,7 +14,8 @@
 - **修复微软拼音在行中间输入时预编辑串与后续文字重叠**：普通/软换行路径不再把整行正文画完后再把拼音叠在光标处；光标所在行改为拆成「光标前正文（原位、裁到插入点）＋ 自绘预编辑串（占宽、虚线）＋ 后续正文（整体右移一个预编辑串宽度）」绘制，光标落在拼音之后。原始 galley 与命中/选区/拼写定位不变；行首/行中/行尾一致，提交后恢复正常整行。
 - 输入链路诊断：`app.rs` 增加滚动日志 `%LOCALAPPDATA%\orditex\ime-input.log`（>512KiB 轮转；只记按键名/事件类型/长度，不记正文），用于区分搜狗式卡顿时是键没到应用、还是被 PROCESSKEY 兜底跳过、还是搜狗未发 Text/Commit。`ime.rs` 增加只读查询 `tsf_only_for/current_tsf_only`。
 - **修复重命名/移动已打开文档后保存报「WAL 所基于的磁盘版本已变化」**：`retarget_open_docs`（文件/文件夹改名、拖拽移动、归档/还原）以前只改标签 path/title 和磁盘戳，不迁移 `DocIo` 的 WAL 键与锁；文档在新路径下仍用旧 `未命名.md` 键写 WAL，之后同名新文件会读到旧 WAL 基准 → `replay_err` 永久拒绝保存（截图「保存失败，已取消关闭」）。现在重定向时对每个打开文档执行 `save_as_commit(新路径)`：把当前内存正文（含未保存修改）原子写到新路径、清理旧键 WAL/释放旧锁、以新相对路径重新绑定 io。旧 io 若有 `replay_err`，把旧键 WAL 及 `.base/.applied` 整体隔离到 `.orditex/wal/quarantine/`（字节全保留，不删除），不再毒害将来同名文件。新增 `f61_wal_retarget` 回归（脏稿移动后 WAL/锁/key 跟随新路径、旧名重建空文件可正常输入并 Ctrl+S）。
-- 首选项页边距帮助气泡中英文同步新默认。定向测试：`f57_page_margins` 15 passed、`f51_typography_timeline` 27 passed（合计 42 passed / 0 failed）；后续输入法修复：`ime::` 单元测试 14 passed、`f44_ime_fixes` 24 passed、`f60_ime_preedit_inline` 1 passed；WAL 改键修复：`f61_wal_retarget` 1 passed、`product_file_nav` + `product_archive_drag` 28 passed、`orditex-store wal::` 12 passed；均未跑全量测试。
+- **侧边栏 Binder 文件夹可拖拽移动与排序**：文件夹可拖入其它文件夹（行中间=放进内部；按方向拖到顶缘/底缘=同级插到它前/后）、拖到空白根区移出、拖到归档箱归档；不能拖进自己或子孙（可见拒绝）。移动整棵目录时 manifest 根与所有子节点 `path` 同步换成新前缀；文件夹下已打开文档（含未保存脏稿）的路径、WAL 键、锁随 `retarget_open_docs` 一起迁移，旧 WAL 收尾。新增 `f62_folder_drag` 真实指针拖拽回归。
+- 首选项页边距帮助气泡中英文同步新默认。定向测试：`f57_page_margins` 15 passed、`f51_typography_timeline` 27 passed（合计 42 passed / 0 failed）；后续输入法修复：`ime::` 单元测试 14 passed、`f44_ime_fixes` 24 passed、`f60_ime_preedit_inline` 1 passed；WAL 改键修复：`f61_wal_retarget` 1 passed、`product_file_nav` + `product_archive_drag` 28 passed、`orditex-store wal::` 12 passed；文件夹拖拽：`f62_folder_drag` 1 passed，与 f61/product_batch4/product_file_nav/product_archive_drag/product_batchA/product_file_drag 合计 41 passed；均未跑全量测试。
 
 ## v0.2.2 · 2026-12-30
 

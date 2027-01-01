@@ -1004,21 +1004,41 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
                 // 文件模式没有清单排序：只允许把文件拖进文件夹（或空白根区移回根）；工程 Binder 仍可插到文档前排序。
                 let plain_files = app.project.is_none() && app.sidebar.mode() == Mode::Files;
                 let target_orderable = !plain_files && matches!(row.kind, RowKind::Doc | RowKind::External) && !row.archived && !row.locked;
+                // 文件夹也可是拖动源：不能放到自己或自己的子孙里；文件夹行的上/下边缘是「同级插到它前/后」，行中间才是「放进它内部」。
+                let folder_cycle = src_folder
+                    && (row.key == drag.key || row.key.strip_prefix(&format!("{}/", drag.key)).is_some());
+                let src_movable = (src_normal || src_folder) && !folder_cycle;
+                let dragging_down = app
+                    .sidebar
+                    .drag
+                    .as_ref()
+                    .and_then(|d| d.target.as_deref().map(|t| (d.key.as_str(), t)))
+                    .and_then(|(src, t)| Some(app.sidebar.rows.iter().position(|r| r.key == src)? < app.sidebar.rows.iter().position(|r| r.key == t)?))
+                    .unwrap_or(false);
+                let mut into = target_plain_folder || (target_archive && (src_can_archive || src_folder));
+                if src_folder && target_plain_folder {
+                    if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                        let rel_y = (p.y - row_rect.top()) / row_rect.height().max(1.0);
+                        // 只认“顺方向”的边缘：向下拖到目标文件夹底缘→插到它后面；向上拖到顶缘→插到它前面。
+                        // 反方向边缘与行中间都按「放进该文件夹」处理，避免误把想放入的操作变成同级排序。
+                        if (dragging_down && rel_y > 0.70) || (!dragging_down && rel_y < 0.30) {
+                            into = false;
+                        }
+                    }
+                }
                 // R3：普通文档可拖入归档箱；归档文档只能拖到普通文件夹（还原），拖到根区另由 ROOT_DROP 处理。
                 let valid_drop = if plain_files {
-                    target_plain_folder
+                    target_plain_folder && src_normal
                 } else if src_archived_doc {
                     target_plain_folder
                 } else {
-                    (target_plain_folder && src_normal)
+                    (target_plain_folder && src_movable)
                         || (target_archive && (src_can_archive || src_folder))
-                        || (target_orderable && src_normal)
+                        || (target_orderable && src_movable)
                 };
                 // 进文件夹/归档箱都是「放入」描边；文档前排序才画插入线。归档内部其它节点不接受还原，不给提示。
-                let into = target_plain_folder || (target_archive && (src_can_archive || src_folder));
                 if valid_drop { drop_into = Some((row.key.clone(), into)); }
                 // 落点提示线
-                let dragging_down = app.sidebar.drag.as_ref().and_then(|d| d.target.as_deref().map(|t| (d.key.as_str(), t))).and_then(|(src, t)| Some(app.sidebar.rows.iter().position(|r| r.key == src)? < app.sidebar.rows.iter().position(|r| r.key == t)?)).unwrap_or(false);
                 drop_feedback = Some((row.key.clone(), row_rect, into, dragging_down));
             }
         }
@@ -1714,15 +1734,21 @@ pub fn apply_drop(app: &mut OrditexApp, src: &str, target: &str, into: bool) {
             return;
         }
     }
-    if src_row.locked || src_row.archived || !matches!(src_row.kind, RowKind::Doc | RowKind::External) {
-        app.sidebar.toast("这份文档不能拖动（锁定/归档/文件夹）", now);
+    if src_row.locked || src_row.archived || !matches!(src_row.kind, RowKind::Doc | RowKind::External | RowKind::Folder) {
+        app.sidebar.toast("这份文档不能拖动（锁定/归档/未知类型）", now);
         return;
     }
+    let src_is_folder = src_row.kind == RowKind::Folder;
     let is_root = target == ROOT_DROP;
     let mut target_is_folder = false;
     if !is_root {
         let Some(trow) = app.sidebar.rows.iter().find(|r| r.key == target).cloned() else { app.sidebar.toast("找不到落点", now); return; };
         target_is_folder = trow.kind == RowKind::Folder;
+        // 文件夹不能搬进自己或自己的子孙（会把整棵子树弄丢/成环）。
+        if src_is_folder && (target == src || target.strip_prefix(&format!("{src}/")).is_some()) {
+            app.sidebar.toast("不能把文件夹移动到它自己或它的子文件夹里", now);
+            return;
+        }
     }
     let old_abs = app.project.as_ref().map(|p| p.root().join(src.replace('/', std::path::MAIN_SEPARATOR_STR)));
     let Some(project) = app.project.as_mut() else { app.sidebar.toast("只有工程模式支持拖拽移动", now); return; };
@@ -1730,7 +1756,8 @@ pub fn apply_drop(app: &mut OrditexApp, src: &str, target: &str, into: bool) {
     let fname = file_name(src);
     // 同一父目录内拖到兄弟文档上 = 纯顺序调整：不改磁盘路径，只把 manifest 节点插到目标之前并落盘。
     // 以前这里因 new_rel == src 直接 return，导致同目录拖拽排序完全无效。
-    if !is_root && !target_is_folder {
+    // into=false 且目标是文件夹 = 拖到文件夹行的上/下边缘：作为同级插入到它前/后，而不是搬进它内部。
+    if !is_root && (!target_is_folder || !into) {
         let src_parent = src.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         let target_parent = target.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         if src_parent == target_parent {
@@ -1760,7 +1787,7 @@ pub fn apply_drop(app: &mut OrditexApp, src: &str, target: &str, into: bool) {
     }
     let new_rel = if is_root {
         fname.clone()
-    } else if target_is_folder {
+    } else if target_is_folder && into {
         format!("{target}/{fname}")
     } else {
         let parent = target.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
@@ -1786,13 +1813,14 @@ pub fn apply_drop(app: &mut OrditexApp, src: &str, target: &str, into: bool) {
         app.sidebar.toast("移动失败：清单里找不到源文档", now);
         return;
     };
-    node.path = new_rel.clone();
+    // 文件夹搬家：根节点与整棵子树的 manifest 路径都要换成新前缀；文档搬家没有 children，等同只改自身。
+    retarget_manifest_subtree(&mut node, src, &new_rel);
     node.title = Path::new(&new_rel).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| new_rel.clone());
     let inserted = if is_root {
         project.manifest_mut().roots.push(node);
         true
     } else {
-        insert_near(&mut project.manifest_mut().roots, target, into || target_is_folder, node)
+        insert_near(&mut project.manifest_mut().roots, target, into, node)
     };
     if !inserted {
         *project = backup;
@@ -1909,6 +1937,18 @@ fn apply_drop_files(app: &mut OrditexApp, src: &str, target: &str, now: f64) {
 
 fn file_name(rel: &str) -> String {
     rel.rsplit('/').next().unwrap_or(rel).to_string()
+}
+
+/// 移动/改名文件夹后，把该节点及其整棵子树的 manifest `path` 从旧前缀换到新前缀。
+fn retarget_manifest_subtree(node: &mut orditex_core::layout::ManifestNode, old: &str, new: &str) {
+    if node.path == old {
+        node.path = new.to_string();
+    } else if let Some(rest) = node.path.strip_prefix(&format!("{old}/")) {
+        node.path = format!("{new}/{rest}");
+    }
+    for c in node.children.iter_mut() {
+        retarget_manifest_subtree(c, old, new);
+    }
 }
 
 fn remove_node(roots: &mut Vec<orditex_core::layout::ManifestNode>, key: &str) -> Option<orditex_core::layout::ManifestNode> {
@@ -2219,9 +2259,6 @@ fn label_color(label: &str) -> egui::Color32 {
     };
     theme::morandi(idx)
 }
-
-
-
 
 
 

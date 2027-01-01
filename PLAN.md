@@ -14,6 +14,8 @@
 >
 > **2027-01-01 修复重命名/移动打开文档后的 WAL 基准冲突**：`retarget_open_docs` 改为经 `save_as_commit(新路径)` 把脏稿写到新路径并重新绑定新相对路径的 WAL key/锁；旧 io 有 `replay_err` 时把旧键 WAL 隔离到 `.orditex/wal/quarantine/`。新增 `f61_wal_retarget`（1 passed）、既有 `product_file_nav`+`product_archive_drag` 28 passed、`orditex-store wal::` 12 passed。用户真实草稿「临江市…」已从 session 快照恢复写入 `地点/临江市.md`（59 B，SHA-256 `D81287EA…`），新构建 `B9B82977…` 已上桌面并重新打开工程。详见 `NOTES/2027-01-01-重命名移动文档WAL改键与保存失败恢复.md`。
 >
+> **2027-01-01 Binder 文件夹拖拽**：文件夹可为拖动源——行中间放进目标文件夹、上/下边缘同级插前/后、空白根区移出、归档箱归档；禁止移入自身/子孙。`apply_drop` 移动整棵目录时同步 manifest 子树路径并 `retarget_open_docs` 迁移已打开文档/WAL/锁。新增 `f62_folder_drag` 真实拖拽回归（1 passed），同批定向 41 passed。release `CD76DE44…` 已写到桌面，旧运行进程关闭重开生效。详见 `NOTES/2027-01-01-文件夹拖拽移动与排序.md`。
+>
 > **v0.2.1（2026-12-30）** 为上一正式版：可靠性/性能整改与 UI 精修，全量测试 1833 passed / 0 failed / 46 ignored，详见 CHANGELOG 与 `NOTES/2026-12-30-UI精修与版本历史统一.md`。
 >
 > **v0.2.0（2026-12-29）** 为上一正式版：1739 passed / 0 failed / 42 ignored（144 组），记录保留于 CHANGELOG。
