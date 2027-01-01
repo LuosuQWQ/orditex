@@ -569,6 +569,40 @@ impl Wal {
         Ok(existed)
     }
 
+    /// 把某篇文档当前归属的 WAL 及其 `.base` / `.applied` 旁路文件整体移入
+    /// `<root>/.orditex/wal/quarantine/`（不删除任何字节），返回隔离后的 WAL 路径。
+    ///
+    /// 用于路径重定向/另存为成功之后：旧文档键下若还留着「重放过有错误、不能当已保存清理」的
+    /// WAL，它已不再是新路径的恢复依据；继续留在原名下会让将来同名新文档误读旧 WAL 并永久拒绝保存。
+    /// 先关闭内存写通道（Windows 上必须），再同盘改名；保留内容供人工取证。
+    pub fn quarantine(&self, doc: &str) -> Result<Option<PathBuf>> {
+        self.close_channel(doc);
+        let Some(path) = self.owned_path(doc) else { return Ok(None); };
+        let qdir = self.dir().join("quarantine");
+        ensure_dir(&qdir)?;
+        let ms = clock::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("wal").to_string();
+        let mut dst = qdir.join(format!("{stem}-{ms}.wal"));
+        let mut n = 1u32;
+        while dst.exists() {
+            dst = qdir.join(format!("{stem}-{ms}-{n}.wal"));
+            n += 1;
+        }
+        std::fs::rename(&path, &dst).map_err(|e| io_error(&path, e))?;
+        let src_applied = path.with_extension("applied");
+        if src_applied.exists() {
+            let _ = std::fs::rename(&src_applied, dst.with_extension("applied"));
+        }
+        let src_base = Self::base_path_for(&path);
+        if src_base.exists() {
+            let _ = std::fs::rename(&src_base, dst.with_extension("base"));
+        }
+        Ok(Some(dst))
+    }
+
     /// 只移除 `seq > keep_through` 的记录（本次会话追加的后缀），保留更早的恢复记录与文件格式。
     ///
     /// 用于用户明确「不保存」或已撤销回磁盘一致状态的关闭收尾：不能因一篇文档放弃，

@@ -13,7 +13,8 @@
 - **缓解搜狗输入法打字偶发卡顿**：识别「只有 PROCESSKEY、没有原生 IMM 组合消息」的纯 TSF 输入法（搜狗 16.x）后，不再每帧调用 `ImmGetCompositionStringW` 轮询它的预编辑串，也不再在光标移动时调用 `ImmSetCompositionWindow/ImmSetCandidateWindow`（搜狗自带 `SoPY_Comp` 组合窗且不采纳这些位置）。微软拼音等见过原生 `WM_IME_*` 组合消息的输入法完全不受影响，PROCESSKEY 退格/回车守卫保持原样。另在 `update()` 增加 ≥300ms 异常帧留痕 `%LOCALAPPDATA%\orditex\stall.log`（正常帧不写）。
 - **修复微软拼音在行中间输入时预编辑串与后续文字重叠**：普通/软换行路径不再把整行正文画完后再把拼音叠在光标处；光标所在行改为拆成「光标前正文（原位、裁到插入点）＋ 自绘预编辑串（占宽、虚线）＋ 后续正文（整体右移一个预编辑串宽度）」绘制，光标落在拼音之后。原始 galley 与命中/选区/拼写定位不变；行首/行中/行尾一致，提交后恢复正常整行。
 - 输入链路诊断：`app.rs` 增加滚动日志 `%LOCALAPPDATA%\orditex\ime-input.log`（>512KiB 轮转；只记按键名/事件类型/长度，不记正文），用于区分搜狗式卡顿时是键没到应用、还是被 PROCESSKEY 兜底跳过、还是搜狗未发 Text/Commit。`ime.rs` 增加只读查询 `tsf_only_for/current_tsf_only`。
-- 首选项页边距帮助气泡中英文同步新默认。定向测试：`f57_page_margins` 15 passed、`f51_typography_timeline` 27 passed（合计 42 passed / 0 failed）；后续输入法修复：`ime::` 单元测试 14 passed、`f44_ime_fixes` 24 passed、`f60_ime_preedit_inline` 1 passed；均未跑全量测试。
+- **修复重命名/移动已打开文档后保存报「WAL 所基于的磁盘版本已变化」**：`retarget_open_docs`（文件/文件夹改名、拖拽移动、归档/还原）以前只改标签 path/title 和磁盘戳，不迁移 `DocIo` 的 WAL 键与锁；文档在新路径下仍用旧 `未命名.md` 键写 WAL，之后同名新文件会读到旧 WAL 基准 → `replay_err` 永久拒绝保存（截图「保存失败，已取消关闭」）。现在重定向时对每个打开文档执行 `save_as_commit(新路径)`：把当前内存正文（含未保存修改）原子写到新路径、清理旧键 WAL/释放旧锁、以新相对路径重新绑定 io。旧 io 若有 `replay_err`，把旧键 WAL 及 `.base/.applied` 整体隔离到 `.orditex/wal/quarantine/`（字节全保留，不删除），不再毒害将来同名文件。新增 `f61_wal_retarget` 回归（脏稿移动后 WAL/锁/key 跟随新路径、旧名重建空文件可正常输入并 Ctrl+S）。
+- 首选项页边距帮助气泡中英文同步新默认。定向测试：`f57_page_margins` 15 passed、`f51_typography_timeline` 27 passed（合计 42 passed / 0 failed）；后续输入法修复：`ime::` 单元测试 14 passed、`f44_ime_fixes` 24 passed、`f60_ime_preedit_inline` 1 passed；WAL 改键修复：`f61_wal_retarget` 1 passed、`product_file_nav` + `product_archive_drag` 28 passed、`orditex-store wal::` 12 passed；均未跑全量测试。
 
 ## v0.2.2 · 2026-12-30
 

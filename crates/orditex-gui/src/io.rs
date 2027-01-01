@@ -581,6 +581,29 @@ impl DocIo {
         self.disk_stamp = stamp_of(path);
     }
 
+    /// 当前绑定的 WAL/锁文档键（工程内为相对路径，文件模式为文件名）。
+    pub fn doc_key(&self) -> &str {
+        &self.doc_key
+    }
+
+    /// 另存为/重命名成功换绑到新键之后，收尾旧的 WAL 键：
+    /// - 正常情况 `mark_saved` 已清理旧键；
+    /// - 旧键处于 `replay_err`（例如旧名被新文件复用时产生的基准冲突）时 `mark_saved` 会保守保留 WAL，
+    ///   但新目标已写入完整权威正文，旧 WAL 不应继续占用旧键阻塞将来同名文件：整体隔离到
+    ///   `.orditex/wal/quarantine/`（字节全保留，可供取证），并释放旧写通道。
+    pub fn retire_old_wal_after_save_as(&mut self) {
+        if self.replay_err.is_none() {
+            return;
+        }
+        if let Some(w) = &self.wal {
+            let _ = w.quarantine(&self.doc_key);
+        }
+        self.replay_err = None;
+        self.wal_base_seq = 0;
+        self.wal_dirty_since = None;
+        self.flush_required = false;
+    }
+
     /// 打字停下来 250ms 就补一次 WAL fsync。
     ///
     /// 以前 `sync_data` 只在「下一次编辑 / 保存 / 清理」时触发：用户敲完最后一个字就合上盖子，

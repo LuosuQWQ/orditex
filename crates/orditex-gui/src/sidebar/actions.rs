@@ -509,21 +509,45 @@ pub(crate) fn retarget_open_docs(app: &mut OrditexApp, old: &std::path::Path, ne
         let rest = path.strip_prefix(old).ok()?;
         if rest.as_os_str().is_empty() { Some(new.to_path_buf()) } else { Some(new.join(rest)) }
     };
+    let mut errors: Vec<String> = Vec::new();
     for d in app.docs.iter_mut() {
         if let Some(np) = d.path.as_deref().and_then(mapped) {
-            d.path = Some(np.clone());
-            // File name is the stable tab title for renamed folder descendants too; only a real rename of this
-            // document changes its last path component. Directory renames don't flatten title to folder name.
-            if let Some(name) = np.file_name() { d.title = name.to_string_lossy().into_owned(); }
-            d.io.refresh_stamp(&np);
+            // F-重命名WAL：文件/文件夹改名或移动后，标签路径只是显示；DocIo 的锁、WAL key、基准哈希必须
+            // 一起迁到新路径。以前只改 path+refresh_stamp，旧 doc_key 下的 WAL 留在原名，之后同名新文件
+            // 会读到旧基准 → replay_err「WAL 所基于的磁盘版本已变化」并永久拒绝保存。
+            // save_as_commit 会：把当前内存正文（含未保存修改）原子写到新路径、收尾旧 WAL/锁、以新路径
+            // 重新绑定 io（新 doc_key 按工程相对路径）。成功后 dirty=false，内容不丢。
+            match d.save_as_commit(&np) {
+                Ok(()) => {
+                    if let Some(name) = np.file_name() { d.title = name.to_string_lossy().into_owned(); }
+                }
+                Err(e) => {
+                    errors.push(format!("{}：{e}", np.display()));
+                    // 保存失败也不能把标签指回已不存在的旧路径；保留内存正文/脏标记，后续可重试保存。
+                    d.path = Some(np.clone());
+                    if let Some(name) = np.file_name() { d.title = name.to_string_lossy().into_owned(); }
+                    d.io.refresh_stamp(&np);
+                }
+            }
         }
     }
     for w in app.detached.iter_mut() {
         if let Some(np) = w.doc.path.as_deref().and_then(mapped) {
-            w.doc.path = Some(np.clone());
-            if let Some(name) = np.file_name() { w.doc.title = name.to_string_lossy().into_owned(); }
-            w.doc.io.refresh_stamp(&np);
+            match w.doc.save_as_commit(&np) {
+                Ok(()) => {
+                    if let Some(name) = np.file_name() { w.doc.title = name.to_string_lossy().into_owned(); }
+                }
+                Err(e) => {
+                    errors.push(format!("{}：{e}", np.display()));
+                    w.doc.path = Some(np.clone());
+                    if let Some(name) = np.file_name() { w.doc.title = name.to_string_lossy().into_owned(); }
+                    w.doc.io.refresh_stamp(&np);
+                }
+            }
         }
+    }
+    if !errors.is_empty() {
+        app.last_error = Some(format!("文档已改名/移动，但同步保存到新路径失败（内容仍保留在当前标签重试保存）：{}", errors.join("；")));
     }
     if let Some(swap) = app.sidebar_nav_swap.as_mut() {
         if let Some(np) = mapped(&swap.path) { swap.path = np; }

@@ -445,7 +445,7 @@ impl Document {
 
     /// 对**明确文档**提交另存为：先安全写目标，成功后才整体换绑。
     /// 编码/BOM/换行沿用源策略；scratch 与 Word 导入稿固定 UTF-8 无 BOM、LF。
-    fn save_as_commit(&mut self, path: &std::path::Path) -> orditex_core::Result<()> {
+    pub(crate) fn save_as_commit(&mut self, path: &std::path::Path) -> orditex_core::Result<()> {
         let same = self.path.as_deref().map(|p| {
             p == path || (p.exists() && path.exists() && std::fs::canonicalize(p).ok() == std::fs::canonicalize(path).ok())
         }).unwrap_or(false);
@@ -476,7 +476,12 @@ impl Document {
         target_io.save(path, &text)?;
         // 目标已安全替换。旧目标尚未提交的日志只按旧磁盘状态收尾，之后不能再给新目标使用。
         if let Some(old_path) = self.path.clone() {
-            if old_path != path { self.io.mark_saved(&old_path); }
+            if old_path != path {
+                self.io.mark_saved(&old_path);
+                // 旧键若因重放错误被保守保留，这里隔离旧 WAL 并释放旧写通道，不能让旧文件名
+                // 留下一个会阻塞将来同名新文档的“幽灵 WAL”。新目标此时已有完整权威正文。
+                self.io.retire_old_wal_after_save_as();
+            }
         }
         let title = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| self.title.clone());
         let hash = orditex_store::fnv1a64(text.as_bytes());
@@ -9622,7 +9627,6 @@ impl OrditexApp {
         self.key_frame_end();
     }
 }
-
 
 
 
