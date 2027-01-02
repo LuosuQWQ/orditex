@@ -361,6 +361,33 @@ pub fn footer_h(app: &OrditexApp) -> f32 {
     }
 }
 
+/// 侧栏某一行是否高亮。
+///
+/// 工程 Binder 的高亮跟随**当前编辑器里的活动文档**，而不是最后一次点击：
+/// - 文档行：只有当前活动标签对应的那篇工程文档亮；
+/// - 文件夹行：活动文档位于它的子树（`row.key/…`）里时亮——所以打开 `设定/政府.md` 时
+///   `政府` 与祖先文件夹 `设定` 一起亮，兄弟文件夹/其它文档不亮；
+/// - 归档箱：活动文档在 `.orditex/archive/` 下时亮；
+/// - 临时未落盘标签（`path == None`）没有工程相对 key → 所有文件/文件夹都不亮，不残留上一次选中；
+/// - 单击文件夹只展开/收起，`sidebar.selected` 可能记着该文件夹供底栏操作，但不会把活动文档的高亮顶掉。
+/// 文件模式（Files 浏览）保留原语义：选中态由 `sidebar.selected` 决定（单击文件夹只选中、双击进入）。
+pub fn sidebar_row_selected(app: &OrditexApp, row: &Row) -> bool {
+    let binder = app.sidebar.mode() == Mode::Binder && app.project.is_some();
+    if !binder {
+        return app.sidebar.selected.as_deref() == Some(row.key.as_str());
+    }
+    let active = app.sidebar_active_doc_key();
+    match row.kind {
+        RowKind::Doc | RowKind::External | RowKind::Missing => active.as_deref() == Some(row.key.as_str()),
+        RowKind::Folder => active
+            .as_deref()
+            .map(|k| k.strip_prefix(&format!("{}/", row.key)).is_some())
+            .unwrap_or(false),
+        RowKind::Archive => active.as_deref().map(orditex_store::project::is_archived_path).unwrap_or(false),
+        _ => app.sidebar.selected.as_deref() == Some(row.key.as_str()),
+    }
+}
+
 pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
     // 重命名输入框这一帧的矩形（用来判断"点到框外面了"）
     let mut rename_rect: Option<Rect> = None;
@@ -502,7 +529,7 @@ pub fn list(ui: &mut egui::Ui, rect: Rect, app: &mut OrditexApp) {
         if !row_rect.intersects(area) {
             continue;
         }
-        let selected = app.sidebar.selected.as_deref() == Some(row.key.as_str());
+        let selected = sidebar_row_selected(app, &row);
         // 连续预览多选态：Ctrl+左键选入的文档（与普通活动行 row_active 区分：accent_sel 底 + accent 左条）。
         let stitch_on = app.sidebar.stitch_selected.iter().any(|k| k == &row.key);
         // R3：当前有效拼接序列里的位置（1-based，含隐式基础；只读查询，不在这里改状态）。
@@ -2259,9 +2286,6 @@ fn label_color(label: &str) -> egui::Color32 {
     };
     theme::morandi(idx)
 }
-
-
-
 
 
 

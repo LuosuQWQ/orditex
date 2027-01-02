@@ -3504,6 +3504,7 @@ pub fn default_save_name(doc: &Document) -> String {
             self.clear_ime();
         }
         self.active = i;
+        self.sync_sidebar_selected_to_active();
         self.sync_active_toc();
     }
 
@@ -3562,6 +3563,7 @@ pub fn default_save_name(doc: &Document) -> String {
         self.docs.push(doc);
         self.active = self.docs.len() - 1;
         self.sidebar_nav_swap = None;
+        self.sync_sidebar_selected_to_active();
     }
 
     /// 编辑菜单 / Ctrl+Z 共用：有文件删除撤销缓冲时先撤销删除，否则撤销当前文稿编辑。
@@ -4691,6 +4693,24 @@ pub fn default_save_name(doc: &Document) -> String {
         if let Ok(rel) = path.strip_prefix(root) { return Some(rel.to_string_lossy().replace('\\', "/")); }
         let cr = std::fs::canonicalize(root).ok()?; let cp = std::fs::canonicalize(path).ok()?;
         cp.strip_prefix(&cr).ok().map(|r| r.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// 当前活动文档在侧栏里的 key：工程模式=工程相对路径（如 `设定/政府.md`）；
+    /// 文件模式=相对当前浏览根（`sidebar.browse` / `sidebar_root`）的路径。
+    /// 临时未落盘标签（`path == None`）返回 `None`——侧栏不存在它的行，不应残留选中项。
+    pub fn sidebar_active_doc_key(&self) -> Option<String> {
+        let doc = self.docs.get(self.active)?;
+        let path = doc.path.as_deref()?;
+        let root = match self.project.as_ref() {
+            Some(p) => p.root().to_path_buf(),
+            None => self.sidebar.browse.clone().or_else(|| self.sidebar_root())?,
+        };
+        Self::rel_in_project(&root, path)
+    }
+
+    /// 标签切换 / 新建临时标签后，把侧栏 `selected` 与活动文档对齐；活动标签未落盘则清空选中。
+    pub fn sync_sidebar_selected_to_active(&mut self) {
+        self.sidebar.selected = self.sidebar_active_doc_key();
     }
 
     /// PROJ-M02：给单个新打开/恢复的 Document 回填持久锁。工程已打开且路径在根内直接用内存 manifest；
@@ -9174,22 +9194,45 @@ impl OrditexApp {
             }
         }
 
-        // Non-editor layers: an Enter that commits an IME composition belongs to the IME,
-        // not to TextEdit lost_focus/submit or custom widget Enter-confirm handlers.
+        // Non-editor layers（侧栏重命名 / 查找 / 首选项等 TextEdit 或按钮）：
+        // IME 组合期间的按键属于输入法，不能同时进入 egui TextEdit 当普通编辑键。
+        // 以前只挡了 Enter/Esc：搜狗 TSF 下侧栏重命名里打拼音按 Backspace 会既删输入法拼音、
+        // 又让 TextEdit 删掉上一个已提交的字（用户实机反馈）。现在统一按与编辑器相同的口径过滤：
+        // - 组合态（IMM/egui/OS 任一路径）期间，所有非 Ctrl/Alt 的 Key{pressed} 都不交给非编辑器层；
+        // - Sogou 式 PROCESSKEY 兜底帧，按 VK 对账表精确跳过被输入法接管的那些 Key（队列当帧消费）。
+        // Event::Text / Ime::Commit 等上屏文本不在此列，照常进入 TextEdit。
         let ime_enter_blocked = self.ime_enter_blocked(self.ui_now);
-                // Esc only belongs to IME while composition is still active, on the frame IME reports Disabled, or VK_PROCESSKEY Escape.
         let ime_esc_blocked = self.ime_is_composing()
             || self.ime_consumed_frame.iter().any(|&vk| vk == 0x1B)
             || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(egui::ImeEvent::Disabled))));
-        if !self.key_owner().is_editor() && (ime_enter_blocked || ime_esc_blocked) {
+        let layer_ime_composing = self.ime_is_composing();
+        let mut layer_consumed = self.ime_consumed_frame.clone();
+        if !self.key_owner().is_editor()
+            && (layer_ime_composing || !layer_consumed.is_empty() || ime_enter_blocked || ime_esc_blocked)
+        {
             let mut saw_blocked_enter = false;
             ctx.input_mut(|i| {
                 i.events.retain(|ev| match ev {
-                    egui::Event::Key { key: egui::Key::Enter, .. } if ime_enter_blocked => {
-                        saw_blocked_enter = true;
-                        false
+                    egui::Event::Key { key, pressed: true, modifiers, .. }
+                        if !modifiers.command && !modifiers.ctrl && !modifiers.alt =>
+                    {
+                        // 搜狗等纯 PROCESSKEY 输入法：这一下已被输入法接管（删拼音/移候选/选词），
+                        // 非编辑器 TextEdit 不得再处理一次。按事件顺序消费对账队列。
+                        let consumed = crate::ime::ime_consumed_key_matches(&mut layer_consumed, *key);
+                        if layer_ime_composing || consumed {
+                            if *key == egui::Key::Enter { saw_blocked_enter = true; }
+                            return false;
+                        }
+                        if *key == egui::Key::Enter && ime_enter_blocked {
+                            saw_blocked_enter = true;
+                            return false;
+                        }
+                        if *key == egui::Key::Escape && ime_esc_blocked {
+                            return false;
+                        }
+                        true
                     }
-                    egui::Event::Key { key: egui::Key::Escape, .. } if ime_esc_blocked => false,
+                    // 带 Ctrl/Alt/Command 的快捷键永远属于应用（保存/撤销/选择等），不受 IME 兜底影响。
                     _ => true,
                 });
             });
@@ -9627,10 +9670,6 @@ impl OrditexApp {
         self.key_frame_end();
     }
 }
-
-
-
-
 
 
 

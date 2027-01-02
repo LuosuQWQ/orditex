@@ -16,6 +16,8 @@
 >
 > **2027-01-01 Binder 文件夹拖拽**：文件夹可为拖动源——行中间放进目标文件夹、上/下边缘同级插前/后、空白根区移出、归档箱归档；禁止移入自身/子孙。`apply_drop` 移动整棵目录时同步 manifest 子树路径并 `retarget_open_docs` 迁移已打开文档/WAL/锁。新增 `f62_folder_drag` 真实拖拽回归（1 passed），同批定向 41 passed。release `CD76DE44…` 已写到桌面，旧运行进程关闭重开生效。详见 `NOTES/2027-01-01-文件夹拖拽移动与排序.md`。
 >
+> **2027-01-02 侧栏高亮跟随活动文档 + 重命名输入框 IME 退格守卫**：Binder 文档行/祖先文件夹/归档箱高亮由活动文档相对路径推导（`sidebar_row_selected`），单击文件夹只展开收起；新建未落盘临时标签清空选中且无残留高亮；切回已落盘标签恢复。非编辑器层统一在 `key_frame_begin` 前过滤 IME 组合/PROCESSKEY 接管的按键，搜狗拼音在侧栏重命名中按 Backspace 不再删除已提交文字，普通 Backspace 照常。新增 `f63_sidebar_selection_ime` 2 passed；定向批次 95 passed。release `43DF7AEF…` 已写到桌面，旧运行进程关闭重开生效。详见 `NOTES/2027-01-02-侧栏选中跟随活动文档与重命名IME退格守卫.md`。
+>
 > **v0.2.1（2026-12-30）** 为上一正式版：可靠性/性能整改与 UI 精修，全量测试 1833 passed / 0 failed / 46 ignored，详见 CHANGELOG 与 `NOTES/2026-12-30-UI精修与版本历史统一.md`。
 >
 > **v0.2.0（2026-12-29）** 为上一正式版：1739 passed / 0 failed / 42 ignored（144 组），记录保留于 CHANGELOG。
